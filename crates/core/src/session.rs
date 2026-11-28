@@ -124,6 +124,9 @@ pub fn snapshot(engine: &Engine) -> Option<Snapshot> {
                 personal: c.personal as f32,
                 locked: c.learned_enough() || c.attested_context,
                 edited: c.edits > 0,
+                composed: c.words.len() > 1,
+                charwise: c.words.len() > 1
+                    && c.words.iter().all(|word| word.chars().count() == 1),
             })
             .collect(),
     })
