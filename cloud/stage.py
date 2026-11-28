@@ -48,8 +48,9 @@ def corpus_args(readings: str) -> str:
     stats = " ".join(find(f"{name}.pkl") for name in STATS)
     return (f"--stats {stats} --dev {CACHE}/sampled.jsonl.gz --exclude {find('eval-shared-v1.tsv')} "
             f"--readings {readings} --cache {CACHE} "
-            f"--new-words ../wordlists/new_words.tsv --colloquial ../wordlists/colloquial.tsv "
-            f"--blocked ../wordlists/blocked.txt")
+            f"--colloquial ../wordlists/colloquial.tsv "
+            f"--blocked ../wordlists/blocked.txt "
+            f"--spike-scheme pow --colloquial-freq ../wordlists/colloquial_freq.tsv --lex-floor 300 --trusted-redundant 0.3")
 
 
 def scan() -> None:
@@ -118,7 +119,7 @@ def build() -> None:
     tier = f"{int(ARGS['default']) // 1000}k"
     gate = "" if ARGS["gate"] else " || true"
     sh(f"python evaluate.py {OUT}/main-{tier}.tsv --eval-dir {os.path.dirname(find('eval-words.tsv'))} "
-       f"--context {CACHE}/sampled.jsonl.gz --new-words ../wordlists/new_words.tsv{gate}")
+       f"--context {CACHE}/sampled.jsonl.gz{gate}")
     limit = ARGS["pairs"]
     sh(f"python collocate.py {OUT}/main-{tier}.tsv --max-chars {ARGS['chars']} --limits {limit} "
        f"--clips 6 --workers 4 --out {OUT}/colloc")

@@ -217,7 +217,6 @@ def main() -> int:
     parser.add_argument("dicts", nargs="+")
     parser.add_argument("--eval-dir", default="../../dicts")
     parser.add_argument("--context", default="../chinese-ime-lm/eval/sentences-ctx-v1/sampled.jsonl.gz")
-    parser.add_argument("--new-words", default="wordlists/new_words.tsv")
     parser.add_argument("--bootstrap", type=int, default=BOOTSTRAP, help="bootstrap 重采样次数")
     parser.add_argument("--seed", type=int, default=0, help="bootstrap 随机种子")
     parser.add_argument("--report", default="", help="把指标与置信区间写成 JSON")
@@ -229,8 +228,6 @@ def main() -> int:
     args = parser.parse_args()
 
     pairs = rows(os.path.join(args.eval_dir, "eval-words.tsv"))
-    gold_words = {p[1] for p in pairs}
-    leaked = sorted(gold_words & {r[0] for r in rows(args.new_words)})
     sentences = [r for r in rows(os.path.join(args.eval_dir, "eval-shared-v1.tsv"))
                  if HANZI.match(r[3])]
     with gzip.open(args.context, "rt", encoding="utf-8") as f:
@@ -244,9 +241,7 @@ def main() -> int:
             previous = json.load(f).get("tiers", {})
     gain = {x.strip() for x in args.gain_metrics.split(",") if x.strip()}
 
-    failed = bool(leaked)
-    if leaked:
-        print(f"[fail] 人工新词混入评测词: {leaked}")
+    failed = False
     report: dict[str, dict] = {}
     for path in args.dicts:
         words = load(path)

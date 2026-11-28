@@ -40,11 +40,6 @@ python3 scripts/evaluate.py output/main-400k.tsv
 
 `cache/` 放 `8105.txt`、`pinyin-data.txt`、`phrase-pinyin.txt`、`cedict.gz`。
 
-## 新词
-
-`wordlists/new_words.tsv` 只收公开榜单上的新词，不收评测集里的词；门禁会检查两者
-没有交集。
-
 ## 许可
 
 词典以 GPL-3.0-or-later 随掠影分发，数据来源见 [NOTICE](NOTICE)。

@@ -28,7 +28,6 @@ import zlib
 from collections import Counter, defaultdict
 
 from legal_syllables import LEGAL_SYLLABLES
-from jieba_tune import tune
 
 MAGIC = b"PYD2\x00\x00\x00\x01"
 HANZI = re.compile(r"^[一-鿿]+$")
@@ -165,7 +164,6 @@ def dev_tokens(path: str, exclude: str) -> Counter:
     """开发集词频：ctx-v1 按 unit 取偶数半，另一半留给 evaluate.py。各来源等权。"""
     import jieba
 
-    tune()
     with open(exclude, encoding="utf-8") as f:
         held_out = {line.rstrip("\n").split("\t")[3] for line in f
                     if not line.startswith("#") and line.count("\t") >= 3}
@@ -229,7 +227,8 @@ class Lexicon:
     Common Crawl 未经人工筛选，只在它一家出现的词要有更多站点支持才算成词。
     """
 
-    def __init__(self, paths: list[str], weights: list[float], min_count: int, min_df: int):
+    def __init__(self, paths: list[str], weights: list[float], min_count: int, min_df: int,
+                 scheme: str = "cap", excess: float = 0.0):
         self.p: dict[str, float] = defaultdict(float)
         self.supported: set[str] = set()
         reference: dict[str, float] = defaultdict(float)
@@ -241,7 +240,20 @@ class Lexicon:
             for word, (count, df) in table.items():
                 share = count / tokens
                 if spiky:
-                    share = min(share, max(reference[word] * SPIKE, LONE))
+                    bound = max(reference[word] * SPIKE, LONE)
+                    if scheme == "raw":
+                        pass
+                    elif scheme == "soft":
+                        # 超出封顶的部分按 excess 线性折扣保留。
+                        share = min(share, bound) + excess * max(share - bound, 0.0)
+                    elif scheme == "pow":
+                        # 超出部分按幂律收缩：bound·(share/bound)^excess。
+                        # 极端尖峰（30~1000 倍，模板签名）被压在 bound 的小倍数上；
+                        # 5~20 倍的真高频词按比例多留住证据。
+                        if share > bound:
+                            share = bound * (share / bound) ** excess
+                    else:
+                        share = min(share, bound)
                 else:
                     reference[word] = max(reference[word], share)
                 self.p[word] += share * weight
@@ -391,7 +403,6 @@ def main() -> int:
     parser.add_argument("--exclude", required=True, help="eval-shared-v1.tsv，从开发集里剔除")
     parser.add_argument("--readings", required=True, help="annotate.py 的输出")
     parser.add_argument("--cache", required=True, help="8105.txt pinyin-data.txt phrase-pinyin.txt cedict.gz")
-    parser.add_argument("--new-words", default="wordlists/new_words.tsv")
     parser.add_argument("--colloquial", default="wordlists/colloquial.tsv")
     parser.add_argument("--blocked", default="wordlists/blocked.txt")
     parser.add_argument("--unsolved", type=float, default=UNSOLVED, help="词表收录且拼不出来的词的效用倍数")
@@ -403,6 +414,19 @@ def main() -> int:
     parser.add_argument("--redundant", type=float, default=REDUNDANT, help="解码得出的词的效用折扣")
     parser.add_argument("--charset-gate", type=int, default=1,
                         help="多字词只收 8105 规范字表内的字（0 关闭，用于对照）")
+    parser.add_argument("--spike-scheme", default="cap",
+                        choices=("cap", "raw", "soft", "pow"),
+                        help="FineWeb-2 尖峰处理: cap=现行硬封顶; raw=不封顶; soft/pow=超出部分线性/幂律折扣")
+    parser.add_argument("--excess", type=float, default=0.3,
+                        help="soft 的线性保留率 / pow 的指数")
+    parser.add_argument("--colloquial-freq", default="",
+                        help="口语词频下限表（词\\t每十亿次计数），词频低于下限的抬到下限")
+    parser.add_argument("--lex-floor", type=int, default=0,
+                        help="词表验证词的词频下限(每十亿次计数),只抬 need=1 的词;"
+                             "人工校验词的保守先验(100~300)")
+    parser.add_argument("--trusted-redundant", type=float, default=0.0,
+                        help="词表验证词的冗余折扣;>0 时替代 --redundant 用于可信词"
+                             "(0.05 的池内冗余判定对在发货词典里拼不出的词过于激进)")
     parser.add_argument("--out", default="output")
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
@@ -411,10 +435,10 @@ def main() -> int:
     official = load_8105(f"{cache}/8105.txt")
     pinyin_data = load_pinyin_data(f"{cache}/pinyin-data.txt")
     phrases = load_phrases(f"{cache}/phrase-pinyin.txt")
-    common = set(phrases) | load_cedict(f"{cache}/cedict.gz", phrases) | load_seeds(args.seeds)
-    new_words = {row[0]: row for row in load_tsv(args.new_words)}
+    common_cedict = load_cedict(f"{cache}/cedict.gz", phrases)
+    common = set(phrases) | common_cedict | load_seeds(args.seeds)
     print(f"[load] official={len(official)} pinyin_data={len(pinyin_data)} phrases={len(phrases)} "
-          f"common={len(common)} new={len(new_words)}", flush=True)
+          f"common={len(common)}", flush=True)
 
     with open(args.readings, "rb") as f:
         observed_all = pickle.load(f)
@@ -426,7 +450,8 @@ def main() -> int:
 
     weights = learn_weights(args.stats, dev_tokens(args.dev, args.exclude))
     print("[mix]", {os.path.basename(s): round(w, 4) for s, w in zip(args.stats, weights)}, flush=True)
-    lex = Lexicon(args.stats, weights, args.min_count, args.min_df)
+    lex = Lexicon(args.stats, weights, args.min_count, args.min_df,
+                  args.spike_scheme, args.excess)
     p = lex.p
 
     if args.need:
@@ -466,11 +491,10 @@ def main() -> int:
         norm = sum(max(v, CHAR_FLOOR) for v in shares.values())
         char_keys[ch] = [(s, max(shares[s], CHAR_FLOOR) / norm) for s in ordered]
 
-    # 多字候选：语料支持的词 + 词表收录的词 + 人工新词。
+    # 多字候选：语料支持的词 + 词表收录的词。
     candidates: dict[str, list[tuple[str, float]]] = {}
     floor = min((v for v in p.values() if v > 0), default=1e-10)
     pool = {w for w in lex.supported if 2 <= len(w) <= MAX_LEN} | {w for w in common if len(w) <= 6}
-    pool |= set(new_words)
     gated = 0
     for word in pool:
         if not HANZI.match(word) or not all(ch in primary for ch in word):
@@ -485,8 +509,18 @@ def main() -> int:
             candidates[word] = keys
     for word in common:
         p[word] = max(p.get(word, 0.0), floor)
-    for word, row in new_words.items():
-        p[word] = max(p.get(word, 0.0), int(row[1]) / SCALE)
+    # 口语词频下限:只抬已有候选词的 p。
+    if args.colloquial_freq:
+        raised = 0
+        for line in open(args.colloquial_freq, encoding="utf-8"):
+            if not line.strip() or line.startswith("#"):
+                continue
+            w, f = line.rstrip("\n").split("\t")[:2]
+            if w in candidates:
+                before = p.get(w, 0.0)
+                p[w] = max(before, int(f) / SCALE)
+                raised += p[w] != before
+        print(f"[colloquial] raised={raised}", flush=True)
     # 网页语料里垃圾站的刷词清不干净：词表收录的词频封顶（别压过 自卫），别的直接不收。
     with open(args.blocked, encoding="utf-8") as f:
         spam = re.compile("|".join(w for line in f if not line.startswith("#") for w in line.split()))
@@ -504,7 +538,19 @@ def main() -> int:
     # 两家社区词库都收、又拼不出来的词（首过效应）语料次数少，靠效用排不进去，但它们最需要收录。
     # 只认两家共有的词：单家词里混着大量碎片，加权后词形覆盖反而下降。--seeds 第一个是万象，其余是白霜。
     agreed = load_seeds(args.seeds[:1]) & load_seeds(args.seeds[1:])
-    utility = {w: p[w] * (need[w] or args.redundant)
+    # 词表保底:两家词库共有、或 CC-CEDICT/phrase-pinyin 收录,都算人工验证过的真词。
+    # 零语料证据的真词 p≈0,效用再乘 TRUSTED/UNSOLVED 也排不进档位(黎曼猜想);
+    # 给 need=1 的词一个保守词频下限,让它们进得了候选、压得过同键碎切。
+    trusted = agreed | common_cedict | set(phrases)
+    if args.lex_floor:
+        floor_p = args.lex_floor / SCALE
+        raised = [w for w in candidates if w in trusted and need[w] and p.get(w, 0.0) < floor_p]
+        for w in raised:
+            p[w] = floor_p
+        print(f"[lexfloor] raised={len(raised)}", flush=True)
+    red = {w: (args.trusted_redundant or args.redundant) if w in trusted else args.redundant
+           for w in candidates}
+    utility = {w: p[w] * (need[w] or red[w])
                * ((TRUSTED * (args.unsolved if need[w] and w in agreed else 1.0))
                   if w in common else 1.0)
                for w in candidates}
@@ -515,7 +561,7 @@ def main() -> int:
     colloquial = load_tsv(args.colloquial)
     report = {}
     for size in (int(x) for x in args.sizes.split(",")):
-        chosen = set(ranked[:size]) | set(new_words)
+        chosen = set(ranked[:size])
         rows: dict[tuple[str, str], int] = {}
         for ch, keys in singles.items():
             base = max(p.get(ch, 0.0), 1e-9)
@@ -524,9 +570,6 @@ def main() -> int:
         for word in chosen:
             for key, share in candidates.get(word, []):
                 rows[(word, key)] = max(1, round(p[word] * share * SCALE))
-        for row in new_words.values():
-            if len(row) >= 3:
-                rows.setdefault((row[0], row[2]), max(1, round(p[row[0]] * SCALE)))
         for word, key in ((r[0], r[1]) for r in colloquial):
             best = max((f for (w, _), f in rows.items() if w == word), default=0)
             if best:

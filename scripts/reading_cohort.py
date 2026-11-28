@@ -11,7 +11,6 @@ import numpy as np
 from eval5 import cases, cluster, load_rows, norm, paired
 
 import jieba
-from jieba_tune import tune
 
 
 def load_wordkeys(path):
@@ -80,7 +79,6 @@ def main():
     ap.add_argument("treatment")
     ap.add_argument("--report", type=Path, required=True)
     args = ap.parse_args()
-    tune()
     words = [load_wordkeys(path) for path in (args.control, args.treatment)]
     result = {name: evaluate(data, words, cluster(name, data)) for name, data in cases().items()}
     args.report.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
