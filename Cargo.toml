@@ -64,18 +64,18 @@ wasmtime = { version = "51.0.0", default-features = false, features = [
 ] }
 # Rune GPU UI 框架:候选窗与设置窗统一到这一个界面层。0.0.1 尚未发版,
 # 以 git rev 锁定可复现;字体不内嵌,中文走系统 Noto Sans SC(DirectWrite 解析)。
-rune = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d", default-features = false, features = ["accessibility"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "911058d72b96ae49664bee8b5afd9222012acd4e", default-features = false, features = ["accessibility"] }
 
 # Rune vendored patches must be pinned to the same fork revision as Rune.
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "911058d72b96ae49664bee8b5afd9222012acd4e" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "911058d72b96ae49664bee8b5afd9222012acd4e" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "911058d72b96ae49664bee8b5afd9222012acd4e" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "911058d72b96ae49664bee8b5afd9222012acd4e" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "911058d72b96ae49664bee8b5afd9222012acd4e" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "911058d72b96ae49664bee8b5afd9222012acd4e" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "911058d72b96ae49664bee8b5afd9222012acd4e" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "911058d72b96ae49664bee8b5afd9222012acd4e" }
 
 # 视觉验证专用:release 的优化与体积 + debug_assertions(快照 harness
 # 门控)。不污染发布 profile,产物在 target/.../visual/。
