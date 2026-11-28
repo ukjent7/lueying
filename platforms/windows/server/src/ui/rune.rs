@@ -36,12 +36,14 @@ use crate::ui::place;
 pub(super) use lueying_render::panel::ink_y;
 
 mod placement;
+#[cfg(debug_assertions)]
 mod snap;
 mod view;
 
 pub(crate) use placement::capture_pad;
 pub(super) use placement::placement_rect;
 use placement::{CaretHold, GlassCollapse, Placement, capture_backdrop, park, place};
+#[cfg(debug_assertions)]
 pub(crate) use snap::{snap, snap_motion};
 use view::view;
 
