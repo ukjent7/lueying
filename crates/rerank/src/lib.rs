@@ -163,6 +163,31 @@ const SETTLE_BUDGET: (usize, usize) = (SETTLE_COMPARED_MAX, SETTLE_COMPARED_CHAR
 /// 做检索、贵模型做裁决——引擎序 96~384 名的正确文本由此够得着,
 /// 而大模型的比选工作量不变。
 const PREFILTER_POOL: usize = 384;
+
+/// 实验旋钮(exp/lexicon-margin,扫档用环境变量,不设在产品上):
+/// `LY_LEX_MARGIN`:固定保证金(nat)。首位是可信整键词典命中时,
+/// 拼合挑战者的融合分先扣这么多再比选——等价于「须在首位之上再领先
+/// margin 才放行」。未设置或解析失败时为 0,与基线逐位一致。
+fn lexicon_margin() -> f32 {
+    static MARGIN: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *MARGIN.get_or_init(|| {
+        std::env::var("LY_LEX_MARGIN")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0.0)
+    })
+}
+
+/// 词典真词与拼合路径的不对称调整量(加到融合分上):首位是可信整键
+/// 词典命中时,拼合挑战者扣保证金。词条对词条(可信命中、改音词条、
+/// 用户词)不干预。
+fn lexicon_adjust(facts: &[Fact], index: usize) -> f32 {
+    if index != 0 && facts[0].trusted_dictionary_hit && facts[index].composed {
+        -lexicon_margin()
+    } else {
+        0.0
+    }
+}
 /// 空上文的停顿窗口:没有上文时预筛层无从谈起(小模型同样只能比字频),
 /// 但融合目标下更深的引擎序窗仍能再救几条,单独给一份更深的预算。
 const EMPTY_SETTLE_BUDGET: (usize, usize) = (192, 768);
@@ -410,7 +435,8 @@ impl Rerank {
             *score = total + ENGINE_WEIGHT * (fact.score + fact.channel - fact.personal)
                 - CHANNEL_WEIGHT * fact.channel
                 + PERSONAL_WEIGHT * fact.personal
-                + leading;
+                + leading
+                + lexicon_adjust(facts, compared[at]);
         }
         Some((compared, scores))
     }
