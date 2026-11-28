@@ -131,6 +131,11 @@ pub struct Fact {
     pub locked: bool,
     /// 经模糊音或手误改动过读音。
     pub edited: bool,
+    /// 候选由两个及以上词条拼成(词典里没有一整条,没有自己的词频);
+    /// `false` 表示候选本身是单个词条(含用户词与改动过读法的词条)。
+    pub composed: bool,
+    /// 拼合路径且每个成员词条都是单字:模型最容易偏爱的「常见字拼装」。
+    pub charwise: bool,
 }
 
 /// 有上文时的决策目标:模型整段对数概率 + 引擎语言分 × [`ENGINE_WEIGHT`]

@@ -94,8 +94,8 @@ fn dump_case(ctx: &Ctx, case: &shared::Case) -> String {
         let _ = write!(
             out,
             "{{\"t\":{},\"ans\":{},\"tr\":{},\"sc\":{:.4},\"ch\":{:.4},\"per\":{:.4},\
-             \"lock\":{},\"ed\":{},\"full\":{},\"qk\":{},\"pin\":{},\"rej\":{},\"nl\":{},\
-             \"weak\":{},\"ncp\":{},\"att\":{},\"lp8\":{},\"lp25\":{}}}",
+             \"lock\":{},\"ed\":{},\"mw\":{},\"cw\":{},\"full\":{},\"qk\":{},\"pin\":{},\
+             \"rej\":{},\"nl\":{},\"weak\":{},\"ncp\":{},\"att\":{},\"lp8\":{},\"lp25\":{}}}",
             json_str(&cand.text),
             u8::from(fact.answers_key),
             u8::from(fact.trusted_dictionary_hit),
@@ -104,6 +104,8 @@ fn dump_case(ctx: &Ctx, case: &shared::Case) -> String {
             fact.personal,
             u8::from(fact.locked),
             u8::from(fact.edited),
+            u8::from(fact.composed),
+            u8::from(fact.charwise),
             u8::from(cand.full),
             u8::from(cand.quick),
             u8::from(cand.pinned),
