@@ -167,23 +167,40 @@ const PREFILTER_POOL: usize = 384;
 /// 实验旋钮(exp/lexicon-margin,扫档用环境变量,不设在产品上):
 /// `LY_LEX_MARGIN`:固定保证金(nat)。首位是可信整键词典命中时,
 /// 拼合挑战者的融合分先扣这么多再比选——等价于「须在首位之上再领先
-/// margin 才放行」。未设置或解析失败时为 0,与基线逐位一致。
+/// margin 才放行」。
+/// `LY_LEX_MARGIN_K`:缩放保证金系数。保证金 = K × 首位引擎语言分
+/// 领先幅度(引擎分领先越多的真词,门槛越高)。
+/// 均未设置或解析失败时为 0,与基线逐位一致。
+fn env_knob(name: &str) -> f32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0.0)
+}
+
 fn lexicon_margin() -> f32 {
     static MARGIN: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *MARGIN.get_or_init(|| {
-        std::env::var("LY_LEX_MARGIN")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0.0)
-    })
+    *MARGIN.get_or_init(|| env_knob("LY_LEX_MARGIN"))
+}
+
+fn lexicon_margin_scale() -> f32 {
+    static SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| env_knob("LY_LEX_MARGIN_K"))
+}
+
+/// 融合目标的引擎语言分项(去读法代价、去学习分)。
+fn engine_term(fact: &Fact) -> f32 {
+    fact.score + fact.channel - fact.personal
 }
 
 /// 词典真词与拼合路径的不对称调整量(加到融合分上):首位是可信整键
-/// 词典命中时,拼合挑战者扣保证金。词条对词条(可信命中、改音词条、
-/// 用户词)不干预。
+/// 词典命中时,拼合挑战者扣保证金(固定 + 随引擎领先缩放)。词条对
+/// 词条(可信命中、改音词条、用户词)不干预。
 fn lexicon_adjust(facts: &[Fact], index: usize) -> f32 {
     if index != 0 && facts[0].trusted_dictionary_hit && facts[index].composed {
         -lexicon_margin()
+            - lexicon_margin_scale()
+                * (engine_term(&facts[0]) - engine_term(&facts[index])).max(0.0)
     } else {
         0.0
     }
