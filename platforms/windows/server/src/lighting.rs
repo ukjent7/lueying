@@ -1,5 +1,5 @@
-//! 黑瓷的物理光照:rune-light 经 compositor 挂进候选窗/工具栏 overlay
-//! 与设置窗。光是真的——光源位置 3D、bevel 法线决定棱缘吃光、
+//! 黑瓷的物理光照:rune-light 经 compositor 挂进候选窗/工具栏 overlay。
+//! 光是真的——光源位置 3D、bevel 法线决定棱缘吃光、
 //! gloss/roughness 决定高光形状,全部上游维护;这里只做三件平台 plumbing:
 //!
 //! 1. 按 KIND_GLYPH 把实例流拆成底图/文字两路(rune-light 的输入契约);
@@ -23,10 +23,6 @@ pub const MARK_EMITTER: u32 = 3;
 /// 暖色发光体(暖月):同色路但辐射色固定暖黄——月亮是自己的天体,
 /// 不跟主题色走,而渐变盘的实例填充不一定可取。
 pub const MARK_EMITTER_WARM: u32 = 4;
-/// 天体发光体(设置窗日/月):低 emission 增益保盘形——lit_room 模式
-/// 无 GI,emission 只决定盘自身亮度,光池全由同位点光负责;增益高
-/// 了盘心冲白、天体糊成灯泡。
-pub const MARK_EMITTER_SKY: u32 = 5;
 /// 暖月定色(0xfac738 线性值)。发光强度与胶囊同倍数。
 const WARM_EMIT: [f32; 3] = [0.91, 0.66, 0.04];
 
@@ -67,21 +63,10 @@ struct Gpu {
     bind_layout: wgpu::BindGroupLayout,
 }
 
-/// 光源策略:候选窗/工具栏是暗室戏剧(元件独秀);设置窗是亮室
-/// 工具(高 ambient 保底)。两者的灯都由发光元件驱动——胶囊、暖月、
-/// 窗顶看得见的日月。
-#[derive(Clone, Copy, PartialEq)]
-pub enum Source {
-    /// 发光元件中心即灯位;灯随元件飞行。
-    Emitters,
-    /// 同 emitter 驱动,但 ambient 抬高、GI 关闭(工具窗)。
-    LitRoom([f32; 3]),
-}
-
 /// 光照 compositor。无光照标记的帧走原始绘制,零额外开销。
+/// 光源由画面里的发光元件驱动——候选窗的胶囊、工具栏的暖月。
 pub struct LightFx {
     gpu: Option<Gpu>,
-    source: Source,
 }
 
 impl Default for LightFx {
@@ -92,19 +77,7 @@ impl Default for LightFx {
 
 impl LightFx {
     pub fn new() -> Self {
-        Self {
-            gpu: None,
-            source: Source::Emitters,
-        }
-    }
-
-    /// 亮室 emitter 模式:高 ambient 保底可读、关 GI。设置窗用——
-    /// 日月 emitter 驱动光照,但工具窗任何时刻都要均匀可读。
-    pub fn lit_room(ambient: [f32; 3]) -> Self {
-        Self {
-            gpu: None,
-            source: Source::LitRoom(ambient),
-        }
+        Self { gpu: None }
     }
 
     pub fn release(&mut self) {
@@ -268,7 +241,7 @@ fn extract(
                     .gloss(0.85, 0.15),
             );
         }
-        MARK_EMITTER | MARK_EMITTER_WARM | MARK_EMITTER_SKY => {
+        MARK_EMITTER | MARK_EMITTER_WARM => {
             // 辐射/灯色转线性(spike 验证过的契约):实例填充是 srgb
             // 值,直接当线性会让红光通道高估数倍、光偏白。
             let lin = |c: f32| {
@@ -282,16 +255,11 @@ fn extract(
             if mark == MARK_EMITTER_WARM {
                 rgb = WARM_EMIT;
             }
-            // 角色参数:胶囊/暖月要光池(GI 辐射),天体要盘形。
-            // 三族参数:胶囊是唯一光源(full 量级);天体要盘形(低
-            // emission 免冲白);暖月是装饰氛围灯——工具栏整条都在
-            // 近场,full 量级会把瓷面洗成暖黄浴室,收弱收小。
-            // z 是灯离面的高度:胶囊/暖月是贴在瓷面上的元件,灯在
-            // 28pt;天体是「天上」的远物——spike 验证过 z 300~520
-            // 才是柔光,28pt 等于灯泡贴墙,近场直射把窗角洗白。
-            let (gain, intensity, radius, z) = if mark == MARK_EMITTER_SKY {
-                (1.15, 2.2, 36.0, 340.0)
-            } else if mark == MARK_EMITTER_WARM {
+            // 角色参数:胶囊是主光源(full 量级);暖月是装饰氛围灯——
+            // 工具栏整条都在近场,full 量级会把瓷面洗成暖黄浴室,
+            // 收弱收小。z 是灯离面的高度:两者都贴在瓷面上,灯在 28pt
+            // 量级;再高就会变成没有来源的环境光。
+            let (gain, intensity, radius, z) = if mark == MARK_EMITTER_WARM {
                 // 暖月纯 emission:bar 太小,同位点光全是近场直射,
                 // 洗白按钮;GI 光池衰减柔,月亮自身亮起来,暖意
                 // 只在附近瓷面荡开——装饰灯的本分。
@@ -320,8 +288,8 @@ fn extract(
                     // 放大炸白(此前 z80i4 胶囊中心 114 vs 设计 47)。
                     .unlit(),
             );
-            // fill[3] 是 alpha:日出日落天体渐隐时,掺白与强度必须
-            // 跟暗——否则隐形的天体还在投满强度的白光,光与源脱节。
+            // fill[3] 是 alpha:发光体淡出时,掺白与强度必须跟暗——
+            // 否则隐形的元件还在投满强度的光,光与源脱节。
             out.emitters
                 .push((rect, rgb, k, intensity, radius, fill[3], z));
         }
@@ -382,7 +350,7 @@ impl<S: 'static> Compositor<S> for LightFx {
                         shell = Some((area, n));
                     }
                 }
-                MARK_EMITTER | MARK_EMITTER_WARM | MARK_EMITTER_SKY => {
+                MARK_EMITTER | MARK_EMITTER_WARM => {
                     any_mark = true;
                     if !emitter_rects.iter().any(|r| {
                         (r[0] - i.rect[0]).abs() < 0.5
@@ -539,31 +507,24 @@ impl<S: 'static> Compositor<S> for LightFx {
         }
 
         let settings = Settings {
-            ambient: match self.source {
-                Source::LitRoom(a) => a,
-                Source::Emitters => AMBIENT,
-            },
+            ambient: AMBIENT,
             albedo_floor: 0.06,
             text: TextPolicy {
                 floor: 0.5,
                 ceiling: 1.3,
                 ..Default::default()
             },
-            gi: if matches!(self.source, Source::Emitters) {
-                // 宽光池配方(spike 参数族扫描,双倍率形态一致):
-                // 吸收 0.35→0.05——辐射在瓷面里走得更远,光池从
-                // 贴胶囊的光晕变成泼出去的一片,越远越淡长尾;
-                // strength 2——辐射→辐照换算加倍,远端衰减梯度
-                // 推到视觉阈值之上。物理上这就是「灯泡悬在瓷面
-                // 上方」:胶囊是唯一光源,瓷面吃光全凭辐射传播。
-                Some(Gi {
-                    absorption: 0.05,
-                    strength: 1.0,
-                    ..Gi::default()
-                })
-            } else {
-                None
-            },
+            // 宽光池配方(spike 参数族扫描,双倍率形态一致):
+            // 吸收 0.35→0.05——辐射在瓷面里走得更远,光池从
+            // 贴胶囊的光晕变成泼出去的一片,越远越淡长尾;
+            // strength 2——辐射→辐照换算加倍,远端衰减梯度
+            // 推到视觉阈值之上。物理上这就是「灯泡悬在瓷面
+            // 上方」:胶囊是唯一光源,瓷面吃光全凭辐射传播。
+            gi: Some(Gi {
+                absorption: 0.05,
+                strength: 1.0,
+                ..Gi::default()
+            }),
             ..Default::default()
         };
         gpu.light.render(

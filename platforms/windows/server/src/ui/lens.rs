@@ -8,7 +8,7 @@
 //! 布局弹簧走到哪儿,玻璃形体跟到哪儿,不需要任何手写同步。
 
 use rune::compose::{Compositor, DeviceKey, Frame};
-use rune::render::{EffectPhase, EffectSite, KIND_EFFECT};
+use rune::render::{EffectPhase, EffectSite};
 use rune_fx::{Fx, FxFrame, FxLayer, FxOptions, FxRenderer, FxSlot, LensParams, Shape, rgb};
 
 /// 玻璃 lens 的 slot 标记;一个 overlay 里只有这一种 effect。
@@ -91,20 +91,25 @@ impl<S: 'static> Compositor<S> for LensFx {
         let mut at: Vec<u32> = Vec::new();
         let mut layers: Vec<FxLayer> = Vec::new();
         let mut placements: Vec<FxSlot> = Vec::new();
-        for (n, i) in f.rt.instances.iter().enumerate() {
-            if i.params[1] != KIND_EFFECT {
-                continue;
-            }
-            let kind = f.rt.marks.get(n).copied().unwrap_or(0) & 0xff;
-            let k = i.params[3];
-            let [x, y, w, h] = i.rect.map(|v| v / k);
-            let r = i.radii.iter().fold(0.0f32, |a, v| a.max(v.abs())) / k;
-            let Some(l) = layer(kind, i.uv, Shape::rounded(x, y, w, h, r)) else {
+        for slot in f.effect_slots() {
+            let k = slot.scale;
+            let [x, y, w, h] = slot.rect.map(|v| v / k);
+            let r = slot
+                .instance
+                .radii
+                .iter()
+                .fold(0.0f32, |a, v| a.max(v.abs()))
+                / k;
+            let Some(l) = layer(slot.mark, slot.data, Shape::rounded(x, y, w, h, r)) else {
                 continue;
             };
-            at.push(n as u32);
+            at.push(slot.index);
             layers.push(l);
-            placements.push(FxSlot::default().scale(k).clip(i.clip, i.fade));
+            placements.push(
+                FxSlot::default()
+                    .scale(k)
+                    .clip(slot.instance.clip, slot.instance.fade),
+            );
         }
         if layers.is_empty() {
             f.ui.prepare(device, queue, &mut f.rt.text.atlas, &f.rt.instances, size);
@@ -191,13 +196,10 @@ impl<S: 'static> Compositor<S> for SurfaceFx {
     }
 
     fn render(&mut self, f: &mut Frame<'_, S>) {
-        let mut has_lens = false;
+        let has_lens = f.effect_slots().any(|slot| slot.mark == LENS);
         let mut has_light = false;
-        for (n, i) in f.rt.instances.iter().enumerate() {
+        for (n, _) in f.rt.instances.iter().enumerate() {
             let mark = f.rt.marks.get(n).copied().unwrap_or(0) & 0xff;
-            if i.params[1] == KIND_EFFECT && mark == LENS {
-                has_lens = true;
-            }
             if matches!(
                 mark,
                 lueying_server::lighting::MARK_SHELL

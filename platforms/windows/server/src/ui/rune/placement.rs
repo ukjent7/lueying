@@ -1,0 +1,590 @@
+//! 候选窗摆位、背板捕获/发布与场景提交。
+
+use super::*;
+
+/// 组合结束或没有候选可画:reduce 直接停靠;否则窗口留在原地淡出,
+/// 到期由轮询停靠。后续键补上内容时,fresh 会取消排队中的 Hide。
+pub(super) fn retract(s: &mut Candidate, tx: &mut Tx) {
+    if s.fx.reduce || s.fx.last.is_none() {
+        s.fx.clear();
+        park(s);
+        return;
+    }
+    if !s.fx.fading() {
+        s.fx.presence = Presence::FadingOut(s.fx.now + HIDE_FADE.as_secs_f64());
+        s.fx.menu = Menu::Closed;
+        s.fx.hover = None;
+        if let Some(handle) = HANDLE.get() {
+            handle.set_input(OverlayInput::None);
+            handle.fade_out(HIDE_FADE);
+        }
+        tx.wake_after(HIDE_FADE + Duration::from_millis(40));
+    }
+    publish_state(s, None);
+}
+
+/// 一轮摆位:脚本补丁到了就应用;版本变了就摆位与出内容。
+pub(super) fn place(s: &mut Candidate, tx: &mut Tx, instant_motion: bool) {
+    let Some(published) = place::snapshot(&s.state) else {
+        retract(s, tx);
+        return;
+    };
+    let view = &published.view;
+    s.private = published.private;
+    // 组合在但没有候选可画(裸 v/u 的表达式与问字空档、v1x 打到运算
+    // 符还没出结果):空条渲染出来就是一根牙签。按组合结束同一条路径
+    // 收起;键补上候选时 fresh 取消排队中的 Hide,候选窗正常出现。
+    if view.candidates.is_empty() {
+        retract(s, tx);
+        return;
+    }
+    // 新组句还没收到光标时,不复显上一轮窗口,也不提前启动入场。
+    if view.caret.is_none() {
+        s.fx.clear();
+        park(s);
+        return;
+    }
+    let fresh = s.fx.last.is_none() || s.fx.fading();
+    if fresh {
+        s.comp = s.comp.wrapping_add(1);
+        // 新组合撞上进半路的淡出:handle.show 取消排队中的 Hide 请求。
+        // 不取消的话,s.visible 仍为真、show() 提前返回,fade_out
+        // 照常跑完——这一条组合的候选窗从头到尾不会出现。
+        if s.fx.fading()
+            && let Some(handle) = HANDLE.get()
+        {
+            handle.show();
+        }
+        // 新一次组合重新判断候选窗朝向;候选行数变化时不会上下翻跳。
+        s.fx.above = None;
+        s.fx.slide_edge = None;
+        s.fx.caret_hold = None;
+        s.fx.glass_collapse = None;
+        s.fx.menu = Menu::Closed;
+        s.fx.hover = None;
+        s.fx.since = Some(s.fx.now);
+        // 入场过渡只在 animated 提交里播;这一条提交把它打出来。
+        tx.animated();
+    }
+    s.fx.presence = Presence::Idle;
+    // 挂起中的可疑光标:被更新的报告顶掉就作废;复核到期仍是同一份,
+    // 说明是持久移动(折行、滚动),放行走常规摆位。
+    let mut holding = s.fx.caret_hold.take();
+    let mut released = false;
+    if let Some(hold) = holding {
+        if view.caret != Some(hold.rect) {
+            holding = None;
+        } else if s.fx.now - hold.at >= CARET_HOLD.as_secs_f64() {
+            holding = None;
+            released = true;
+        }
+    }
+    // 组合没变短而锚点左移:多半是宿主排版中途的陈旧测量,退化宿主还
+    // 会落到组合行框或视图左缘,直接上屏就是打字时偶发的一帧左抽。挂
+    // 起一拍:期间更新的报告照常覆盖;没人覆盖就按持久移动放行。
+    let mut fresh_hold = None;
+    if holding.is_none()
+        && !released
+        && !fresh
+        && let Some(new) = view.caret
+        && let Some((old, old_len)) =
+            s.fx.last
+                .as_ref()
+                .and_then(|last| last.view.caret.map(|caret| (caret, last.view.raw.len())))
+        && new.0.min(new.2) < old.0.min(old.2)
+        && view.raw.len() >= old_len
+    {
+        fresh_hold = Some(CaretHold {
+            rect: new,
+            at: s.fx.now,
+        });
+        tx.wake_after(CARET_HOLD);
+    }
+    s.fx.caret_hold = fresh_hold.or(holding);
+    // 绘制几何只算一份:摆位(宽高)、命中与控件树共用。挂起回合用
+    // 沿用摆位对应的缩放;正常回合先按新光标换缩放再量。
+    if s.fx.caret_hold.is_none()
+        && let Some((l, _, r, b)) = view.caret
+    {
+        s.scale = place::scale_at(l.min(r), b);
+    }
+    let geom = geom_of(s, view);
+    // 选中矩形变化(换高亮、文字变宽、条↔棋盘同位重排):同页同形态
+    // 内让胶囊带着当前速度 retarget;页变/形态变直接复位,不跨旧形态
+    // 拉桥。即时档一律落位,不把弹簧尾巴带进画面。
+    // 选中矩形只是记录:胶囊元素 keyed 持久,矩形渐变由 Rune 原生
+    // motion 推进,不再需要手写弹簧的 retarget/reset 管理。
+    let cur_sel = sel_rect_of(s, &geom);
+    if cur_sel != s.fx.sel_rect {
+        s.fx.sel_rect = cur_sel;
+    }
+    let placement = if s.fx.caret_hold.is_some() {
+        // 挂起回合:沿用上一回合摆位,内容照常更新,到期复核再挪。
+        s.fx.placement
+    } else {
+        rect_for_caret(s, view, &geom)
+    };
+    if placement.panel.2 == 0 {
+        // 独占全屏:停靠窗口,并清掉冻结内容,
+        // 下一次组合按新组合出现,不会接着上一次的状态。
+        s.fx.presence = Presence::Idle;
+        s.fx.last = None;
+        park(s);
+        return;
+    }
+    // 展开/收起:面板矩形在这一提交里变化,交给 Rune 的布局弹簧;
+    // 手搓的逐帧改高整套删除。
+    let toggled = !fresh
+        && s.fx
+            .last
+            .as_ref()
+            .is_some_and(|last| last.view.expanded != view.expanded);
+    s.fx.form_changed = toggled;
+    if toggled {
+        begin_glass_collapse(s, placement, view.expanded, instant_motion);
+        tx.animated();
+        // 槽位重排后旧的悬停坐标已失效;箭头在棋盘里换了格子。
+        s.fx.hover = None;
+    }
+    // 只有固定条翻页才滑动;展开棋盘里挪高亮不横向跳。上一帧也得是
+    // 固定条:展开→收起那拍页码常变,武装了只会在收起后的重挂载里
+    // 回放。武装单拍有效:下一提交页码没再变就清掉,不然残留期间
+    // 任何视口重挂载(选中层来去都会顶动它)都把推入再播一遍,
+    // 读作元素突然从右缘飞回——收起收尾时的「右飞」就是这个。
+    if s.effects()
+        && !view.expanded
+        && s.fx
+            .last
+            .as_ref()
+            .is_some_and(|last| !last.view.expanded && last.view.page != view.page)
+    {
+        let previous = s.fx.last.as_ref().map_or(view.page, |last| last.view.page);
+        s.fx.slide_edge = Some(if view.page > previous {
+            Edge::Trailing
+        } else {
+            Edge::Leading
+        });
+        tx.animated();
+        s.fx.hover = None;
+    } else {
+        s.fx.slide_edge = None;
+    }
+    // 同形态、同页内选中迁移由胶囊弹簧自己流;页变走推入、形态变走
+    // 形变,各自已 animated。
+    // 棋盘滚动起点变化:animated 提交让滑块沿布局弹簧行进去——行进
+    // 时后缘欠阻尼,撞端过冲即压缩、回弹复原。poll 引发的提交默认
+    // 全部即时落地,必须显式要动画,否则滑块瞬移而原生果冻不播。
+    if s.effects()
+        && !fresh
+        && s.fx.last.as_ref().is_some_and(|last| {
+            last.view.grid_scroll != view.grid_scroll && last.view.expanded && view.expanded
+        })
+    {
+        tx.animated();
+    }
+    s.fx.placement = placement;
+    // 回落钩子按面板矩形转发点击;发布给扩展的也是它。
+    *s.state
+        .candidate_rect
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(placement.panel);
+    layout(s, placement.window);
+    submit_scene(s, view);
+    publish_state(s, Some(view));
+    // 先落内容再出帧;淡出期间用的就是这份冻结内容,与发布队列共享一份。
+    s.geom = Some(geom);
+    s.fx.last = Some(published);
+    show(s);
+    if let Some(handle) = HANDLE.get() {
+        handle.set_input(OverlayInput::Regions);
+    }
+}
+
+/// 背板覆盖区:一次采样覆盖的屏幕物理矩形与当时圆角;收起保持期沿用旧的大区。
+#[derive(Clone, Copy)]
+pub(super) struct BackdropArea {
+    pub(super) rect: (i32, i32, i32, i32),
+}
+
+/// 收起保持:过期时间、该次提交的窗口矩形与保持的大采样区;区内背板照常直播。
+pub(super) struct GlassCollapse {
+    pub(super) until: f64,
+    pub(super) window: (i32, i32, i32, i32),
+    pub(super) area: BackdropArea,
+}
+
+/// 一次摆位:overlay 窗口与面板内容各自的屏幕物理矩形。
+/// 同属一次摆放,只整体赋值;拆成两个字段的旧写法在移动瞬间会错位。
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Placement {
+    /// overlay 窗口矩形;背板捕获与内容偏移用它。
+    pub(super) window: (i32, i32, i32, i32),
+    /// 面板内容矩形;回落点击转发与扩展发布的矩形用它。
+    pub(super) panel: (i32, i32, i32, i32),
+}
+
+/// 候选面板圆角:固定条用胶囊,展开与竖排用独立面板圆角。
+pub(super) fn candidate_radius(rect: (i32, i32, i32, i32), geom: &Geom) -> f32 {
+    panel::surface_radius(
+        geom.spec.is_strip(),
+        rect.2 as f32,
+        rect.3 as f32,
+        geom.metrics.scale(),
+    )
+}
+
+/// 一份待复核的光标矩形(屏幕物理像素)与挂起起点。
+#[derive(Clone, Copy)]
+pub(super) struct CaretHold {
+    pub(super) rect: (i32, i32, i32, i32),
+    at: f64,
+}
+
+/// 光标位置算出的摆位;宽为 0 表示这次不弹。
+/// 横排窗口恒为展开棋盘的尺寸,条贴光标侧,其余区域透明且指针穿透;
+/// 竖排窗口与面板同矩形。几何(宽高、自适应条数)取摆位前算好的那
+/// 一份,不再重测。
+fn rect_for_caret(s: &mut Candidate, view: &SessionView, geom: &Geom) -> Placement {
+    let (layout, _, _) = place::ui_options(&s.state);
+    let host_pid = (s.state.active.load(Ordering::Relaxed) >> 32) as u32;
+    let Some((l, t, r, b)) = view.caret else {
+        s.fx.above = None;
+        s.state.candidate_above.store(false, Ordering::Relaxed);
+        return Placement::default();
+    };
+    let left = l.min(r);
+    let s_factor = geom.metrics.scale();
+    if geom.fit != view.page_size {
+        let session = s.state.active.load(Ordering::Relaxed);
+        let _ = imp::handle(
+            &s.state,
+            Request::SetPageSize {
+                session,
+                size: geom.fit,
+            },
+        );
+    }
+    let mut w = geom.width as i32;
+    let h = geom.height as i32;
+    let work = place::work_area_at(left, b);
+    w = w.min((work.right - work.left).max(1));
+    let gap = (place::CARET_GAP * s_factor) as i32;
+    // 独占全屏/无边框全屏里不弹候选窗,否则会盖在游戏画面上。
+    let hidden = place::foreground_fullscreen_at(left, b, host_pid);
+    if hidden {
+        return Placement::default();
+    }
+    let horizontal = matches!(layout, UiLayout::Horizontal);
+    if horizontal {
+        // 横排:窗口恒为棋盘高度;条贴光标侧,展开向上/向下长满整窗。
+        let h_win = (WRAP_WINDOW_H * s_factor) as i32;
+        let below = b + gap;
+        let above = t - gap - h_win;
+        // 同一次组合内优先留在已选的一侧;只有这一侧放不下才翻边。
+        // 副屏可以位于主屏上方,`top` 是负数,不能直接 `.max(0)`。
+        let fits_below = below + h_win <= work.bottom;
+        let fits_above = above >= work.top;
+        let prefer_above = match s.fx.above {
+            Some(previous) if previous && fits_above => true,
+            Some(previous) if !previous && fits_below => false,
+            _ => !fits_below && fits_above,
+        };
+        s.fx.above = Some(prefer_above);
+        // 徽标据此躲到候选窗的另一侧,两者不互相遮挡。
+        s.state
+            .candidate_above
+            .store(prefer_above, Ordering::Relaxed);
+        let y = (if prefer_above { above } else { below })
+            .clamp(work.top, (work.bottom - h_win).max(work.top));
+        let x = left.clamp(work.left, (work.right - w).max(work.left));
+        let body_y = if prefer_above { y + h_win - h } else { y };
+        Placement {
+            window: (x, y, w, h_win),
+            panel: (x, body_y, w, h),
+        }
+    } else {
+        // 竖排:窗口与面板同矩形,自然高度随行数。
+        let below = b + gap;
+        let over = t - h - gap;
+        let fits_below = below + h <= work.bottom;
+        let fits_above = over >= work.top;
+        let prefer_above = match s.fx.above {
+            Some(previous) if previous && fits_above => true,
+            Some(previous) if !previous && fits_below => false,
+            _ => !fits_below && fits_above,
+        };
+        s.fx.above = Some(prefer_above);
+        s.state
+            .candidate_above
+            .store(prefer_above, Ordering::Relaxed);
+        let y = (if prefer_above { over } else { below })
+            .clamp(work.top, (work.bottom - h).max(work.top));
+        let x = left.clamp(work.left, (work.right - w).max(work.left));
+        let rect = (x, y, w, h);
+        Placement {
+            window: rect,
+            panel: rect,
+        }
+    }
+}
+
+/// 当前视图的绘制几何;摆位、命中测试与控件树共用同一份。
+pub(super) fn geom_of(s: &mut Candidate, view: &SessionView) -> Geom {
+    let (layout, ui_font, _) = place::ui_options(&s.state);
+    let scale = s.scale;
+    let metrics = Metrics::scaled(ui_font.factor() * scale);
+    let (mut spec, fit) = place::spec_of(view, layout, &metrics, s);
+    spec.max_text_width = MAX_TEXT_WIDTH * ui_font.factor() * scale;
+    // 竖排宽度按全量候选估,翻页时保持同一宽;横排/棋盘宽度固定,
+    // 交给 panel_width。终值回写 spec,后续行矩形与命中共用。
+    if matches!(spec.layout, panel::Layout::Column) {
+        spec.width = panel::measure_items_width(
+            view.candidates.iter().enumerate().map(|(index, text)| {
+                (
+                    text.as_str(),
+                    view.hints.get(index).map_or("", String::as_str),
+                )
+            }),
+            &metrics,
+            s,
+        );
+    }
+    let width = panel::panel_width(&spec, &metrics, s);
+    spec.width = width;
+    Geom {
+        width,
+        height: panel::panel_height(&spec, &metrics, s),
+        spec,
+        metrics,
+        fit,
+    }
+}
+
+/// 摆位并把表面尺寸对上;矩形是屏幕物理像素。
+fn layout(s: &mut Candidate, rect: (i32, i32, i32, i32)) {
+    if rect.2 <= 0 || rect.3 <= 0 {
+        return;
+    }
+    if let Some(handle) = HANDLE.get() {
+        handle.set_placement(Some(placement_rect(rect, s.scale)));
+    }
+}
+
+/// 物理矩形 → placement 的主屏本地逻辑坐标;徽标与候选窗共用。
+pub(crate) fn placement_rect(rect: (i32, i32, i32, i32), scale: f32) -> OverlayPlacement {
+    let ((ox, oy), ps) = place::primary_basis();
+    OverlayPlacement::Rect {
+        x: (rect.0 - ox) as f32 / ps,
+        y: (rect.1 - oy) as f32 / ps,
+        width: rect.2 as f32 / scale,
+        height: rect.3 as f32 / scale,
+    }
+}
+
+/// 挪到屏幕外并隐藏;停靠点按当前虚拟桌面算。
+pub(super) fn park(s: &mut Candidate) {
+    // mimalloc 的缓存页默认留着不还 OS;候选窗收起即输入间歇,
+    // 趁空闲把本线程堆的空闲段还给系统,压住常驻内存水位。
+    unsafe { libmimalloc_sys::mi_collect(true) };
+    if s.visible
+        && let Some(handle) = HANDLE.get()
+    {
+        handle.hide();
+    }
+    s.visible = false;
+    let (x, y) = place::park_point();
+    if let Some(handle) = HANDLE.get() {
+        handle.set_placement(Some(placement_rect(
+            (x, y, 480, WRAP_WINDOW_H as i32),
+            s.scale,
+        )));
+    }
+    *s.state
+        .candidate_rect
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = None;
+    s.backdrop = None;
+    s.backdrop_read = None;
+    s.backdrop_spare.clear();
+    s.fx.sel_rect = None;
+    publish_state(s, None);
+}
+
+/// 首帧真正提交后再显示;无焦点显示,不抢宿主焦点。
+fn show(s: &mut Candidate) {
+    if s.visible {
+        return;
+    }
+    if let Some(handle) = HANDLE.get() {
+        handle.show();
+    }
+    s.visible = true;
+}
+
+/// 同窗口收起且已有更高的背板:在弹簧收尾期内保持大采样区,到期重采。
+pub(super) fn begin_glass_collapse(
+    s: &mut Candidate,
+    next: Placement,
+    expanded: bool,
+    instant_motion: bool,
+) {
+    let retain = !expanded
+        && !instant_motion
+        && s.material.is_glass()
+        && !s.private
+        && s.transparency
+        && s.fx.placement.window == next.window
+        && s.backdrop
+            .as_ref()
+            .is_some_and(|p| p.size().1 > next.panel.3 as u32);
+    s.fx.glass_collapse = if retain {
+        s.geom.as_ref().map(|_geom| GlassCollapse {
+            until: s.fx.now + GLASS_COLLAPSE_HOLD,
+            window: next.window,
+            area: BackdropArea {
+                rect: s.fx.placement.panel,
+            },
+        })
+    } else {
+        None
+    };
+}
+
+/// 当前背板覆盖区:收起保持期内沿用收起前的大区,其余按当前面板矩形。
+pub(super) fn backdrop_area(s: &mut Candidate) -> Option<BackdropArea> {
+    if let Some(hold) = &s.fx.glass_collapse
+        && s.fx.now < hold.until
+        && !s.fx.reduce
+        && s.fx.placement.window == hold.window
+        && s.backdrop.is_some()
+    {
+        return Some(hold.area);
+    }
+    s.fx.glass_collapse = None;
+    let rect = s.fx.placement.panel;
+    Some(BackdropArea { rect })
+}
+
+/// 抓取面板矩形外扩折射带宽的桌面像素,过液体玻璃光学后作为玻璃背板;
+/// 每帧重捕,背景变动跟随。面板外的空带不铺像素,直接透出真桌面。
+pub(super) fn capture_backdrop(s: &mut Candidate) -> bool {
+    let Some(area) = backdrop_area(s) else {
+        return s.drop_backdrop();
+    };
+    let (x, y, w, h) = area.rect;
+    if w <= 0 || h <= 0 {
+        return s.drop_backdrop();
+    }
+    let pad = capture_pad(s.scale);
+    let reuse = std::mem::take(&mut s.backdrop_spare);
+    let Some((raw_w, raw_h, raw)) = crate::ui::material::capture_rect(
+        x - pad,
+        y - pad,
+        (w + 2 * pad) as u32,
+        (h + 2 * pad) as u32,
+        reuse,
+    ) else {
+        // 采样失败:旧桌面截图不能继续冒充当前玻璃。
+        return s.drop_backdrop();
+    };
+    apply_backdrop(s, area, pad, raw_w, raw_h, raw)
+}
+
+/// 背板捕获的外扩量(物理像素):盖住 lens 棱缘折射的采样半径,棱缘
+/// 才有真实桌面可采,不落到透明外边。bevel 14pt 的位移在 2x 下约
+/// 28px,留到 22pt 等量;捕获成本随面积线性,这点外扩可忽略。
+pub(crate) fn capture_pad(scale: f32) -> i32 {
+    (22.0 * scale).ceil() as i32 + 2
+}
+
+/// 把已采样的原始像素原样写入背板流:光学全部在 GPU(lens)侧,
+/// CPU 只顺手量出外扩环的环境亮度喂 rim,不做任何逐像素处理。
+/// 桌面抓取与调试夹具共用。去重只在源
+/// 像素级别:没变就不惊动 Pixels,空闲零重绘(上游没有
+/// set_if_changed,去掉会退化为背板 tick 空唤醒重绘)。
+pub(super) fn apply_backdrop(
+    s: &mut Candidate,
+    area: BackdropArea,
+    pad: i32,
+    raw_w: u32,
+    raw_h: u32,
+    raw: Vec<u8>,
+) -> bool {
+    let _ = area;
+    if s.backdrop
+        .as_ref()
+        .and_then(|pixels| pixels.with_rgba(|w, h, old| (w, h) == (raw_w, raw_h) && old == raw))
+        .unwrap_or(false)
+    {
+        s.backdrop_spare = raw;
+        return false;
+    }
+    s.glass_env = crate::ui::material::ring_luma(&raw, raw_w, raw_h, pad);
+    let (changed, old) = crate::ui::material::set_stream(&mut s.backdrop, (raw_w, raw_h), raw);
+    s.backdrop_spare = old;
+    changed
+}
+
+/// 把候选窗的当前状态发布给订阅的原生扩展;内容没变就不发。
+/// 私密字段的文字在这里就留空,扩展拿不到。
+pub(super) fn publish_state(s: &mut Candidate, view: Option<&SessionView>) {
+    let (x, y, w, h) = s.fx.placement.panel;
+    let private = s.private;
+    let mut state = lueying_ext::proto::candidate::CandidateState {
+        visible: s.visible,
+        composing: view.is_some(),
+        rect: [x, y, w, h],
+        private,
+        ..Default::default()
+    };
+    if let Some(view) = view.filter(|_| !private) {
+        state.raw.clone_from(&view.raw);
+        state.page = view.page;
+        state.page_size = view.page_size;
+        state.highlight = view.highlight;
+        state.candidates.clone_from(&view.candidates);
+    }
+    if s.sent.as_ref() == Some(&state) {
+        return;
+    }
+    s.state.ext.publish_candidates(state.clone());
+    s.sent = Some(state);
+}
+
+/// 把场景发给外观扩展;主题色与私密标记都带上。
+fn submit_scene(s: &Candidate, view: &SessionView) {
+    let now = s.fx.now;
+    let (_, _, accent) = place::ui_options(&s.state);
+    let appearance = s.appearance;
+    let high_contrast = matches!(appearance, lueying_server::theme::Appearance::HighContrast);
+    let colors = match s.script_accent {
+        Some(rgb) if !high_contrast => lueying_server::theme::colors_with_accent(appearance, rgb),
+        _ => lueying_server::theme::colors_with(appearance, accent),
+    };
+    let page_size = view.page_size.max(1);
+    let page = panel::page_bounds(view.page, page_size, view.candidates.len());
+    let candidates = page.len();
+    let selected = if candidates == 0 {
+        0
+    } else {
+        view.highlight
+            .saturating_sub(page.start)
+            .min(candidates - 1)
+    };
+    let scene = lueying_ext::proto::SceneIn {
+        composing: true,
+        page: (view.page + 1) as u32,
+        pages: view.candidates.len().div_ceil(page_size).max(1) as u32,
+        candidates: candidates as u32,
+        selected: selected as u32,
+        accent: colors.accent,
+        dark: matches!(appearance, lueying_server::theme::Appearance::Dark),
+        high_contrast,
+        reduce_motion: s.fx.reduce,
+        time: s.clock(now),
+        anim: s.anim(now),
+        private: s.private,
+        ..lueying_ext::proto::SceneIn::default()
+    };
+    s.state.ext.submit_scene(scene);
+}
