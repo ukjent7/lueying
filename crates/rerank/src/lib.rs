@@ -170,6 +170,7 @@ const PREFILTER_POOL: usize = 384;
 /// margin 才放行」。
 /// `LY_LEX_MARGIN_K`:缩放保证金系数。保证金 = K × 首位引擎语言分
 /// 领先幅度(引擎分领先越多的真词,门槛越高)。
+/// `LY_LEX_PRIOR`:单词条候选(非拼合路径)融合分加固定先验。
 /// 均未设置或解析失败时为 0,与基线逐位一致。
 fn env_knob(name: &str) -> f32 {
     std::env::var(name)
@@ -193,17 +194,25 @@ fn engine_term(fact: &Fact) -> f32 {
     fact.score + fact.channel - fact.personal
 }
 
-/// 词典真词与拼合路径的不对称调整量(加到融合分上):首位是可信整键
-/// 词典命中时,拼合挑战者扣保证金(固定 + 随引擎领先缩放)。词条对
-/// 词条(可信命中、改音词条、用户词)不干预。
+fn lexicon_prior() -> f32 {
+    static PRIOR: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *PRIOR.get_or_init(|| env_knob("LY_LEX_PRIOR"))
+}
+
+/// 词典真词与拼合路径的不对称调整量(加到融合分上):单词条候选拿
+/// `LY_LEX_PRIOR` 先验;首位是可信整键词典命中时,拼合挑战者再扣
+/// 保证金(固定 + 随引擎领先缩放)。词条对词条不干预。
 fn lexicon_adjust(facts: &[Fact], index: usize) -> f32 {
-    if index != 0 && facts[0].trusted_dictionary_hit && facts[index].composed {
-        -lexicon_margin()
-            - lexicon_margin_scale()
-                * (engine_term(&facts[0]) - engine_term(&facts[index])).max(0.0)
-    } else {
-        0.0
+    let mut adjust = 0.0;
+    if !facts[index].composed {
+        adjust += lexicon_prior();
     }
+    if index != 0 && facts[0].trusted_dictionary_hit && facts[index].composed {
+        adjust -= lexicon_margin()
+            + lexicon_margin_scale()
+                * (engine_term(&facts[0]) - engine_term(&facts[index])).max(0.0);
+    }
+    adjust
 }
 /// 空上文的停顿窗口:没有上文时预筛层无从谈起(小模型同样只能比字频),
 /// 但融合目标下更深的引擎序窗仍能再救几条,单独给一份更深的预算。
