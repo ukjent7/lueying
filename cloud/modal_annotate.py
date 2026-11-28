@@ -167,7 +167,7 @@ def build() -> None:
     corpus_args = (
         f"--stats {stats} --dev /vol/cache/sampled.jsonl.gz "
         f"--exclude /vol/cache/eval-shared-v1.tsv --readings /vol/readings.pkl "
-        f"--cache /vol/cache --new-words ../wordlists/new_words.tsv "
+        f"--cache /vol/cache "
         f"--colloquial ../wordlists/colloquial.tsv --blocked ../wordlists/blocked.txt "
         f"--spike-scheme pow --colloquial-freq ../wordlists/colloquial_freq.tsv "
         f"--lex-floor 300 --trusted-redundant 0.3"
@@ -176,7 +176,7 @@ def build() -> None:
        f"--sizes 200000,400000,600000,800000 --out {out}")
     # gate=True：评测不挂 || true，门槛不过直接失败。
     sh(f"python evaluate.py {out}/main-600k.tsv --eval-dir /vol/cache "
-       f"--context /vol/cache/sampled.jsonl.gz --new-words ../wordlists/new_words.tsv")
+       f"--context /vol/cache/sampled.jsonl.gz")
     sh(f"python collocate.py {out}/main-600k.tsv --max-chars 200000000 "
        f"--limits 1000000 --clips 6 --workers 4 --out /work/colloc")
     os.makedirs("/vol/dist", exist_ok=True)
