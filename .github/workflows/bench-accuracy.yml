@@ -84,7 +84,7 @@ jobs:
           cargo build -p lueying-bench --release --locked --no-default-features
           cp target/release/lueying-bench "$RUNNER_TEMP/accuracy-head"
           mkdir -p "$RUNNER_TEMP/accuracy-base"
-          git archive d8ec6a6af3b746eaaa8dc0501a69ffd4b8b4e205 | tar -x -C "$RUNNER_TEMP/accuracy-base"
+          git archive a51ba9e8b91f370d6c460c0768391422766506ad | tar -x -C "$RUNNER_TEMP/accuracy-base"
           rm -r "$RUNNER_TEMP/accuracy-base/crates/bench"
           cp -r crates/bench "$RUNNER_TEMP/accuracy-base/crates/bench"
           # Keep the archived source independent of Cargo artifacts produced by head.
