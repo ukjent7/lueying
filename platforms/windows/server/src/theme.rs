@@ -83,35 +83,6 @@ pub fn srgb_alpha(v: u32, a: f32) -> Color {
     color
 }
 
-/// 瓷釉的光:每一点光都有来源——上缘反射元素上方的环境色(加亮),
-/// 下缘是被环境压出的釉根(压暗)。候选窗与工具栏的环境是面板上下
-/// 实采的桌面像素;采不到就保持哑光,没有凭空的光。
-#[derive(Clone, Copy, PartialEq)]
-pub struct Glaze {
-    /// 顶部光泽渐变的起点,到面板半高渐隐为同色透明。
-    pub sheen_top: Color,
-    /// 上缘 1px 釉线:胎的圆缘接住环境光。
-    pub edge_top: Color,
-    /// 下缘 1px 釉根:贴着环境的遮蔽。
-    pub edge_bottom: Color,
-}
-
-/// 由环境色算釉光。加亮倍数是釉面的反射率,压暗倍数是遮蔽率。
-pub fn glaze_from_ambient(above: Color, below: Color) -> Glaze {
-    let tint = |mut color: Color, factor: f32, a: f32| {
-        color.r = (color.r * factor).min(1.0);
-        color.g = (color.g * factor).min(1.0);
-        color.b = (color.b * factor).min(1.0);
-        color.a = a;
-        color
-    };
-    Glaze {
-        sheen_top: tint(above, 1.4, 0.10),
-        edge_top: tint(above, 1.9, 0.9),
-        edge_bottom: tint(below, 0.22, 0.8),
-    }
-}
-
 /// 候选窗和设置预览共用的实心主题色与高对比字色。
 pub fn capsule_colors(accent: u32) -> (Color, Color) {
     let fill = srgb(accent);
