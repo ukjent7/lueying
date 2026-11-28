@@ -126,12 +126,16 @@ struct Ctx {
     dict: Arc<Dictionary>,
     gram: Option<Arc<Gram>>,
     models: rerank::Models,
+    profile: Option<Arc<str>>,
 }
 
 impl Ctx {
     fn engine(&self) -> Engine {
         let mut engine = bench::make_engine(&self.dict, &self.gram, Fuzzy::auto());
         engine.set_learning(false);
+        if let Some(profile) = &self.profile {
+            engine.import_user(profile);
+        }
         engine
     }
 }
@@ -168,6 +172,9 @@ pub fn run(args: &[String]) -> i32 {
         dict: Arc::new(dict),
         gram,
         models,
+        profile: value(args, "--side-profile")
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map(Arc::from),
     });
     let threads = std::thread::available_parallelism()
         .map_or(1, usize::from)
