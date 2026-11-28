@@ -972,6 +972,8 @@ fn footer_button_el(button: &model::Button, kit: &Kit) -> El {
 mod dialogs;
 mod handlers;
 
+pub use dialogs::selftest;
 use dialogs::*;
-pub use dialogs::{selftest, snap_candidate, snap_page};
+#[cfg(debug_assertions)]
+pub use dialogs::{snap_candidate, snap_page};
 use handlers::*;

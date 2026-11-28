@@ -1,6 +1,10 @@
 //! 工具栏的调试快照:独立进程渲染一帧真实工具栏并写 PNG。
 
+#[cfg(debug_assertions)]
 use super::*;
+
+use lueying_render::panel::Rect;
+use windows::Win32::Foundation::RECT;
 
 /// 调试快照的完整状态:模型、材质与合成背板。
 #[cfg(debug_assertions)]

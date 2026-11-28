@@ -15,7 +15,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use lueying_protocol::Request;
-use lueying_render::panel::{Palette, Rect};
+use lueying_render::panel::Palette;
 use lueying_render::toolbar::{self, Action, Button, Status, Toolbar};
 use lueying_server::config::{self, UiMaterial};
 use lueying_server::theme;
@@ -25,7 +25,6 @@ use rune::{
     OverlaySpec, OverlaySupport, Phase, Pixels, Shape, SurfaceFit, TextStyle, Tx, canvas, el, row,
     text,
 };
-use windows::Win32::Foundation::RECT;
 
 use crate::imp::{State, handle};
 use crate::ui::{material, place};
@@ -994,5 +993,6 @@ fn a11y_label(button: Button) -> &'static str {
 
 mod snap;
 
+#[cfg(debug_assertions)]
 pub(crate) use snap::snap;
 use snap::to_rect;
