@@ -143,8 +143,10 @@ ProbeKind::Contains  // 只要求候选里能出现，不规定第一
 当前 `tools/bench_accuracy.py` 已按分组输出：
 
 - KySS：`picks / (picks + pages)`，只统计能打出来的用例
+- KySS 分组：`segment`（词/短语）、`daily`、`clean`、`noise`、`mixed`
+- KySS 长度分层：`1-2 / 3-5 / 6-10 / 11-20 / 21+` 字
+- KySS 差值 95% CI：逐用例 Head-Base 的正态近似，未做多重比较校正
 - 首错位置：按 `0 / 1 / 2 / 3-5 / 6-10 / 11+` 分桶
-- 分组：`segment`（词/短语）、`daily`、`clean`、`noise`、`mixed`
 
 报告时同时给：
 
