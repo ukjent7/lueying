@@ -66,6 +66,45 @@ fn cache_test_model() -> std::sync::Arc<super::SentenceModel> {
 }
 
 #[test]
+fn prefilter_scores_match_log_probabilities_across_blocks() {
+    let model = cache_test_model();
+    let chars = ['你', '好', '我', '很', '吗'];
+    let mut owned = Vec::new();
+    for index in 0..43 {
+        let len = if index == 41 { 5 } else { 1 + index % 3 };
+        owned.push(
+            (0..len)
+                .map(|at| chars[(index * 7 + at * 3) % chars.len()])
+                .collect::<String>(),
+        );
+    }
+    owned[17] = owned[3].clone();
+    owned[29] = owned[11].clone();
+    let words: Vec<&str> = owned.iter().map(String::as_str).collect();
+    for context in ["我", "你好吗我很好你吗我很好吗"] {
+        let mut reference = super::Reranker::new(model.clone());
+        let expected = reference.log_probabilities(context, &words);
+        let actual = super::Reranker::new(model.clone()).prefilter_scores(context, &words);
+        assert_eq!(actual.len(), expected.len());
+        for index in 0..words.len() {
+            assert!(
+                (actual[index] - expected[index]).abs() <= 1e-6,
+                "context {context} index {index}: {} != {}",
+                actual[index],
+                expected[index]
+            );
+            for other in index + 1..words.len() {
+                assert_eq!(
+                    expected[index].total_cmp(&expected[other]),
+                    actual[index].total_cmp(&actual[other]),
+                    "context {context} order differs for {index}/{other}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn packed_weights_preserve_keystroke_scoring_bits() {
     let mut model = std::sync::Arc::into_inner(cache_test_model()).unwrap();
     model.token.inner = super::Tensor::Quantized {

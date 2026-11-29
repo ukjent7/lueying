@@ -1,0 +1,53 @@
+# New targets before capturing engine output or looking up their evidence.
+literal	home	yaokongqi	遥控器
+literal	home	shuixianggai	水箱盖
+literal	home	diancilu	电磁炉
+literal	home	meiqizao	煤气灶
+literal	home	chufangdeng	厨房灯
+literal	home	shuichigui	水池柜
+literal	home	chuangtougui	床头柜
+literal	home	maojinjia	毛巾架
+literal	work	huanditu	换底图
+literal	work	fuhetu	复核图
+literal	work	gaishijuan	改试卷
+literal	work	huanbiaoti	换标题
+literal	work	piwentiao	批文条
+literal	work	tianbaodan	填报单
+literal	work	yishuidan	已税单
+literal	work	shoudingjin	收定金
+literal	tech	dangqianye	当前页
+literal	tech	gongzuoqu	工作区
+literal	tech	shipingui	视频轨
+literal	tech	wenbenceng	文本层
+literal	tech	yinfugui	音符轨
+literal	tech	shuruyu	输入域
+literal	tech	bianjikuang	编辑框
+literal	tech	zitiku	字体库
+literal	nature	heyouyu	河有鱼
+literal	nature	fengchuicao	风吹草
+literal	nature	niaozhuomi	鸟啄米
+literal	nature	yandiaoni	燕叼泥
+literal	nature	houloumian	猴露面
+literal	nature	niuyangqun	牛羊群
+literal	nature	yuhenchou	雨很稠
+literal	nature	huakuaixie	花快谢
+literal	fragment	shoubudao	收不到
+literal	fragment	caishuowan	才说完
+literal	fragment	zhengyaozou	正要走
+literal	fragment	congweiti	从未提
+literal	fragment	zhaozhezuo	照着做
+literal	fragment	zaihecha	再核查
+literal	fragment	haimeiqu	还没去
+literal	fragment	jishihuan	及时换
+fuzzy	home	suixianggai	水箱盖
+fuzzy	home	chufandeng	厨房灯
+fuzzy	work	gaisijuan	改试卷
+fuzzy	work	soudingjin	收定金
+fuzzy	tech	sipingui	视频轨
+fuzzy	tech	biangjikuang	编辑框
+fuzzy	nature	yandiaoli	燕叼泥
+fuzzy	fragment	zaiheca	再核查
+context	tech	wenbenceng	文本层	在这里叠一层
+context	work	huanbiaoti	换标题	发之前先
+context	nature	yandiaoni	燕叼泥	看见一只小
+context	fragment	caishuowan	才说完	我刚刚

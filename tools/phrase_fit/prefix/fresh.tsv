@@ -1,0 +1,53 @@
+# Prospective cases. Include useful two-character prefixes, not just disappointing pages.
+literal	home	chayehe	茶叶盒
+literal	home	guopigang	果皮缸
+literal	home	zhijinxiang	纸巾箱
+literal	home	mensuoxin	门锁芯
+literal	home	chuangliangui	窗帘轨
+literal	home	dengpaoke	灯泡壳
+literal	home	shuibeidian	水杯垫
+literal	home	yaoshikou	钥匙扣
+literal	work	shijuandai	试卷袋
+literal	work	danganye	档案页
+literal	work	mingpaijia	名牌夹
+literal	work	baobiaolan	报表栏
+literal	work	hetongzhang	合同章
+literal	work	haibaojia	海报架
+literal	work	huojiatu	货架图
+literal	work	caogaoben	草稿本
+literal	tech	anjianmao	按键帽
+literal	tech	caidanxiang	菜单项
+literal	tech	zimugui	字幕轨
+literal	tech	shuqianzu	书签组
+literal	tech	moxingka	模型卡
+literal	tech	wenlifeng	纹理缝
+literal	tech	yemianliu	页面流
+literal	tech	chazuokong	插座孔
+literal	action	shuikaile	水开了
+literal	action	dengpaoliang	灯泡亮
+literal	action	chetaibie	车胎瘪
+literal	action	dianliangdi	电量低
+literal	action	shuizhigan	树枝干
+literal	action	diloudu	地漏堵
+literal	action	weibaqiao	尾巴翘
+literal	action	mianbaoliang	面包凉
+literal	mixed	zhatoudai	扎头带
+literal	mixed	lanjieqiu	拦截球
+literal	mixed	chayiye	差一页
+literal	mixed	liushougao	留手稿
+literal	mixed	jianpeiliao	减配料
+literal	mixed	zhenduita	针对他
+literal	mixed	ganhuiqu	赶回去
+literal	mixed	jiewanban	接晚班
+fuzzy	home	cayehe	茶叶盒
+fuzzy	home	zhijingxiang	纸巾箱
+fuzzy	work	sijuandai	试卷袋
+fuzzy	work	hetongzang	合同章
+fuzzy	tech	angjianmao	按键帽
+fuzzy	tech	caidanxian	菜单项
+fuzzy	action	dengpaolian	灯泡亮
+fuzzy	action	mianbaolian	面包凉
+context	tech	caidanxiang	菜单项	再添加一个
+context	work	hetongzhang	合同章	去柜子里取
+context	home	chayehe	茶叶盒	给我那个
+context	action	chetaibie	车胎瘪	我看后轮的

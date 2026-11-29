@@ -1,0 +1,32 @@
+# split	source	input	target	optional preceding text
+dev	probe	houxuanchuan	后宣传
+dev	probe	houxuanchuang	候选窗
+dev	probe	houpashu	猴爬树
+dev	probe	houzhaitao	猴摘桃
+dev	probe	maozhuashu	猫抓鼠
+dev	probe	xiezhoubao	写周报
+dev	probe	diaorizhi	调日志
+dev	probe	shenhetong	审合同
+dev	probe	denghuiche	等回车
+context	probe	houxuanchuan	猴宣传	这部动画请小
+context	probe	houxuanchuan	后宣传	先审核，
+hold	probe	xiongpashu	熊爬树
+hold	probe	luguohe	鹿过河
+hold	probe	hezhanchi	鹤展翅
+hold	probe	goukanjia	狗看家
+hold	probe	maocaijianpan	猫踩键盘
+hold	probe	xiumensuo	修门锁
+hold	probe	kaoqiezi	烤茄子
+hold	probe	fanzhangben	翻账本
+hold	probe	cewangsu	测网速
+hold	probe	qukuaidi	取快递
+hold	probe	gaiziti	改字体
+hold	probe	dabaogao	打报告
+hold	probe	qiandingdan	签订单
+hold	probe	liuyusuan	留预算
+hold	probe	duidanzi	对单子
+hold	probe	maichuanglian	买窗帘
+hold	probe	chaobiaoge	抄表格
+hold	probe	zhenglipeizhi	整理配置
+hold	probe	xianshenhe	先审核
+hold	probe	shaohouchongshi	稍后重试

@@ -613,7 +613,7 @@ fn prefiltered_order(
         return indices;
     }
     let batch: Vec<&str> = indices.iter().map(|&index| texts[index]).collect();
-    let scores = filter.scores(context, &batch);
+    let scores = filter.inner.prefilter_scores(context, &batch);
     if scores.len() != indices.len() {
         return indices;
     }
