@@ -108,11 +108,18 @@ struct Node {
     corrected: bool,
 }
 
+impl Node {
+    fn backed_reading(&self) -> bool {
+        self.freq > 0 && self.reading.fully_spelled
+    }
+}
+
 /// 同一串单元读出的词共用这份区间与学习键。
 struct Reading {
     spans: Vec<(usize, usize)>,
     /// 手误音节取纠正后的音节,其余取原文。
     keys: String,
+    fully_spelled: bool,
 }
 
 /// 词枚举的游标状态。`finish[p]` 表示 `raw[p..]` 能否被音节图读完:
@@ -222,6 +229,7 @@ impl Walker<'_, '_> {
         let reading = Arc::new(Reading {
             spans: self.units.iter().map(|unit| unit.span).collect(),
             keys,
+            fully_spelled: self.units.iter().all(|unit| !unit.abbrev && !unit.typo),
         });
         let limit = if root == 0 && end == self.raw.len() {
             NODE_CAP_WHOLE

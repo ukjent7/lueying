@@ -74,6 +74,13 @@ pub(crate) fn decode(args: BuildArgs<'_>) -> Built {
         };
         let mut cand = Candidate::whole(raw.len(), state.text.clone(), state.score);
         cand.words = nodes.iter().map(|node| node.word.to_string()).collect();
+        cand.lexical_evidence = nodes.iter().all(|node| node.backed_reading())
+            && (nodes.len() == 1
+                || gram.is_some_and(|gram| {
+                    nodes
+                        .windows(2)
+                        .all(|pair| gram.attests_pair(&pair[0].word, &pair[1].word))
+                }));
         cand.consume = spans.len();
         cand.spans = spans;
         cand.channel = state.channel;
@@ -214,6 +221,7 @@ pub(crate) fn decode(args: BuildArgs<'_>) -> Built {
             cand.channel = node.channel;
             cand.personal = node.personal;
             cand.full = end == raw.len();
+            cand.lexical_evidence = cand.full && node.backed_reading();
             cand.trusted = node.trusted;
             cand.exact = node.exact;
             cand.edits = node.edits;

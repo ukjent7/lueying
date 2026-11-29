@@ -259,3 +259,93 @@ fn segmented_candidates_are_reachable_before_whole_reading_overflow() {
     assert_eq!(e.pick(pair), [Event::Commit("你好".into())]);
     assert_eq!(e.composition().unwrap().raw, "ma");
 }
+
+#[test]
+fn whole_pair_evidence_survives_visible_reorder() {
+    let (dict, bad) =
+        Dictionary::from_text("黎曼\t1000\tli'man\n日漫\t1000\tri'man\n猜想\t1000\tcai'xiang\n");
+    assert_eq!(bad, 0);
+    let dict = Arc::new(dict);
+    let records = [("黎曼", "猜想", 85u8), ("猜想", "$", 42u8)];
+    let mut keyed: Vec<(u32, u8)> = records
+        .iter()
+        .map(|&(left, right, q)| {
+            let fp = format!("{left}\0{right}")
+                .bytes()
+                .fold(0xcbf29ce484222325_u64, |hash, b| {
+                    (hash ^ u64::from(b)).wrapping_mul(0x100000001b3)
+                })
+                >> 32;
+            (fp as u32, q)
+        })
+        .collect();
+    keyed.sort_by_key(|&(fp, _)| fp);
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"LYCL");
+    bytes.extend_from_slice(&2u32.to_le_bytes());
+    bytes.extend_from_slice(&(keyed.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    for &(fp, _) in &keyed {
+        bytes.extend_from_slice(&fp.to_le_bytes());
+    }
+    bytes.extend(keyed.iter().map(|&(_, q)| q));
+    let path =
+        std::env::temp_dir().join(format!("lueying-pair-evidence-{}.bin", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let gram = Arc::new(lueying_dict::gram::Gram::open(&path).unwrap());
+
+    for key in ["limancaixiang", "rimancaixiang"] {
+        let mut e = Engine::new(Arc::clone(&dict), Config::default()).with_gram(Arc::clone(&gram));
+        e.set_learning(false);
+        type_into(&mut e, key);
+        let snapshot = crate::session::snapshot(&e).unwrap();
+        let supported = snapshot
+            .texts
+            .iter()
+            .position(|text| text == "黎曼猜想")
+            .unwrap();
+        assert!(snapshot.facts[supported].lexical_evidence);
+        assert_eq!(snapshot.facts[supported].edited, key.starts_with('r'));
+        let rival = snapshot
+            .texts
+            .iter()
+            .position(|text| text == "日漫猜想")
+            .unwrap();
+        assert!(!snapshot.facts[rival].lexical_evidence);
+        if key.starts_with('r') {
+            assert_eq!(rival, 0);
+            assert!(!snapshot.facts.iter().any(|fact| fact.evidence_anchor));
+            continue;
+        }
+        assert_eq!(supported, 0);
+        assert!(snapshot.facts[supported].evidence_anchor);
+
+        assert!(e.reorder_candidates(&[rival, 0]));
+        assert_eq!(e.cands[0].text, "日漫猜想");
+        let snapshot = crate::session::snapshot(&e).unwrap();
+        let original = snapshot
+            .texts
+            .iter()
+            .position(|text| text == "黎曼猜想")
+            .unwrap();
+        assert!(snapshot.facts[original].evidence_anchor);
+        assert_eq!(
+            snapshot
+                .facts
+                .iter()
+                .filter(|fact| fact.evidence_anchor)
+                .count(),
+            1
+        );
+
+        assert!(e.process(Key::Esc).is_empty());
+        type_into(&mut e, "riman");
+        assert_eq!(e.cands[0].text, "日漫");
+        let snapshot = crate::session::snapshot(&e).unwrap();
+        assert!(!snapshot.facts[0].evidence_anchor);
+    }
+
+    drop(gram);
+    drop(dict);
+    let _ = std::fs::remove_file(path);
+}

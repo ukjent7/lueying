@@ -32,6 +32,7 @@ pub mod scheme;
 pub mod schemes;
 #[cfg(test)]
 mod search_tests;
+mod sentence_summary;
 pub mod session;
 mod state;
 pub mod types;
@@ -92,6 +93,7 @@ pub struct Engine {
     /// 同一次组合里连续上屏的片段,凑成整串自动造词:(击键串, 读音键, 文本)。
     phrase: Option<(String, String, String)>,
     cands: Vec<query::Candidate>,
+    sentence_summary_window: usize,
     hl: usize,
     page: usize,
     dq_open: bool,

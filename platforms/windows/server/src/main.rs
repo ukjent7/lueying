@@ -66,6 +66,7 @@ fn main() {
             let scene = match args.next().as_deref() {
                 Some("strip") => "strip",
                 Some("grid") => "grid",
+                Some("grid-long") => "grid-long",
                 Some("strip-contrast") => "strip-contrast",
                 Some("grid-contrast") => "grid-contrast",
                 Some("column-stress") => "column-stress",
@@ -91,6 +92,10 @@ fn main() {
             let (reduce, glass_above, moving, kind) = match args.next().as_deref() {
                 Some("normal") => (false, None, false, crate::ui::rune::MotionKind::Morph),
                 Some("reduced") => (true, None, false, crate::ui::rune::MotionKind::Morph),
+                Some("difference") => (false, None, false, crate::ui::rune::MotionKind::Difference),
+                Some("difference-reduced") => {
+                    (true, None, false, crate::ui::rune::MotionKind::Difference)
+                }
                 Some("glass-up") => (false, Some(true), false, crate::ui::rune::MotionKind::Morph),
                 Some("glass-up-reduced") => {
                     (true, Some(true), false, crate::ui::rune::MotionKind::Morph)

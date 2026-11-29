@@ -149,6 +149,11 @@ impl Gram {
         (lo < self.count && self.fingerprint_at(lo) == target).then(|| self.score_at(lo))
     }
 
+    /// Whether the table directly attests this word boundary, without suffix or sentence-end backoff.
+    pub fn attests_pair(&self, left: &str, right: &str) -> bool {
+        right != "$" && self.find(left, right).is_some_and(|score| score > 0.0)
+    }
+
     /// 给「`context` 之后接 `word`」打分;`is_rear` 表示 `word` 是句末。
     /// 前文没有当前分句时不加搭配或句末分:组合结束不代表已经有可收尾的句子。
     pub fn score(&self, context: &str, word: &str, is_rear: bool) -> f64 {
@@ -221,6 +226,10 @@ mod tests {
         let gram = Gram::open(&test_path).expect("open collocation table");
         assert!((gram.score("人工", "智能", false) - 2.5).abs() < STEP);
         assert!((gram.score("吃", "药", false) - 1.8).abs() < STEP);
+        assert!(gram.attests_pair("人工", "智能"));
+        assert!(!gram.attests_pair("前面人工", "智能"));
+        assert!(!gram.attests_pair("天气", "不错"));
+        assert!(!gram.attests_pair("不错", "$"));
         assert!((gram.score("前面人工", "智能", false) - 2.5).abs() < STEP);
         assert_eq!(gram.score("陌生", "搭配", false), 0.0);
         assert!((gram.score("天气", "不错", true) - 0.9).abs() < STEP);

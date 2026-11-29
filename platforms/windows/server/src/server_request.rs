@@ -44,6 +44,7 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                     .with_user(Arc::clone(&state.user))
                     .with_modules(Arc::clone(&state.modules))
                     .with_scheme(scheme)
+                    .with_sentence_summary(lueying_render::panel::GRID_MAX)
             };
             if let Some(g) = &state.gram {
                 engine = engine.with_gram(Arc::clone(g));

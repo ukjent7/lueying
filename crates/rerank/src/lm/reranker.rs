@@ -236,6 +236,30 @@ impl Reranker {
         out
     }
 
+    /// Test whether the scored left context actually changes the model's preference.
+    pub(crate) fn context_reverses(
+        &self,
+        anchor: &str,
+        challenger: &str,
+        conditioned: [f32; 2],
+    ) -> bool {
+        let Some((_, prefix)) = &self.cached else {
+            return false;
+        };
+        let width = anchor.chars().count();
+        if prefix.length <= 1
+            || width == 0
+            || challenger.chars().count() != width
+            || width > self.model.config.context.saturating_sub(prefix.length)
+            || !conditioned.into_iter().all(f32::is_finite)
+            || conditioned[1] <= conditioned[0]
+        {
+            return false;
+        }
+        let plain = self.model.score("", &[anchor, challenger]);
+        matches!(plain.as_slice(), [a, b] if a.is_finite() && b.is_finite() && a > b)
+    }
+
     /// Compare connecting the last committed word with starting a new sentence after it.
     pub(crate) fn adjacency_contradicts(&self, left: &str, leader: &str, challenger: &str) -> bool {
         let width = leader.chars().count();

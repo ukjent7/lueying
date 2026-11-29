@@ -20,6 +20,7 @@ impl Engine {
             comp_committed: false,
             phrase: None,
             cands: Vec::new(),
+            sentence_summary_window: 0,
             hl: 0,
             page: 0,
             dq_open: false,
@@ -45,6 +46,12 @@ impl Engine {
     /// 挂上宿主组合好的功能模块(链式构造)。
     pub fn with_modules(mut self, modules: Arc<module::Modules>) -> Self {
         self.modules = modules;
+        self
+    }
+
+    /// Keep one ordinary representative per near-identical exact long sentence in the opening window.
+    pub fn with_sentence_summary(mut self, window: usize) -> Self {
+        self.sentence_summary_window = window;
         self
     }
 
@@ -304,6 +311,7 @@ impl Engine {
             let cand = self.cands.remove(index);
             self.cands.insert(0, cand);
         }
+        crate::sentence_summary::arrange(&mut self.cands, self.sentence_summary_window);
         if let Some(comp) = self.comp.as_mut()
             && let Some(top) = self.cands.first()
         {
@@ -346,6 +354,7 @@ impl Engine {
             self.cands.swap(slots[dest], slots[source]);
             current.swap(dest, source);
         }
+        crate::sentence_summary::arrange(&mut self.cands, self.sentence_summary_window);
         self.sync_spans();
         self.rev = self.rev.wrapping_add(1);
         true
@@ -435,7 +444,7 @@ impl Engine {
     }
 
     /// 置顶当前页第 `slot` 条:整个组合键下记住该词,此后直接放首位。
-    /// 只收覆盖整串的普通候选;返回是否置顶成功。
+    /// 只收覆盖整串的普通候选或完整英文输出;返回是否置顶成功。
     pub fn pin_in_page(&mut self, slot: usize) -> bool {
         let ps = self.cfg.page_size.max(1);
         self.pin(self.page * ps + slot)
@@ -445,7 +454,10 @@ impl Engine {
         let Some(cand) = self.cands.get(index).cloned() else {
             return false;
         };
-        if cand.quick || (cand.no_learn && cand.action.is_none()) || !cand.full {
+        if cand.quick
+            || (cand.no_learn && cand.action.is_none())
+            || (!cand.full && !cand.verbatim_english)
+        {
             return false;
         }
         let Some(comp) = self.comp.as_ref() else {

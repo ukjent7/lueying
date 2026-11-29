@@ -81,6 +81,18 @@ impl Engine {
             .first()
             .map(|c| c.spans.clone())
             .unwrap_or_else(|| expansion.segments.clone());
+        if let Some(head) = built.cands.first_mut() {
+            head.evidence_anchor = head.full
+                && head.lexical_evidence
+                && (head.words.len() > 1 || head.edits > 0)
+                && !head.no_learn
+                && !head.quick
+                && !head.pinned
+                && !head.rejected
+                && !head.weaker_reading
+                && !head.needs_clause_prefix;
+        }
+        crate::sentence_summary::arrange(&mut built.cands, self.sentence_summary_window);
         self.cands = built.cands;
         // 候选换了一批:页号与高亮回到第一条。翻到第二页再继续打字时
         // 旧页号可能已经越界,候选窗会空着并显示 3/1 这样的页码。

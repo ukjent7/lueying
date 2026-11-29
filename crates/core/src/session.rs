@@ -126,6 +126,8 @@ pub fn snapshot(engine: &Engine) -> Option<Snapshot> {
                 edited: c.edits > 0,
                 composed: c.words.len() > 1,
                 charwise: c.words.len() > 1 && c.words.iter().all(|word| word.chars().count() == 1),
+                lexical_evidence: c.lexical_evidence,
+                evidence_anchor: c.evidence_anchor,
             })
             .collect(),
     })

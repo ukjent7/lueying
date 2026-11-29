@@ -1,0 +1,205 @@
+use std::sync::Arc;
+
+use lueying_dict::Dictionary;
+
+use crate::{Config, Engine, Event, Key, Script, features, schemes, session};
+
+const DICT: &str = "不是\t100000\tbu'shi\n问题\t100000\twen'ti\n不要\t90000\tbu'yao\n错的\t10000\tcuo'de\n差\t100\tcha\n推广平台\t100\ttui'guang'ping'tai\n你\t10000\tni\n等\t1000000\tdeng\n扽\t1\tden\n";
+
+fn dict() -> Arc<Dictionary> {
+    let (dict, errors) = Dictionary::from_text(DICT);
+    assert_eq!(errors, 0);
+    Arc::new(dict)
+}
+
+fn mixed_engine() -> Engine {
+    Engine::new(dict(), Config::default())
+        .with_modules(Arc::new(features::builtins(Script::Simplified)))
+}
+
+fn plain_engine() -> Engine {
+    Engine::new(dict(), Config::default())
+}
+
+fn type_into(engine: &mut Engine, text: &str) {
+    for ch in text.chars() {
+        let events = engine.process(Key::Letter(ch));
+        assert!(events.is_empty(), "{ch}: {events:?}");
+    }
+}
+
+fn full_texts(engine: &Engine) -> Vec<String> {
+    engine
+        .candidates_detailed()
+        .iter()
+        .filter(|cand| cand.full)
+        .map(|cand| cand.text.clone())
+        .collect()
+}
+
+#[test]
+fn mixed_pinyin_keeps_english_selectable() {
+    for (raw, chinese) in [("bus", "不是"), ("went", "问题"), ("buy", "不要")] {
+        let mut engine = mixed_engine();
+        type_into(&mut engine, raw);
+        let texts = engine.candidates();
+        assert_eq!(&texts[..2], &[chinese, raw], "{raw}: {texts:?}");
+
+        let mut plain = plain_engine();
+        type_into(&mut plain, raw);
+        assert_eq!(full_texts(&engine), full_texts(&plain), "{raw}");
+
+        assert!(!engine.promote(1));
+        assert_eq!(
+            engine.process(Key::Digit(2)),
+            [Event::Commit(raw.to_string())]
+        );
+        assert!(engine.composition().is_none());
+    }
+
+    let mut spaced = mixed_engine();
+    type_into(&mut spaced, "bus");
+    assert_eq!(
+        spaced.process(Key::Space),
+        [Event::Commit("不是".to_string())]
+    );
+
+    let mut den = mixed_engine();
+    type_into(&mut den, "den");
+    assert_eq!(&den.candidates()[..2], &["等", "den"]);
+    assert!(den.candidates_detailed()[0].edits > 0);
+    assert!(
+        den.candidates_detailed()
+            .iter()
+            .any(|cand| { cand.text == "扽" && cand.lexical_evidence && cand.edits == 0 })
+    );
+}
+
+#[test]
+fn mixed_input_uses_the_active_scheme_and_clause() {
+    let mut xiaohe = mixed_engine();
+    xiaohe.set_scheme(schemes::scheme(schemes::SchemeId::Xiaohe, false));
+    type_into(&mut xiaohe, "code");
+    let texts = xiaohe.candidates();
+    assert_eq!(&texts[..2], &["错的", "code"], "{texts:?}");
+
+    for (context, head) in [
+        ("I ", "went"),
+        ("我使用 GitHub ", "问题"),
+        ("这不是", "问题"),
+        ("请查看 example.org ", "问题"),
+        ("It was useful. I ", "went"),
+    ] {
+        let mut engine = mixed_engine();
+        engine.set_context(context);
+        type_into(&mut engine, "went");
+        let texts = engine.candidates();
+        assert_eq!(texts[0], head, "{context:?}: {texts:?}");
+        assert!(texts.iter().any(|text| text == "问题"));
+        assert!(texts.iter().any(|text| text == "went"));
+    }
+}
+
+#[test]
+fn names_beat_unsupported_guesses_and_shortcuts_keep_priority() {
+    let mut chatgpt = mixed_engine();
+    type_into(&mut chatgpt, "chatgpt");
+    assert_eq!(chatgpt.candidates()[0], "ChatGPT");
+    assert!(
+        chatgpt
+            .candidates_detailed()
+            .iter()
+            .any(|cand| cand.full && cand.words.len() > 1),
+        "{:?}",
+        chatgpt.candidates_detailed()
+    );
+    assert_eq!(
+        chatgpt.process(Key::Space),
+        [Event::Commit("ChatGPT".to_string())]
+    );
+
+    let mut input = mixed_engine();
+    type_into(&mut input, "in");
+    assert_eq!(input.candidates()[0], "in");
+
+    let mut vscode = mixed_engine();
+    type_into(&mut vscode, "vscode");
+    assert_eq!(vscode.candidates()[0], "VSCode");
+
+    let mut arrows = mixed_engine();
+    type_into(&mut arrows, "vjt");
+    assert_eq!(arrows.candidates()[0], "↑");
+
+    for text in ["固定短语", "went"] {
+        let phrases = Arc::new(features::CustomPhrases::from_text(&format!(
+            "{text}\twent\n"
+        )));
+        let modules = features::registry_with_script(
+            Some(phrases),
+            Arc::new(features::Prediction::new()),
+            Arc::new(features::ScriptModule::new(Script::Simplified)),
+        );
+        let mut custom = Engine::new(dict(), Config::default()).with_modules(modules);
+        type_into(&mut custom, "went");
+        assert_eq!(custom.candidates()[0], text);
+        assert!(custom.candidates_detailed()[0].quick);
+        assert_eq!(
+            custom
+                .candidates()
+                .iter()
+                .filter(|item| item.as_str() == "went")
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn only_explicit_pin_overrides_backed_chinese() {
+    let mut engine = mixed_engine();
+    {
+        let mut user = engine.user.write().unwrap();
+        for _ in 0..8 {
+            user.learn("bus", "bus");
+        }
+        assert!(user.promoted("bus", "bus"));
+    }
+
+    type_into(&mut engine, "bus");
+    assert_eq!(engine.candidates()[0], "不是");
+    assert_eq!(
+        engine
+            .candidates()
+            .iter()
+            .filter(|text| text.as_str() == "bus")
+            .count(),
+        1
+    );
+
+    assert!(engine.pin(1));
+    assert_eq!(engine.candidates()[0], "bus");
+    assert!(engine.candidates_detailed()[0].pinned);
+    assert!(session::pinned_candidates(&engine));
+    assert!(engine.candidates_detailed()[0].words.is_empty());
+    assert_eq!(
+        engine.process(Key::Space),
+        [Event::Commit("bus".to_string())]
+    );
+
+    let exported = engine.export_user();
+    let mut restored = mixed_engine();
+    restored.import_user(&exported);
+    type_into(&mut restored, "bus");
+    assert_eq!(restored.candidates()[0], "bus");
+    assert!(restored.candidates_detailed()[0].pinned);
+    assert!(session::pinned_candidates(&restored));
+}
+
+#[test]
+fn obscure_exact_alternative_does_not_back_an_unrelated_head() {
+    let mut guess = crate::Candidate::whole(3, "啊皮", 0.0);
+    guess.words = vec!["啊".into(), "皮".into()];
+    let mut alternate = crate::Candidate::whole(3, "阿皮", 0.0);
+    alternate.lexical_evidence = true;
+    assert!(!super::has_chinese_reading(&[guess, alternate]));
+}

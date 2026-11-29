@@ -188,7 +188,7 @@ pub(crate) fn panel_geometry(checks: &mut Vec<(&'static str, bool, String)>) {
         format!("rows={long_rows} width={long_width}"),
     );
 
-    // 条内截断只发生在单条候选超过整条宽时:省略号,且量出来确实装进条宽。
+    // 条内截断只发生在单条候选超过整条宽时:中间省略且保留头尾,量出来确实装进条宽。
     let mut huge = spec();
     huge.items = vec![Item {
         text: long_text.repeat(2),
@@ -196,14 +196,18 @@ pub(crate) fn panel_geometry(checks: &mut Vec<(&'static str, bool, String)>) {
         selected: false,
     }];
     let huge_rect = panel::item_rects(&huge, &metrics, &estimate)[0];
-    let text_x = huge_rect.left + panel::TEXT_X;
-    let budget = width - panel::PAD_X - text_x - panel::ITEM_PAD;
+    let budget = panel::item_text_budget(&huge, &huge.items[0], huge_rect, &metrics, &estimate);
     let shown = panel::ellipsize(&huge.items[0].text, budget, metrics.text, &estimate);
     push(
         checks,
         "超宽整条才截断",
         shown != huge.items[0].text
-            && shown.ends_with('…')
+            && shown.split_once('…').is_some_and(|(head, tail)| {
+                !head.is_empty()
+                    && !tail.is_empty()
+                    && huge.items[0].text.starts_with(head)
+                    && huge.items[0].text.ends_with(tail)
+            })
             && estimate.width(&shown, metrics.text) <= budget,
         format!(
             "原文 {} 字 → {shown} 字",
@@ -219,7 +223,7 @@ pub(crate) fn panel_geometry(checks: &mut Vec<(&'static str, bool, String)>) {
         format!("height={height}"),
     );
 
-    // 展开棋盘:等宽等高的 4 列单元,顶右一格留给收起钮;窗口宽度恒定,
+    // 展开棋盘:4 列单元可按行借用余宽,顶右一格留给收起钮;窗口宽度恒定,
     // 不随候选长短伸缩。
     let mut expanded = spec();
     expanded.expand = true;

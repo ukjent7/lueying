@@ -37,6 +37,7 @@ pub(super) use lueying_render::panel::ink_y;
 
 mod glass_ink;
 mod placement;
+mod sentence_diff;
 #[cfg(debug_assertions)]
 mod snap;
 mod view;
@@ -127,6 +128,7 @@ struct Fx {
     sel_rect: Option<Rect>,
     /// 形态切换提交:控件同帧落位,共享格子与胶囊继续走各自的矩形弹簧。
     form_changed: bool,
+    sentence_reveal: sentence_diff::Reveal,
 }
 
 /// 棋盘滑块的果冻弹簧:后缘(相对行进方向,下行是上沿)走更慢的
@@ -163,6 +165,8 @@ use lueying_server::candidate_panel::Look;
 /// 最近一帧的绘制几何;命中测试与控件树共用,保证所指即所画。
 struct Geom {
     spec: PanelSpec,
+    grid_cells: Vec<Rect>,
+    grid_labels: Vec<sentence_diff::GridLabel>,
     metrics: Metrics,
     /// 布局宽高(逻辑点)。
     width: f32,
@@ -503,6 +507,15 @@ fn poll(s: &mut Candidate, now: f64, tx: &mut Tx) -> bool {
         park(s);
         return true;
     }
+    if !s.fx.fading() {
+        changed |= s.fx.sentence_reveal.step(
+            sentence_diff::RevealEvent::Tick {
+                now,
+                instant: instant_motion,
+            },
+            tx,
+        );
+    }
     if s.live_glass(high_contrast) {
         let rect = s.fx.placement.panel;
         if s.backdrop_read
@@ -546,11 +559,10 @@ fn poll(s: &mut Candidate, now: f64, tx: &mut Tx) -> bool {
 fn sel_rect_of(s: &Candidate, geom: &Geom) -> Option<Rect> {
     let meas: &dyn Measure = s;
     if geom.spec.expand && matches!(geom.spec.layout, Layout::Wrap) {
-        let cells = panel::grid_cells(&geom.spec, &geom.metrics, meas);
         geom.spec
             .grid
             .iter()
-            .zip(&cells)
+            .zip(&geom.grid_cells)
             .find(|(c, _)| c.selected)
             .map(|(_, r)| *r)
     } else {
@@ -654,14 +666,19 @@ impl Candidate {
         let Some(geom) = &self.geom else {
             return;
         };
-        let meas: &dyn Measure = self;
-        let hit = panel::hit_test(&geom.spec, &geom.metrics, meas, x, y);
-        let strip = matches!(geom.spec.layout, panel::Layout::Wrap) && !geom.spec.expand;
-        // 全局候选序号:固定条/竖排按页内槽位加页起点,棋盘命中即全局序号。
-        let gidx = match hit {
-            panel::Hit::Item(slot) => Some(self.page_start() + slot),
-            panel::Hit::GridItem(index) => Some(index),
-            _ => None,
+        let strip = geom.spec.is_strip();
+        let gidx = if geom.spec.expand {
+            geom.spec
+                .grid
+                .iter()
+                .zip(&geom.grid_cells)
+                .find(|(_, rect)| rect.contains(x, y))
+                .map(|(cell, _)| cell.index)
+        } else {
+            match panel::hit_test(&geom.spec, &geom.metrics, self, x, y) {
+                panel::Hit::Item(slot) => Some(self.page_start() + slot),
+                _ => None,
+            }
         };
         let Some(gidx) = gidx else {
             return;
@@ -751,11 +768,8 @@ fn cell_el(
     rect: Rect,
     selected: bool,
     index: usize,
+    label: &sentence_diff::GridLabel,
 ) -> El {
-    let scale = geom.metrics.scale();
-    let meas: &dyn Measure = s;
-    let budget = (rect.width() - 16.0 * scale).max(1.0);
-    let shown = panel::ellipsize(candidate, budget, geom.metrics.text, meas);
     let cell = col()
         .absolute(rect.left, rect.top)
         .w(rect.width())
@@ -776,15 +790,48 @@ fn cell_el(
     // 格子本身透明不可见;动画只搬矩形,不画额外出入场。
     // 与条侧同一结构(cell > 字):文字 key 两侧一致,节点跨翻转持久,
     // 跟随格子的矩形轨迹。居中用实测宽度,不走 row 的 grow。
-    let shown_w = s.text_width(&shown, geom.metrics.text);
-    let text_x = (((rect.width() - shown_w) / 2.0).max(8.0 * scale)).floor();
-    cell.child(
-        text(shown)
-            .absolute(text_x, ink_y(rect.height(), geom.metrics.text))
+    let ink = look.word_ink(rect, selected, false);
+    let mut cell = cell.child(
+        text(label.text.clone())
+            .absolute(label.x, ink_y(rect.height(), geom.metrics.text))
             .key(format!("word-{}-{index}-{candidate}", s.comp))
             .transition(Transition::none())
             .font(TextStyle::new(geom.metrics.text, 400.0))
-            .color(look.word_ink(rect, selected, false))
+            .color(ink)
             .a11y_hidden(),
-    )
+    );
+    if let Some((left, width)) = label.marker {
+        let scale = geom.metrics.scale();
+        let y = (rect.height() * 0.5 + panel::INK_HEIGHT * geom.metrics.text * 0.5 + scale)
+            .min(rect.height() - 1.5 * scale);
+        let mut cue = el()
+            .key("sentence-diff")
+            .absolute(left, y)
+            .w(width)
+            .h(scale)
+            .radius(scale * 0.5)
+            .fill(ink)
+            .opacity(
+                if matches!(s.fx.sentence_reveal, sentence_diff::Reveal::Waiting { .. })
+                    && !look.high_contrast
+                {
+                    0.0
+                } else if look.high_contrast {
+                    1.0
+                } else {
+                    0.55
+                },
+            )
+            .a11y_hidden();
+        cue = if s.fx.sentence_reveal == sentence_diff::Reveal::Revealing && !look.high_contrast {
+            cue.animated_changes()
+                .frame_motion(Spring::NONE)
+                .opacity_motion(rune::Curve::ease_in_out(0.16))
+        } else {
+            cue.instant_changes()
+        }
+        .transition(Transition::none());
+        cell = cell.child(cue);
+    }
+    cell
 }

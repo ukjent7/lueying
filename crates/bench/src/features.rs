@@ -248,7 +248,7 @@ pub fn run(report: &mut String) -> usize {
     );
     let events = english.process(Key::Space);
     let exported = english.export_user();
-    // 英文选中后学在同键下,下次可以升到首位(与微信一致),但不造词进中文词条。
+    // 英文上屏仍按同键记录,不参与中文重排。
     push(
         &mut checks,
         "英文上屏学习到同键",
