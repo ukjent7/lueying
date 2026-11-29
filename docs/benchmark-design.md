@@ -161,7 +161,11 @@ ProbeKind::Contains  // 只要求候选里能出现，不规定第一
 - **nightly/release**：全量共享语料、延迟、学习、模型
 - **不确定的偏好**：只报告，不判红
 
-## 8. 参考文献
+## 8. 旧实验重跑
+
+旧实验不要无差别重跑；先看 [旧实验重跑清单](benchmark-reevaluation.md)。KySS 只可能改判“候选顺序/页数/选择路径”相关的实验。
+
+## 9. 参考文献
 
 - CheckList: https://aclanthology.org/2020.acl-main.442/
 - ECBD: https://aclanthology.org/2024.acl-long.861/
