@@ -11,6 +11,7 @@ use std::time::Instant;
 use lueying_core::{Engine, Fuzzy, Key};
 use lueying_dict::Dictionary;
 use lueying_dict::gram::Gram;
+use lueying_render::panel::{self, Estimate, Measure, Metrics};
 use lueying_rerank::Rerank;
 
 use crate::bench;
@@ -105,6 +106,61 @@ pub(crate) fn input_cost(engine: &mut Engine, expected: &str) -> (i64, i64) {
     let mut rest = expected.to_string();
     let (mut picks, mut pages) = (0, 0);
     for _ in 0..MAX_PICKS {
+        let best = engine
+            .candidates()
+            .iter()
+            .enumerate()
+            .map(|(at, text)| (at, bench::normalize(text)))
+            .filter(|(_, text)| !text.is_empty() && rest.starts_with(text.as_str()))
+            .max_by_key(|(at, text)| (text.chars().count(), std::cmp::Reverse(*at)));
+        let Some((at, text)) = best else {
+            return (-1, pages);
+        };
+        for _ in 0..at / size {
+            engine.process(Key::PageDown);
+        }
+        pages += (at / size) as i64;
+        let Ok(digit) = u8::try_from(at % size + 1) else {
+            return (-1, pages);
+        };
+        engine.process(Key::Digit(digit));
+        picks += 1;
+        rest = rest[text.len()..].to_string();
+        if rest.is_empty() {
+            return (picks, pages);
+        }
+        if engine.composition().is_none() {
+            return (-1, pages);
+        }
+    }
+    (-1, pages)
+}
+
+/// 固定条按当前候选自然宽度能放几条(1..=9),与产品 UI 的 `strip_capacity` 同口径。
+fn strip_page_size(engine: &Engine) -> usize {
+    let metrics = Metrics::standard();
+    let estimate = Estimate;
+    panel::strip_capacity(
+        engine
+            .candidates()
+            .iter()
+            .map(|text| estimate.width(text, metrics.text)),
+        &metrics,
+    )
+    .max(1)
+}
+
+/// 候选条真实分页成本:每次选词前按当前候选宽度重算每页条数。
+///
+/// 固定 `page_size` 只适合竖排/引擎内部模拟;横排候选条会由 UI
+/// 覆盖成 1..=9 条。这里用与 UI 相同的 strip_capacity,避免把长句
+/// 当成固定 5 条一页而低估翻页。
+pub(crate) fn input_cost_strip(engine: &mut Engine, expected: &str) -> (i64, i64) {
+    let mut rest = expected.to_string();
+    let (mut picks, mut pages) = (0, 0);
+    for _ in 0..MAX_PICKS {
+        let size = strip_page_size(engine);
+        engine.set_page_size(size);
         let best = engine
             .candidates()
             .iter()
@@ -298,7 +354,7 @@ fn run_chunk(
         } else {
             (-2, -2)
         };
-        let (picks, pages) = input_cost(&mut engine, &expected);
+        let (picks, pages) = input_cost_strip(&mut engine, &expected);
         out.push(Outcome {
             rank,
             strict_rank,
