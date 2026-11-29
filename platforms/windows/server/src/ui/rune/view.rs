@@ -169,6 +169,7 @@ fn content(s: &Candidate, geom: &Geom, look: &Look) -> El {
             &geom.metrics,
             meas,
             look,
+            true,
             |index, item, rect| {
                 let gidx = page_start + index;
                 (
@@ -189,13 +190,21 @@ fn content(s: &Candidate, geom: &Geom, look: &Look) -> El {
         );
     }
     viewport = viewport.child(flow);
-    // 选中胶囊垫在格子下,两侧都挂 layer(父路径一致才持久);先于视口画。
-    // 中心保持实心主题色,黑瓷只有轻棱线与同色阴影;高对比直接用系统
-    // 选中实底/字色,不加装饰。
-    let mut layer = el().w_full().h_full();
+    // 页级 stage:页面内容与选中胶囊同属一棵 keyed 子树,换页时一起
+    // 退出/进入;控制轨留在 stage 外,不随页滑动。
+    let mut stage = el()
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .key(format!("page-{}-{}", s.comp, s.fx.page_epoch));
+    let slide_ready =
+        s.fx.page_epoch > 0 || s.fx.since.is_some_and(|start| s.fx.now - start > 0.05);
+    if slide_ready {
+        stage = stage.transition(Transition::push(Edge::Trailing));
+    }
     // 视口先画,胶囊后画:飞行时非选中格文字被蓝底盖住,而不是白字
     // 压在胶囊上;选中格自己 raise 到胶囊上方。
-    layer = layer.child(viewport);
+    stage = stage.child(viewport);
     if let Some(rect) = s.fx.sel_rect {
         // 中心载体沿用原 keyed 身份并与文字走同一条 SETTLE 矩形轨迹;
         // 真实胶囊是它居中溢出的子节点,形态切换时只有尺寸走一段有意
@@ -212,8 +221,26 @@ fn content(s: &Candidate, geom: &Geom, look: &Look) -> El {
         } else {
             motion::SETTLE
         };
-        let capsule =
+        let mut capsule =
             lueying_server::candidate_panel::selected_face(local, scale, look, s.material);
+        if !expanded && let Some(index) = geom.spec.items.iter().position(|item| item.selected) {
+            // 序号画在胶囊自己的圆角裁剪内:翻页/形变时跟随蓝底,
+            // 不会像选中格里的序号那样跨到蓝边外。
+            capsule = capsule.clip_rounded(panel::capsule_radius(local.width(), local.height()));
+            capsule = capsule.child(
+                text(format!("{}", index + 1))
+                    .absolute(
+                        panel::ITEM_PAD * scale,
+                        panel::ink_y(local.height(), geom.metrics.small),
+                    )
+                    .w(20.0 * scale)
+                    .key("sel-index")
+                    .transition(Transition::none())
+                    .font(TextStyle::new(geom.metrics.small, 400.0))
+                    .color(look.selected_ink)
+                    .a11y_hidden(),
+            );
+        }
         let capsule = if elastic {
             capsule.motion_intent(rune::MotionIntent::BOUNCE)
         } else {
@@ -226,7 +253,7 @@ fn content(s: &Candidate, geom: &Geom, look: &Look) -> El {
             .h(0.0)
             .motion(motion::SETTLE)
             .transition(Transition::none());
-        layer = layer.child(
+        stage = stage.child(
             carrier.child(
                 capsule
                     .key("face")
@@ -235,6 +262,8 @@ fn content(s: &Candidate, geom: &Geom, look: &Look) -> El {
             ),
         );
     }
+    let mut layer = el().w_full().h_full();
+    layer = layer.child(stage);
     layer = layer.child(control_tree(s, geom, look));
     layer
 }

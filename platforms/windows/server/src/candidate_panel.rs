@@ -270,6 +270,7 @@ pub fn indexed_cell(
     shown: String,
     shown_width: f32,
     strip: bool,
+    hide_selected_index: bool,
 ) -> El {
     let scale = metrics.scale();
     let index_ink = look.word_ink(rect, item.selected, true);
@@ -283,6 +284,11 @@ pub fn indexed_cell(
                 .w(20.0 * scale)
                 .key("index")
                 .transition(Transition::none())
+                .opacity(if hide_selected_index && item.selected {
+                    0.0
+                } else {
+                    1.0
+                })
                 .font(TextStyle::new(metrics.small, 400.0))
                 .color(index_ink)
                 .a11y_hidden(),
@@ -389,6 +395,7 @@ pub fn item_rows(
     metrics: &Metrics,
     measure: &dyn Measure,
     look: &Look,
+    hide_selected_index: bool,
     mut host: impl FnMut(usize, &Item, Rect) -> (El, String),
 ) -> El {
     let scale = metrics.scale();
@@ -422,6 +429,7 @@ pub fn item_rows(
             shown,
             shown_width,
             spec.is_strip(),
+            hide_selected_index,
         ));
     }
     flow

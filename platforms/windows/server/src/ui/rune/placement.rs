@@ -78,6 +78,23 @@ pub(super) fn sync_selection(
     }
 }
 
+/// 固定条翻页的页级事务。页内容与选中胶囊一起进入按页重建的 stage,
+/// 旧页整体退出;减动效/关闭特效/展开棋盘不做空间滑动。
+pub(super) fn sync_page_slide(s: &mut Candidate, view: &SessionView, tx: &mut Tx) {
+    let changed = s.effects()
+        && !s.fx.reduce
+        && !view.expanded
+        && s.fx
+            .last
+            .as_ref()
+            .is_some_and(|last| !last.view.expanded && last.view.page != view.page);
+    if changed {
+        s.fx.page_epoch = s.fx.page_epoch.wrapping_add(1);
+        s.fx.hover = None;
+        tx.animated();
+    }
+}
+
 /// 一轮摆位:脚本补丁到了就应用;版本变了就摆位与出内容。
 pub(super) fn place(s: &mut Candidate, tx: &mut Tx, instant_motion: bool) {
     let Some(published) = place::snapshot(&s.state) else {
@@ -118,6 +135,7 @@ pub(super) fn place(s: &mut Candidate, tx: &mut Tx, instant_motion: bool) {
         }
         // 新一次组合重新判断候选窗朝向;候选行数变化时不会上下翻跳。
         s.fx.above = None;
+        s.fx.page_epoch = 0;
         s.fx.caret_hold = None;
         s.fx.glass_collapse = None;
         s.fx.menu = Menu::Closed;
@@ -187,6 +205,8 @@ pub(super) fn place(s: &mut Candidate, tx: &mut Tx, instant_motion: bool) {
             .as_ref()
             .is_some_and(|last| last.view.expanded != view.expanded);
     s.fx.form_changed = toggled;
+    // 页级 stage 在提交内容前换 key;翻页内容与选中一起滑。
+    sync_page_slide(s, view, tx);
     // 选中矩形只是记录:胶囊元素 keyed 持久,矩形渐变由 Rune 原生
     // motion 推进;是否开启动画事务集中由 sync_selection 判定。
     let cur_sel = sel_rect_of(s, &geom);
