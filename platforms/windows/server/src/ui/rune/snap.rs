@@ -1,7 +1,7 @@
 //! 候选窗无头快照:真实材质、几何与运动帧,供视觉审计。
 
 use super::placement::{
-    apply_backdrop, backdrop_area, begin_glass_collapse, geom_of, sync_page_slide, sync_selection,
+    apply_backdrop, backdrop_area, begin_glass_collapse, geom_of, sync_selection,
 };
 use super::*;
 
@@ -236,25 +236,18 @@ pub(crate) enum MotionKind {
 fn sync_shot_selection(s: &mut Candidate, view: &SessionView, tx: &mut Tx) {
     let geom = geom_of(s, view);
     let next = sel_rect_of(s, &geom);
-    sync_selection(s, next, false, s.fx.reduce, tx);
+    sync_selection(s, view, next, false, s.fx.reduce, tx);
     s.geom = Some(geom);
 }
 
-/// 文本只在原地重写的场景:候选 0 按固定时刻替换为等宽双字词,
-/// 高亮始终停在 1。轮询只提交真实视图,不人工标 animated。
+/// 文本只在原地重写的场景:选中的第 2 项按固定时刻换成宽度不同的词
+/// (含单字/双字),检验文字替换与选中胶囊同帧对齐。轮询只提交真实视图,
+/// 不人工标 animated。
 #[cfg(debug_assertions)]
 fn shot_typing_poll(s: &mut Candidate, now: f64, tx: &mut Tx) -> bool {
     s.fx.now = now;
-    const WORDS: [&str; 7] = ["掠影", "略影", "掠映", "月影", "霞光", "流星", "光影"];
-    const RAW: [&str; 7] = [
-        "lue ying",
-        "lve ying",
-        "lue ying",
-        "yue ying",
-        "xia guang",
-        "liu xing",
-        "guang ying",
-    ];
+    const WORDS: [&str; 7] = ["略影", "我", "我们", "你", "你们", "他", "他们"];
+    const RAW: [&str; 7] = ["lve ying", "wo", "wo men", "ni", "ni men", "ta", "ta men"];
     let index = if now < 0.30 {
         0
     } else if now < 0.48 {
@@ -273,11 +266,11 @@ fn shot_typing_poll(s: &mut Candidate, now: f64, tx: &mut Tx) -> bool {
     let Some(published) = &s.fx.last else {
         return false;
     };
-    if published.view.candidates[0] == WORDS[index] {
+    if published.view.candidates[1] == WORDS[index] {
         return false;
     }
     let mut published = (**published).clone();
-    published.view.candidates[0] = WORDS[index].to_string();
+    published.view.candidates[1] = WORDS[index].to_string();
     published.view.raw = RAW[index].to_string();
     sync_shot_selection(s, &published.view, tx);
     s.fx.last = Some(Arc::new(published));
@@ -311,10 +304,11 @@ fn shot_flight_poll(s: &mut Candidate, now: f64, tx: &mut Tx) -> bool {
     }
     let mut published = (**published).clone();
     published.view.highlight = highlight;
-    s.fx.last = Some(Arc::new(published.clone()));
-    // 胶囊矩形与动画事务都走生产共享的 sync_selection;harness 只提交
-    // 真实视图变化,不人工标记 animated。
+    // 胶囊矩形与动画事务都走生产共享的 sync_selection;上一份视图必须
+    // 留到同步之后,否则换高亮会被误判成同一项的文字替换。harness 只
+    // 提交真实视图变化,不人工标记 animated。
     sync_shot_selection(s, &published.view, tx);
+    s.fx.last = Some(Arc::new(published));
     true
 }
 
@@ -343,7 +337,6 @@ fn shot_flight_page_poll(s: &mut Candidate, now: f64, tx: &mut Tx) -> bool {
     let mut published = (**published).clone();
     published.view.highlight = highlight;
     published.view.page = highlight / published.view.page_size.max(1);
-    sync_page_slide(s, &published.view, tx);
     sync_shot_selection(s, &published.view, tx);
     s.fx.last = Some(Arc::new(published));
     true

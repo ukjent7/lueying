@@ -66,3 +66,38 @@ fn caret_hold_640_12_20_640_sequence_never_releases_20() {
         HoldDecision::Release
     );
 }
+
+fn session(page: usize, highlight: usize, expanded: bool, scroll: usize) -> SessionView {
+    SessionView {
+        page,
+        highlight,
+        expanded,
+        grid_scroll: scroll,
+        ..SessionView::default()
+    }
+}
+
+#[test]
+fn selection_animates_only_real_spatial_moves() {
+    let strip = session(0, 4, false, 0);
+    let next_page = session(1, 1, false, 0);
+    let next_item = session(0, 2, false, 0);
+    assert!(!selection_animates(Some(&strip), &next_page, false));
+    assert!(selection_animates(Some(&strip), &next_item, false));
+}
+
+#[test]
+fn selection_stays_put_when_only_text_width_changes() {
+    let before = session(0, 1, false, 0);
+    let after = session(0, 1, false, 0);
+    assert!(!selection_animates(Some(&before), &after, false));
+}
+
+#[test]
+fn selection_follows_form_and_grid_scroll_moves() {
+    let strip = session(0, 4, false, 0);
+    let grid = session(0, 4, true, 0);
+    let scrolled = session(0, 4, true, 6);
+    assert!(selection_animates(Some(&strip), &grid, true));
+    assert!(selection_animates(Some(&grid), &scrolled, false));
+}

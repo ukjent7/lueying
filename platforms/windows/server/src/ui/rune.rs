@@ -21,7 +21,7 @@ use lueying_protocol::{Request, SessionView};
 use lueying_render::panel::{self, Item, Layout, Measure, Metrics, PanelSpec, Rect};
 use rune::tok::motion;
 use rune::{
-    Align, App, AppSpec, Color, Cursor, Edge, El, OverlayHandle, OverlayInput, OverlayOptions,
+    Align, App, AppSpec, Color, Cursor, El, OverlayHandle, OverlayInput, OverlayOptions,
     OverlayPlacement, OverlaySpec, OverlaySupport, Pixels, Side, Spring, TextStyle, Transition, Tx,
     anchor_rect, col, el, text,
 };
@@ -98,8 +98,6 @@ struct Fx {
     last: Option<Arc<imp::Published>>,
     /// 本次摆位(窗口+面板,屏幕物理像素);总是整体赋值。
     placement: Placement,
-    /// 翻页方向:条内容从这一侧滑入。Rune 的 push 过渡消费。
-    slide_edge: Option<Edge>,
     /// 本次组合里候选窗在光标上方还是下方;同一次组合内保持不变。
     above: Option<bool>,
     /// 系统「减少动态效果」;开启后全部动效走终态。
