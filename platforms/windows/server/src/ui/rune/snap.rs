@@ -1,11 +1,13 @@
 //! 候选窗无头快照:真实材质、几何与运动帧,供视觉审计。
 
-use super::placement::{apply_backdrop, backdrop_area, begin_glass_collapse, geom_of};
+use super::placement::{
+    apply_backdrop, backdrop_area, begin_glass_collapse, geom_of, sync_page_slide, sync_selection,
+};
 use super::*;
 
 /// 构造候选窗调试快照的初始状态:真实布局与内容的一份静止场景。
 #[cfg(debug_assertions)]
-fn shot_state(high_contrast: bool, expanded: bool, stress: bool) -> Candidate {
+fn shot_state(high_contrast: bool, expanded: bool, stress: bool, highlight: usize) -> Candidate {
     let mut s = Candidate::with_state(imp::visual_state());
     s.material = UiMaterial::Ceramic;
     s.appearance = if high_contrast {
@@ -26,7 +28,7 @@ fn shot_state(high_contrast: bool, expanded: bool, stress: bool) -> Candidate {
         raw: "lue ying".into(),
         preedit: "lueying".into(),
         page_size: 6,
-        highlight: 1,
+        highlight,
         expanded,
         candidates: [
             "掠影",
@@ -69,8 +71,8 @@ fn shot_state(high_contrast: bool, expanded: bool, stress: bool) -> Candidate {
         session.page_size = 9;
     }
     let geom = geom_of(&mut s, &session);
-    // 生产里 sel_rect 由 place 在发布回合算出;冻结快照要胶囊(唯一
-    // 光源)在场,按同一条函数补上,否则光照路径无灯直通。
+    // 生产里 sel_rect 由 place 在发布回合算出;冻结快照要胶囊在场,
+    // 按同一条函数补上。
     s.fx.sel_rect = sel_rect_of(&s, &geom);
     let rect = (0, 0, geom.width as i32, geom.height as i32);
     s.fx.placement = Placement {
@@ -91,15 +93,52 @@ fn shot_state(high_contrast: bool, expanded: bool, stress: bool) -> Candidate {
 /// 不拉起宿主,也不接入生产 poll 或事件。只给 `--visual-candidate` 用。
 #[cfg(debug_assertions)]
 pub(crate) fn snap(scene: &str, output: String) -> Result<(), String> {
+    let glass_sample = matches!(
+        scene,
+        "glass-white" | "glass-dark" | "glass-split" | "glass-grid-white"
+    );
     let (expanded, high_contrast, stress) = match scene {
         "strip" => (false, false, false),
         "grid" => (true, false, false),
         "strip-contrast" => (false, true, false),
         "grid-contrast" => (true, true, false),
         "column-stress" => (false, false, true),
+        "glass-white" | "glass-dark" | "glass-split" => (false, false, false),
+        "glass-grid-white" => (true, false, false),
         _ => return Err(format!("未知的候选窗快照场景: {scene}")),
     };
-    let s = shot_state(high_contrast, expanded, stress);
+    let mut s = shot_state(high_contrast, expanded, stress, 1);
+    if glass_sample {
+        s.material = UiMaterial::Glass;
+        s.frost = 0.0;
+        s.transparency = true;
+        let area = backdrop_area(&mut s).unwrap();
+        let (_, _, w, h) = area.rect;
+        let pad = capture_pad(s.scale);
+        let raw_w = (w + 2 * pad) as u32;
+        let raw_h = (h + 2 * pad) as u32;
+        let mut raw = Vec::with_capacity((raw_w * raw_h * 4) as usize);
+        for _row in 0..raw_h as i32 {
+            for col in 0..raw_w as i32 {
+                let rgb = match scene {
+                    "glass-white" | "glass-grid-white" => [255, 255, 255],
+                    "glass-dark" => [24, 24, 24],
+                    "glass-split" => {
+                        let interior_x = col >= pad && col < pad + w;
+                        let interior_y = _row >= pad && _row < pad + h;
+                        if interior_x && interior_y && col < pad + w / 2 {
+                            [255, 255, 255]
+                        } else {
+                            [24, 24, 24]
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                raw.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+        }
+        apply_backdrop(&mut s, area, pad, raw_w, raw_h, raw);
+    }
     let rect = s.fx.placement.window;
     let spec = AppSpec {
         families: ("Noto Sans SC", "Noto Sans SC"),
@@ -111,13 +150,17 @@ pub(crate) fn snap(scene: &str, output: String) -> Result<(), String> {
         )
     };
     App::new(spec)
-        .compositor(crate::ui::lens::SurfaceFx::new())
+        .window_options(rune::WindowOptions {
+            transparent: glass_sample,
+            ..Default::default()
+        })
+        .compositor(crate::ui::lens::LensFx::new())
         .init(move || s)
         .args([
             "--snap".into(),
             output,
             "--scale".into(),
-            "2".into(),
+            if glass_sample { "1".into() } else { "2".into() },
             "--at".into(),
             "0.35".into(),
         ])
@@ -154,6 +197,7 @@ fn shot_motion_step(s: &mut Candidate, now: f64, tx: &mut Tx, moving: bool) -> b
     let mut published = (**published).clone();
     published.view.expanded = expanded;
     let geom = geom_of(s, &published.view);
+    s.fx.sel_rect = sel_rect_of(s, &geom);
     let (x, wy, ww, wh) = s.fx.placement.window;
     let h = geom.height as i32;
     let next = Placement {
@@ -180,14 +224,73 @@ fn shot_motion_step(s: &mut Candidate, now: f64, tx: &mut Tx, moving: bool) -> b
     true
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MotionKind {
+    Morph,
+    Typing,
+    Flight,
+    FlightPage,
+}
+
+#[cfg(debug_assertions)]
+fn sync_shot_selection(s: &mut Candidate, view: &SessionView, tx: &mut Tx) {
+    let geom = geom_of(s, view);
+    let next = sel_rect_of(s, &geom);
+    sync_selection(s, next, false, s.fx.reduce, tx);
+    s.geom = Some(geom);
+}
+
+/// 文本只在原地重写的场景:候选 0 按固定时刻替换为等宽双字词,
+/// 高亮始终停在 1。轮询只提交真实视图,不人工标 animated。
+#[cfg(debug_assertions)]
+fn shot_typing_poll(s: &mut Candidate, now: f64, tx: &mut Tx) -> bool {
+    s.fx.now = now;
+    const WORDS: [&str; 7] = ["掠影", "略影", "掠映", "月影", "霞光", "流星", "光影"];
+    const RAW: [&str; 7] = [
+        "lue ying",
+        "lve ying",
+        "lue ying",
+        "yue ying",
+        "xia guang",
+        "liu xing",
+        "guang ying",
+    ];
+    let index = if now < 0.30 {
+        0
+    } else if now < 0.48 {
+        1
+    } else if now < 0.66 {
+        2
+    } else if now < 0.84 {
+        3
+    } else if now < 1.02 {
+        4
+    } else if now < 1.20 {
+        5
+    } else {
+        6
+    };
+    let Some(published) = &s.fx.last else {
+        return false;
+    };
+    if published.view.candidates[0] == WORDS[index] {
+        return false;
+    }
+    let mut published = (**published).clone();
+    published.view.candidates[0] = WORDS[index].to_string();
+    published.view.raw = RAW[index].to_string();
+    sync_shot_selection(s, &published.view, tx);
+    s.fx.last = Some(Arc::new(published));
+    true
+}
+
 #[cfg(debug_assertions)]
 fn shot_motion_poll(s: &mut Candidate, now: f64, tx: &mut Tx) -> bool {
     shot_motion_step(s, now, tx, false)
 }
 
 /// 飞行场景:条态不换形态,0.3/0.9/1.5 秒换高亮(1→4→0→2),
-/// 胶囊弹簧飞行是黑瓷光照「光跟灯走」的终极目验——灯位每帧
-/// 取自元件矩形,飞行途中光池必须贴着胶囊走。
+/// 用生产共享的选中同步检验胶囊弹簧飞行与快速 retarget。
 #[cfg(debug_assertions)]
 fn shot_flight_poll(s: &mut Candidate, now: f64, tx: &mut Tx) -> bool {
     s.fx.now = now;
@@ -209,12 +312,40 @@ fn shot_flight_poll(s: &mut Candidate, now: f64, tx: &mut Tx) -> bool {
     let mut published = (**published).clone();
     published.view.highlight = highlight;
     s.fx.last = Some(Arc::new(published.clone()));
-    // 胶囊矩形来自 fx.sel_rect(发布路径算出),harness 改高亮
-    // 必须按同一条函数补算,否则胶囊永远停在初始槽。
-    let geom = geom_of(s, &published.view);
-    s.fx.sel_rect = sel_rect_of(s, &geom);
-    s.geom = Some(geom);
-    tx.animated();
+    // 胶囊矩形与动画事务都走生产共享的 sync_selection;harness 只提交
+    // 真实视图变化,不人工标记 animated。
+    sync_shot_selection(s, &published.view, tx);
+    true
+}
+
+/// 快速 retarget 与翻页:页码始终按全局 highlight/page_size 同步,
+/// 选中项从不离开实际页面;carrier key 不随页切换重挂。
+#[cfg(debug_assertions)]
+fn shot_flight_page_poll(s: &mut Candidate, now: f64, tx: &mut Tx) -> bool {
+    s.fx.now = now;
+    let highlight = if now < 0.30 {
+        1
+    } else if now < 0.40 {
+        4
+    } else if now < 0.85 {
+        0
+    } else if now < 1.25 {
+        7
+    } else {
+        2
+    };
+    let Some(published) = &s.fx.last else {
+        return false;
+    };
+    if published.view.highlight == highlight {
+        return false;
+    }
+    let mut published = (**published).clone();
+    published.view.highlight = highlight;
+    published.view.page = highlight / published.view.page_size.max(1);
+    sync_page_slide(s, &published.view, tx);
+    sync_shot_selection(s, &published.view, tx);
+    s.fx.last = Some(Arc::new(published));
     true
 }
 
@@ -268,24 +399,36 @@ fn shot_motion_surface(s: &mut Candidate, phase: i32) -> bool {
 
 /// 调试动效帧带:窗口固定为横排棋盘最大高度,只改变窗口内的面板矩形。
 /// 时序来自 headless 的合成虚拟钟,证明动效路径,不代表真实输入。
-/// `glass_up` 变体用合成条纹桌面作背板,面板钉在窗口底边上扩;
+/// 玻璃变体用合成条纹桌面作背板,按 `glass_above` 钉在窗口底边或顶边;
 /// `moving` 让合成桌面逐帧滚动,验证收起保持期内背板仍直播。
 #[cfg(debug_assertions)]
 pub(crate) fn snap_motion(
     reduce: bool,
-    glass_up: bool,
+    glass_above: Option<bool>,
     moving: bool,
-    flight: bool,
+    kind: MotionKind,
     output: String,
     frames: String,
 ) -> Result<(), String> {
-    let mut s = shot_state(false, false, false);
+    let mut s = shot_state(
+        false,
+        false,
+        false,
+        if matches!(
+            kind,
+            MotionKind::Typing | MotionKind::Flight | MotionKind::FlightPage
+        ) {
+            1
+        } else {
+            4
+        },
+    );
     s.fx.reduce = reduce;
     let (x, y, w, _) = s.fx.placement.window;
     s.fx.placement.window = (x, y, w, WRAP_WINDOW_H as i32);
-    if glass_up {
+    if let Some(above) = glass_above {
         s.material = UiMaterial::Glass;
-        s.fx.above = Some(true);
+        s.fx.above = Some(above);
         s.transparency = true;
         shot_motion_surface(&mut s, 0);
     }
@@ -294,10 +437,13 @@ pub(crate) fn snap_motion(
         families: ("Noto Sans SC", "Noto Sans SC"),
         poll: Some(if moving {
             shot_live_motion_poll
-        } else if flight {
-            shot_flight_poll
         } else {
-            shot_motion_poll
+            match kind {
+                MotionKind::Morph => shot_motion_poll,
+                MotionKind::Typing => shot_typing_poll,
+                MotionKind::Flight => shot_flight_poll,
+                MotionKind::FlightPage => shot_flight_page_poll,
+            }
         }),
         ..AppSpec::new(
             "Lueying Candidate Motion",
@@ -306,24 +452,32 @@ pub(crate) fn snap_motion(
             view,
         )
     };
+    let mut args = vec![
+        "--strip".into(),
+        output,
+        "--out".into(),
+        frames,
+        "--scale".into(),
+        std::env::var("LYSCALE").unwrap_or_else(|_| "1".into()),
+        "--frames".into(),
+        std::env::var("LYFRAMES").unwrap_or_else(|_| "102".into()),
+        "--fps".into(),
+        "60".into(),
+        "--every".into(),
+        "3".into(),
+        "--cols".into(),
+        "4".into(),
+    ];
+    if let Ok(trace) = std::env::var("LYMOTIONTRACE") {
+        args.extend(["--trace".to_owned(), trace]);
+    }
     App::new(spec)
-        .compositor(crate::ui::lens::SurfaceFx::new())
+        .window_options(rune::WindowOptions {
+            transparent: true,
+            ..Default::default()
+        })
+        .compositor(crate::ui::lens::LensFx::new())
         .init(move || s)
-        .args([
-            "--strip".into(),
-            output,
-            "--out".into(),
-            frames,
-            "--scale".into(),
-            std::env::var("LYSCALE").unwrap_or_else(|_| "1".into()),
-            "--frames".into(),
-            std::env::var("LYFRAMES").unwrap_or_else(|_| "102".into()),
-            "--fps".into(),
-            "60".into(),
-            "--every".into(),
-            "3".into(),
-            "--cols".into(),
-            "4".into(),
-        ])
+        .args(args)
         .try_run()
 }

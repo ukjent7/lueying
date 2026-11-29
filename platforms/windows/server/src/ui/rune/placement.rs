@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[cfg(test)]
+mod tests;
+
 /// 组合结束或没有候选可画:reduce 直接停靠;否则窗口留在原地淡出,
 /// 到期由轮询停靠。后续键补上内容时,fresh 会取消排队中的 Hide。
 pub(super) fn retract(s: &mut Candidate, tx: &mut Tx) {
@@ -10,6 +13,7 @@ pub(super) fn retract(s: &mut Candidate, tx: &mut Tx) {
         park(s);
         return;
     }
+    s.fx.caret_hold = None;
     if !s.fx.fading() {
         s.fx.presence = Presence::FadingOut(s.fx.now + HIDE_FADE.as_secs_f64());
         s.fx.menu = Menu::Closed;
@@ -21,6 +25,46 @@ pub(super) fn retract(s: &mut Candidate, tx: &mut Tx) {
         tx.wake_after(HIDE_FADE + Duration::from_millis(40));
     }
     publish_state(s, None);
+}
+
+/// 同步选中胶囊目标。只有真实矩形变化且前后都在场才请求动画;
+/// 普通文本上报、相同几何、首轮/收起与即时模式都不额外启动动画事务。
+pub(super) fn sync_selection(
+    s: &mut Candidate,
+    next: Option<Rect>,
+    fresh: bool,
+    instant: bool,
+    tx: &mut Tx,
+) {
+    if next != s.fx.sel_rect {
+        if !fresh && !instant && next.is_some() && s.fx.sel_rect.is_some() {
+            tx.animated();
+        }
+        s.fx.sel_rect = next;
+    }
+}
+
+/// 固定条翻页的内容推入事务。生产摆位与调试页切换共用同一条判定,
+/// 选中胶囊不参与推入,只按自己的矩形轨迹移动。
+pub(super) fn sync_page_slide(s: &mut Candidate, view: &SessionView, tx: &mut Tx) {
+    if s.effects()
+        && !view.expanded
+        && s.fx
+            .last
+            .as_ref()
+            .is_some_and(|last| !last.view.expanded && last.view.page != view.page)
+    {
+        let previous = s.fx.last.as_ref().map_or(view.page, |last| last.view.page);
+        s.fx.slide_edge = Some(if view.page > previous {
+            Edge::Trailing
+        } else {
+            Edge::Leading
+        });
+        tx.animated();
+        s.fx.hover = None;
+    } else {
+        s.fx.slide_edge = None;
+    }
 }
 
 /// 一轮摆位:脚本补丁到了就应用;版本变了就摆位与出内容。
@@ -44,8 +88,14 @@ pub(super) fn place(s: &mut Candidate, tx: &mut Tx, instant_motion: bool) {
         park(s);
         return;
     }
-    let fresh = s.fx.last.is_none() || s.fx.fading();
+    let active_session = s.state.active.load(Ordering::Relaxed);
+    let session_changed = s.fx.session != Some(active_session);
+    if session_changed {
+        s.fx.caret_hold = None;
+    }
+    let fresh = session_changed || s.fx.last.is_none() || s.fx.fading();
     if fresh {
+        s.fx.session = Some(active_session);
         s.comp = s.comp.wrapping_add(1);
         // 新组合撞上进半路的淡出:handle.show 取消排队中的 Hide 请求。
         // 不取消的话,s.visible 仍为真、show() 提前返回,fade_out
@@ -67,16 +117,26 @@ pub(super) fn place(s: &mut Candidate, tx: &mut Tx, instant_motion: bool) {
         tx.animated();
     }
     s.fx.presence = Presence::Idle;
-    // 挂起中的可疑光标:被更新的报告顶掉就作废;复核到期仍是同一份,
-    // 说明是持久移动(折行、滚动),放行走常规摆位。
+    // 挂起中的可疑光标始终与「已接受原点」比较,不能拿上一份被挂起的
+    // 报告当新基线。返回/右移/删除取消;另一个仍可疑的左移只重置复核期。
     let mut holding = s.fx.caret_hold.take();
     let mut released = false;
-    if let Some(hold) = holding {
-        if view.caret != Some(hold.rect) {
-            holding = None;
-        } else if s.fx.now - hold.at >= CARET_HOLD.as_secs_f64() {
-            holding = None;
-            released = true;
+    if let Some(mut hold) = holding
+        && let Some(report) = view.caret
+    {
+        match hold_decision(hold, report, view.raw.len(), s.fx.now) {
+            HoldDecision::Accept => holding = None,
+            HoldDecision::Release => {
+                holding = None;
+                released = true;
+            }
+            HoldDecision::Hold => holding = Some(hold),
+            HoldDecision::Restart => {
+                hold.rect = report;
+                hold.at = s.fx.now;
+                tx.wake_at(hold.at + CARET_HOLD.as_secs_f64());
+                holding = Some(hold);
+            }
         }
     }
     // 组合没变短而锚点左移:多半是宿主排版中途的陈旧测量,退化宿主还
@@ -97,33 +157,26 @@ pub(super) fn place(s: &mut Candidate, tx: &mut Tx, instant_motion: bool) {
         fresh_hold = Some(CaretHold {
             rect: new,
             at: s.fx.now,
+            origin: old,
+            origin_len: old_len,
         });
-        tx.wake_after(CARET_HOLD);
+        tx.wake_at(s.fx.now + CARET_HOLD.as_secs_f64());
     }
     s.fx.caret_hold = fresh_hold.or(holding);
     // 绘制几何只算一份:摆位(宽高)、命中与控件树共用。挂起回合用
     // 沿用摆位对应的缩放;正常回合先按新光标换缩放再量。
-    if s.fx.caret_hold.is_none()
-        && let Some((l, _, r, b)) = view.caret
-    {
+    let effective_caret = s.fx.caret_hold.map(|hold| hold.origin).or(view.caret);
+    if let Some((l, _, r, b)) = effective_caret {
         s.scale = place::scale_at(l.min(r), b);
     }
     let geom = geom_of(s, view);
-    // 选中矩形变化(换高亮、文字变宽、条↔棋盘同位重排):同页同形态
-    // 内让胶囊带着当前速度 retarget;页变/形态变直接复位,不跨旧形态
-    // 拉桥。即时档一律落位,不把弹簧尾巴带进画面。
     // 选中矩形只是记录:胶囊元素 keyed 持久,矩形渐变由 Rune 原生
-    // motion 推进,不再需要手写弹簧的 retarget/reset 管理。
+    // motion 推进;是否开启动画事务集中由 sync_selection 判定。
     let cur_sel = sel_rect_of(s, &geom);
-    if cur_sel != s.fx.sel_rect {
-        s.fx.sel_rect = cur_sel;
-    }
-    let placement = if s.fx.caret_hold.is_some() {
-        // 挂起回合:沿用上一回合摆位,内容照常更新,到期复核再挪。
-        s.fx.placement
-    } else {
-        rect_for_caret(s, view, &geom)
-    };
+    sync_selection(s, cur_sel, fresh, instant_motion, tx);
+    // 挂起回合也用 accepted caret 重新计算:条/棋盘尺寸、缩放与翻边随
+    // 当前内容更新,只是不按可疑新坐标移动锚点。
+    let placement = rect_for_caret(s, view, &geom, effective_caret);
     if placement.panel.2 == 0 {
         // 独占全屏:停靠窗口,并清掉冻结内容,
         // 下一次组合按新组合出现,不会接着上一次的状态。
@@ -151,24 +204,7 @@ pub(super) fn place(s: &mut Candidate, tx: &mut Tx, instant_motion: bool) {
     // 回放。武装单拍有效:下一提交页码没再变就清掉,不然残留期间
     // 任何视口重挂载(选中层来去都会顶动它)都把推入再播一遍,
     // 读作元素突然从右缘飞回——收起收尾时的「右飞」就是这个。
-    if s.effects()
-        && !view.expanded
-        && s.fx
-            .last
-            .as_ref()
-            .is_some_and(|last| !last.view.expanded && last.view.page != view.page)
-    {
-        let previous = s.fx.last.as_ref().map_or(view.page, |last| last.view.page);
-        s.fx.slide_edge = Some(if view.page > previous {
-            Edge::Trailing
-        } else {
-            Edge::Leading
-        });
-        tx.animated();
-        s.fx.hover = None;
-    } else {
-        s.fx.slide_edge = None;
-    }
+    sync_page_slide(s, view, tx);
     // 同形态、同页内选中迁移由胶囊弹簧自己流;页变走推入、形态变走
     // 形变,各自已 animated。
     // 棋盘滚动起点变化:animated 提交让滑块沿布局弹簧行进去——行进
@@ -237,17 +273,57 @@ pub(super) fn candidate_radius(rect: (i32, i32, i32, i32), geom: &Geom) -> f32 {
 #[derive(Clone, Copy)]
 pub(super) struct CaretHold {
     pub(super) rect: (i32, i32, i32, i32),
-    at: f64,
+    pub(super) at: f64,
+    origin: (i32, i32, i32, i32),
+    origin_len: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoldDecision {
+    Accept,
+    Hold,
+    Release,
+    Restart,
+}
+
+/// 挂起复核的纯判定:所有替换报告都与 accepted origin 比较,不与被挂起
+/// 报告本身比较。返回/右移/删除取消;同一报告到期才放行。
+fn hold_decision(
+    hold: CaretHold,
+    report: (i32, i32, i32, i32),
+    raw_len: usize,
+    now: f64,
+) -> HoldDecision {
+    let left = |rect: (i32, i32, i32, i32)| rect.0.min(rect.2);
+    if raw_len < hold.origin_len || report == hold.origin || left(report) >= left(hold.origin) {
+        return HoldDecision::Accept;
+    }
+    if report == hold.rect {
+        return if now >= hold.at + CARET_HOLD.as_secs_f64() {
+            HoldDecision::Release
+        } else {
+            HoldDecision::Hold
+        };
+    }
+    if left(report) < left(hold.origin) {
+        return HoldDecision::Restart;
+    }
+    HoldDecision::Accept
 }
 
 /// 光标位置算出的摆位;宽为 0 表示这次不弹。
 /// 横排窗口恒为展开棋盘的尺寸,条贴光标侧,其余区域透明且指针穿透;
 /// 竖排窗口与面板同矩形。几何(宽高、自适应条数)取摆位前算好的那
 /// 一份,不再重测。
-fn rect_for_caret(s: &mut Candidate, view: &SessionView, geom: &Geom) -> Placement {
+fn rect_for_caret(
+    s: &mut Candidate,
+    view: &SessionView,
+    geom: &Geom,
+    caret: Option<(i32, i32, i32, i32)>,
+) -> Placement {
     let (layout, _, _) = place::ui_options(&s.state);
     let host_pid = (s.state.active.load(Ordering::Relaxed) >> 32) as u32;
-    let Some((l, t, r, b)) = view.caret else {
+    let Some((l, t, r, b)) = caret else {
         s.fx.above = None;
         s.state.candidate_above.store(false, Ordering::Relaxed);
         return Placement::default();
@@ -383,6 +459,7 @@ pub(crate) fn placement_rect(rect: (i32, i32, i32, i32), scale: f32) -> OverlayP
 
 /// 挪到屏幕外并隐藏;停靠点按当前虚拟桌面算。
 pub(super) fn park(s: &mut Candidate) {
+    s.fx.caret_hold = None;
     // mimalloc 的缓存页默认留着不还 OS;候选窗收起即输入间歇,
     // 趁空闲把本线程堆的空闲段还给系统,压住常驻内存水位。
     unsafe { libmimalloc_sys::mi_collect(true) };
@@ -394,10 +471,7 @@ pub(super) fn park(s: &mut Candidate) {
     s.visible = false;
     let (x, y) = place::park_point();
     if let Some(handle) = HANDLE.get() {
-        handle.set_placement(Some(placement_rect(
-            (x, y, 480, WRAP_WINDOW_H as i32),
-            s.scale,
-        )));
+        handle.set_placement(Some(placement_rect((x, y, 1, 1), s.scale)));
     }
     *s.state
         .candidate_rect
@@ -494,14 +568,11 @@ pub(super) fn capture_backdrop(s: &mut Candidate) -> bool {
 /// 才有真实桌面可采,不落到透明外边。bevel 14pt 的位移在 2x 下约
 /// 28px,留到 22pt 等量;捕获成本随面积线性,这点外扩可忽略。
 pub(crate) fn capture_pad(scale: f32) -> i32 {
-    (22.0 * scale).ceil() as i32 + 2
+    lueying_server::candidate_panel::capture_pad(scale)
 }
 
-/// 把已采样的原始像素原样写入背板流:光学全部在 GPU(lens)侧,
-/// CPU 只顺手量出外扩环的环境亮度喂 rim,不做任何逐像素处理。
-/// 桌面抓取与调试夹具共用。去重只在源
-/// 像素级别:没变就不惊动 Pixels,空闲零重绘(上游没有
-/// set_if_changed,去掉会退化为背板 tick 空唤醒重绘)。
+/// 原图送入 GPU 做折射。边缘光采外扩环,候选字的墨色采面板内部;
+/// 保留大采样区时,即使像素未变,当前面板也可能换到其中另一块。
 pub(super) fn apply_backdrop(
     s: &mut Candidate,
     area: BackdropArea,
@@ -510,19 +581,27 @@ pub(super) fn apply_backdrop(
     raw_h: u32,
     raw: Vec<u8>,
 ) -> bool {
-    let _ = area;
+    let (x, y, w, h) = s.fx.placement.panel;
+    let ink_changed = s.glass_ink.update(
+        &raw,
+        (raw_w, raw_h),
+        (x - area.rect.0 + pad, y - area.rect.1 + pad, w, h),
+        s.frost,
+    );
     if s.backdrop
         .as_ref()
         .and_then(|pixels| pixels.with_rgba(|w, h, old| (w, h) == (raw_w, raw_h) && old == raw))
         .unwrap_or(false)
     {
         s.backdrop_spare = raw;
-        return false;
+        return ink_changed;
     }
-    s.glass_env = crate::ui::material::ring_luma(&raw, raw_w, raw_h, pad);
+    let env = crate::ui::material::ring_luma(&raw, raw_w, raw_h, pad);
+    let env_changed = s.glass_env != env;
+    s.glass_env = env;
     let (changed, old) = crate::ui::material::set_stream(&mut s.backdrop, (raw_w, raw_h), raw);
     s.backdrop_spare = old;
-    changed
+    changed || env_changed || ink_changed
 }
 
 /// 把候选窗的当前状态发布给订阅的原生扩展;内容没变就不发。

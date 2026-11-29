@@ -12,13 +12,13 @@ use rune::render::{EffectPhase, EffectSite};
 use rune_fx::{Fx, FxFrame, FxLayer, FxOptions, FxRenderer, FxSlot, LensParams, Shape, rgb};
 
 /// 玻璃 lens 的 slot 标记;一个 overlay 里只有这一种 effect。
-pub(crate) const LENS: u32 = 1;
+pub const LENS: u32 = 1;
 
 /// `ui_glass_frost` 0..1 的连续插值:0 是高透(仍留 σ3.5 的雾化与
 /// 0.35 的深色 veil 保底文字可读),1 是磨砂。折射/色散不随滑杆退坡;
 /// rim 随环境亮度与磨砂退坡——它是圈在条外的加性白光,暗桌面上是
 /// 整条唯一的高亮元素,磨砂端散射增宽也不该再有 crisp 高光。
-pub(crate) fn lens_params(frost: f32, env: f32) -> LensParams {
+pub fn lens_params(frost: f32, env: f32) -> LensParams {
     let frost = frost.clamp(0.0, 1.0);
     LensParams {
         bevel: 14.0,
@@ -45,6 +45,15 @@ fn rim_for(env: f32, frost: f32) -> f32 {
     (0.15 + 0.75 * env) * (1.0 - 0.4 * frost)
 }
 
+/// 候选窗与工具栏共用的玻璃 lens slot:光学参数走同一条 effect_data
+/// 通道,调用方只补自己的几何、圆角与 motion。
+pub fn glass_surface(frost: f32, env: f32) -> rune::El {
+    rune::effect(LENS)
+        .effect_backdrop(true)
+        .effect_bleed(28.0)
+        .effect_data([frost, env, 0.0, 0.0])
+}
+
 /// 把一条 effect slot 的 presented 几何翻译成 lens 层。`data[0]` 是
 /// frost,`data[1]` 是环境亮度;返回 None 表示这不是玻璃 slot。
 fn layer(kind: u32, data: [f32; 4], shape: Shape) -> Option<FxLayer> {
@@ -63,16 +72,16 @@ struct FxCache {
 /// 玻璃 overlay 的 compositor:每帧把控件树里的 effect slot 换成
 /// lens 层,backdrop 拷贝经 `draw_with_backdrop` 喂给 frost 模糊。
 /// 无状态设备缓存;GPU 丢失重建由 `release_gpu` 配合。
-pub(crate) struct LensFx {
+pub struct LensFx {
     fx: Option<FxCache>,
 }
 
 impl LensFx {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self { fx: None }
     }
 
-    pub(crate) fn release(&mut self) {
+    pub fn release(&mut self) {
         self.fx = None;
     }
 }
@@ -112,8 +121,7 @@ impl<S: 'static> Compositor<S> for LensFx {
             );
         }
         if layers.is_empty() {
-            f.ui.prepare(device, queue, &mut f.rt.text.atlas, &f.rt.instances, size);
-            f.ui.draw(f.encoder, f.target, f.rt.clear_color());
+            f.draw_ui();
             return;
         }
         let device_key = f.device_key();
@@ -161,26 +169,42 @@ impl<S: 'static> Compositor<S> for LensFx {
                             fx.blur_backdrop(device, queue, enc, bd, k);
                         }
                     }
-                    EffectPhase::Draw(pass) => fx.draw_layer_in(pass, s.format, s.origin, k),
+                    EffectPhase::Draw(pass) => {
+                        // FX 顶点按整窗坐标生成;原点为 0 的隔离层也要先还成整窗视口。
+                        if s.in_layer && s.origin == [0.0; 2] && s.size != [size.0, size.1] {
+                            pass.set_viewport(0.0, 0.0, size.0 as f32, size.1 as f32, 0.0, 1.0);
+                        }
+                        fx.draw_layer_in(pass, s.format, s.origin, k);
+                        if s.in_layer {
+                            pass.set_viewport(
+                                0.0,
+                                0.0,
+                                s.size[0] as f32,
+                                s.size[1] as f32,
+                                0.0,
+                                1.0,
+                            );
+                        }
+                    }
                 }
             },
         );
     }
 }
 
-/// 材质分派 compositor:候选窗/工具栏共用。玻璃帧(有 lens slot)走
-/// lens 光学;黑瓷帧(有光照标记)走 rune-light 物理光照;都没有时
-/// 原始绘制。两种材质按配置互斥,不会同帧出现。
-pub(crate) struct SurfaceFx {
+/// 工具栏的材质分派 compositor。玻璃帧(有 lens slot)走 lens 光学;
+/// 黑瓷帧(有光照标记)走 rune-light 物理光照;都没有时原始绘制。
+/// 候选窗不再经过这条光照分派。
+pub struct SurfaceFx {
     lens: LensFx,
-    light: lueying_server::lighting::LightFx,
+    light: crate::lighting::LightFx,
 }
 
 impl SurfaceFx {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             lens: LensFx::new(),
-            light: lueying_server::lighting::LightFx::new(),
+            light: crate::lighting::LightFx::new(),
         }
     }
 }
@@ -202,9 +226,9 @@ impl<S: 'static> Compositor<S> for SurfaceFx {
             let mark = f.rt.marks.get(n).copied().unwrap_or(0) & 0xff;
             if matches!(
                 mark,
-                lueying_server::lighting::MARK_SHELL
-                    | lueying_server::lighting::MARK_EMITTER
-                    | lueying_server::lighting::MARK_EMITTER_WARM
+                crate::lighting::MARK_SHELL
+                    | crate::lighting::MARK_EMITTER
+                    | crate::lighting::MARK_EMITTER_WARM
             ) {
                 has_light = true;
             }

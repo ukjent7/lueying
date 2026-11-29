@@ -39,6 +39,7 @@ fn main() {
                 Some("ceramic") => "ceramic",
                 Some("glass-dark") => "glass-dark",
                 Some("glass-light") => "glass-light",
+                Some("glass-fallback") => "glass-fallback",
                 _ => std::process::exit(2),
             };
             let Some(scale) = args.next().and_then(|arg| arg.parse::<f32>().ok()) else {
@@ -68,6 +69,10 @@ fn main() {
                 Some("strip-contrast") => "strip-contrast",
                 Some("grid-contrast") => "grid-contrast",
                 Some("column-stress") => "column-stress",
+                Some("glass-white") => "glass-white",
+                Some("glass-dark") => "glass-dark",
+                Some("glass-split") => "glass-split",
+                Some("glass-grid-white") => "glass-grid-white",
                 _ => std::process::exit(2),
             };
             let Some(output) = args.next() else {
@@ -83,13 +88,28 @@ fn main() {
         #[cfg(debug_assertions)]
         if std::env::args().nth(1).as_deref() == Some("--visual-candidate-motion") {
             let mut args = std::env::args().skip(2);
-            let (reduce, glass_up, moving, flight) = match args.next().as_deref() {
-                Some("normal") => (false, false, false, false),
-                Some("reduced") => (true, false, false, false),
-                Some("glass-up") => (false, true, false, false),
-                Some("glass-up-reduced") => (true, true, false, false),
-                Some("glass-up-live") => (false, true, true, false),
-                Some("flight") => (false, false, false, true),
+            let (reduce, glass_above, moving, kind) = match args.next().as_deref() {
+                Some("normal") => (false, None, false, crate::ui::rune::MotionKind::Morph),
+                Some("reduced") => (true, None, false, crate::ui::rune::MotionKind::Morph),
+                Some("glass-up") => (false, Some(true), false, crate::ui::rune::MotionKind::Morph),
+                Some("glass-up-reduced") => {
+                    (true, Some(true), false, crate::ui::rune::MotionKind::Morph)
+                }
+                Some("glass-up-live") => {
+                    (false, Some(true), true, crate::ui::rune::MotionKind::Morph)
+                }
+                Some("glass-down") => (
+                    false,
+                    Some(false),
+                    false,
+                    crate::ui::rune::MotionKind::Morph,
+                ),
+                Some("typing") => (false, None, false, crate::ui::rune::MotionKind::Typing),
+                Some("flight") => (false, None, false, crate::ui::rune::MotionKind::Flight),
+                Some("flight-reduced") => (true, None, false, crate::ui::rune::MotionKind::Flight),
+                Some("flight-page") => {
+                    (false, None, false, crate::ui::rune::MotionKind::FlightPage)
+                }
                 _ => std::process::exit(2),
             };
             let Some(output) = args.next() else {
@@ -99,7 +119,7 @@ fn main() {
                 std::process::exit(2);
             };
             let result =
-                crate::ui::rune::snap_motion(reduce, glass_up, moving, flight, output, frames);
+                crate::ui::rune::snap_motion(reduce, glass_above, moving, kind, output, frames);
             if let Err(error) = result {
                 eprintln!("{error}");
                 std::process::exit(1);
@@ -127,6 +147,9 @@ mod modules;
 
 #[cfg(windows)]
 mod pipe;
+
+#[cfg(windows)]
+mod residency;
 
 #[cfg(windows)]
 #[cfg(windows)]

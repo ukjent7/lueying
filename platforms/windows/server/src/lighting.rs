@@ -23,6 +23,8 @@ pub const MARK_EMITTER: u32 = 3;
 /// 暖色发光体(暖月):同色路但辐射色固定暖黄——月亮是自己的天体,
 /// 不跟主题色走,而渐变盘的实例填充不一定可取。
 pub const MARK_EMITTER_WARM: u32 = 4;
+/// 工具栏文字与命令笔画:进文字纹理但按原色合成,不被瓷面暖光乘法压暗。
+pub const MARK_TOOLBAR_INK: u32 = 5;
 /// 暖月定色(0xfac738 线性值)。发光强度与胶囊同倍数。
 const WARM_EMIT: [f32; 3] = [0.91, 0.66, 0.04];
 
@@ -314,6 +316,7 @@ impl<S: 'static> Compositor<S> for LightFx {
         };
         let mut base_idx: Vec<usize> = Vec::new();
         let mut text_idx: Vec<usize> = Vec::new();
+        let mut has_toolbar_ink = false;
         let mut any_mark = false;
         // 实例是设备 px,常量是 pt:帧级倍率从 size/viewport 推
         // (params[3] 是字形覆盖率指数,不是倍率——曾按它取值导致
@@ -332,14 +335,16 @@ impl<S: 'static> Compositor<S> for LightFx {
         let mut shell: Option<(f32, usize)> = None;
         let mut emitter_rects: Vec<[f32; 4]> = Vec::new();
         for (n, i) in f.rt.instances.iter().enumerate() {
-            let glyph = i.params[1] == KIND_GLYPH;
-            if glyph {
+            let mark = f.rt.marks.get(n).copied().unwrap_or(0) & 0xff;
+            let toolbar_ink = mark == MARK_TOOLBAR_INK;
+            has_toolbar_ink |= toolbar_ink;
+            let foreground = i.params[1] == KIND_GLYPH || toolbar_ink;
+            if foreground {
                 text_idx.push(n);
             } else {
                 base_idx.push(n);
             }
-            let mark = f.rt.marks.get(n).copied().unwrap_or(0) & 0xff;
-            if glyph || i.fill[3] < 0.01 {
+            if foreground || i.fill[3] < 0.01 {
                 continue;
             }
             match mark {
@@ -509,10 +514,18 @@ impl<S: 'static> Compositor<S> for LightFx {
         let settings = Settings {
             ambient: AMBIENT,
             albedo_floor: 0.06,
-            text: TextPolicy {
-                floor: 0.5,
-                ceiling: 1.3,
-                ..Default::default()
+            text: if has_toolbar_ink {
+                TextPolicy {
+                    lit: 0.0,
+                    specular: 0.0,
+                    ..Default::default()
+                }
+            } else {
+                TextPolicy {
+                    floor: 0.5,
+                    ceiling: 1.3,
+                    ..Default::default()
+                }
             },
             // 宽光池配方(spike 参数族扫描,双倍率形态一致):
             // 吸收 0.35→0.05——辐射在瓷面里走得更远,光池从

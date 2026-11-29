@@ -22,12 +22,14 @@ use lueying_server::theme;
 use rune::tok::motion;
 use rune::{
     Align, Color, Cursor, Cx, Drag, El, KeyPolicy, OverlayHandle, OverlayInput, OverlayOptions,
-    OverlaySpec, OverlaySupport, Phase, Pixels, Shape, SurfaceFit, TextStyle, Tx, canvas, el, row,
-    text,
+    OverlaySpec, OverlaySupport, Phase, Pixels, SurfaceFit, TextStyle, Tx, el, row, text,
 };
 
 use crate::imp::{State, handle};
 use crate::ui::{material, place};
+
+use glyph::{command_glyph, outlined_glyph};
+use moon::moon_el;
 
 /// 常驻的 overlay 句柄;别的线程靠它叫醒本线程。
 static HANDLE: OnceLock<OverlayHandle<BarHud>> = OnceLock::new();
@@ -472,10 +474,12 @@ fn capture_backdrop(s: &mut BarHud, rect: (i32, i32, i32, i32), dpi: f32) -> boo
         s.backdrop_spare = raw;
         return false;
     }
-    s.glass_env = material::ring_luma(&raw, raw_w, raw_h, pad);
+    let env = material::ring_luma(&raw, raw_w, raw_h, pad);
+    let env_changed = s.glass_env != env;
+    s.glass_env = env;
     let (changed, old) = material::set_stream(&mut s.backdrop, (raw_w, raw_h), raw);
     s.backdrop_spare = old;
-    changed
+    changed || env_changed
 }
 
 /// 一帧控件树的全部输入:视图、快照与交互共用这一份,外观只有一条路径。
@@ -557,21 +561,18 @@ fn toolbar_surface(s: ToolbarVisual<'_>, interactive: bool) -> El {
                 .h(h)
                 .pixels_fit(backdrop, SurfaceFit::Fill)
                 .surface_unscaled(true)
-                .surface_anchor(Align::Start, Align::Start),
+                .surface_anchor(Align::Center, Align::Center),
         );
     }
     // 玻璃光学面:effect slot 盖在捕获层上、内容之下,与候选窗同一
     // 条 lens 管线;滑杆 frost 经 effect_data 连续进 shader。
     if s.glass && matches!(s.material, UiMaterial::Glass) {
         root = root.child(
-            rune::effect(super::lens::LENS)
+            super::lens::glass_surface(s.frost, s.env)
                 .absolute(0.0, 0.0)
                 .w(w)
                 .h(h)
-                .radius(radius)
-                .effect_backdrop(true)
-                .effect_bleed(28.0)
-                .effect_data([s.frost, s.env, 0.0, 0.0]),
+                .radius(radius),
         );
     }
     let mut bar = material::rounded_surface(el().absolute(0.0, 0.0).w(w).h(h), radius);
@@ -582,10 +583,8 @@ fn toolbar_surface(s: ToolbarVisual<'_>, interactive: bool) -> El {
             .on_drag(|s: &mut BarHud, drag, _| on_bar_drag(s, drag));
     }
     match (s.material, s.glass) {
-        // Keep the lens visible, but bound the background luminance under light labels.
-        (UiMaterial::Glass, true) => {
-            bar = bar.fill(theme::srgb_alpha(palette.bg, 0.90));
-        }
+        // 真玻璃的面就是捕获 + lens;条体不再垫整板 scrim。
+        (UiMaterial::Glass, true) => {}
         // 黑瓷:不透的共享石墨胎体,受光面身份交给光照 compositor。
         (UiMaterial::Ceramic, _) if !high_contrast => {
             bar =
@@ -666,13 +665,14 @@ struct ButtonFrame {
 }
 
 /// 一个按钮:居中状态字,悬停亮底,按下执行动作。全半角按钮是月亮。
-/// `palette` 由 `toolbar_view` 算一次传下来,每个按钮不重复取色;
-/// `rect` 是条体本地坐标里的按钮矩形,与模型共用同一份布局。
+/// `palette` 与按钮尺寸由 `toolbar_view` 算一次传下来,每个按钮不重复取色或量几何。
 fn button_el(s: &ToolbarVisual<'_>, frame: &ButtonFrame, button: Button, index: usize) -> El {
     let size = frame.size;
     let t = frame.scale;
     let high_contrast = frame.high_contrast;
     let palette = frame.palette;
+    let real_glass = s.glass && matches!(s.material, UiMaterial::Glass);
+    let ceramic_light = s.material == UiMaterial::Ceramic && !high_contrast;
     // 悬停亮底交给 El::hover 的悬停叠加(零视图提交);月亮的
     // cutout 是子元素挖空,露出的正是这层悬停底,不需要再维护 hover 状态。
     let mut cell = el()
@@ -695,152 +695,88 @@ fn button_el(s: &ToolbarVisual<'_>, frame: &ButtonFrame, button: Button, index: 
         cell = cell.checked(on).a11y_value(value);
     }
     let mode_on = button == Button::Mode && s.status.chinese;
-    let ink = theme::srgb(if high_contrast && mode_on {
-        palette.selected_text
+    let (accent_fill, accent_ink) = theme::capsule_colors(palette.accent);
+    // 真玻璃上的中文模式沿用候选胶囊契约:实心强调色底 + 按对比度
+    // 选出的墨色;其它材质保留原本的半透明强调底与主题字色。
+    let ink = if high_contrast && mode_on {
+        theme::srgb(palette.selected_text)
+    } else if real_glass && mode_on {
+        accent_ink
     } else if mode_on {
-        palette.accent_text
+        theme::srgb(palette.accent_text)
     } else {
-        palette.text
-    });
+        theme::srgb(palette.text)
+    };
     if mode_on {
-        cell = cell.fill(if high_contrast || s.glass {
+        cell = cell.fill(if high_contrast {
             theme::srgb(palette.selected_bg)
+        } else if real_glass {
+            accent_fill
         } else {
             theme::srgb_alpha(palette.accent, 0.16)
         });
     }
-    // 高对比用系统实色;玻璃的中/英选中态悬停也用实底,确保强调字色可读。
+    // 玻璃选中态悬停时,浅字略压暗底色、深字略提亮底色,不牺牲对比度。
     let hover = if high_contrast {
         theme::srgb(if mode_on {
             palette.selected_bg
         } else {
             palette.hover
         })
-    } else if s.glass && mode_on {
-        theme::srgb(palette.hover)
     } else {
         theme::srgb_alpha(palette.hover, 0.66)
     };
-    cell = if button == Button::FullWidth {
-        // The moon's darker edge needs more backing than the light labels do.
-        if s.glass {
-            cell = cell.fill(theme::srgb_alpha(palette.bg, 0.65));
-        }
-        cell.child(moon_el(frame.moon, size, high_contrast, palette))
-    } else {
-        let glyph = if matches!(button, Button::Settings | Button::Hide) {
-            command_glyph(button, t, ink)
+    cell = cell.hover(if real_glass && mode_on {
+        (if accent_ink.luminance() > 0.5 {
+            Color::BLACK
         } else {
-            text(toolbar::label(button, s.status))
-                .font(TextStyle::new(
-                    toolbar::FONT * t,
-                    if button == Button::Mode { 550.0 } else { 400.0 },
-                ))
-                .color(ink)
-                .a11y_hidden()
+            Color::WHITE
+        })
+        .alpha(0.08)
+    } else {
+        hover
+    });
+    cell = if button == Button::FullWidth {
+        if real_glass {
+            cell = cell.child(moon::moon_outline(frame.moon, size, t));
+        }
+        cell.child(moon_el(
+            frame.moon,
+            size,
+            high_contrast,
+            palette,
+            ceramic_light,
+        ))
+    } else {
+        let glyph = |ink| {
+            if matches!(button, Button::Settings | Button::Hide) {
+                command_glyph(button, t, ink)
+            } else {
+                text(toolbar::label(button, s.status))
+                    .font(TextStyle::new(
+                        toolbar::FONT * t,
+                        if button == Button::Mode { 550.0 } else { 400.0 },
+                    ))
+                    .color(ink)
+                    .a11y_hidden()
+            }
         };
-        cell.hover(hover).child(glyph)
+        let mut glyph = if real_glass && !mode_on {
+            outlined_glyph(size, t, ink, glyph)
+        } else {
+            glyph(ink)
+        };
+        if ceramic_light {
+            glyph = glyph.mark(lueying_server::lighting::MARK_TOOLBAR_INK);
+        }
+        cell.child(glyph)
     };
-    // Mode's accent fill is a replacement, not an overlay: keep its
-    // existing hovered appearance when the shared hover state goes away.
-    if mode_on {
+    // 瓷面与高对比沿用替换式悬停填充;真玻璃选中态在上面的薄叠加
+    // 已经完整表达悬停,不再二次覆盖。
+    if mode_on && !real_glass {
         cell = cell.hover_fill(hover);
     }
     cell
-}
-
-/// 设置与收起的线性图标:居中画在按钮里,不依赖字体里的符号资产。
-fn command_glyph(button: Button, scale: f32, ink: Color) -> El {
-    let stroke = |shape: Shape, points: &[[f32; 2]]| {
-        shape.stroke(
-            points
-                .iter()
-                .map(|p| [p[0] * scale, p[1] * scale])
-                .collect::<Vec<_>>(),
-            1.45 * scale,
-            ink,
-        )
-    };
-    let shape = match button {
-        Button::Settings => {
-            let mut shape = Shape::new();
-            for (y, x) in [(4.25, 5.0), (8.0, 10.5), (11.75, 6.5)] {
-                shape = stroke(shape, &[[2.75, y], [13.25, y]]);
-                shape = stroke(shape, &[[x, y - 1.4], [x, y + 1.4]]);
-            }
-            shape
-        }
-        Button::Hide => stroke(Shape::new(), &[[4.0, 6.25], [8.0, 10.25], [12.0, 6.25]]),
-        _ => unreachable!(),
-    };
-    canvas(shape).w(16.0 * scale).h(16.0 * scale).a11y_hidden()
-}
-
-/// 月亮按钮:固定的暖黄光源,不跟主题色走——月亮是自己的天体;候选窗
-/// 选中胶囊的光沿用主题色,两者互不借色。
-/// 盘与月坑放在同一块 d×d 局部层里,
-/// 月相只在外面用 `cutout_circle` 挖掉影圆覆盖的部分:缺月处是真
-/// 透明,露出条体材料/悬停底,绝不用背景色填出一块假月盘。
-/// 盘的高光是盘自身的偏心渐变;条体上的暖光由 `moon_light` 单独铺。
-fn moon_el(
-    moon: toolbar::MoonIllumination,
-    box_size: f32,
-    high_contrast: bool,
-    palette: Palette,
-) -> El {
-    let d = box_size * 0.62;
-    let r = d / 2.0;
-    let at = (box_size - d) / 2.0;
-    let yellow = theme::srgb(0xfac738);
-    // 暖月是工具栏唯一的光源:emitter 标记,灯位每帧取自盘心。
-    let mut disc = el()
-        .absolute(0.0, 0.0)
-        .w(d)
-        .h(d)
-        .radius(r)
-        .key("moon-disc")
-        .mark(lueying_server::lighting::MARK_EMITTER_WARM);
-    disc = if high_contrast {
-        // 高对比只保留系统色月相,不加暖光。
-        disc.fill(theme::srgb(palette.text))
-    } else {
-        disc.fill(yellow).radial_gradient(
-            [0.64, 0.68],
-            d,
-            [
-                (0.0, theme::srgb(0xffe9a0)),
-                (0.38, yellow),
-                (1.0, theme::srgb(0xc1871e)),
-            ],
-        )
-    };
-    let mut layer = el().absolute(at, at).w(d).h(d).child(disc);
-    // 月坑:右下亮区三粒,弯月时亮区也能看见两粒。
-    for (index, (fx, fy, fd)) in [(0.66, 0.70, 0.17), (0.76, 0.45, 0.12), (0.56, 0.80, 0.09)]
-        .into_iter()
-        .enumerate()
-    {
-        layer = layer.child(
-            el().absolute((fx - fd / 2.0) * d, (fy - fd / 2.0) * d)
-                .w(fd * d)
-                .h(fd * d)
-                .radius(fd * d / 2.0)
-                .fill(if high_contrast {
-                    theme::srgb_alpha(palette.bg, 0.55)
-                } else {
-                    theme::srgb_alpha(0x9a6b12, 0.32)
-                })
-                .key(format!("crater-{index}")),
-        );
-    }
-    // 影圆与亮区共用同一份几何:影圆中心沿对角退到 -dist,满月时
-    // 正好与盘相切;缺月处是真透明,不是背景色补丁。
-    let shadow = moon.shadow_distance * toolbar::FRAC_1_SQRT_2;
-    layer.key("moon").cutout_circle(
-        [r - shadow, r - shadow],
-        moon.shadow_radius,
-        moon.shadow_radius,
-    )
 }
 
 /// 拖动:按下非按钮处抓住,移动跟手并夹在屏幕内,松开写回配置。
@@ -991,6 +927,8 @@ fn a11y_label(button: Button) -> &'static str {
     }
 }
 
+mod glyph;
+mod moon;
 mod snap;
 
 #[cfg(debug_assertions)]

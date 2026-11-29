@@ -13,6 +13,7 @@ struct ToolbarShot {
     material: UiMaterial,
     backdrop: Option<Pixels>,
     env: f32,
+    chinese: bool,
 }
 
 /// 快照视图:与产品同一条材质与按钮渲染路径,只去掉指针交互。
@@ -29,7 +30,7 @@ fn shot_view(s: &ToolbarShot, _: &mut Cx<ToolbarShot>) -> El {
             env: s.env,
             phase: 0.0,
             status: Status {
-                chinese: true,
+                chinese: s.chinese,
                 fullwidth: false,
                 punct: true,
                 traditional: false,
@@ -50,8 +51,10 @@ pub(crate) fn snap(scene: &str, scale: f32, output: String) -> Result<(), String
     let mut bar = Toolbar::at_default(Rect::from_xywh(0.0, 0.0, 1920.0, 1080.0));
     bar.scale = toolbar::clamp_scale(scale);
     let size = bar.size();
-    let (material, backdrop, env) = match scene {
-        "ceramic" => (UiMaterial::Ceramic, None, 0.5),
+    let (material, backdrop, env, chinese) = match scene {
+        "ceramic" => (UiMaterial::Ceramic, None, 0.5, true),
+        // 无捕获表面的玻璃兜底:同一生产视图路径,只是没有背板可挂。
+        "glass-fallback" => (UiMaterial::Glass, None, 0.5, false),
         "glass-dark" | "glass-light" => {
             let (w, h) = (
                 (size.0 * DEVICE_SCALE).ceil() as u32,
@@ -82,7 +85,7 @@ pub(crate) fn snap(scene: &str, scale: f32, output: String) -> Result<(), String
             let env = material::ring_luma(&raw, raw_w, raw_h, pad);
             let pixels = Pixels::new();
             pixels.set(raw_w, raw_h, raw);
-            (UiMaterial::Glass, Some(pixels), env)
+            (UiMaterial::Glass, Some(pixels), env, true)
         }
         _ => return Err(format!("未知的工具栏快照场景: {scene}")),
     };
@@ -91,6 +94,7 @@ pub(crate) fn snap(scene: &str, scale: f32, output: String) -> Result<(), String
         material,
         backdrop,
         env,
+        chinese,
     };
     let spec = rune::AppSpec {
         families: ("Noto Sans SC", "Noto Sans SC"),

@@ -35,15 +35,17 @@ fn main() {
         #[cfg(debug_assertions)]
         if std::env::args().nth(1).as_deref() == Some("--visual-settings-candidate") {
             let mut args = std::env::args().skip(2);
-            let stress = match args.next().as_deref() {
-                Some("default") => false,
-                Some("stress") => true,
+            let scene = match args.next().as_deref() {
+                Some(
+                    scene @ ("default" | "stress" | "clear" | "frosted" | "ceramic" | "solid"
+                    | "contrast" | "sequence"),
+                ) => scene.to_string(),
                 _ => std::process::exit(2),
             };
             let Some(output) = args.next() else {
                 std::process::exit(2);
             };
-            let result = settings_rune::snap_candidate(stress, output);
+            let result = settings_rune::snap_candidate(&scene, output);
             if let Err(error) = result {
                 eprintln!("{error}");
                 std::process::exit(1);

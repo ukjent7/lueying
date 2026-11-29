@@ -196,6 +196,27 @@ fn candidate_page_starts_with_preview() {
 }
 
 #[test]
+fn candidate_preview_follows_unsaved_material_draft() {
+    let mut settings = Settings::default();
+    settings.cfg.ui_material = config::UiMaterial::Ceramic;
+    settings.cfg.ui_glass_frost = 0.37;
+    settings.cfg.effects = false;
+    let page = settings.page_view(PageId::Candidate, &PageColors::default());
+    let style = page
+        .groups
+        .iter()
+        .flat_map(|group| &group.rows)
+        .find_map(|row| match &row.control {
+            Control::Preview { style, .. } => Some(style),
+            _ => None,
+        })
+        .expect("候选页应有预览");
+    assert_eq!(style.material, config::UiMaterial::Ceramic);
+    assert_eq!(style.frost, 0.37);
+    assert!(!style.effects);
+}
+
+#[test]
 fn visible_schema_rows_have_matching_controls() {
     for page in [PageId::Input, PageId::Candidate] {
         for material in [config::UiMaterial::Glass, config::UiMaterial::Ceramic] {

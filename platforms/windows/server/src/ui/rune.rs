@@ -2,8 +2,8 @@
 //! 仍来自 `lueying_render::panel`,摆位共用 `ui::place`。
 //!
 //! 玻璃走自捕获背板:逐帧 BitBlt 窗口区的桌面像素作为背景图,面板
-//! `backdrop_blur` 出磨砂玻璃;瓷面不透明、不抓背板,釉光来自面板
-//! 上下窄带的环境采样。「动态效果」关掉时回退实底主题。窗口
+//! `backdrop_blur` 出磨砂玻璃;瓷面不透明、不抓背板,只画石墨胎体、
+//! 轻釉面与描边。「动态效果」关掉时回退实底主题。窗口
 //! 移动、隐藏与淡出全走 Rune 的 OverlayHandle;管道线程经版本号 +
 //! `kick()` 唤醒本线程,鼠标回落事件经 `OverlayHandle::send_pointer` 注入
 //! Rune 自己的命中/悬停/按下/拖动管线。
@@ -21,9 +21,9 @@ use lueying_protocol::{Request, SessionView};
 use lueying_render::panel::{self, Item, Layout, Measure, Metrics, PanelSpec, Rect};
 use rune::tok::motion;
 use rune::{
-    Align, App, AppSpec, Color, Cursor, Edge, El, LineCap, OverlayHandle, OverlayInput,
-    OverlayOptions, OverlayPlacement, OverlaySpec, OverlaySupport, Pixels, Shape, Side, Spring,
-    SurfaceFit, TextStyle, Transition, Tx, anchor_rect, canvas, col, el, row, text,
+    Align, App, AppSpec, Color, Cursor, Edge, El, OverlayHandle, OverlayInput, OverlayOptions,
+    OverlayPlacement, OverlaySpec, OverlaySupport, Pixels, Side, Spring, TextStyle, Transition, Tx,
+    anchor_rect, col, el, text,
 };
 use rune_text::TextSystem;
 
@@ -35,6 +35,7 @@ use crate::ui::place;
 // 与设置页候选预览共用同一份 CJK 墨迹基准(lueying_render::panel::ink_y)。
 pub(super) use lueying_render::panel::ink_y;
 
+mod glass_ink;
 mod placement;
 #[cfg(debug_assertions)]
 mod snap;
@@ -44,14 +45,13 @@ pub(crate) use placement::capture_pad;
 pub(super) use placement::placement_rect;
 use placement::{CaretHold, GlassCollapse, Placement, capture_backdrop, park, place};
 #[cfg(debug_assertions)]
-pub(crate) use snap::{snap, snap_motion};
+pub(crate) use snap::{MotionKind, snap, snap_motion};
 use view::view;
 
 /// 活背板的重捕节奏(~30fps):背景变动跟随,再高肉眼无感只费电。
 const LIVE_TICK: Duration = Duration::from_millis(33);
 /// 外壳 SETTLE 弹簧收尾前,收起时先沿用上一张更大的背板光学。
 const GLASS_COLLAPSE_HOLD: f64 = 0.45;
-/// 瓷釉环境采样的重采节奏:周边变了釉光跟着变,又不必像玻璃那样逐帧跟。
 /// 捕获排除失败后的低频复查;没有新能力就不做 BitBlt。
 const CAPTURE_RETRY: Duration = Duration::from_secs(1);
 /// 候选文字最大宽度(逻辑像素):窗口宽度减去页码与翻页箭头的空间。
@@ -120,10 +120,12 @@ struct Fx {
     glass_collapse: Option<GlassCollapse>,
     /// 挂起中的可疑光标:锚点左移的报告挂一拍复核,到期无人覆盖才应用。
     caret_hold: Option<CaretHold>,
+    /// 当前摆位所属活动会话;跨会话绝不能继承挂起。
+    session: Option<u64>,
     /// 上一份内容的 sel 矩形(逻辑点,面板本地);比 view 数据可靠——
     /// 「我→我们」这类纯文字替换也会让胶囊变宽,view.highlight 不变。
     sel_rect: Option<Rect>,
-    /// 形态切换时内容与胶囊同帧落位,只让外壳过渡。
+    /// 形态切换提交:控件同帧落位,共享格子与胶囊继续走各自的矩形弹簧。
     form_changed: bool,
 }
 
@@ -156,20 +158,7 @@ fn ease_out_quint(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(5)
 }
 
-/// 一帧的视觉参数:调色板与选中胶囊的实色;控件树的各构件共用。
-struct Look<'a> {
-    palette: &'a panel::Palette,
-    selected_fill: Color,
-    selected_ink: Color,
-    high_contrast: bool,
-}
-
-impl Look<'_> {
-    /// 悬停/滚动条这类覆盖层在普通材质上半透明;高对比一律走实色,不进 tint。
-    fn tint(&self, v: u32, alpha: u8) -> Color {
-        tint(v, alpha)
-    }
-}
+use lueying_server::candidate_panel::Look;
 
 /// 最近一帧的绘制几何;命中测试与控件树共用,保证所指即所画。
 struct Geom {
@@ -196,6 +185,8 @@ struct Candidate {
     /// 玻璃棱缘光的环境亮度:抓屏外扩环的桌面实采均值 0..1,随背板
     /// 一起更新;没有来源时保持中灰兜底,不凭空上光。
     glass_env: f32,
+    /// 面板内部背板的分区亮度;只驱动候选字墨色,不驱动 rim。
+    glass_ink: glass_ink::GlassInk,
     /// 外观扩展的主题色覆盖;None 用系统主题。
     script_accent: Option<u32>,
     /// 上一次见到的视图版本号。
@@ -209,7 +200,7 @@ struct Candidate {
     accent: usize,
     /// 当前系统外观;约 1 秒复查,变化即让 view 重跑(即使没有背板要清)。
     appearance: lueying_server::theme::Appearance,
-    /// 系统透明效果开关;关闭时玻璃退实底,瓷釉与显式光源照常。
+    /// 系统透明效果开关;关闭时玻璃退实底,黑瓷实底照常。
     transparency: bool,
     /// 私密字段标记;只影响扩展发布,绘制照常。
     private: bool,
@@ -234,6 +225,7 @@ impl Candidate {
             backdrop_read: None,
             backdrop_spare: Vec::new(),
             glass_env: 0.5,
+            glass_ink: glass_ink::GlassInk::default(),
             script_accent: None,
             version: 0,
             material: UiMaterial::Glass,
@@ -284,6 +276,7 @@ impl Candidate {
     /// 丢弃玻璃画面与原始背板;采样失败时保留读时刻,下一拍继续重试。
     fn drop_backdrop(&mut self) -> bool {
         self.fx.glass_collapse = None;
+        self.glass_ink = Default::default();
         let changed = self.backdrop.take().is_some();
         self.backdrop_spare.clear();
         changed
@@ -351,42 +344,21 @@ fn tint(v: u32, alpha: u8) -> Color {
 /// 当前帧的调色板:玻璃复用共享的烟熏玻璃墨色,瓷换共享黑瓷胎体,
 /// 实底跟系统主题。高对比度一律让位系统色,材质的墨色覆盖全部跳过。
 fn palette_of(s: &Candidate, accent: usize, high_contrast: bool) -> panel::Palette {
-    let look = if high_contrast {
-        lueying_server::theme::Appearance::HighContrast
-    } else {
-        lueying_server::theme::Appearance::Dark
-    };
-    let colors = match s.script_accent {
-        Some(v) if !high_contrast => lueying_server::theme::colors_with_accent(look, v),
-        _ => lueying_server::theme::colors_with(look, accent),
-    };
-    let palette = lueying_server::theme::palette(colors);
-    match s.material {
-        UiMaterial::Ceramic if !high_contrast => {
-            lueying_server::theme::ceramic_panel_palette(palette)
-        }
-        UiMaterial::Glass if !high_contrast => lueying_server::theme::glass_panel_palette(palette),
-        _ => palette,
-    }
+    lueying_server::candidate_panel::palette(s.material, accent, s.script_accent, high_contrast)
 }
 
 /// 入口:建 Rune 应用与 overlay;事件循环不返回。
 pub(crate) fn run(state: Arc<imp::State>) {
     let spec = AppSpec {
         families: ("Noto Sans SC", "Noto Sans SC"),
-        // App::init 完全覆盖 AppSpec::init(上游 into_parts 只跑其一):fn 指针
-        // 是必填占位,永不执行,不再经全局转交状态。
         ..AppSpec::new(
             "lueying-rune-candidate",
             (480.0, WRAP_WINDOW_H),
-            dead_init,
-            view,
+            || (),
+            |_: &(), _| rune::el(),
         )
     };
-    let app = App::new(spec).windowless().keep_running();
-    // windowless 也会构建应用级状态;App::init 允许捕获闭包,把真实状态递进去。
-    let app_state = Arc::clone(&state);
-    let mut app = app.init(move || Candidate::with_state(app_state));
+    let mut app = App::new(spec).windowless().keep_running();
     // overlay 的窗口标题用独立名,把「lueying-candidate」让给界面线程的
     // 消息桥;TSF 宿主按标题找窗,同名会找到置顶的候选窗本体。
     let mut overlay = OverlaySpec::new("lueying-rune-candidate", (480.0, WRAP_WINDOW_H), view);
@@ -407,13 +379,9 @@ pub(crate) fn run(state: Arc<imp::State>) {
             exclude_from_capture: true,
             ..Default::default()
         })
-        // 隐藏即归还 GPU 表面(上游 release_gpu_when_hidden):复显时 surface
-        // 与 lens 的 FxRenderer 都会重建,首帧必是新内容,不闪上一组句的候选页
-        // 或展开棋盘;device 仍按上游策略保留五分钟,避免每次复显重建设备。
-        // (prewarm 与它互斥,预热效果留不住,不配。)
-        .release_gpu_when_hidden()
+        // Retain one candidate surface across compositions; park() shrinks the hidden backing to a pixel so the previous grid cannot reappear on reveal.
         // 液态玻璃的光学 compositor:lens 折射/色散/frost 走 rune-fx 原生着色器。
-        .compositor(super::lens::SurfaceFx::new())
+        .compositor(super::lens::LensFx::new())
         .poll(poll);
     let handle = app.overlay(overlay, Candidate::with_state(state.clone()));
     let _ = HANDLE.set(handle);
@@ -428,7 +396,8 @@ pub(crate) fn run(state: Arc<imp::State>) {
     app.run();
 }
 
-/// AppSpec 必填的 init 占位:App::init 在上游 into_parts 里完全覆盖它,永不执行。
+/// AppSpec 必填的 init 占位:快照/动效 harness 由 `App::init` 覆盖,永不执行。
+#[cfg(debug_assertions)]
 fn dead_init() -> Candidate {
     unreachable!("App::init 已接管状态构建")
 }
@@ -503,19 +472,25 @@ fn poll(s: &mut Candidate, now: f64, tx: &mut Tx) -> bool {
         }
     }
     let version = s.state.version.load(Ordering::Acquire);
-    if version != s.version {
-        s.version = version;
-        let cfg = s.state.config.read().unwrap_or_else(|p| p.into_inner());
-        let material = cfg.ui_material;
-        let frost = cfg.ui_glass_frost.clamp(0.0, 1.0);
-        let accent = cfg.ui_accent;
-        drop(cfg);
-        // 配置换了外观:调色板与材质参数走官方的主题变化弹簧渐变过去。
-        if s.material != material || s.frost != frost || s.accent != accent {
-            s.material = material;
-            s.frost = frost;
-            s.accent = accent;
-            tx.color_motion(motion::CALM);
+    let version_changed = version != s.version;
+    let hold_due =
+        s.fx.caret_hold
+            .is_some_and(|hold| now >= hold.at + CARET_HOLD.as_secs_f64());
+    if version_changed || hold_due {
+        if version_changed {
+            s.version = version;
+            let cfg = s.state.config.read().unwrap_or_else(|p| p.into_inner());
+            let material = cfg.ui_material;
+            let frost = cfg.ui_glass_frost.clamp(0.0, 1.0);
+            let accent = cfg.ui_accent;
+            drop(cfg);
+            // 配置换了外观:调色板与材质参数走官方的主题变化弹簧渐变过去。
+            if s.material != material || s.frost != frost || s.accent != accent {
+                s.material = material;
+                s.frost = frost;
+                s.accent = accent;
+                tx.color_motion(motion::CALM);
+            }
         }
         place(s, tx, instant_motion);
         // The standalone measurer is not driven by Runtime's layout commits.
@@ -579,13 +554,7 @@ fn sel_rect_of(s: &Candidate, geom: &Geom) -> Option<Rect> {
             .find(|(c, _)| c.selected)
             .map(|(_, r)| *r)
     } else {
-        let rects = panel::item_rects(&geom.spec, &geom.metrics, meas);
-        geom.spec
-            .items
-            .iter()
-            .zip(&rects)
-            .find(|(i, _)| i.selected)
-            .map(|(_, r)| *r)
+        lueying_server::candidate_panel::selected_rect(&geom.spec, &geom.metrics, meas)
     }
 }
 
@@ -788,36 +757,34 @@ fn cell_el(
     let budget = (rect.width() - 16.0 * scale).max(1.0);
     let shown = panel::ellipsize(candidate, budget, geom.metrics.text, meas);
     let cell = col()
+        .absolute(rect.left, rect.top)
         .w(rect.width())
         .h(rect.height())
         .radius(rect.height() * 0.5)
-        .px(8.0 * scale)
         .cursor(Cursor::Pointer)
         .role("button")
         .label(candidate.to_string())
-        // key 持久身份:无 key 的格子 id 会被回收,撞上退出中节点的
-        // id 就继承它在途的动画位置(日志实测 486)——整个格子带字从
-        // 右边滑回来。同 key 让条↔棋盘是同一节点:形态切换提交里节点
-        // 原地落位,不重挂载也不飞。不配 motion:格子矩形瞬间到位。
+        // key 持久身份:同一 comp/全局序号/正文在条↔棋盘是同一节点;
+        // 视口即时落位时,格子显式回到 animated 车道,与选中胶囊共用
+        // SETTLE 矩形轨迹。transition 关闭,只在棋盘的槽位进出不留淡影。
         .key(format!("cell-{}-{index}-{candidate}", s.comp))
+        .animated_changes()
+        .motion(motion::SETTLE)
+        .transition(Transition::none())
         .press_on_down()
         .on_press(move |s: &mut Candidate| s.pick_index(index));
-    // 格子本身透明不可见,不需要动效;身份由 key 保持,形态切换时原地落位。
-    // 与条侧同一结构(cell > 字):文字 key 两侧一致,节点跨翻转持久;
-    // 切换提交里视口同帧落位,不靠布局弹簧滑到棋盘位。居中用实测宽度,
-    // 不走 row 的 grow——行内文字的纵向会瞬时到位,与横向落点不同拍。
+    // 格子本身透明不可见;动画只搬矩形,不画额外出入场。
+    // 与条侧同一结构(cell > 字):文字 key 两侧一致,节点跨翻转持久,
+    // 跟随格子的矩形轨迹。居中用实测宽度,不走 row 的 grow。
     let shown_w = s.text_width(&shown, geom.metrics.text);
     let text_x = (((rect.width() - shown_w) / 2.0).max(8.0 * scale)).floor();
     cell.child(
         text(shown)
             .absolute(text_x, ink_y(rect.height(), geom.metrics.text))
             .key(format!("word-{}-{index}-{candidate}", s.comp))
+            .transition(Transition::none())
             .font(TextStyle::new(geom.metrics.text, 400.0))
-            .color(if selected {
-                look.selected_ink
-            } else {
-                rgb(look.palette.text)
-            })
+            .color(look.word_ink(rect, selected, false))
             .a11y_hidden(),
     )
 }

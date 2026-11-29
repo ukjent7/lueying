@@ -107,13 +107,13 @@ impl Settings {
                     title: "预览".into(),
                     rows: vec![self.candidate_preview_row(colors)],
                 },
-                self.settings_group("排版", page, &["page_size", "ui_layout", "ui_font"], colors),
                 self.settings_group(
                     "材质与配色",
                     page,
                     &["ui_material", "ui_glass_frost", "ui_accent"],
                     colors,
                 ),
+                self.settings_group("排版", page, &["page_size", "ui_layout", "ui_font"], colors),
                 self.settings_group(
                     "候选行为",
                     page,
@@ -208,31 +208,15 @@ impl Settings {
         }
     }
 
-    /// 候选窗实时预览:同一份配置直接渲染样例候选。
+    /// 候选窗实时预览(只读):同一份配置直接渲染样例候选。
     fn candidate_preview_row(&self, colors: &PageColors) -> Row {
-        let accent = colors.accents.get(self.cfg.ui_accent).copied().unwrap_or(0);
+        let _ = colors;
         Row {
             label: "候选窗预览".to_string(),
-            detail: "字号、排列和主题色实时更新；不模拟桌面材质".to_string(),
+            detail: "使用示例背景展示真实候选窗；调整材质和磨砂可直接查看效果。".to_string(),
             control: Control::Preview {
                 id: Id::new("candidate-preview", 0),
-                style: CandidatePreview {
-                    accent,
-                    font_scale: self.cfg.ui_font.factor(),
-                    vertical: self.cfg.ui_layout == lueying_server::config::UiLayout::Vertical,
-                    page_size: self.cfg.page_size,
-                    candidates: vec![
-                        "掠影".to_string(),
-                        "略影".to_string(),
-                        "掠映".to_string(),
-                        "月影".to_string(),
-                        "略映".to_string(),
-                        "曾在夜色中捕捉一瞬微光并把这段很长的候选放进列表检查截断效果".to_string(),
-                        "掠鹰".to_string(),
-                        "略应".to_string(),
-                        "掠缨".to_string(),
-                    ],
-                },
+                style: CandidatePreview::from_config(&self.cfg),
             },
         }
     }

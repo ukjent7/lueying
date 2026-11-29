@@ -6,7 +6,7 @@
 //! 兜底会话的点击与失活检测退化为轮询,输入照常。
 
 pub(crate) mod badge;
-pub(crate) mod lens;
+pub(crate) use lueying_server::candidate_panel::lens;
 pub(crate) mod material;
 pub(crate) mod picker;
 pub(crate) mod place;
@@ -49,6 +49,12 @@ pub(crate) fn run_candidate(state: Arc<State>) {
 
 /// 界面线程入口。窗口都建在这条线程上,循环不返回。
 pub(super) fn run(state: Arc<State>) {
+    // A live overlay benchmark owns its test pipe, not the user's keyboard or TSF bridge.
+    if std::env::var_os("LUEYING_ISOLATED_UI").is_some()
+        && lueying_protocol::pipe_name().starts_with(r"\\.\pipe\lueying-v2.t")
+    {
+        return;
+    }
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }

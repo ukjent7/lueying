@@ -45,29 +45,7 @@ pub(super) fn rounded_surface(el: El, radius: f32) -> El {
 /// 像素,四条边隔点采样求 luma 均值,量化到 0.05 挡逐帧微抖。
 /// BitBlt 读屏幕外的区域为黑,条体贴屏幕边缘时会略低估。
 pub(super) fn ring_luma(raw: &[u8], w: u32, h: u32, pad: i32) -> f32 {
-    let (w, h) = (w as usize, h as usize);
-    let pad = (pad.max(0) as usize).min(w / 2).min(h / 2);
-    if pad == 0 || w == 0 {
-        return 0.5;
-    }
-    let mut sum = 0.0f32;
-    let mut n = 0u32;
-    for y in (0..h).step_by(4) {
-        for x in (0..w).step_by(4) {
-            if y < pad || y >= h - pad || x < pad || x >= w - pad {
-                let i = (y * w + x) * 4;
-                sum += 0.2126 * raw[i] as f32
-                    + 0.7152 * raw[i + 1] as f32
-                    + 0.0722 * raw[i + 2] as f32;
-                n += 1;
-            }
-        }
-    }
-    if n == 0 {
-        return 0.5;
-    }
-    let luma = sum / (n as f32 * 255.0);
-    (luma * 20.0).round() / 20.0
+    lueying_server::candidate_panel::ring_luma(raw, w, h, pad)
 }
 
 /// 黑瓷面:不透的共享石墨胎体配结构描边;釉光只来自真实环境采样,
