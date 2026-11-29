@@ -426,7 +426,7 @@ impl Rerank {
             return None;
         }
         let leader = facts.first()?;
-        if leader.locked || !leader.answers_key {
+        if leader.locked || !leader.answers_key || !self.known_text(texts[0]) {
             return None;
         }
         let mut budget = max_chars;
@@ -437,7 +437,7 @@ impl Rerank {
         };
         for index in indices.by_ref() {
             let fact = &facts[index];
-            if !fact.answers_key || (keep_locked && fact.locked) {
+            if !fact.answers_key || (keep_locked && fact.locked) || !self.known_text(texts[index]) {
                 continue;
             }
             let chars = texts[index].chars().count();
@@ -579,6 +579,21 @@ impl Rerank {
     pub fn scores(&mut self, context: &str, texts: &[&str]) -> Vec<f32> {
         self.inner.log_probabilities(context, texts)
     }
+
+    /// Whether every character in `text` has a token in this model. Candidates containing an
+    /// unknown character share one `<unk>` score, which says nothing about the candidate itself.
+    pub(crate) fn known_text(&self, text: &str) -> bool {
+        self.inner.known_text(text)
+    }
+
+    /// Test-only constructor around a synthetic model; production callers load a [`Model`].
+    #[cfg(test)]
+    pub(crate) fn for_test(inner: Reranker) -> Self {
+        Self {
+            inner,
+            metrics: Arc::new(LatencyMetrics::default()),
+        }
+    }
 }
 
 /// 预筛窗口序:首位候选固定领头,其余整键候选按小模型的混合分
@@ -591,7 +606,7 @@ fn prefiltered_order(
     filter: &mut Rerank,
 ) -> Vec<usize> {
     let indices: Vec<usize> = (0..texts.len())
-        .filter(|&index| facts[index].answers_key)
+        .filter(|&index| facts[index].answers_key && filter.known_text(texts[index]))
         .take(PREFILTER_POOL)
         .collect();
     if indices.len() <= 1 {

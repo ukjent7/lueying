@@ -807,14 +807,31 @@ pub(super) fn apply_uia_context(state: &State, job: &crate::uia::Job, text: &str
         return;
     }
     // UIA 选区可能停在组句文本之后;组句还没上屏,不能混进左邻上下文。
+    // Chrome 的文档选择还常把 U+FFFC 占位符/换行留在末尾,先清掉再比对预编辑。
     let mut text = text.to_string();
+    trim_uia_tail(&mut text);
     let preedit = s.view.preedit.as_str();
-    if !preedit.is_empty() && text.ends_with(preedit) {
-        text.truncate(text.len() - preedit.len());
+    if !preedit.is_empty() {
+        while text.ends_with(preedit) {
+            text.truncate(text.len() - preedit.len());
+            trim_uia_tail(&mut text);
+        }
     }
     apply_context(state, job.session, &mut s, &text);
     if handle.publish(&s) {
         touch_view(state);
+    }
+}
+
+/// 去掉 UIA 文本末尾的对象占位符(U+FFFC)和空白;它们不是左邻文字,
+/// 但足以让 `ends_with(preedit)` 失配,把当前拼音带进模型上下文。
+fn trim_uia_tail(text: &mut String) {
+    while let Some(c) = text.chars().next_back() {
+        if c == '\u{fffc}' || c.is_whitespace() {
+            text.pop();
+        } else {
+            break;
+        }
     }
 }
 

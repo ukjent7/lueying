@@ -171,7 +171,23 @@ impl Reranker {
         facts: impl Fn(usize) -> CandidateFacts,
         min_margin: f32,
     ) -> Option<usize> {
+        if texts.is_empty() || !self.known_text(texts[0]) {
+            return None;
+        }
         let considered = comparable(texts.len(), &facts)?;
+        // The model has no token for these characters. Their shared <unk> score is not evidence
+        // about the candidate, so they must stay in engine order rather than compete with words
+        // the model can actually read.
+        let mut readable = Compared::new();
+        for &index in considered.as_slice() {
+            if self.known_text(texts[index]) {
+                readable.push(index);
+            }
+        }
+        if readable.len < 2 {
+            return None;
+        }
+        let considered = readable;
         let mut scores = std::mem::take(&mut self.scores_scratch);
         self.score_indices_into(
             context,
@@ -189,6 +205,13 @@ impl Reranker {
             .then_some(considered.as_slice()[best]);
         self.scores_scratch = scores;
         promoted
+    }
+
+    /// Whether every character in `text` has a model token. Candidates containing an unknown
+    /// character must not be ranked by the model: all of them share one `<unk>` score, which is a
+    /// statement about the fallback token rather than about the candidate.
+    pub(crate) fn known_text(&self, text: &str) -> bool {
+        text.chars().all(|c| self.model.token(c).is_some())
     }
 
     /// Mean log-probability per character for each candidate, in the order given.

@@ -665,3 +665,52 @@ fn gelu_matches_torch_reference() {
     assert!((gelu(-1.0) + 0.158_655_25).abs() < 1e-6);
     assert!((gelu(2.0) - 1.954_499_7).abs() < 1e-6);
 }
+
+#[test]
+fn unknown_characters_are_not_known_to_the_model() {
+    let reranker = super::Reranker::new(cache_test_model());
+    assert!(reranker.known_text("好"));
+    assert!(!reranker.known_text("龙"));
+}
+
+#[test]
+fn unknown_candidates_do_not_join_a_rerank_decision() {
+    let mut reranker = super::Reranker::new(cache_test_model());
+    let facts = [
+        CandidateFacts {
+            answers_key: true,
+            trusted_dictionary_hit: false,
+        },
+        CandidateFacts {
+            answers_key: true,
+            trusted_dictionary_hit: false,
+        },
+    ];
+    let picked = reranker.best_where("我", &["好", "龙"], |index| facts[index]);
+    assert_eq!(
+        picked, None,
+        "unknown challenger must not replace the leader"
+    );
+}
+
+#[test]
+fn unknown_candidate_is_removed_from_context_scoring() {
+    let mut rerank = crate::Rerank::for_test(super::Reranker::new(cache_test_model()));
+    let facts = [
+        crate::Fact {
+            answers_key: true,
+            ..Default::default()
+        },
+        crate::Fact {
+            answers_key: true,
+            ..Default::default()
+        },
+        crate::Fact {
+            answers_key: true,
+            ..Default::default()
+        },
+    ];
+    let scored = rerank.context_scored("我", &["好", "龙", "很"], &facts);
+    assert!(scored.iter().all(|&(index, _)| index != 1), "{scored:?}");
+    assert!(scored.len() >= 2, "{scored:?}");
+}

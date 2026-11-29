@@ -22,7 +22,7 @@ use windows::Win32::System::Ole::{
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
     TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Character,
-    UIA_TextPatternId,
+    UIA_EditControlTypeId, UIA_TextPatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 use windows::core::Interface;
@@ -202,16 +202,16 @@ fn read(automation: &IUIAutomation, job: &Job) -> Option<String> {
     }
     let mut pattern = focused
         .as_ref()
-        .and_then(|element| text_pattern(element, host_pid));
+        .and_then(|element| editable_text_pattern(element, host_pid));
     // 焦点元素没有 TextPattern 时再按窗口句柄找一次。
     if pattern.is_none()
         && !hwnd.is_invalid()
         && let Ok(element) = unsafe { automation.ElementFromHandle(hwnd) }
     {
-        pattern = text_pattern(&element, host_pid);
+        pattern = editable_text_pattern(&element, host_pid);
     }
     let Some(pattern) = pattern else {
-        debug("焦点元素没有 TextPattern");
+        debug("焦点不是可编辑文本控件,跳过 UIA 上文");
         return None;
     };
     let ranges = unsafe { pattern.GetSelection() }.ok()?;
@@ -358,6 +358,20 @@ fn text_pattern(element: &IUIAutomationElement, host_pid: u32) -> Option<IUIAuto
     let pattern: IUIAutomationTextPattern =
         unsafe { element.GetCurrentPatternAs(UIA_TextPatternId) }.ok()?;
     Some(pattern)
+}
+
+/// Context fallback is only for real text-entry controls. A browser exposes its whole page as a
+/// Document with a TextPattern; reading that document's DOM selection produced page UI and the
+/// current preedit as "left context", which then hijacked neural reranking.
+fn editable_text_pattern(
+    element: &IUIAutomationElement,
+    host_pid: u32,
+) -> Option<IUIAutomationTextPattern> {
+    let kind = unsafe { element.CurrentControlType() }.ok()?;
+    if kind != UIA_EditControlTypeId {
+        return None;
+    }
+    text_pattern(element, host_pid)
 }
 
 fn sanitize(text: &str) -> String {
