@@ -88,7 +88,7 @@ pub fn draw_with_items(
     }
 
     if items && frame.spec.expand && matches!(frame.spec.layout, Layout::Wrap) {
-        // 棋盘:所有候选一样大,文字居中;收起按钮浮在首行右端。
+        // 棋盘:同行按内容再分配宽度,文字居中;收起按钮浮在首行右端。
         let cells = grid_cells(frame.spec, &frame.metrics, measure);
         for (index, (item, rect)) in frame.spec.items.iter().zip(&cells).enumerate() {
             draw_cell(
@@ -308,11 +308,16 @@ fn draw_cell(
         };
         canvas.fill_rrect(rect, rect.height() * 0.5, hover);
     }
-    let budget = (rect.width() - 16.0 * s).max(1.0);
+    let budget = (rect.width() - 2.0 * GRID_TEXT_PAD * s).max(1.0);
     let shown = ellipsize(text, budget, frame.metrics.text, measure);
     canvas.text_centered(
         &shown,
-        Rect::from_xywh(rect.left + 8.0 * s, rect.top, budget, rect.height()),
+        Rect::from_xywh(
+            rect.left + GRID_TEXT_PAD * s,
+            rect.top,
+            budget,
+            rect.height(),
+        ),
         frame.metrics.text,
         Color::opaque(if selected {
             frame.palette.selected_text
@@ -358,13 +363,7 @@ fn draw_item(
         Some(20.0 * s),
     );
     let text_x = rect.left + TEXT_X * s;
-    // 固定条:截到条尾;展开与竖排:整词,max_text_width 兜底。
-    let budget = if frame.spec.is_strip() {
-        let width = panel_width(frame.spec, &frame.metrics, measure);
-        (width - PAD_X * s - text_x - ITEM_PAD * s).max(1.0)
-    } else {
-        frame.spec.max_text_width.max(1.0)
-    };
+    let budget = item_text_budget(frame.spec, item, rect, &frame.metrics, measure);
     let text = ellipsize(&item.text, budget, frame.metrics.text, measure);
     canvas.text(
         &text,

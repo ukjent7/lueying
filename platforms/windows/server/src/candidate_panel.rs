@@ -398,13 +398,6 @@ pub fn item_rows(
     hide_selected_index: bool,
     mut host: impl FnMut(usize, &Item, Rect) -> (El, String),
 ) -> El {
-    let scale = metrics.scale();
-    let budget = if spec.is_strip() {
-        (spec.width - panel::PAD_X * scale - panel::TEXT_X * scale - panel::ITEM_PAD * scale)
-            .max(1.0)
-    } else {
-        spec.max_text_width.max(1.0)
-    };
     for (index, (item, rect)) in spec
         .items
         .iter()
@@ -412,6 +405,7 @@ pub fn item_rows(
         .enumerate()
     {
         let (frame, word_key) = host(index, item, rect);
+        let budget = panel::item_text_budget(spec, item, rect, metrics, measure);
         let shown = panel::ellipsize(&item.text, budget, metrics.text, measure);
         let shown_width = if !spec.is_strip() && !item.hint.is_empty() {
             measure.width(&shown, metrics.text)

@@ -122,16 +122,17 @@ fn content(s: &Candidate, geom: &Geom, look: &Look) -> El {
     if s.fx.form_changed {
         viewport = viewport.instant_changes();
     }
-    // 格子直接采用 panel 预计算的同一份矩形:命中、选中胶囊与绘制不再有
+    // 格子直接采用发布时缓存的同一份矩形:命中、选中胶囊与绘制不再有
     // 第二套 flex 重排;条尾留白、非标准倍率与残缺棋盘的末行因此逐项一致。
-    let cells = if expanded {
-        panel::grid_cells(&geom.spec, &geom.metrics, meas)
-    } else {
-        panel::item_rects(&geom.spec, &geom.metrics, meas)
-    };
     let mut flow = el().key("flow").absolute(0.0, 0.0).w_full().h_full();
     if expanded {
-        for (candidate, rect) in geom.spec.grid.iter().zip(&cells) {
+        for ((candidate, rect), label) in geom
+            .spec
+            .grid
+            .iter()
+            .zip(&geom.grid_cells)
+            .zip(&geom.grid_labels)
+        {
             let cell = cell_el(
                 s,
                 geom,
@@ -140,6 +141,7 @@ fn content(s: &Candidate, geom: &Geom, look: &Look) -> El {
                 *rect,
                 candidate.selected,
                 candidate.index,
+                label,
             )
             .paint_order(i16::from(candidate.selected));
             let cell = if candidate.selected {
@@ -190,13 +192,18 @@ fn content(s: &Candidate, geom: &Geom, look: &Look) -> El {
         );
     }
     viewport = viewport.child(flow);
+    // 选中胶囊垫在格子下,和视口同属页级 stage(父路径一致才持久);
+    // 中心保持实心主题色,黑瓷只有轻棱线与同色阴影;高对比直接用系统
+    // 选中实底/字色,不加装饰。
     // 页级 stage:页面内容与选中胶囊同属一棵 keyed 子树,换页时一起
-    // 退出/进入;控制轨留在 stage 外,不随页滑动。
+    // 退出/进入。这样胶囊不需要跨页飞,选中文字也始终在同一个位移里。
     let mut stage = el()
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
         .key(format!("page-{}-{}", s.comp, s.fx.page_epoch));
+    // 页级推入用固定方向(新页从右侧、旧页向左侧),保证旧页在退出
+    // 时也有同一条过渡;首帧组合不播,避免和窗口入场叠在一起。
     let slide_ready =
         s.fx.page_epoch > 0 || s.fx.since.is_some_and(|start| s.fx.now - start > 0.05);
     if slide_ready {
@@ -224,7 +231,7 @@ fn content(s: &Candidate, geom: &Geom, look: &Look) -> El {
         let mut capsule =
             lueying_server::candidate_panel::selected_face(local, scale, look, s.material);
         if !expanded && let Some(index) = geom.spec.items.iter().position(|item| item.selected) {
-            // 序号画在胶囊自己的圆角裁剪内:翻页/形变时跟随蓝底,
+            // 序号画在胶囊自己的圆角裁剪内:换页/形变时跟随蓝底,
             // 不会像选中格里的序号那样跨到蓝边外。
             capsule = capsule.clip_rounded(panel::capsule_radius(local.width(), local.height()));
             capsule = capsule.child(
@@ -262,6 +269,7 @@ fn content(s: &Candidate, geom: &Geom, look: &Look) -> El {
             ),
         );
     }
+    // 控制轨不属于页面内容,翻页时保持不动。
     let mut layer = el().w_full().h_full();
     layer = layer.child(stage);
     layer = layer.child(control_tree(s, geom, look));
@@ -603,19 +611,15 @@ fn menu_rect(gidx: usize, s: &Candidate, geom: &Geom) -> Option<Rect> {
     let dpi = s.scale;
     let meas: &dyn Measure = s;
     let expanded = geom.spec.expand && matches!(geom.spec.layout, Layout::Wrap);
-    let cells = if expanded {
-        panel::grid_cells(&geom.spec, &geom.metrics, meas)
-    } else {
-        panel::item_rects(&geom.spec, &geom.metrics, meas)
-    };
     let cell = if expanded {
         geom.spec
             .grid
             .iter()
-            .zip(&cells)
+            .zip(&geom.grid_cells)
             .find(|(cell, _)| cell.index == gidx)
             .map(|(_, rect)| *rect)?
     } else {
+        let cells = panel::item_rects(&geom.spec, &geom.metrics, meas);
         cells.get(gidx.checked_sub(s.page_start())?).copied()?
     };
     // 面板本地 → 窗口本地(与 body 的 absolute(bx, by) 同一步换算)。

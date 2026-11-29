@@ -6,8 +6,8 @@
 //! 用同一个实现,保证所指即所画。
 //!
 //! 候选窗有两个形态:组句中的**固定条**(宽度恒定、单行等宽槽、超宽
-//! 截断,对齐 macOS 候选条)与**展开棋盘**(Tab 或条尾 ⌄ 切换,等宽等高
-//! 的 4×6 单元,收起按钮浮在首行右端)。只有展开才形变。
+//! 截断,对齐 macOS 候选条)与**展开棋盘**(Tab 或条尾 ⌄ 切换,每行四个
+//! 序号、同高;同行可再分配空余宽度,收起按钮浮在首行右端)。只有展开才形变。
 //!
 //! 圆角按 Apple 的三类形状:固定、胶囊、同心。候选窗是胶囊(半径 =
 //! 半高);槽内胶囊半径 = 窗半径 − 上下留白,左右留白与上下相等,
@@ -42,8 +42,10 @@ pub const STRIP_W: f32 = 480.0;
 const CHEVRON: f32 = 22.0;
 /// 条尾与控制轨共用的水平内缩:展开/收起期间圆心对齐,按钮不重新定位。
 const CHEVRON_INSET: f32 = 9.0;
-/// 展开棋盘的列数;480 逻辑宽下每格约 114×30,四字词也装得下。
+/// 展开棋盘的列数;480 逻辑宽下每格基准约 114×30,四字词也装得下。
 pub const GRID_COLS: usize = 4;
+/// 棋盘文字两侧的最小留白;同一份内距用于排布、绘制与命中。
+pub const GRID_TEXT_PAD: f32 = 8.0;
 /// 展开棋盘的行数;滚动按整行推进,候选列始终对齐。
 pub const GRID_ROWS: usize = 6;
 /// 展开棋盘一屏多少条候选:4×6 满格。收起钮浮在首行右端的候选格角上,
@@ -406,6 +408,29 @@ pub fn item_row_width(text: &str, hint: &str, metrics: &Metrics, measure: &dyn M
     TEXT_X * s + text_width + hint_gap + hint_width + ITEM_PAD * s
 }
 
+/// 候选正文在当前行矩形里的可用宽度;固定条、竖排与展开前的行共用
+/// 同一份预算,绘制、命中与窗口控件不会按两套边界截断。
+pub fn item_text_budget(
+    spec: &PanelSpec,
+    item: &Item,
+    rect: Rect,
+    metrics: &Metrics,
+    measure: &dyn Measure,
+) -> f32 {
+    let s = metrics.scale();
+    let hint = if !spec.is_strip() && !item.hint.is_empty() {
+        4.0 * s + measure.width(&item.hint, metrics.small).min(100.0 * s)
+    } else {
+        0.0
+    };
+    let room = (rect.width() - (TEXT_X + ITEM_PAD) * s - hint).max(0.0);
+    if !spec.is_strip() && spec.max_text_width > 0.0 {
+        room.min(spec.max_text_width)
+    } else {
+        room
+    }
+}
+
 /// CJK 墨迹相对 Rune 行盒的几何,以 Noto Sans SC 17px 实机帧标定,随字号线性。
 /// 行盒钉在容器顶时,墨迹顶距盒顶 3px、墨迹高 0.88em。
 /// 候选窗、工具栏、选择面板与设置页预览共用这一份,避免预览与真实控件差 1–2px。
@@ -419,28 +444,54 @@ pub fn ink_y(h: f32, size: f32) -> f32 {
     h * 0.5 - (INK_TOP + INK_HEIGHT * 0.5) * size
 }
 
-/// 超宽截断:按 grapheme cluster 收缩到装得下,再补省略号。
+/// 超宽截断:按 grapheme cluster 保留头尾,中间补省略号。
 /// 不能按 `char` 切:emoji ZWJ、组合附加符号会被切成半个字。
 /// 布局与绘制共用同一份输出。
 pub fn ellipsize(text: &str, max_width: f32, size: f32, measure: &dyn Measure) -> String {
     if measure.width(text, size) <= max_width {
         return text.to_string();
     }
-    let budget = (max_width - measure.width("…", size)).max(0.0);
-    // 逐 grapheme 前缀测宽,找最后一个装得下的字素边界;文本比预算宽,
-    // 循环外不必再测整串,也不必逐字克隆。首字素总是保留,与旧行为一致。
-    let mut end = 0;
-    for (index, grapheme) in text.grapheme_indices(true) {
-        let next = index + grapheme.len();
-        if end == 0 || measure.width(&text[..next], size) <= budget {
-            end = next;
-        } else {
-            break;
-        }
+    const MARKER: &str = "…";
+    if measure.width(MARKER, size) > max_width {
+        return String::new();
     }
-    let mut out = text[..end].to_string();
-    out.push('…');
-    out
+    let ends: Vec<_> = text
+        .grapheme_indices(true)
+        .map(|(i, _)| i)
+        .chain([text.len()])
+        .collect();
+    let count = ends.len() - 1;
+    let mut shown = MARKER.to_string();
+    let mut trial = String::new();
+    let mut fits = |head: usize, tail: usize| {
+        trial.clear();
+        trial.push_str(&text[..ends[head]]);
+        trial.push_str(MARKER);
+        trial.push_str(&text[ends[count - tail]..]);
+        if measure.width(&trial, size) > max_width {
+            return false;
+        }
+        std::mem::swap(&mut shown, &mut trial);
+        true
+    };
+    if count > 2 && fits(1, 1) {
+        let (mut head, mut tail) = (1, 1);
+        while head + tail + 1 < count {
+            let prefer_head = head <= tail;
+            if prefer_head && fits(head + 1, tail) {
+                head += 1;
+            } else if fits(head, tail + 1) {
+                tail += 1;
+            } else if !prefer_head && fits(head + 1, tail) {
+                head += 1;
+            } else {
+                break;
+            }
+        }
+    } else if count > 1 && !fits(1, 0) {
+        fits(0, 1);
+    }
+    shown
 }
 
 /// 当前页在候选列表里的下标区间;页号越界时收进最后一页。
@@ -659,7 +710,12 @@ fn strip_rects(
         if !rects.is_empty() && x + item_w > right {
             break;
         }
-        rects.push(Rect::from_xywh(x, PAD_Y * s, item_w, row_h));
+        rects.push(Rect::from_xywh(
+            x,
+            PAD_Y * s,
+            item_w.min((right - x).max(0.0)),
+            row_h,
+        ));
         x += item_w + GAP * s;
     }
     rects
@@ -683,41 +739,64 @@ fn rail_top(metrics: &Metrics) -> f32 {
     PAD_Y * s + (metrics.visual_row() - CHEVRON * s) * 0.5 + (CHEVRON + RAIL_GAP) * s
 }
 
-/// 棋盘单元的宽度:右侧给控制轨让位,余量在四列间均分。
+/// 棋盘单元的基准宽度:右侧给控制轨让位,余量先按四列均分。
 fn cell_width(width: f32, s: f32) -> f32 {
     (rail_left(width, s) - PAD_X * s - (GRID_COLS as f32 - 1.0) * GAP * s) / GRID_COLS as f32
 }
 
-/// 棋盘一格(画布坐标)。
-fn cell_rect(width: f32, s: f32, row_h: f32, row_pitch: f32, row: usize, col: usize) -> Rect {
-    let w = cell_width(width, s);
-    Rect::from_xywh(
-        PAD_X * s + col as f32 * (w + GAP * s),
-        PAD_Y * s + row as f32 * row_pitch,
-        w,
-        row_h,
-    )
-}
-
 /// 展开棋盘的全部候选格:按 `items`、`grid` 的顺序一格一条。
-/// 四列满格,行与列严格对齐;收起钮在右侧控制轨顶部,不占候选格。
+/// 每行四个序号;同行长词可以借用空格与短词的余量,但不越过右侧控制轨。
 pub fn grid_cells(spec: &PanelSpec, metrics: &Metrics, measure: &dyn Measure) -> Vec<Rect> {
-    let width = panel_width(spec, metrics, measure);
     let s = scale_of(metrics);
-    let row_h = metrics.visual_row();
+    let gap = GAP * s;
+    let base = cell_width(panel_width(spec, metrics, measure), s);
+    let min_cell = 64.0 * s;
     let count = spec.items.len() + spec.grid.len();
-    (0..count)
-        .map(|index| {
-            cell_rect(
+    let mut cells = Vec::with_capacity(count);
+    let mut text = spec
+        .items
+        .iter()
+        .map(|item| item.text.as_str())
+        .chain(spec.grid.iter().map(|item| item.text.as_str()));
+    while cells.len() < count {
+        let mut needs = [0.0; GRID_COLS];
+        let mut n = 0;
+        for word in text.by_ref().take(GRID_COLS) {
+            needs[n] = measure.width(word, metrics.text) + 2.0 * GRID_TEXT_PAD * s;
+            n += 1;
+        }
+        let row = cells.len() / GRID_COLS;
+        let needs = &needs[..n];
+        let demand: f32 = needs.iter().map(|&w| (w - base).max(0.0)).sum();
+        let spare: f32 = needs
+            .iter()
+            .map(|&w| (base - w.max(min_cell)).max(0.0))
+            .sum();
+        let open = (GRID_COLS - n) as f32 * (base + gap);
+        let grow = if demand > 0.0 {
+            ((open + spare) / demand).min(1.0)
+        } else {
+            0.0
+        };
+        let shrink = if spare > 0.0 {
+            ((demand - open).max(0.0) / spare).min(1.0)
+        } else {
+            0.0
+        };
+        let mut x = PAD_X * s;
+        for &need in needs {
+            let width = base + grow * (need - base).max(0.0)
+                - shrink * (base - need.max(min_cell)).max(0.0);
+            cells.push(Rect::from_xywh(
+                x,
+                PAD_Y * s + row as f32 * metrics.row,
                 width,
-                s,
-                row_h,
-                metrics.row,
-                index / GRID_COLS,
-                index % GRID_COLS,
-            )
-        })
-        .collect()
+                metrics.visual_row(),
+            ));
+            x += width + gap;
+        }
+    }
+    cells
 }
 
 /// 竖排一行一条的矩形。
@@ -820,7 +899,7 @@ pub fn chevron_points_turn(rect: Rect, turn: f32, s: f32) -> [Point; 3] {
     })
 }
 
-/// 窗口宽度:固定条恒定,展开棋盘也恒定(格子不随候选长短伸缩);
+/// 窗口宽度:固定条恒定,展开棋盘也恒定(格子在固定行区内再分配);
 /// 竖排按最宽内容估,翻页时不来回跳。
 pub fn panel_width(spec: &PanelSpec, metrics: &Metrics, measure: &dyn Measure) -> f32 {
     let s = scale_of(metrics);
@@ -867,7 +946,7 @@ pub fn measure_items_width<'a>(
 }
 
 /// 候选占几行。固定条恒为一行;竖排一行一条;展开棋盘按格数折算,
-/// 四列满格,收起钮浮在首行右端,不占候选格。
+/// 每行四个序号,收起钮浮在首行右端,不占候选格。
 pub fn layout_rows(spec: &PanelSpec, _metrics: &Metrics, _measure: &dyn Measure) -> usize {
     if spec.is_strip() {
         return usize::from(!spec.items.is_empty());

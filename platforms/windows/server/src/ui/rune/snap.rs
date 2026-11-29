@@ -7,7 +7,13 @@ use super::*;
 
 /// 构造候选窗调试快照的初始状态:真实布局与内容的一份静止场景。
 #[cfg(debug_assertions)]
-fn shot_state(high_contrast: bool, expanded: bool, stress: bool, highlight: usize) -> Candidate {
+fn shot_state(
+    high_contrast: bool,
+    expanded: bool,
+    stress: bool,
+    highlight: usize,
+    long: bool,
+) -> Candidate {
     let mut s = Candidate::with_state(imp::visual_state());
     s.material = UiMaterial::Ceramic;
     s.appearance = if high_contrast {
@@ -70,6 +76,12 @@ fn shot_state(high_contrast: bool, expanded: bool, stress: bool, highlight: usiz
             "曾在夜色中捕捉一瞬微光并把这段很长的候选放进列表检查截断效果".to_string();
         session.page_size = 9;
     }
+    if long {
+        session.candidates[0] = "曾在夜色捕捉微光".into();
+        for candidate in &mut session.candidates[4..8] {
+            *candidate = "候选中间实在太长但结尾可见".into();
+        }
+    }
     let geom = geom_of(&mut s, &session);
     // 生产里 sel_rect 由 place 在发布回合算出;冻结快照要胶囊在场,
     // 按同一条函数补上。
@@ -99,7 +111,7 @@ pub(crate) fn snap(scene: &str, output: String) -> Result<(), String> {
     );
     let (expanded, high_contrast, stress) = match scene {
         "strip" => (false, false, false),
-        "grid" => (true, false, false),
+        "grid" | "grid-long" => (true, false, false),
         "strip-contrast" => (false, true, false),
         "grid-contrast" => (true, true, false),
         "column-stress" => (false, false, true),
@@ -107,7 +119,13 @@ pub(crate) fn snap(scene: &str, output: String) -> Result<(), String> {
         "glass-grid-white" => (true, false, false),
         _ => return Err(format!("未知的候选窗快照场景: {scene}")),
     };
-    let mut s = shot_state(high_contrast, expanded, stress, 1);
+    let mut s = shot_state(
+        high_contrast,
+        expanded,
+        stress,
+        if scene == "grid-long" { 0 } else { 1 },
+        scene == "grid-long",
+    );
     if glass_sample {
         s.material = UiMaterial::Glass;
         s.frost = 0.0;
@@ -227,6 +245,7 @@ fn shot_motion_step(s: &mut Candidate, now: f64, tx: &mut Tx, moving: bool) -> b
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MotionKind {
     Morph,
+    Difference,
     Typing,
     Flight,
     FlightPage,
@@ -280,6 +299,45 @@ fn shot_typing_poll(s: &mut Candidate, now: f64, tx: &mut Tx) -> bool {
 #[cfg(debug_assertions)]
 fn shot_motion_poll(s: &mut Candidate, now: f64, tx: &mut Tx) -> bool {
     shot_motion_step(s, now, tx, false)
+}
+
+#[cfg(debug_assertions)]
+fn shot_difference_poll(s: &mut Candidate, now: f64, tx: &mut Tx) -> bool {
+    if (0.82..1.0).contains(&now)
+        && let Some(last) = &s.fx.last
+        && last.view.candidates[1] != "请问他家的联系地址到底是多少"
+    {
+        let mut last = (**last).clone();
+        last.view.candidates[1] = "请问他家的联系地址到底是多少".into();
+        sync_shot_selection(s, &last.view, tx);
+        s.fx.last = Some(Arc::new(last));
+        s.fx.form_changed = false;
+        s.fx.sentence_reveal
+            .step(sentence_diff::RevealEvent::Reset, tx);
+        tx.instant();
+        return true;
+    }
+    let changed = shot_motion_step(s, now, tx, false);
+    if changed {
+        if !s.fx.reduce
+            && s.geom
+                .as_ref()
+                .is_some_and(|g| g.spec.expand && g.grid_labels.iter().any(|l| l.marker.is_some()))
+        {
+            s.fx.sentence_reveal
+                .step(sentence_diff::RevealEvent::Expand { now }, tx);
+        } else {
+            s.fx.sentence_reveal
+                .step(sentence_diff::RevealEvent::Reset, tx);
+        }
+    }
+    s.fx.sentence_reveal.step(
+        sentence_diff::RevealEvent::Tick {
+            now,
+            instant: s.fx.reduce,
+        },
+        tx,
+    ) || changed
 }
 
 /// 飞行场景:条态不换形态,0.3/0.9/1.5 秒换高亮(1→4→0→2),
@@ -416,8 +474,26 @@ pub(crate) fn snap_motion(
         } else {
             4
         },
+        false,
     );
     s.fx.reduce = reduce;
+    if kind == MotionKind::Difference {
+        let mut published = (**s.fx.last.as_ref().unwrap()).clone();
+        for (slot, text) in published.view.candidates.iter_mut().zip([
+            "请问他家的联系电话到底是多少",
+            "请问他家的联系邮箱到底是多少",
+            "请问你家的联系电话到底是多少",
+            "今晚有空一起去看电影吗",
+        ]) {
+            *slot = text.into();
+        }
+        let geom = geom_of(&mut s, &published.view);
+        s.fx.sel_rect = sel_rect_of(&s, &geom);
+        s.fx.placement.panel.2 = geom.width as i32;
+        s.fx.placement.panel.3 = geom.height as i32;
+        s.geom = Some(geom);
+        s.fx.last = Some(Arc::new(published));
+    }
     let (x, y, w, _) = s.fx.placement.window;
     s.fx.placement.window = (x, y, w, WRAP_WINDOW_H as i32);
     if let Some(above) = glass_above {
@@ -434,6 +510,7 @@ pub(crate) fn snap_motion(
         } else {
             match kind {
                 MotionKind::Morph => shot_motion_poll,
+                MotionKind::Difference => shot_difference_poll,
                 MotionKind::Typing => shot_typing_poll,
                 MotionKind::Flight => shot_flight_poll,
                 MotionKind::FlightPage => shot_flight_page_poll,

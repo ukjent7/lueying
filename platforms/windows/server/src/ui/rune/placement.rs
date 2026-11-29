@@ -219,8 +219,28 @@ pub(super) fn place(s: &mut Candidate, tx: &mut Tx, instant_motion: bool) {
         // 下一次组合按新组合出现,不会接着上一次的状态。
         s.fx.presence = Presence::Idle;
         s.fx.last = None;
+        s.fx.sentence_reveal
+            .step(sentence_diff::RevealEvent::Reset, tx);
         park(s);
         return;
+    }
+    let same_rows = s.geom.as_ref().is_some_and(|old| {
+        old.spec.grid.iter().map(|c| (c.index, &c.text)).eq(geom
+            .spec
+            .grid
+            .iter()
+            .map(|c| (c.index, &c.text)))
+    });
+    if toggled
+        && geom.spec.expand
+        && !instant_motion
+        && geom.grid_labels.iter().any(|l| l.marker.is_some())
+    {
+        s.fx.sentence_reveal
+            .step(sentence_diff::RevealEvent::Expand { now: s.fx.now }, tx);
+    } else if fresh || toggled || !geom.spec.expand || instant_motion || !same_rows {
+        s.fx.sentence_reveal
+            .step(sentence_diff::RevealEvent::Reset, tx);
     }
     // 展开/收起:面板矩形在这一提交里变化,交给 Rune 的布局弹簧;
     // 手搓的逐帧改高整套删除。
@@ -451,10 +471,24 @@ pub(super) fn geom_of(s: &mut Candidate, view: &SessionView) -> Geom {
     }
     let width = panel::panel_width(&spec, &metrics, s);
     spec.width = width;
+    let grid_cells = if spec.expand {
+        panel::grid_cells(&spec, &metrics, s)
+    } else {
+        Vec::new()
+    };
+    let reference = sentence_diff::reference(&spec.grid);
+    let grid_labels = spec
+        .grid
+        .iter()
+        .zip(&grid_cells)
+        .map(|(item, rect)| sentence_diff::grid_label(s, reference, &item.text, *rect, &metrics))
+        .collect();
     Geom {
         width,
         height: panel::panel_height(&spec, &metrics, s),
         spec,
+        grid_cells,
+        grid_labels,
         metrics,
         fit,
     }

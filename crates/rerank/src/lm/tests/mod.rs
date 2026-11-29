@@ -753,3 +753,50 @@ fn unknown_candidate_is_removed_from_context_scoring() {
     assert!(scored.iter().all(|&(index, _)| index != 1), "{scored:?}");
     assert!(scored.len() >= 2, "{scored:?}");
 }
+
+#[test]
+fn evidence_anchor_is_restored_below_the_visible_head() {
+    let mut rerank = crate::Rerank::for_test(super::Reranker::new(cache_test_model()));
+    let texts = ["我好", "你好"];
+    let facts = [
+        crate::Fact {
+            answers_key: true,
+            score: 1000.0,
+            ..Default::default()
+        },
+        crate::Fact {
+            answers_key: true,
+            composed: true,
+            lexical_evidence: true,
+            evidence_anchor: true,
+            ..Default::default()
+        },
+    ];
+    assert_eq!(rerank.rank_in_context("龙", &texts, &facts)[0], 1);
+    assert!(
+        rerank
+            .rank_in_context_with_gap("龙", &texts, &facts)
+            .gap
+            .is_none()
+    );
+    assert_eq!(rerank.decide_settled("", &texts, &facts), Some(1));
+
+    let swapped_texts = ["你好", "我好"];
+    let swapped_facts = [facts[1], facts[0]];
+    assert_eq!(
+        rerank.decide_settled("", &swapped_texts, &swapped_facts),
+        None
+    );
+
+    let mut supported = facts;
+    supported[0].lexical_evidence = true;
+    assert_eq!(rerank.rank_in_context("龙", &texts, &supported)[0], 0);
+
+    let mut corrections = facts;
+    corrections[1].edited = true;
+    assert_eq!(rerank.rank_in_context("龙", &texts, &corrections)[0], 0);
+    assert_eq!(rerank.decide_settled("", &texts, &corrections), None);
+    corrections[0].edited = true;
+    assert_eq!(rerank.rank_in_context("龙", &texts, &corrections)[0], 1);
+    assert_eq!(rerank.decide_settled("", &texts, &corrections), Some(1));
+}

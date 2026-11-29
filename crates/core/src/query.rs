@@ -54,8 +54,10 @@ pub struct Candidate {
     pub rejected: bool,
     /// 显示文本是繁体时的简体规范形式。学习与左邻上下文用它,避免简繁分裂词库。
     pub learn_text: Option<String>,
-    /// 表情、英文直通等固定候选:不学习、不造词,也不参与模型重排。
+    /// 表情等固定候选:不学习、不造词,也不参与模型重排。
     pub no_learn: bool,
+    /// Whole English output, outside the Chinese reading/rerank slots.
+    pub(crate) verbatim_english: bool,
     /// 末音节补全候选:吃掉整串输入,学习键是补全后的音节串。
     pub completion: bool,
     /// 用户在当前键下置顶的词:直接放首位,重排与快捷项都让位。
@@ -71,6 +73,10 @@ pub struct Candidate {
     /// 路径累计的模糊组学习减价(已含在 `score` 里);用于给减价加上「不许越过
     /// 最强精确读法」的天花板。
     pub relief: f64,
+    /// Whole reading backed by the dictionary or every internal boundary.
+    pub(crate) lexical_evidence: bool,
+    /// Original head of this result set.
+    pub(crate) evidence_anchor: bool,
     /// 动作候选要执行的完整命令 id;普通候选为空。动作候选不上屏文字、
     /// 不学习,选中即执行命令。
     pub action: Option<String>,
@@ -110,6 +116,7 @@ impl Candidate {
             rejected: false,
             learn_text: None,
             no_learn: false,
+            verbatim_english: false,
             completion: false,
             pinned: false,
             attested_context: false,
@@ -117,6 +124,8 @@ impl Candidate {
             needs_clause_prefix: false,
             suppress_promotion: false,
             relief: 0.0,
+            lexical_evidence: false,
+            evidence_anchor: false,
             action: None,
         }
     }

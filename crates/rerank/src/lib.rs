@@ -136,6 +136,10 @@ pub struct Fact {
     pub composed: bool,
     /// 拼合路径且每个成员词条都是单字:模型最容易偏爱的「常见字拼装」。
     pub charwise: bool,
+    /// Whole reading backed by the dictionary or every internal boundary.
+    pub lexical_evidence: bool,
+    /// Original head of this result set.
+    pub evidence_anchor: bool,
 }
 
 /// 有上文时的决策目标:模型整段对数概率 + 引擎语言分 × [`ENGINE_WEIGHT`]
@@ -232,6 +236,18 @@ pub struct Rerank {
     metrics: Arc<LatencyMetrics>,
 }
 
+struct ContextScore {
+    index: usize,
+    fused: f32,
+    conditioned: f32,
+}
+
+fn needs_context_evidence(anchor: &Fact, challenger: &Fact) -> bool {
+    // A fuzzy anchor can protect one correction from another guess, but does not
+    // take precedence over the literally typed reading.
+    !challenger.lexical_evidence && (!anchor.edited || challenger.edited)
+}
+
 /// The scored candidate slots and the score gap between the first two.
 #[derive(Default)]
 pub struct ContextRank {
@@ -314,11 +330,15 @@ impl Rerank {
         budget: (usize, usize),
         prefilter: Option<&mut Rerank>,
     ) -> Option<usize> {
-        let (indices, scores) =
-            self.context_scores(context, texts, facts, false, budget, prefilter)?;
-        let best = (0..indices.len()).max_by(|&a, &b| scores[a].total_cmp(&scores[b]))?;
-        let winner = indices[best];
-        (winner != 0 && !self.local_disagrees(left, texts, facts, winner)).then_some(winner)
+        let scores = self.context_scores(context, texts, facts, false, budget, prefilter)?;
+        let mut winner = scores.iter().max_by(|a, b| a.fused.total_cmp(&b.fused))?;
+        if self.local_disagrees(left, texts, facts, winner.index) {
+            winner = scores.iter().find(|score| score.index == 0)?;
+        }
+        let index = self
+            .restore_evidence_anchor(texts, facts, &scores, winner)
+            .unwrap_or(winner.index);
+        (index != 0).then_some(index)
     }
 
     /// Reorder the scored slots using the same batch and objective as head-only promotion.
@@ -367,22 +387,36 @@ impl Rerank {
         let started = Instant::now();
         let result = self
             .context_scores(context, texts, facts, true, SETTLE_BUDGET, prefilter)
-            .map_or_else(ContextRank::default, |(indices, scores)| {
-                let mut order: Vec<_> = indices.into_iter().zip(scores).collect();
-                order.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
-                let gap = if self.local_disagrees(left, texts, facts, order[0].0) {
+            .map_or_else(ContextRank::default, |mut order| {
+                order.sort_unstable_by(|a, b| {
+                    b.fused
+                        .total_cmp(&a.fused)
+                        .then_with(|| b.index.cmp(&a.index))
+                });
+                let mut vetoed = false;
+                if self.local_disagrees(left, texts, facts, order[0].index) {
                     // 句末/独立位置更适合挑战者,不要拿它替换直连证据更强的首位。
                     let head = order
                         .iter()
-                        .position(|&(index, _)| index == 0)
+                        .position(|score| score.index == 0)
                         .expect("leader was scored");
                     order[..=head].rotate_right(1);
-                    None
-                } else {
-                    order.get(1).map(|second| order[0].1 - second.1)
-                };
+                    vetoed = true;
+                }
+                if let Some(anchor) = self.restore_evidence_anchor(texts, facts, &order, &order[0])
+                {
+                    let at = order
+                        .iter()
+                        .position(|score| score.index == anchor)
+                        .expect("anchor was scored");
+                    order[..=at].rotate_right(1);
+                    vetoed = true;
+                }
+                let gap = (!vetoed)
+                    .then(|| order.get(1).map(|second| order[0].fused - second.fused))
+                    .flatten();
                 ContextRank {
-                    order: order.into_iter().map(|(index, _)| index).collect(),
+                    order: order.into_iter().map(|score| score.index).collect(),
                     gap,
                 }
             });
@@ -421,7 +455,7 @@ impl Rerank {
         keep_locked: bool,
         (max_cand, max_chars): (usize, usize),
         prefilter: Option<&mut Rerank>,
-    ) -> Option<(Vec<usize>, Vec<f32>)> {
+    ) -> Option<Vec<ContextScore>> {
         if texts.len() != facts.len() {
             return None;
         }
@@ -429,13 +463,23 @@ impl Rerank {
         if leader.locked || !leader.answers_key || !self.known_text(texts[0]) {
             return None;
         }
+        let anchor = facts.iter().position(|fact| fact.evidence_anchor);
+        if anchor
+            .is_some_and(|i| facts[i].locked || !facts[i].answers_key || !self.known_text(texts[i]))
+        {
+            return None;
+        }
         let mut budget = max_chars;
         let mut compared: Vec<usize> = Vec::with_capacity(max_cand);
-        let mut indices: Box<dyn Iterator<Item = usize>> = match prefilter {
+        let indices: Box<dyn Iterator<Item = usize>> = match prefilter {
             Some(filter) => Box::new(prefiltered_order(context, texts, facts, filter).into_iter()),
             None => Box::new(0..texts.len()),
         };
-        for index in indices.by_ref() {
+        let forced = anchor.filter(|&i| i != 0);
+        let indices = std::iter::once(0)
+            .chain(forced)
+            .chain(indices.filter(move |&i| i != 0 && Some(i) != forced));
+        for index in indices {
             let fact = &facts[index];
             if !fact.answers_key || (keep_locked && fact.locked) || !self.known_text(texts[index]) {
                 continue;
@@ -451,21 +495,53 @@ impl Rerank {
             return None;
         }
         let batch: Vec<&str> = compared.iter().map(|&index| texts[index]).collect();
-        let mut scores = self.inner.log_probabilities(context, &batch);
+        let scores = self.inner.log_probabilities(context, &batch);
         if scores.len() != compared.len() {
             return None;
         }
-        for (at, score) in scores.iter_mut().enumerate() {
-            let fact = &facts[compared[at]];
-            let total = *score * batch[at].chars().count() as f32;
-            let leading = if at == 0 { LEADER_BONUS } else { 0.0 };
-            *score = total + ENGINE_WEIGHT * (fact.score + fact.channel - fact.personal)
-                - CHANNEL_WEIGHT * fact.channel
-                + PERSONAL_WEIGHT * fact.personal
-                + leading
-                + lexicon_adjust(facts, compared[at]);
+        Some(
+            compared
+                .into_iter()
+                .zip(scores)
+                .enumerate()
+                .map(|(at, (index, conditioned))| {
+                    let fact = &facts[index];
+                    let total = conditioned * batch[at].chars().count() as f32;
+                    let leading = if at == 0 { LEADER_BONUS } else { 0.0 };
+                    let fused = total + ENGINE_WEIGHT * (fact.score + fact.channel - fact.personal)
+                        - CHANNEL_WEIGHT * fact.channel
+                        + PERSONAL_WEIGHT * fact.personal
+                        + leading
+                        + lexicon_adjust(facts, index);
+                    ContextScore {
+                        index,
+                        fused,
+                        conditioned,
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    fn restore_evidence_anchor(
+        &self,
+        texts: &[&str],
+        facts: &[Fact],
+        scores: &[ContextScore],
+        winner: &ContextScore,
+    ) -> Option<usize> {
+        let anchor = scores
+            .iter()
+            .find(|score| facts[score.index].evidence_anchor)?;
+        if !needs_context_evidence(&facts[anchor.index], &facts[winner.index]) {
+            return None;
         }
-        Some((compared, scores))
+        (!self.inner.context_reverses(
+            texts[anchor.index],
+            texts[winner.index],
+            [anchor.conditioned, winner.conditioned],
+        ))
+        .then_some(anchor.index)
     }
 
     /// 比选窗口内各候选的混合目标得分,按降序返回 `(候选下标, 得分)`。
@@ -477,12 +553,14 @@ impl Rerank {
         texts: &[&str],
         facts: &[Fact],
     ) -> Vec<(usize, f32)> {
-        let Some((indices, scores)) =
-            self.context_scores(context, texts, facts, false, SETTLE_BUDGET, None)
+        let Some(scores) = self.context_scores(context, texts, facts, false, SETTLE_BUDGET, None)
         else {
             return Vec::new();
         };
-        let mut order: Vec<_> = indices.into_iter().zip(scores).collect();
+        let mut order: Vec<_> = scores
+            .into_iter()
+            .map(|score| (score.index, score.fused))
+            .collect();
         order.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
         order
     }
@@ -559,6 +637,19 @@ impl Rerank {
             return self.decide_in_context(context, texts, facts, left, SETTLE_BUDGET, prefilter);
         }
         let leader = facts.first()?;
+        if texts.len() != facts.len() {
+            return None;
+        }
+        if leader.answers_key
+            && !leader.locked
+            && let Some(index) = facts
+                .iter()
+                .position(|fact| fact.evidence_anchor && fact.answers_key && !fact.locked)
+            && index != 0
+            && needs_context_evidence(&facts[index], leader)
+        {
+            return Some(index);
+        }
         if leader.trusted_dictionary_hit || !leader.answers_key {
             return None;
         }

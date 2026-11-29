@@ -536,7 +536,7 @@ pub fn scenarios() -> Vec<Scenario> {
             ],
         ),
         s(
-            "英文同键:bin 第二,纠错一次升到首位",
+            "英文同键:一次点选不改变中文默认首位",
             false,
             vec![
                 stage(
@@ -544,8 +544,11 @@ pub fn scenarios() -> Vec<Scenario> {
                     vec![Check::Top("斌".into()), Check::Contains("bin".into())],
                 ),
                 stage(vec![Key::Digit(2)], vec![commits(&["bin"])]),
-                stage(l("bin"), vec![Check::Top("bin".into())]),
-                stage(vec![Key::Space], vec![commits(&["bin"])]),
+                stage(
+                    l("bin"),
+                    vec![Check::Top("斌".into()), Check::Contains("bin".into())],
+                ),
+                stage(vec![Key::Space], vec![commits(&["斌"])]),
             ],
         ),
         s(

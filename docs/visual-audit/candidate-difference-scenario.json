@@ -1,0 +1,7 @@
+{
+  "events": [
+    { "t": 0.25, "type": "mark", "name": "expand", "expect": "smooth", "element": "chev-surface" },
+    { "t": 0.55, "type": "mark", "name": "diff-reveal", "expect": "smooth", "element": "sentence-diff" },
+    { "t": 1.00, "type": "mark", "name": "collapse" }
+  ]
+}
