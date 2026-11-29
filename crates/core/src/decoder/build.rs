@@ -183,7 +183,11 @@ pub(crate) fn decode(args: BuildArgs<'_>) -> Built {
     let mut full: Vec<Candidate> = Vec::with_capacity(unique.len());
     let mut fallback: Vec<Candidate> = Vec::new();
     for cand in unique {
-        if complete && cand.correction && full.len() < FIRST_PAGE {
+        // 整串本身读得通时,纠错只作后备;模糊多词整句也不能靠常用词拼出的高分
+        // 挤掉精确读法(如 houxuanchuang 的「后宣传」)。单个模糊词仍可争首位
+        // (如 si→是),只把跨词的模糊整句降为后备。
+        let fuzzy_sentence = cand.full && cand.edits > 0 && cand.words.len() > 1;
+        if complete && (cand.correction || fuzzy_sentence) && full.len() < FIRST_PAGE {
             fallback.push(cand);
         } else {
             full.push(cand);

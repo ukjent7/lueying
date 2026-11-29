@@ -259,3 +259,16 @@ fn segmented_candidates_are_reachable_before_whole_reading_overflow() {
     assert_eq!(e.pick(pair), [Event::Commit("你好".into())]);
     assert_eq!(e.composition().unwrap().raw, "ma");
 }
+
+#[test]
+fn fuzzy_multi_word_sentence_falls_back_behind_exact_readings() {
+    let (dict, bad) = Dictionary::from_text(
+        "西\t9000\txi\n安\t9000\tan\n香\t100\txiang\n乡\t90\txiang\n想\t80\txiang\n箱\t70\txiang\n相\t60\txiang\n",
+    );
+    assert_eq!(bad, 0);
+    let mut e = Engine::new(Arc::new(dict), Config::default());
+    type_into(&mut e, "xiang");
+    let top: Vec<&str> = e.cands.iter().take(5).map(|c| c.text.as_str()).collect();
+    assert!(!top.contains(&"西安"), "{top:?}");
+    assert!(top.contains(&"香"), "{top:?}");
+}
