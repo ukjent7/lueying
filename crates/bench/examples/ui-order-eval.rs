@@ -18,11 +18,12 @@ use serde_json::json;
 mod bench;
 
 const USAGE: &str = "ui-order-eval --dict PATH [--gram PATH] [--corpus PATH] \
-    [--page-size 1..9] [--adaptive-strip] [--train PATH] [--suggestion-size 1..9] [--rows NEW_PATH]\n\
+    [--page-size 1..9] [--adaptive-strip] [--no-sentence-summary] [--train PATH] [--suggestion-size 1..9] [--rows NEW_PATH]\n\
     Defaults: dicts/eval-shared-v1.tsv, configured product page size, 5 suggestions.\n\
     TSV: input/expected[/context] or category/source/input/expected[/context].\n\
     Prints JSON summary; --rows writes per-case metrics without input or expected text.\n\
     --adaptive-strip uses the real candidate-strip capacity (1..9) instead of fixed --page-size.\n\
+    --no-sentence-summary disables the server's first-window duplicate-sentence summary.\n\
     --train enables the hypothetical, unpaged NextWord bar; one key accepts any visible slot.";
 const DEFAULT_CORPUS: &str = "dicts/eval-shared-v1.tsv";
 const MAX_PICKS: usize = 16;
@@ -241,6 +242,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let mut flags = HashMap::new();
     let mut adaptive_strip = false;
+    let mut sentence_summary = true;
+    let mut summary_flag_seen = false;
     while let Some(flag) = args.next() {
         if flag == "--help" || flag == "-h" {
             println!("{USAGE}");
@@ -251,6 +254,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("repeated option: --adaptive-strip".into());
             }
             adaptive_strip = true;
+            continue;
+        }
+        if flag == "--no-sentence-summary" {
+            if summary_flag_seen {
+                return Err("repeated option: --no-sentence-summary".into());
+            }
+            summary_flag_seen = true;
+            sentence_summary = false;
             continue;
         }
         if !matches!(
@@ -330,10 +341,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut engine = bench::make_engine(&dict, &gram, Fuzzy::auto());
+    if sentence_summary {
+        engine = engine.with_sentence_summary(panel::GRID_MAX);
+    }
     engine.set_page_size(page_size);
     engine.set_learning(false);
     let (mut legacy, mut ui) = (RankCounts::default(), RankCounts::default());
     let (mut page_counts, mut slot_counts) = (BTreeMap::new(), BTreeMap::new());
+    let (mut grid_first, mut grid_scroll) = (0usize, 0usize);
     let (mut paths, mut key_sum, mut flip_sum, mut pick_sum) = (0, 0, 0, 0);
     let (mut eligible, mut shown, mut hits, mut first_hits) = (0, 0, 0, 0);
     let (mut saved, mut rescued) = (0, 0);
@@ -361,6 +376,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if let Some((page, slot)) = ui_loc {
             *page_counts.entry(page + 1).or_insert(0usize) += 1;
             *slot_counts.entry(slot + 1).or_insert(0usize) += 1;
+        }
+        if let Some(index) = ui_index {
+            if index < panel::GRID_MAX {
+                grid_first += 1;
+            } else {
+                grid_scroll += 1;
+            }
         }
         let path = typed_without_commit
             .then(|| finish(&mut engine, &expected, adaptive_strip))
@@ -426,10 +448,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let summary = json!({
         "cases": cases.len(), "page_size": page_size, "adaptive_strip": adaptive_strip,
+        "sentence_summary": sentence_summary,
         "engine_order": legacy.json(),
         "ui_order": {
             "ranks": ui.json(), "first_page_hits": page_counts.get(&1).copied().unwrap_or(0),
             "page_counts": page_counts, "slot_counts": slot_counts,
+        },
+        "grid": {
+            "screen": panel::GRID_MAX, "first_screen_hits": grid_first,
+            "needs_scroll": grid_scroll,
         },
         "typing": {
             "successful_cases": paths, "key_total": key_sum, "selection_keys": pick_sum,
