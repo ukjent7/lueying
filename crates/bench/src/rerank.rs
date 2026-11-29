@@ -428,10 +428,13 @@ pub fn run(
         .candidates_detailed()
         .iter()
         .position(|c| c.text.as_str() == "是");
+    // 引擎可能已经把模糊候选排在首位;此时 decide_settled 返回 None 表示
+    // 不需要移动,不能要求它返回 Some(0)。按「应用提升后的最终首选」判断。
+    let top = promoted.unwrap_or(0);
     push(
         &mut checks,
-        "25M 上下文让模糊候选越过精确首位",
-        shi.is_some() && promoted == shi,
+        "25M 上下文让模糊候选成为首选",
+        snap.texts.get(top).is_some_and(|text| text == "是"),
         format!("{:?} / 是={shi:?} / 提升={promoted:?}", snap.texts),
     );
     let mut ordinal = fresh();
