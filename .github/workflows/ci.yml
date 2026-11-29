@@ -1,4 +1,4 @@
-# push/PR:格式、构建、静态检查、单测与 Windows 构建体积门禁;主分支每次推送出测试安装包。
+# push/PR:格式、构建、静态检查、单测;PR 的 Windows 只做编译检查,main/tag 才做 release、体积、导入表与安装包。
 # Windows 全链路 E2E 与安装冒烟在 push 到 main 与手动 dispatch 时随 windows job 直跑;
 # Linux 场景 E2E、候选基准与学习模拟在 quality.yml,核心路径改动时由本工作流调用。
 # tag 发版先过准确率复核再构建打包;E2E 与冒烟不挡发版。
@@ -215,12 +215,25 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           lookup-only: ${{ github.event_name == 'pull_request' }}
+      # PR 只验证 Windows 编译面,不产出 release/安装包;链接、体积、导入表与 E2E
+      # 由 main/tag 的完整流程负责。Linux engine job 已经编过 wasm guest。
+      - name: PR 编译检查 (Windows)
+        if: github.event_name == 'pull_request'
+        run: cargo check --release --locked -p lueying-server -p lueying-settings -p lueying-ext-host -p lueying-installer
+      - name: PR TSF 编译检查 (Windows)
+        if: github.event_name == 'pull_request'
+        env:
+          CARGO_TARGET_DIR: target/tsf
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo check --release --locked -p lueying-tsf
       # 官方 guest:win-e2e 装扩展与发布包都要它;产物拷进仓库路径供运行期读取。
       - name: 安装 wasm-tools
+        if: github.event_name != 'pull_request'
         uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: wasm-tools
       - name: 构建官方 guest
+        if: github.event_name != 'pull_request'
         shell: pwsh
         run: |
           cargo build --release -p shot-ocr --target wasm32-unknown-unknown --locked
@@ -231,6 +244,7 @@ jobs:
           wasm-tools component new target/wasm32-unknown-unknown/release/voice_asr.wasm -o extensions/voice-asr/extension.wasm
       # 扩展自检的外观客人:fixture-guest 编出的组件(固定主题色)。
       - name: 组件测试客人构建
+        if: github.event_name != 'pull_request'
         shell: pwsh
         run: |
           $env:CARGO_TARGET_DIR = "target"
@@ -261,6 +275,7 @@ jobs:
       # TSF DLL 装在宿主进程里,必须静态链接 CRT(见 .cargo/config.toml),
       # 所以单独一个 target 目录 + 显式 RUSTFLAGS,不碰主构建目录。
       - name: ARM64 TSF 构建
+        if: github.event_name != 'pull_request'
         env:
           CARGO_TARGET_DIR: target/tsf
           RUSTFLAGS: -C target-feature=+crt-static
@@ -270,6 +285,7 @@ jobs:
       # Clippy 已在 Linux engine job 跑过;Windows 这份只观察、不阻断,纯属重复编译。
       - name: Build (release)
         id: build
+        if: github.event_name != 'pull_request'
         # 只编发版真正用到的包;E2E 宿主只在手动触发、打 tag 与 quality.yml 里编。
         # 安装冒烟成本更高,留在 quality.yml 跑。
         # TSF 不在这里:它要静态 CRT,单独一步构建。
@@ -278,6 +294,7 @@ jobs:
       # 导入表不得出现 WinHTTP/WinINet。联网只在两处:设置窗(更新、扩展商店)与扩展宿主。
       # 反向对照:设置窗的导入表必须能找到 crypt32(HTTPS 证书链经系统证书库校验),否则上面的断言失去对照、可能空转。
       - name: 进程导入表断言(常驻 Server 不联网,设置窗是联网界面)
+        if: github.event_name != 'pull_request'
         shell: pwsh
         run: |
           $objdump = "C:\Program Files\LLVM\bin\llvm-objdump.exe"
@@ -294,6 +311,7 @@ jobs:
       # 真 WinRT 识别与热键注册语义;语言包缺失时只接受确定性的「没有可用引擎」失败。
       # TSF DLL(64 位):静态 CRT,独立 target 目录;产物拷回 target/release 供打包用。
       - name: TSF 构建(静态 CRT)
+        if: github.event_name != 'pull_request'
         env:
           CARGO_TARGET_DIR: target/tsf
           RUSTFLAGS: -C target-feature=+crt-static
@@ -306,6 +324,7 @@ jobs:
       # Slint(winit + 软件渲染),体积门限 90 MiB;Windows 实测出 Slint
       # 的真实增量后收紧。发布包另有总门禁。
       - name: 运行时体积门禁
+        if: github.event_name != 'pull_request'
         shell: pwsh
         run: |
           $names = "lueying-server.exe", "lueying-ext-host.exe", "lueying-settings.exe", "lueying-user.exe", "lueying_tsf.dll"
