@@ -1,11 +1,12 @@
 """Check Rune traces for stationary text updates and selection across page changes."""
 
 import json
+import math
 import sys
 
 
 def check(path, typing):
-    live, faces, words = {}, set(), set()
+    live, faces, words, cells = {}, set(), set(), set()
     positions = []
     with open(path, encoding="utf-8") as stream:
         header = json.loads(next(stream))
@@ -16,6 +17,8 @@ def check(path, typing):
                     faces.add(meta["id"])
                 elif name.startswith("word-"):
                     words.add(name)
+                elif name.startswith("cell-0-"):
+                    cells.add(meta["id"])
             for row in frame.get("e", []):
                 live[row[0]] = row[1:6]
             for gone in frame.get("g", []):
@@ -26,13 +29,33 @@ def check(path, typing):
             if min(w, h) <= 0 or opacity < 0.99:
                 raise ValueError(f"{path}: selection is not fully visible at {frame['t']}")
             positions.append((x, y, w, h))
+            # Same-page selection flights intentionally move the fill away
+            # from the stationary selected cell. Check alignment for typing
+            # (width changes) and across both page changes, where the text
+            # identity changes and the fill must snap with it.
+            t = frame["t"] / 1000.0
+            check_alignment = typing or 0.84 <= t <= 1.45
+            if check_alignment:
+                centers = [
+                    (rect[0] + rect[2] / 2, rect[1] + rect[3] / 2)
+                    for cell in cells
+                    if (rect := live.get(cell)) is not None
+                ]
+                if centers:
+                    fx, fy = x + w / 2, y + h / 2
+                    if min(math.hypot(fx - cx, fy - cy) for cx, cy in centers) > 1.5:
+                        raise ValueError(
+                            f"{path}: selection fill left the selected cell at {frame['t']}"
+                        )
             if typing and frame["quality"]["animating"]:
                 raise ValueError(f"{path}: text-only update started motion at {frame['t']}")
     if header["hz"] != 60 or len(positions) < 120:
         raise ValueError(f"{path}: expected the complete 60 Hz fixture")
     if typing:
-        if len({w for w in words if w.startswith("word-0-0-")}) != 7 or len(set(positions)) != 1:
-            raise ValueError(f"{path}: expected six word replacements with a stationary selection")
+        if len({w for w in words if w.startswith("word-0-1-")}) != 7:
+            raise ValueError(f"{path}: expected seven selected-word replacements")
+        if len(set(positions)) < 2:
+            raise ValueError(f"{path}: replacement words never changed the selection width")
     elif not any(w.startswith("word-0-7-") for w in words) or len(set(positions)) <= 4:
         raise ValueError(f"{path}: expected a page change and intermediate selection positions")
 

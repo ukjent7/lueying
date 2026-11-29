@@ -114,16 +114,11 @@ fn content(s: &Candidate, geom: &Geom, look: &Look) -> El {
         // "a transcript fading into the top of a composer"),提示还有内容没滚到。
         viewport = viewport.clip_fade_linear(0.0, 16.0 * scale, 0.0, 16.0 * scale);
     }
-    // 翻页推入挂在视口上:只在翻页滑动时播;挂在条自己的包装层会断开
-    // 格子两侧的父路径。fresh 的 animated 提交里挂载不重演,否则会与
-    // 面板入场过渡叠着闪。key 钉住视口身份:选中胶囊在它前面来去,
-    // 没 key 时它的父内 index 跟着挪=每帧重挂载,武装过的推入被反复
-    // 回放,元素看着从右缘一次次飞入。
+    // key 钉住视口身份:选中胶囊在它前面来去,没 key 时它的父内 index
+    // 跟着挪=每帧重挂载。翻页不在这里做推入:视口是持久节点,Rune 的
+    // presence transition 不会作用到新插入的页格子;翻页内容与选中同帧
+    // 落位,避免胶囊跨页盖住别的候选。
     viewport = viewport.key("viewport");
-    viewport = viewport.transition(s.fx.slide_edge.map_or(Transition::none(), |edge| {
-        // 推入叠加官方 blur_replace(整块模糊替换 + 轻缩放),翻页更软。
-        Transition::push(edge).combined(Transition::blur_replace())
-    }));
     if s.fx.form_changed {
         viewport = viewport.instant_changes();
     }
@@ -147,6 +142,13 @@ fn content(s: &Candidate, geom: &Geom, look: &Look) -> El {
                 candidate.index,
             )
             .paint_order(i16::from(candidate.selected));
+            let cell = if candidate.selected {
+                // 选中格提到胶囊上方:邻居格仍垫在胶囊下,形变途中不会
+                // 出现白字压在蓝底上;选中字自身保持可读。
+                cell.raise()
+            } else {
+                cell
+            };
             let cell = if reveal_new && !candidate.selected {
                 // asymmetric 沿用插入侧的弹簧对;退出单拍改成 NONE,收起时
                 // 棋盘-only 格子当帧消失,不留全亮残影。
@@ -191,6 +193,9 @@ fn content(s: &Candidate, geom: &Geom, look: &Look) -> El {
     // 中心保持实心主题色,黑瓷只有轻棱线与同色阴影;高对比直接用系统
     // 选中实底/字色,不加装饰。
     let mut layer = el().w_full().h_full();
+    // 视口先画,胶囊后画:飞行时非选中格文字被蓝底盖住,而不是白字
+    // 压在胶囊上;选中格自己 raise 到胶囊上方。
+    layer = layer.child(viewport);
     if let Some(rect) = s.fx.sel_rect {
         // 中心载体沿用原 keyed 身份并与文字走同一条 SETTLE 矩形轨迹;
         // 真实胶囊是它居中溢出的子节点,形态切换时只有尺寸走一段有意
@@ -230,7 +235,6 @@ fn content(s: &Candidate, geom: &Geom, look: &Look) -> El {
             ),
         );
     }
-    layer = layer.child(viewport);
     layer = layer.child(control_tree(s, geom, look));
     layer
 }
@@ -284,6 +288,10 @@ fn item_frame(s: &Candidate, look: &Look, item: &Item, at: &Cell) -> El {
         } else {
             cell.border(1.0, Color::TRANSPARENT).hover_border(hover)
         };
+    }
+    if item.selected {
+        // 与棋盘同一层序:选中字提到胶囊上方,邻居文字留在胶囊下面。
+        cell = cell.raise();
     }
     cell
 }
@@ -524,6 +532,7 @@ fn menu_card(s: &Candidate, geom: &Geom, look: &Look, gidx: usize, text_: &str) 
         .fill(rgb(look.palette.bg))
         .border(1.0 * scale, rgb(look.palette.border))
         .role("menu")
+        .raise()
         .focus_group()
         .modal(true, |s: &mut Candidate| s.fx.menu = Menu::Closed);
     let mut items = col()

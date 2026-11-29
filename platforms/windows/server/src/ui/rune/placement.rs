@@ -27,43 +27,54 @@ pub(super) fn retract(s: &mut Candidate, tx: &mut Tx) {
     publish_state(s, None);
 }
 
-/// 同步选中胶囊目标。只有真实矩形变化且前后都在场才请求动画;
-/// 普通文本上报、相同几何、首轮/收起与即时模式都不额外启动动画事务。
+/// 选中矩形变化是否值得走弹簧。换页时选中文字会换身份,横向飞行只会
+/// 让胶囊短暂盖住别的候选;同项文字变宽(我→我们)也必须当场对齐。
+/// 只有同页换选中、形态切换和棋盘滚动才是真正的空间移动。
+fn selection_animates(
+    previous: Option<&SessionView>,
+    current: &SessionView,
+    form_changed: bool,
+) -> bool {
+    let Some(previous) = previous else {
+        return false;
+    };
+    // 固定条翻页:内容与选中同帧落位,不跨页飞。
+    if !previous.expanded && !current.expanded && previous.page != current.page {
+        return false;
+    }
+    if previous.highlight != current.highlight {
+        return true;
+    }
+    if form_changed {
+        return true;
+    }
+    previous.expanded && current.expanded && previous.grid_scroll != current.grid_scroll
+}
+
+/// 同步选中胶囊目标。只有真实矩形变化且确实发生空间移动才请求动画;
+/// 文本替换、翻页、首轮与即时模式都同帧对齐。
 pub(super) fn sync_selection(
     s: &mut Candidate,
+    view: &SessionView,
     next: Option<Rect>,
     fresh: bool,
     instant: bool,
     tx: &mut Tx,
 ) {
     if next != s.fx.sel_rect {
-        if !fresh && !instant && next.is_some() && s.fx.sel_rect.is_some() {
+        let animate = !fresh
+            && !instant
+            && next.is_some()
+            && s.fx.sel_rect.is_some()
+            && selection_animates(
+                s.fx.last.as_ref().map(|last| &last.view),
+                view,
+                s.fx.form_changed,
+            );
+        if animate {
             tx.animated();
         }
         s.fx.sel_rect = next;
-    }
-}
-
-/// 固定条翻页的内容推入事务。生产摆位与调试页切换共用同一条判定,
-/// 选中胶囊不参与推入,只按自己的矩形轨迹移动。
-pub(super) fn sync_page_slide(s: &mut Candidate, view: &SessionView, tx: &mut Tx) {
-    if s.effects()
-        && !view.expanded
-        && s.fx
-            .last
-            .as_ref()
-            .is_some_and(|last| !last.view.expanded && last.view.page != view.page)
-    {
-        let previous = s.fx.last.as_ref().map_or(view.page, |last| last.view.page);
-        s.fx.slide_edge = Some(if view.page > previous {
-            Edge::Trailing
-        } else {
-            Edge::Leading
-        });
-        tx.animated();
-        s.fx.hover = None;
-    } else {
-        s.fx.slide_edge = None;
     }
 }
 
@@ -107,7 +118,6 @@ pub(super) fn place(s: &mut Candidate, tx: &mut Tx, instant_motion: bool) {
         }
         // 新一次组合重新判断候选窗朝向;候选行数变化时不会上下翻跳。
         s.fx.above = None;
-        s.fx.slide_edge = None;
         s.fx.caret_hold = None;
         s.fx.glass_collapse = None;
         s.fx.menu = Menu::Closed;
@@ -170,10 +180,17 @@ pub(super) fn place(s: &mut Candidate, tx: &mut Tx, instant_motion: bool) {
         s.scale = place::scale_at(l.min(r), b);
     }
     let geom = geom_of(s, view);
+    // 展开/收起是形态变化;先记下来,选中同步需要据此决定是否飞胶囊。
+    let toggled = !fresh
+        && s.fx
+            .last
+            .as_ref()
+            .is_some_and(|last| last.view.expanded != view.expanded);
+    s.fx.form_changed = toggled;
     // 选中矩形只是记录:胶囊元素 keyed 持久,矩形渐变由 Rune 原生
     // motion 推进;是否开启动画事务集中由 sync_selection 判定。
     let cur_sel = sel_rect_of(s, &geom);
-    sync_selection(s, cur_sel, fresh, instant_motion, tx);
+    sync_selection(s, view, cur_sel, fresh, instant_motion, tx);
     // 挂起回合也用 accepted caret 重新计算:条/棋盘尺寸、缩放与翻边随
     // 当前内容更新,只是不按可疑新坐标移动锚点。
     let placement = rect_for_caret(s, view, &geom, effective_caret);
@@ -187,26 +204,13 @@ pub(super) fn place(s: &mut Candidate, tx: &mut Tx, instant_motion: bool) {
     }
     // 展开/收起:面板矩形在这一提交里变化,交给 Rune 的布局弹簧;
     // 手搓的逐帧改高整套删除。
-    let toggled = !fresh
-        && s.fx
-            .last
-            .as_ref()
-            .is_some_and(|last| last.view.expanded != view.expanded);
-    s.fx.form_changed = toggled;
     if toggled {
         begin_glass_collapse(s, placement, view.expanded, instant_motion);
         tx.animated();
         // 槽位重排后旧的悬停坐标已失效;箭头在棋盘里换了格子。
         s.fx.hover = None;
     }
-    // 只有固定条翻页才滑动;展开棋盘里挪高亮不横向跳。上一帧也得是
-    // 固定条:展开→收起那拍页码常变,武装了只会在收起后的重挂载里
-    // 回放。武装单拍有效:下一提交页码没再变就清掉,不然残留期间
-    // 任何视口重挂载(选中层来去都会顶动它)都把推入再播一遍,
-    // 读作元素突然从右缘飞回——收起收尾时的「右飞」就是这个。
-    sync_page_slide(s, view, tx);
-    // 同形态、同页内选中迁移由胶囊弹簧自己流;页变走推入、形态变走
-    // 形变,各自已 animated。
+    // 同页内选中迁移由胶囊弹簧自己流;换页与文字替换同帧落位。
     // 棋盘滚动起点变化:animated 提交让滑块沿布局弹簧行进去——行进
     // 时后缘欠阻尼,撞端过冲即压缩、回弹复原。poll 引发的提交默认
     // 全部即时落地,必须显式要动画,否则滑块瞬移而原生果冻不播。

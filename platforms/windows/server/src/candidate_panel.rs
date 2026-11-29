@@ -282,6 +282,7 @@ pub fn indexed_cell(
                 )
                 .w(20.0 * scale)
                 .key("index")
+                .transition(Transition::none())
                 .font(TextStyle::new(metrics.small, 400.0))
                 .color(index_ink)
                 .a11y_hidden(),
@@ -293,6 +294,7 @@ pub fn indexed_cell(
                     panel::ink_y(rect.height(), metrics.text),
                 )
                 .key(word_key)
+                .transition(Transition::none())
                 .font(TextStyle::new(metrics.text, 400.0))
                 .color(look.word_ink(rect, item.selected, false))
                 .a11y_hidden(),
@@ -304,6 +306,7 @@ pub fn indexed_cell(
                 .absolute(hint_x, panel::ink_y(rect.height(), metrics.small))
                 .w(100.0 * scale)
                 .key("hint")
+                .transition(Transition::none())
                 .font(TextStyle::new(metrics.small, 400.0))
                 .color(look.word_ink(rect, item.selected, true)),
         );
