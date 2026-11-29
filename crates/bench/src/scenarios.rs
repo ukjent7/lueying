@@ -688,39 +688,77 @@ pub fn scenarios() -> Vec<Scenario> {
     ]
 }
 
-/// 主词典质量探针:自然键序(无隔音符)→ 首选应为该词。仅在 `--dict` 时运行。
-pub fn probes() -> Vec<(&'static str, &'static str)> {
+/// 主词典质量探针的执行方式。
+///
+/// `Top` 只用于高频、基本无歧义的词；同音词都成立时用 `Contains`，
+/// 只证明词典能给出这个词，不把某个产品偏好当客观事实。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeKind {
+    Top,
+    Contains,
+}
+
+pub struct Probe {
+    pub input: &'static str,
+    pub expected: &'static str,
+    pub kind: ProbeKind,
+    /// 为什么用这个断言；也是以后改探针时的依据。
+    pub note: &'static str,
+}
+
+impl Probe {
+    const fn top(input: &'static str, expected: &'static str, note: &'static str) -> Self {
+        Self {
+            input,
+            expected,
+            kind: ProbeKind::Top,
+            note,
+        }
+    }
+
+    const fn contains(input: &'static str, expected: &'static str, note: &'static str) -> Self {
+        Self {
+            input,
+            expected,
+            kind: ProbeKind::Contains,
+            note,
+        }
+    }
+}
+
+/// 主词典质量探针：只验证词能出来；有歧义时不规定必须总第一。
+/// 设计说明见 `docs/benchmark-design.md`。
+pub fn probes() -> Vec<Probe> {
     vec![
-        ("nihao", "你好"),
-        // 少打末音节最后一个字母:没有精确整词时补全,主词典也要能首选整词。
-        ("dianna", "电脑"),
-        ("xiexie", "谢谢"),
-        ("zhongguo", "中国"),
-        ("women", "我们"),
-        ("xianzai", "现在"),
-        ("shijian", "时间"),
-        ("diannao", "电脑"),
-        ("gongzuo", "工作"),
-        ("shangban", "上班"),
-        ("xuexi", "学习"),
-        ("jintian", "今天"),
-        ("tianqi", "天气"),
-        // 口语读音 zhei/nei:缺异读会落到「贼个」等碎切。
-        ("zheige", "这个"),
-        ("neige", "那个"),
-        ("zheixie", "这些"),
-        // 日常词:缺了会让单字拼或同音词占首选。
-        ("shide", "是的"),
-        ("shima", "是吗"),
-        ("nanshen", "男神"),
-        ("wasai", "哇塞"),
-        // 音节表曾漏掉 di/neng/yue/deng/rui,这几条锁死补全后的行为。
-        ("di", "第"),
-        ("neng", "能"),
-        ("yue", "月"),
-        ("deng", "等"),
-        ("rui", "睿"),
-        // 「中和」必须能压过「中+和」碎切。
-        ("zhonghe", "中和"),
+        Probe::top("nihao", "你好", "高频整词"),
+        // 少打末音节最后一个字母：没有精确整词时补全，主词典也要能首选整词。
+        Probe::top("dianna", "电脑", "末音节补全行为"),
+        Probe::top("xiexie", "谢谢", "高频整词"),
+        Probe::top("zhongguo", "中国", "高频整词"),
+        Probe::top("women", "我们", "高频整词"),
+        Probe::top("xianzai", "现在", "高频整词"),
+        Probe::top("diannao", "电脑", "高频整词"),
+        Probe::top("gongzuo", "工作", "高频整词"),
+        Probe::top("shangban", "上班", "高频整词"),
+        Probe::top("xuexi", "学习", "高频整词"),
+        Probe::top("jintian", "今天", "高频整词"),
+        Probe::top("tianqi", "天气", "高频整词"),
+        // 口语读音 zhei/nei：缺异读会落到「贼个」等碎切。
+        Probe::top("zheige", "这个", "口语异读"),
+        Probe::top("neige", "那个", "口语异读"),
+        Probe::top("zheixie", "这些", "口语异读"),
+        Probe::top("shima", "是吗", "高频整词"),
+        Probe::top("neng", "能", "高频单字"),
+        Probe::top("deng", "等", "高频单字"),
+        // 同音词都成立：只查词存在，不判谁第一。
+        Probe::contains("shijian", "时间", "时间/实践/事件在不同上下文都成立"),
+        Probe::contains("shide", "是的", "是的/使得都常用"),
+        Probe::contains("nanshen", "男神", "男神/男生都成立；男生词频更高"),
+        Probe::contains("wasai", "哇塞", "哇塞/哇噻只是写法不同"),
+        Probe::contains("di", "第", "第/地/低/的 都成立"),
+        Probe::contains("yue", "月", "月/约/越 都成立"),
+        Probe::contains("rui", "睿", "睿/瑞/锐都成立"),
+        // 不把 zhonghe 当 top-1 门禁：「中和」和更常用的模糊词「综合」都成立。
+        // 若产品要锁精确读音优先，应先改策略，再用带上下文的真实用例验收。
     ]
 }

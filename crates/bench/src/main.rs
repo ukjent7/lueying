@@ -45,7 +45,7 @@ use std::time::Instant;
 use lueying_core::{Config, Engine, Event, Fuzzy, Key, Mode};
 use lueying_dict::Dictionary;
 use lueying_dict::gram::Gram;
-use scenarios::{Check, Scenario, probes, scenarios};
+use scenarios::{Check, ProbeKind, Scenario, probes, scenarios};
 
 /// 生产内置模块(表情、英文混输、简繁转换):核心引擎迁到同一契约后,
 /// 主题回归用它保持与产品一致的候选装饰。
@@ -412,6 +412,7 @@ fn main() {
 
     // 主词典探针与性能
     let mut rerank_inputs: Option<(Arc<Dictionary>, Option<Arc<Gram>>)> = None;
+    let probes = probes();
     if let Some(path) = dict_path {
         let (dict, bad) = match Dictionary::from_path(&path) {
             Ok(v) => v,
@@ -421,8 +422,8 @@ fn main() {
             }
         };
         report.push_str(&format!(
-            "\n## 主词典探针({} 条,跳过坏行 {})\n\n| 输入 | 期望首选 | 实际首选 | 结果 |\n|---|---|---|---|\n",
-            dict.len(),
+            "\n## 主词典探针({} 条,跳过坏行 {})\n\n| 输入 | 期望 | 实际 | 结果 | 说明 |\n|---|---|---|---|---|\n",
+            probes.len(),
             bad
         ));
         let gram = gram_path.as_deref().and_then(|p| match Gram::open(p) {
@@ -451,14 +452,13 @@ fn main() {
         // 分位数门限只卡稳态。这样既保留「首键真实开销」这一可观察量,
         // 又不会让一次 100ms 的 CFS 罚站把整条流水线判死。
         const ROUNDS: usize = 5;
-        let probes = probes();
         let mut samples: Vec<f64> = Vec::new();
         let mut cold: Vec<f64> = Vec::new();
         let mut slowest: Vec<(f64, String)> = Vec::new();
         for round in 0..ROUNDS {
-            for (typed, want) in &probes {
+            for probe in &probes {
                 engine.process(Key::Esc);
-                for c in typed.chars() {
+                for c in probe.input.chars() {
                     let t = Instant::now();
                     engine.process(Key::Letter(c));
                     let ms = t.elapsed().as_secs_f64() * 1000.0;
@@ -466,17 +466,34 @@ fn main() {
                         cold.push(ms);
                     } else {
                         samples.push(ms);
-                        slowest.push((ms, format!("{typed}:{c}")));
+                        slowest.push((ms, format!("{}:{c}", probe.input)));
                     }
                 }
                 if round == 0 {
                     let top = engine.candidates().first().cloned().unwrap_or_default();
-                    if top == *want {
-                        report.push_str(&format!("| {typed} | {want} | {top} | PASS |\n"));
+                    let ok = match probe.kind {
+                        ProbeKind::Top => top.as_str() == probe.expected,
+                        ProbeKind::Contains => engine
+                            .candidates()
+                            .iter()
+                            .any(|text| text.as_str() == probe.expected),
+                    };
+                    let actual = if probe.kind == ProbeKind::Contains && ok {
+                        format!("含 {}", probe.expected)
                     } else {
+                        top
+                    };
+                    if !ok {
                         failures += 1;
-                        report.push_str(&format!("| {typed} | {want} | {top} | FAIL |\n"));
                     }
+                    report.push_str(&format!(
+                        "| {} | {} | {} | {} | {} |\n",
+                        probe.input,
+                        probe.expected,
+                        actual,
+                        if ok { "PASS" } else { "FAIL" },
+                        probe.note
+                    ));
                 }
                 engine.process(Key::Esc);
             }
