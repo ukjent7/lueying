@@ -74,10 +74,24 @@ class AccuracyTests(unittest.TestCase):
         base = {case.ref: {"picks": 1, "pages": 0, "error_pos": 0}}
         head = {case.ref: {"picks": 1, "pages": 1, "error_pos": 1}}
         lines = "\n".join(accuracy.selection_report([case], base, head))
-        self.assertIn("### Selection cost (KySS)", lines)
+        self.assertIn("### Selection cost (KySS, adaptive candidate strip)", lines)
         self.assertIn("| clean | 1 | 1.000 | 0.500 | -50.00 | [-50.00, -50.00] | 0 | 0 |", lines)
         self.assertIn("| 0 | 1 | 0 |", lines)
         self.assertIn("| 1 | 0 | 1 |", lines)
+
+    def test_kyss_is_corpus_ratio_not_case_mean(self):
+        cases = [
+            accuracy.Case("fixture", i, "word-full-writing", "gov", "a", "阿", "")
+            for i in range(2)
+        ]
+        base = {
+            cases[0].ref: {"picks": 1, "pages": 0, "error_pos": -1},
+            cases[1].ref: {"picks": 1, "pages": 9, "error_pos": -1},
+        }
+        head = {key: dict(value) for key, value in base.items()}
+        lines = "\n".join(accuracy.selection_report(cases, base, head))
+        # 2 个理想键 / (2 个理想键 + 9 次翻页) = 0.182；不是 (1 + 0.1) / 2。
+        self.assertIn("| all | 2 | 0.182 | 0.182 |", lines)
 
     def test_inconclusive_interval_stops_release_but_not_nightly(self):
         cases = [(accuracy.Case("fixture", i, "word-full-writing", "gov", "a", "阿", str(i)), True)

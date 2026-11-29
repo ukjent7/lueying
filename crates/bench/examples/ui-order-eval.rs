@@ -9,7 +9,7 @@ use std::sync::{Arc, RwLock};
 
 use lueying_core::{Engine, Event, Fuzzy, Key, Script, UserDict, session, set_sim_now};
 use lueying_dict::{Dictionary, gram::Gram};
-use lueying_render::panel::page_bounds;
+use lueying_render::panel::{self, Estimate, Measure, Metrics, page_bounds};
 use lueying_server::config::AppConfig;
 use serde_json::json;
 
@@ -18,10 +18,11 @@ use serde_json::json;
 mod bench;
 
 const USAGE: &str = "ui-order-eval --dict PATH [--gram PATH] [--corpus PATH] \
-    [--page-size 1..9] [--train PATH] [--suggestion-size 1..9] [--rows NEW_PATH]\n\
+    [--page-size 1..9] [--adaptive-strip] [--train PATH] [--suggestion-size 1..9] [--rows NEW_PATH]\n\
     Defaults: dicts/eval-shared-v1.tsv, configured product page size, 5 suggestions.\n\
     TSV: input/expected[/context] or category/source/input/expected[/context].\n\
     Prints JSON summary; --rows writes per-case metrics without input or expected text.\n\
+    --adaptive-strip uses the real candidate-strip capacity (1..9) instead of fixed --page-size.\n\
     --train enables the hypothetical, unpaged NextWord bar; one key accepts any visible slot.";
 const DEFAULT_CORPUS: &str = "dicts/eval-shared-v1.tsv";
 const MAX_PICKS: usize = 16;
@@ -149,12 +150,29 @@ fn location(index: usize, page_size: usize, len: usize) -> (usize, usize) {
     (page, index - page_bounds(page, page_size, len).start)
 }
 
+/// 与产品固定条一致：按当前候选的自然宽度算 1..=9 条/页。
+fn strip_page_size(engine: &Engine) -> usize {
+    let metrics = Metrics::standard();
+    let estimate = Estimate;
+    panel::strip_capacity(
+        engine
+            .candidates()
+            .iter()
+            .map(|text| estimate.width(text, metrics.text)),
+        &metrics,
+    )
+    .max(1)
+}
+
 /// Type first, then mimic the shared benchmark's longest-prefix choice.
 /// Count a path only if the physical keys actually commit the expected text and finish.
-fn finish(engine: &mut Engine, expected: &str) -> Option<(usize, usize)> {
+fn finish(engine: &mut Engine, expected: &str, adaptive_strip: bool) -> Option<(usize, usize)> {
     let mut remaining = expected;
     let mut flips = 0;
     for pick in 1..=MAX_PICKS {
+        if adaptive_strip {
+            engine.set_page_size(strip_page_size(engine));
+        }
         let candidates = engine.candidates_detailed();
         let (index, prefix) = candidates
             .iter()
@@ -222,10 +240,18 @@ fn format_opt(value: Option<usize>) -> String {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let mut flags = HashMap::new();
+    let mut adaptive_strip = false;
     while let Some(flag) = args.next() {
         if flag == "--help" || flag == "-h" {
             println!("{USAGE}");
             return Ok(());
+        }
+        if flag == "--adaptive-strip" {
+            if adaptive_strip {
+                return Err("repeated option: --adaptive-strip".into());
+            }
+            adaptive_strip = true;
+            continue;
         }
         if !matches!(
             flag.as_str(),
@@ -325,13 +351,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let (engine_index, ui_index) = ranks(&engine, &expected);
         legacy.add(engine_index);
         ui.add(ui_index);
-        let ui_loc = ui_index.map(|i| location(i, page_size, engine.candidates_detailed().len()));
+        let effective_page_size = if adaptive_strip {
+            strip_page_size(&engine)
+        } else {
+            page_size
+        };
+        let ui_loc =
+            ui_index.map(|i| location(i, effective_page_size, engine.candidates_detailed().len()));
         if let Some((page, slot)) = ui_loc {
             *page_counts.entry(page + 1).or_insert(0usize) += 1;
             *slot_counts.entry(slot + 1).or_insert(0usize) += 1;
         }
         let path = typed_without_commit
-            .then(|| finish(&mut engine, &expected))
+            .then(|| finish(&mut engine, &expected, adaptive_strip))
             .flatten();
         let path_keys = path.map(|(picks, flips)| input_keys + picks + flips);
         if let Some(((picks, flips), total)) = path.zip(path_keys) {
@@ -393,7 +425,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         out.flush()?;
     }
     let summary = json!({
-        "cases": cases.len(), "page_size": page_size,
+        "cases": cases.len(), "page_size": page_size, "adaptive_strip": adaptive_strip,
         "engine_order": legacy.json(),
         "ui_order": {
             "ranks": ui.json(), "first_page_hits": page_counts.get(&1).copied().unwrap_or(0),
@@ -446,6 +478,6 @@ mod tests {
         let index = visible.expect("the text candidate is visible");
         assert!(index > legacy.expect("legacy text candidate"));
         assert_eq!(ranks(&engine, "Open Settings"), (None, None));
-        assert_eq!(finish(&mut engine, "\u{4ee5}"), Some((1, index)));
+        assert_eq!(finish(&mut engine, "\u{4ee5}", false), Some((1, index)));
     }
 }

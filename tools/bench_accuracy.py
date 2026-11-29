@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import math
+import random
 import re
 import subprocess
 import tempfile
@@ -356,18 +357,6 @@ def kyss(picks: int, pages: int) -> float | None:
     return picks / (picks + pages)
 
 
-def _mean_ci(values: list[float]) -> tuple[float, float]:
-    n = len(values)
-    if n == 0:
-        return 0.0, 0.0
-    mean = sum(values) / n
-    if n == 1:
-        return mean, 0.0
-    var = sum((value - mean) ** 2 for value in values) / (n - 1)
-    half = 1.959963984540054 * (var / n) ** 0.5
-    return mean, half
-
-
 def _bucket(group: str) -> str:
     return group or "other"
 
@@ -385,25 +374,42 @@ def _length_bucket(chars: int) -> str:
 
 
 def _selection_row(label: str, scope: list[Case], base: dict, head: dict) -> str:
-    pairs = []
+    # KySS 是语料级比值:总理想键 / 总实际键；不是每条用例比值的平均。
+    rows = []
     for c in scope:
-        before = kyss(base[c.ref]["picks"], base[c.ref]["pages"])
-        after = kyss(head[c.ref]["picks"], head[c.ref]["pages"])
-        if before is not None and after is not None:
-            pairs.append((before, after))
+        bp, bg = base[c.ref]["picks"], base[c.ref]["pages"]
+        hp, hg = head[c.ref]["picks"], head[c.ref]["pages"]
+        if bp >= 0 and hp >= 0:
+            rows.append((bp, bg, hp, hg))
     base_stuck = sum(base[c.ref]["picks"] < 0 for c in scope)
     head_stuck = sum(head[c.ref]["picks"] < 0 for c in scope)
-    if not pairs:
+    if not rows:
         return f"| {label} | 0 | - | - | - | - | {base_stuck} | {head_stuck} |"
-    before_mean = sum(a for a, _ in pairs) / len(pairs)
-    after_mean = sum(b for _, b in pairs) / len(pairs)
-    diffs = [b - a for a, b in pairs]
-    _, half = _mean_ci(diffs)
-    delta = 100 * sum(diffs) / len(diffs)
+    base_keys = sum(r[0] for r in rows)
+    base_pages = sum(r[1] for r in rows)
+    head_keys = sum(r[2] for r in rows)
+    head_pages = sum(r[3] for r in rows)
+    before = base_keys / (base_keys + base_pages)
+    after = head_keys / (head_keys + head_pages)
+    diffs = []
+    # 固定种子，报告可复现；bootstrap 单位是用例，不是独立用户。
+    rng = random.Random(20261129)
+    n = len(rows)
+    observed = after - before
+    boot = []
+    for _ in range(500):
+        sample = [rows[rng.randrange(n)] for _ in range(n)]
+        bp = sum(r[0] for r in sample)
+        bg = sum(r[1] for r in sample)
+        hp = sum(r[2] for r in sample)
+        hg = sum(r[3] for r in sample)
+        boot.append(hp / (hp + hg) - bp / (bp + bg))
+    boot.sort()
+    lo = boot[int(0.025 * (len(boot) - 1))]
+    hi = boot[int(0.975 * (len(boot) - 1))]
     return (
-        f"| {label} | {len(pairs)} | {before_mean:.3f} | {after_mean:.3f} | "
-        f"{delta:+.2f} | [{100 * (sum(diffs) / len(diffs) - half):+.2f}, "
-        f"{100 * (sum(diffs) / len(diffs) + half):+.2f}] | {base_stuck} | {head_stuck} |"
+        f"| {label} | {n} | {before:.3f} | {after:.3f} | {100 * observed:+.2f} | "
+        f"[{100 * lo:+.2f}, {100 * hi:+.2f}] | {base_stuck} | {head_stuck} |"
     )
 
 
@@ -413,10 +419,10 @@ def selection_report(cases: list[Case], base: dict, head: dict) -> list[str]:
         "|---|---:|---:|---:|---:|---:|---:|---:|"
     )
     lines = [
-        "### Selection cost (KySS)",
+        "### Selection cost (KySS, adaptive candidate strip)",
         "",
-        "KySS = 理想选择键 / 实际选择键；1 表示每次都在当前页首项，翻页越多越低。",
-        "Delta 为 Head - Base；CI 是逐用例差值的 95% 正态近似，未做多重比较校正。",
+        "KySS = 语料总理想选择键 / 总实际选择键；按候选条真实自适应页大小计，1 表示每次都在当前页首项，翻页越多越低。",
+        "Delta 为 Head - Base；CI 是固定种子的用例级 bootstrap 95% 区间，不是独立用户置信区间。",
         "",
         header,
     ]
