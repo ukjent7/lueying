@@ -1,0 +1,4 @@
+# ballot-sha256 6e38c603a730fd8105a25190a1444c13d73fc9f9be3713c2bafcff04e5ee2d6f
+# Complete terms or self-contained conventional UI commands with a clear reading.
+# A readable sentence fragment is not, by itself, a new dictionary headword.
+3 6 10 32 49 70 82 83 84 88 91 106 110 116 129 131 133 134 139 145 149 153 164 171 187 193 197 202 218 219 224

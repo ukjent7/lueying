@@ -223,6 +223,19 @@ impl Reranker {
         self.score(context, candidates)
     }
 
+    pub(crate) fn prefilter_scores(&self, context: &str, words: &[&str]) -> Vec<f32> {
+        const BLOCK: usize = 16;
+        let longest = words.iter().map(|s| s.chars().count()).max().unwrap_or(0);
+        let prefix = self
+            .model
+            .run_prefix(&self.model.prefix_tokens(context, longest));
+        let mut out = Vec::with_capacity(words.len());
+        for chunk in words.chunks(BLOCK) {
+            out.extend(self.model.score_from_prefix(&prefix, chunk, None));
+        }
+        out
+    }
+
     /// Compare connecting the last committed word with starting a new sentence after it.
     pub(crate) fn adjacency_contradicts(&self, left: &str, leader: &str, challenger: &str) -> bool {
         let width = leader.chars().count();

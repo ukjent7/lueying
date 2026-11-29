@@ -1,0 +1,46 @@
+# Chosen before constructing the donor vocabulary. No item here nominates a dictionary entry.
+ui	typed	jianweitu	键位图
+ui	typed	caozuolan	操作栏
+ui	typed	lianxiangci	联想词
+ui	typed	pinyinma	拼音码
+ui	typed	xinzengye	新增页
+ui	typed	shuxiequ	书写区
+ui	typed	anjianyin	按键音
+ui	typed	daixuanzi	待选字
+ui	typed	bianmazu	编码组
+ui	typed	shuxingkuang	属性框
+ui	typed	pianhaoxiang	偏好项
+ui	typed	duanluohao	段落号
+everyday	typed	suliaodai	塑料袋
+everyday	typed	chongdianzhuang	充电桩
+everyday	typed	doujiangji	豆浆机
+everyday	typed	jiuyilou	旧衣篓
+everyday	typed	shoufengqin	手风琴
+everyday	typed	yushisuo	浴室锁
+everyday	typed	guojiaojia	锅脚架
+everyday	typed	hupingtao	护屏套
+everyday	typed	menkoudian	门口垫
+everyday	typed	jiaobuquan	胶布圈
+everyday	typed	yuanyizhui	园艺锥
+everyday	typed	paiqishan	排气扇
+free	typed	maotiaochuang	猫跳窗
+free	typed	youchuitang	又吹糖
+free	typed	shushangshuang	树上霜
+free	typed	yingdiaoyu	鹰叼鱼
+free	typed	renkangxiang	人扛箱
+free	typed	yaozhenxian	咬针线
+free	typed	huantuoding	换托钉
+free	typed	chaxiaopiao	查小票
+free	typed	tongfengkou	通风口
+free	typed	xianbupai	先不排
+free	typed	kuaihediao	快喝掉
+free	typed	baozhentao	抱枕套
+fuzzy	typed	jiangweitu	键位图
+fuzzy	typed	shuxinkuang	属性框
+fuzzy	typed	shoufengqing	手风琴
+fuzzy	typed	yusisuo	浴室锁
+fuzzy	typed	yindiaoyu	鹰叼鱼
+fuzzy	typed	caxiaopiao	查小票
+context	typed	lianxiangci	联想词	打到这里会显示
+context	typed	yushisuo	浴室锁	师傅上门来修
+context	typed	xianbupai	先不排	不着急的话就

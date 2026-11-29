@@ -4,6 +4,11 @@
 //!
 //! 用法:`lueying-bench pool-dump --dict <主词典> --rerank-dir <模型目录>
 //!   [--gram <搭配表>] [--corpus <语料>] [--cases N] [--out <文件>]`
+//! `--page-orders` instead captures displayed candidates and their decoder word
+//! boundaries before and after the shared benchmark's rerank, for offline replay.
+//! `--prefix-routes` replays alternative first-page layouts with real selection keys.
+//! `--prefix-endings` takes a previously nominated prefix in the expected column, not a gold phrase.
+//! `--word-pages` records complete-target ranks and checks direct selection for non-public-suite probes.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -13,10 +18,14 @@ use lueying_core::{Engine, Fuzzy, Key};
 use lueying_dict::Dictionary;
 use lueying_dict::gram::Gram;
 use lueying_rerank::Rerank;
+use serde_json::json;
 
 use crate::bench;
 use crate::rerank;
 use crate::shared;
+
+mod prefix;
+mod word;
 
 fn value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     args.iter()
@@ -50,12 +59,49 @@ fn json_str(text: &str) -> String {
 }
 
 fn dump_case(ctx: &Ctx, case: &shared::Case) -> String {
+    if ctx.mode == Mode::WordPages {
+        return word::capture(ctx, case).to_string();
+    }
+    if ctx.mode == Mode::PrefixRoutes {
+        return prefix::capture(ctx, case).to_string();
+    }
+    if ctx.mode == Mode::PrefixEndings {
+        return prefix::endings(ctx, case).to_string();
+    }
     let mut engine = ctx.engine();
     // 与 learn-sim 的 type_key 同口径:先 Esc 再设上文。
     engine.process(Key::Esc);
     engine.set_context(case.context);
     for c in case.input.chars() {
         engine.process(Key::Letter(c));
+    }
+    if ctx.mode == Mode::PageOrders {
+        let page = |engine: &Engine| {
+            engine
+                .candidates_detailed()
+                .iter()
+                .map(|c| {
+                    json!({
+                        "t": c.text, "w": c.words,
+                        "eligible": c.full && !c.learned && !c.attested_context
+                            && !c.rejected && !c.no_learn && !c.quick && !c.pinned
+                            && !c.correction && !c.completion && !c.weaker_reading
+                            && !c.needs_clause_prefix,
+                        "eval": !c.no_learn && !c.quick,
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let immediate = page(&engine);
+        let skip = lueying_core::session::pinned_candidates(&engine);
+        let mut four = Rerank::new(&ctx.models.four);
+        let mut five = Rerank::new(&ctx.models.five);
+        shared::apply_rerank(&mut engine, &mut four, &mut five, case.expected);
+        return json!({
+            "cat": case.category, "input": case.input, "expected": case.expected,
+            "ctx": case.context, "skip": skip, "engine": immediate, "settled": page(&engine),
+        })
+        .to_string();
     }
     let snap = rerank::snapshot(&engine);
     let detailed = engine.candidates_detailed();
@@ -122,11 +168,21 @@ fn dump_case(ctx: &Ctx, case: &shared::Case) -> String {
     out
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Scores,
+    PageOrders,
+    PrefixRoutes,
+    PrefixEndings,
+    WordPages,
+}
+
 struct Ctx {
     dict: Arc<Dictionary>,
     gram: Option<Arc<Gram>>,
     models: rerank::Models,
     profile: Option<Arc<str>>,
+    mode: Mode,
 }
 
 impl Ctx {
@@ -167,11 +223,36 @@ pub fn run(args: &[String]) -> i32 {
     };
     let leaked: &'static str = Box::leak(body.into_boxed_str());
     let (cases, malformed) = shared::cases(leaked);
+    let modes: Vec<_> = args
+        .iter()
+        .filter_map(|arg| match arg.as_str() {
+            "--page-orders" => Some(Mode::PageOrders),
+            "--prefix-routes" => Some(Mode::PrefixRoutes),
+            "--prefix-endings" => Some(Mode::PrefixEndings),
+            "--word-pages" => Some(Mode::WordPages),
+            _ => None,
+        })
+        .collect();
+    let mode = modes.first().copied().unwrap_or(Mode::Scores);
+    if modes.len() > 1
+        || (matches!(
+            mode,
+            Mode::PrefixRoutes | Mode::PrefixEndings | Mode::WordPages
+        ) && value(args, "--side-profile").is_some())
+    {
+        eprintln!("use one output mode and an isolated engine for prefix experiments");
+        return 2;
+    }
+    if mode != Mode::Scores && (malformed != 0 || cases.is_empty() || gram.is_none()) {
+        eprintln!("page capture requires valid cases and a readable collocation table");
+        return 2;
+    }
     let cases: Vec<shared::Case> = cases.into_iter().take(limit).collect();
     let ctx = Arc::new(Ctx {
         dict: Arc::new(dict),
         gram,
         models,
+        mode,
         profile: value(args, "--side-profile")
             .and_then(|path| std::fs::read_to_string(path).ok())
             .map(Arc::from),

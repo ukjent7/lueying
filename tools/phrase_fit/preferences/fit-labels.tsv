@@ -1,0 +1,63 @@
+# Key / acceptable indices / clearly strained indices. Others explicitly abstain.
+# ballot-sha256 fb8e0952479e2a1707ddaaaa9534defe52b74856be8962e75fa7c0c8c13308e3
+# Indices refer to the hash-shuffled ballot produced by pools.py, not engine ranks.
+banhuapen	5 8	3 6 9 10
+buxiedi	1 5 6 9 10	2 3 4 7 13
+caijietu	4 6 7 9 11	3 8 10
+caizhidai	4 9 10 11	1 2 6 13
+chanmingjiao	3 9 12	5 8 10
+chaodouya	5 7	1 3 8 10 12
+chuanmianao	5 10 13	1 3 4 7 8 12
+cuihuikuan	1 3 10	2 4 5 6 8
+cunshouju	2 9	3 4 5 8
+dengfeiji	2 6 7	3 9 11
+dunpaigu	10 13	2 4 6 8 9
+duosuanni	1 3 6 7 12	9 11
+fatongzhi	2	4 5 8
+fengcaimi	6	3 4 7 11
+fuhetuzhi	1 2 3 4 7	5 8 9 12
+gaishijian	3 7 10 11 13	2 6 9
+gangguoqi	5 7 8	1 3 9 10 12
+ganmoban	5 8 11	2 3 10
+guankongtiao	4 8 9	6 11 12
+guazaipan	5 10 12	2 3 6 7 9
+haikeyong	2 4 6 8	1 5 9 10
+haimeiqu	1 2 8 9	3 7 13
+huancipan	4 6 7 12	1 5 8 10
+jianxiantou	1 2 6 8	3 5 7 9
+jidianhua	4 5 6 8 9	1 10 12
+jieyasuo	1 9 12	5 6 10
+kaisuiliaoji	1	3 4 5 6 7 8 9 10 11
+kanbaobiao	4 5 6 7	8
+kaochuangzuo	3 5 7 9	1 8 10
+keyituo	1 4 5 6 10 11	7 9
+kouwenlu	6 9	1 2 5 8 11
+laomianbing	1 6	2 3 8 10 11 12
+liangwankuai	3 6 12	5 9
+linshuihu	1 2 8	3 6 9 12 13
+machicao	2 4	1 6 9 12
+niaozhuochong	2	3 5 7 10 12
+paichangdui	4 6 9 12	7 8 13
+paoceshi	1 2 4 5 7 10	8 11 12 13
+pinhuacha	2 6 9 12	5 8 11
+qiejiangsi	5 7 12 13	2 3 8
+qinghuancun	1 2 4	3 6 8 10
+shaibeizi	2 3 5 6 9	1 4 8
+shangcheshi	2 3 5 6 9	4 10 12
+shaodengwo	3 6 7 11	1 4 8 9 10
+shidianchi	1 2 4 5 7 8 10	12 13
+suopingmu	1 6 8	5 7 9 10 11
+taodami	3 9 11	4 6 8 10
+tianyuming	1 3	2 4 7 10
+tingyiting	6 7 11	1 5 8 14
+wenpiaojia	2 9	1 5 6 10 11
+xianbeian	1 6 9 10 11	3 4 7
+xishujia	5 10 13	3 4 8 11 12
+xuansehao	5 12	1 6 10
+yantudou	3 8 11	2 6 9
+youchaole	1 2 4 10	5 7 12
+yuekehu	6 9	2 3 5 10 13
+yuyaogou	6 12	1 2 3 5 7 9 13
+zaizhuyi	5 6 12	1 3 4 8 13
+zheyusan	2 3 6 7 10 12	1 8 11
+zhuangchajian	9 11	1 5 7 10 12
