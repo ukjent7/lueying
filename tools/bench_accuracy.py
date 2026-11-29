@@ -19,7 +19,7 @@ from pathlib import Path
 from bench_shared import ROOT, mcnemar_exact, normalize, read_result
 
 PROTOCOL = "accuracy-v1"
-BASE_REV = "d8ec6a6af3b746eaaa8dc0501a69ffd4b8b4e205"
+BASE_REV = "a51ba9e8b91f370d6c460c0768391422766506ad"
 SNAPSHOT = ROOT / "tools/bench-quick-v1.json"
 DEV = ("eval-v2-dev.tsv", "eval-v3-dev.tsv")
 TEST = ("eval-v2-test.tsv", "eval-v3-test.tsv")
