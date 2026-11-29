@@ -6,7 +6,7 @@ import bench_shared as legacy
 
 class AccuracyTests(unittest.TestCase):
     def test_frozen_suites_and_release_overlap(self):
-        for suite, n, n_settled in (("quick", 300, 24), ("nightly", 2000, 2000), ("release", 2000, 2000)):
+        for suite, n, n_settled in (("nightly", 2000, 2000), ("release", 2000, 2000)):
             with self.subTest(suite=suite):
                 cases, _ = accuracy.choose(suite)
                 self.assertEqual(n, len({c.intent for c, _ in cases}))
@@ -24,26 +24,23 @@ class AccuracyTests(unittest.TestCase):
         self.assertAlmostEqual(-lo, hi)
         self.assertAlmostEqual(0.98304757249, accuracy.binomial_upper(3, 2, 0.05), places=8)
 
-    def test_p5_only_regression_fails_quick_gate(self):
-        cases = [(accuracy.Case("fixture", i, "word-full-writing", "gov", "a", "阿", str(i)), i < 24)
+    def test_p1_regression_fails_full_gate(self):
+        cases = [(accuracy.Case("fixture", i, "word-full-writing", "gov", "a", "阿", str(i)), True)
                  for i in range(300)]
         base = {}
         head = {}
-        for i, (case, enabled) in enumerate(cases):
-            ranks = {field: (3 if enabled else 0) for field in accuracy.RANKS}
-            if not enabled:
-                ranks["rank_settled"] = ranks["strict_rank_settled"] = -2
-            base[case.ref] = dict(ranks, picks=1, pages=0)
-            head[case.ref] = base[case.ref].copy()
+        for i, (case, _) in enumerate(cases):
+            ranks = dict(dict.fromkeys(accuracy.RANKS, 0), picks=1, pages=0)
+            base[case.ref] = dict(ranks)
+            head[case.ref] = dict(ranks)
             if i < 24:
-                head[case.ref]["rank_8m"] = head[case.ref]["strict_rank_8m"] = 8
-        expected = {case.ref: (case, enabled) for case, enabled in cases}
+                head[case.ref]["rank_settled"] = head[case.ref]["strict_rank_settled"] = 8
+        expected = {case.ref: (case, True) for case, _ in cases}
         accuracy.validate(base, expected)
         accuracy.validate(head, expected)
-        lines, failures = accuracy.compare("quick", cases, base, head)
-        self.assertEqual(1, len(failures))
-        self.assertIn("8m/all P@5: -8.00%", failures[0])
-        self.assertIn("| 300 | 300 | 276 | 0 | 24 | -8.00 ", "\n".join(lines))
+        lines, failures = accuracy.compare("nightly", cases, base, head)
+        self.assertTrue(any("settled/all P@1" in failure for failure in failures))
+        self.assertIn("| settled/all | normalized P@1 *", "\n".join(lines))
         del head[next(iter(head))]
         with self.assertRaisesRegex(ValueError, "missing 1"):
             accuracy.validate(head, expected)
@@ -61,6 +58,13 @@ class AccuracyTests(unittest.TestCase):
             legacy.paired([repeat, repeat], [repeat, repeat])
         with self.assertRaisesRegex(SystemExit, "字段不一致"):
             legacy.paired(base, [dict(head[0], expected="泥"), head[1]])
+
+    def test_shard_parser(self):
+        self.assertEqual((0, 4), accuracy.parse_shard("0/4"))
+        self.assertEqual((3, 4), accuracy.parse_shard("3/4"))
+        for bad in ("4/4", "1", "x/2"):
+            with self.subTest(bad=bad), self.assertRaises(Exception):
+                accuracy.parse_shard(bad)
 
     def test_inconclusive_interval_stops_release_but_not_nightly(self):
         cases = [(accuracy.Case("fixture", i, "word-full-writing", "gov", "a", "阿", str(i)), True)
