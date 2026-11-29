@@ -777,7 +777,7 @@ pub static SETTINGS: &[SettingDef] = &[
     SettingDef {
         key: "ui_material",
         title: "候选窗材质",
-        detail: "液态玻璃通透可调,黑瓷保留不透明胎体和环境反光",
+        detail: "液态玻璃可调磨砂,黑瓷用不透明的石墨底色衬出选中项",
         value: ValueType::Enum(&["glass", "ceramic"]),
         default: DefaultValue::Text("glass"),
         ui: Some(UiDef {

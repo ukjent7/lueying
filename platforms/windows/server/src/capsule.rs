@@ -1,8 +1,7 @@
-//! 选中胶囊的灯光材质:候选窗与设置预览共用。
+//! 选中胶囊的共享材质:候选窗与设置预览共用。
 //!
-//! 这里刻意不用釉面:胶囊中心保持不透明的主题色,文字对比不被高光
-//! 稀释;光只放在轮廓与外溢光里。外溢光垫在实色胶囊后面,即使很强
-//! 也不会回到「边缘亮、中心透底」的空心观感。
+//! 胶囊中心保持不透明的主题色,文字对比不被高光稀释;黑瓷只在
+//! 共享面上另加轻微的瓷质棱线与同色阴影。
 
 use lueying_render::panel::{self, Rect};
 use rune::{Color, El, el};
@@ -23,7 +22,7 @@ pub fn selection_capsule(rect: Rect, scale: f32, fill: Color, high_contrast: boo
     }
 
     let stroke = scale.max(0.75);
-    // 真光时代不再贴假光晕:黑瓷里胶囊是真的光源,光池由 rune-light
-    // 物理辐射;玻璃里它是踏实的实色元件。保留上下棱线只做塑形。
+    // 候选窗不做全窗光照:黑瓷与玻璃里它都是踏实的实色元件。
+    // 保留上下棱线只做塑形。
     capsule.border_gradient(stroke, Color::WHITE.alpha(0.34), Color::BLACK.alpha(0.14))
 }

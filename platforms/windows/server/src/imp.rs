@@ -244,6 +244,7 @@ pub(super) struct State {
     pub(super) chinese: AtomicBool,
     /// 全局全角/半角:Shift+Space 或系统转换模式切换;新会话上线时跟随。
     pub(super) fullwidth: AtomicBool,
+    memory: Option<Arc<crate::residency::Budget>>,
 }
 
 /// 调试快照专用状态:按生产 [`State`] 的形状填默认值,不读配置、不碰
@@ -290,11 +291,23 @@ pub(crate) fn visual_state() -> Arc<State> {
         config_path: None,
         chinese: AtomicBool::new(true),
         fullwidth: AtomicBool::new(false),
+        memory: None,
     })
 }
 
 /// 管道与候选窗共用的请求入口;实现放在 `request` 子模块。
 pub(crate) fn handle(state: &State, req: Request) -> Reply {
+    if matches!(
+        &req,
+        Request::Key { .. }
+            | Request::Expand { .. }
+            | Request::Page { .. }
+            | Request::Pick { .. }
+            | Request::ScrollTo { .. }
+    ) && let Some(budget) = &state.memory
+    {
+        budget.input();
+    }
     request::dispatch(state, req)
 }
 
@@ -493,6 +506,7 @@ pub(super) fn real_main() {
         println!("已有 lueying-server 在运行,本进程退出");
         return;
     };
+    let memory = crate::residency::Budget::start();
     // 三档降级:二进制(mmap 零解析) → 文本(兼容旧数据) → 内置迷你词库。
     // 对应 WeType 的 "safe mode, just load buildin dict":词典坏了输入法仍可用。
     let loaded = ["main.pyd", "main.tsv"].iter().find_map(|name| {
@@ -624,6 +638,7 @@ pub(super) fn real_main() {
         config_path,
         chinese: AtomicBool::new(true),
         fullwidth: AtomicBool::new(false),
+        memory,
     });
     {
         // 外观补丁到达:叫醒候选窗重绘。状态对象只弱引用,不随宿主连接成环。

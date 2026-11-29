@@ -212,12 +212,14 @@ pub(super) fn mount_overlay(key: &str, card: El, layers: &mut Vec<El>, scrim: Co
 }
 
 /// 调试快照:独立进程渲染真实候选外观设置页并写 PNG,不读配置、不开窗口、
-/// 不接管道。default 常规宽度,stress 窄窗 + 竖排 + 大字号 + 9 候选。
+/// 不接管道。default/stress 保留;材质场景固定系统透明开关,只改草稿材质。
 #[cfg(debug_assertions)]
-pub fn snap_candidate(stress: bool, output: String) -> Result<(), String> {
+pub fn snap_candidate(scene: &str, output: String) -> Result<(), String> {
+    let stress = scene == "stress";
     let mut state = State {
         appearance: Some(theme::Appearance::Dark),
         reduced_motion: Some(true),
+        transparency: Some(true),
         ..State::default()
     };
     state.core.settings.page = PageId::Candidate;
@@ -226,12 +228,89 @@ pub fn snap_candidate(stress: bool, output: String) -> Result<(), String> {
     } else {
         (960.0, 680.0)
     };
+    if scene == "sequence" {
+        state.core.settings.cfg.ui_glass_frost = 0.0;
+    }
     if stress {
         state.core.settings.cfg.ui_layout = config::UiLayout::Vertical;
         state.core.settings.cfg.ui_font = config::UiFont::Large;
         state.core.settings.cfg.page_size = 9;
     }
+    match scene {
+        "default" | "stress" | "sequence" => {}
+        "clear" => {
+            state.core.settings.cfg.ui_glass_frost = 0.0;
+        }
+        "frosted" => {
+            state.core.settings.cfg.ui_glass_frost = 1.0;
+        }
+        "solid" => {
+            state.core.settings.cfg.effects = false;
+            state.core.settings.cfg.ui_glass_frost = 0.0;
+        }
+        "ceramic" => {
+            state.core.settings.cfg.ui_material = config::UiMaterial::Ceramic;
+        }
+        "contrast" => {
+            state.core.settings.cfg.ui_material = config::UiMaterial::Ceramic;
+            state.appearance = Some(theme::Appearance::HighContrast);
+        }
+        _ => return Err(format!("未知场景: {scene}")),
+    }
+    if scene == "sequence" {
+        return snap_sequence(state, output);
+    }
     snap_state(state, size, output)
+}
+
+/// 调试序列专用的草稿时钟;生产设置轮询不参与这条固定时间线。
+#[cfg(debug_assertions)]
+fn sequence_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let frost = if (0.25..1.0).contains(&now) { 1.0 } else { 0.0 };
+    if now < 1.0 {
+        tx.wake_after(Duration::from_secs_f64(if now < 0.25 {
+            0.25 - now
+        } else {
+            1.0 - now
+        }));
+    }
+    if s.core.settings.cfg.ui_glass_frost == frost {
+        return false;
+    }
+    s.core.settings.cfg.ui_glass_frost = frost;
+    tx.instant();
+    true
+}
+
+/// 同一挂载窗口的磨砂草稿序列:90 帧覆盖 0.15/0.55/1.4s 三个采样点。
+#[cfg(debug_assertions)]
+fn snap_sequence(state: State, output: String) -> Result<(), String> {
+    let spec = AppSpec {
+        families: ("Noto Sans SC", "Noto Sans SC"),
+        poll: Some(sequence_poll),
+        ..AppSpec::new(
+            "Lueying Settings Sequence",
+            (960.0, 680.0),
+            State::default,
+            view,
+        )
+    };
+    let dir = output;
+    App::new(spec)
+        .tab_visits_controls(true)
+        .compositor(PreviewFx::new(preview_fetch))
+        .init(move || state)
+        .args([
+            "--frames".into(),
+            "90".into(),
+            "--fps".into(),
+            "60".into(),
+            "--scale".into(),
+            "1".into(),
+            "--out".into(),
+            dir,
+        ])
+        .try_run()
 }
 
 #[cfg(debug_assertions)]
@@ -242,6 +321,7 @@ pub(super) fn snap_state(state: State, size: (f32, f32), output: String) -> Resu
     };
     App::new(spec)
         .tab_visits_controls(true)
+        .compositor(PreviewFx::new(preview_fetch))
         .init(move || state)
         .args([
             "--snap".into(),

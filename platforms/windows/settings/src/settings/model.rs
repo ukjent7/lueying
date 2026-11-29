@@ -47,12 +47,25 @@ pub struct SegmentOption {
     pub tint: Option<u32>,
 }
 
+/// 候选预览的固定样例词;页面模型与 GPU fetch 共用同一份静态数据。
+pub const PREVIEW_WORDS: &[&str] = &[
+    "掠影",
+    "略影",
+    "掠映",
+    "月影",
+    "略映",
+    "曾在夜色中捕捉一瞬微光并把这段很长的候选放进列表检查截断效果",
+    "掠鹰",
+    "略应",
+    "掠缨",
+];
+
 /// 候选窗预览的样式与样例候选。设置页改字号、排列或主题色时,
 /// 同一份数据直接重画,不经过真实候选窗进程。
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CandidatePreview {
-    /// 强调色。
-    pub accent: u32,
+    /// 强调色预设下标。
+    pub accent: usize,
     /// 候选文字缩放倍数。
     pub font_scale: f32,
     /// true 为竖排,false 为横排。
@@ -60,7 +73,29 @@ pub struct CandidatePreview {
     /// 每页候选数。
     pub page_size: usize,
     /// 样例候选。
-    pub candidates: Vec<String>,
+    pub candidates: &'static [&'static str],
+    /// 候选窗材质。
+    pub material: lueying_server::config::UiMaterial,
+    /// 玻璃磨砂量。
+    pub frost: f32,
+    /// 候选窗动效/材质总开关。
+    pub effects: bool,
+}
+
+impl CandidatePreview {
+    /// 从未保存草稿构造预览输入;实时窗口与 compositor fetch 共用。
+    pub fn from_config(cfg: &lueying_server::config::AppConfig) -> Self {
+        Self {
+            accent: cfg.ui_accent,
+            font_scale: cfg.ui_font.factor(),
+            vertical: cfg.ui_layout == lueying_server::config::UiLayout::Vertical,
+            page_size: cfg.page_size,
+            candidates: PREVIEW_WORDS,
+            material: cfg.ui_material,
+            frost: cfg.ui_glass_frost,
+            effects: cfg.effects,
+        }
+    }
 }
 
 impl SegmentOption {

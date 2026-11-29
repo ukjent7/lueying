@@ -61,8 +61,16 @@ pub(crate) struct Shared {
     pub langbar_sink: RefCell<Option<ITfLangBarItemSink>>,
     /// TSF 候选 UI 元素管理器;激活时缓存,停用时清空。
     pub ui_mgr: RefCell<Option<ITfUIElementMgr>>,
-    /// 布局变化触发的光标重报已排队;合并连续 reflow。
-    pub caret_pending: Cell<bool>,
+    /// 布局变化触发的光标重报已排队;值是排队时的组合/焦点代次。
+    pub caret_pending: Cell<Option<u64>>,
+    /// 组合/焦点代次;异步只读回调不得清或报告更新后的状态。
+    pub caret_generation: Cell<u64>,
+    /// 组合开始时的 context 静态 transitory 标志;只作同格证据之一。
+    pub context_transitory: Cell<bool>,
+    /// 当前组合/焦点作用域内的候选锚点策略。
+    pub caret_anchor: RefCell<crate::edit::caret::anchor::Anchor>,
+    /// 最近一次成功送达 Server 的 accepted 坐标;失败留待下次真实测量重试。
+    pub caret_delivered: Cell<Option<(i32, i32, i32, i32)>>,
     /// 当前候选 UI 元素 ID;`UI_ID_NONE` 表示没有登记。
     pub ui_id: Cell<u32>,
     /// 宿主是否接管候选绘制;Server 据此收起自己的候选窗。
@@ -86,6 +94,12 @@ impl Shared {
     pub(crate) fn bump_context_epoch(&self) {
         self.context_epoch
             .set(self.context_epoch.get().wrapping_add(1));
+        self.caret_generation
+            .set(self.caret_generation.get().wrapping_add(1));
+        self.caret_pending.set(None);
+        self.caret_anchor.borrow_mut().reset();
+        self.caret_delivered.set(None);
+        self.context_transitory.set(false);
         self.probing.set(false);
     }
 
@@ -216,7 +230,11 @@ impl TextService {
                 ui_mgr: RefCell::new(None),
                 ui_id: Cell::new(crate::ui_element::UI_ID_NONE),
                 ui_host_draws: Cell::new(false),
-                caret_pending: Cell::new(false),
+                caret_pending: Cell::new(None),
+                caret_generation: Cell::new(0),
+                context_transitory: Cell::new(false),
+                caret_anchor: RefCell::new(Default::default()),
+                caret_delivered: Cell::new(None),
                 ui_snapshot: RefCell::new(crate::ui_element::Snapshot::default()),
             }),
             tap: KeyTap::new(),

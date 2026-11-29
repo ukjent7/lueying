@@ -29,9 +29,9 @@
 | C2 · 实底选中轮廓（A3、W2） | 用于识别选中的填充与相邻实底至少 3:1。 | **色值通过**：6 个预设最低值分别为浅色选择面板 `#ffffff` 上 **4.5479:1**、深色选择面板 `#202127` 上 **3.5295:1**、深色预设配黑瓷 `#1b1c20` 上 **3.7433:1**。动态玻璃和扩展传入的任意主题色不在这组数据内。 |
 | C3 · 选择面板元数据（A3、W1） | 数量、位置与快捷提示达到 4.5:1。 | **默认色值通过**：浅色 `#6a6e77` / `#ffffff` 为 **5.1100:1**，深色 `#8e929c` / `#202127` 为 **5.1533:1**。 |
 | C4 · 系统辅助功能（A3） | 切换系统高对比、关闭透明度后，文字、状态和控件仍可辨。 | **部分有证据**：[选择面板](evidence/picker-contrast.png)、候选窗 [横条](evidence/candidate-strip-contrast.png) / [棋盘](evidence/candidate-grid-contrast.png) 走系统色分支。[修复前棋盘](evidence/candidate-grid-contrast-before.png) 的箭头和滚动滑块走低强调灰色；修复后均使用实色系统正文色，滚动滑块未被轨道底色盖住。普通黑瓷两张截图逐字节不变。未切换 Windows 系统高对比主题，也未测试其他系统配色、关闭透明度或实机命中。 |
-| M1 · 活玻璃（A2、A3、W1、W2） | 明暗和高频背景中不露角，文字、命令图标和选中态始终可读；黑瓷和暖月辨识度保留。 | **部分有证据**：工具栏 [合成暗底](evidence/glass-dark-100.png) / [合成亮底](evidence/glass-light-100.png) 静态样本中背板铺满轮廓；候选窗 [滚动条纹样本](evidence/candidate-glass-up-live.png) 中，收起时背板既铺满外壳，也继续更新。尚未验证原生桌面捕获、采集排除、系统合成、实时性能或各元素的动态对比。 |
-| M2 · 动效（A4） | 展开/收起时，选中底色始终对应选中文字；旧控件不残留。减少动态效果时，面板不做空间形变。 | **部分有证据**：黑瓷向下展开的 [普通动效](evidence/candidate-motion-normal.png) / [减少动态效果](evidence/candidate-motion-reduced.png)，合成玻璃向上展开的 [普通动效](evidence/candidate-glass-up.png) / [减少动态效果](evidence/candidate-glass-up-reduced.png)。采样帧中内容保持对齐；玻璃向上收起时外壳底边留在固定窗口底边。真实光标定位、同页选中位移和工具栏月相尚未验证。 |
-| X1 · 一致性（A1–A3） | 候选条、展开棋盘、工具栏、选择面板和设置并排观察时属于同一产品，但不能抹掉中文状态字、暖月、玻璃与黑瓷的区别。 | **部分有证据**：对照 [设置预览](evidence/settings-nav-candidate-wide.png)、[候选横条](evidence/candidate-strip.png)、[工具栏](evidence/ceramic-100.png)和[选择面板](evidence/picker-dark.png)。预览复用候选行矩形、字号比例和圆角；工具栏保留中文状态和月相，选择面板保留独立的标题、列表和页脚。真实桌面上的组合效果尚未验证。 |
+| M1 · 活玻璃（A2、A3、W1、W2） | 明暗和高频背景中不露角，文字、命令图标和选中态始终可读；黑瓷和暖月辨识度保留。 | **部分有证据**：2026-11-29 的工具栏 合成暗底 / 合成亮底 静态样本中，捕获加 lens 之上没有整条 scrim，非选中静态字形只有局部描边，月亮沿真实弯月轮廓描边而不是垫黑整盘；黑瓷与玻璃兜底对照中，黑瓷保留暖月环境光而文字/命令笔画不被压暗，捕获不可用时的玻璃兜底是原生实底、不引入暖月发射体（样本用英文状态区分场景）。候选窗 [滚动条纹样本](evidence/candidate-glass-up-live.png) 中，收起时背板既铺满外壳，也继续更新。尚未验证原生桌面捕获、采集排除、系统合成、实时性能或各元素的动态对比。 |
+| M2 · 动效（A4） | 展开/收起时，选中底色始终对应选中文字；旧控件不残留。减少动态效果时，面板不做空间形变。 | **部分有证据**：当前展开与收起动图 中，右端按钮与长轨连续变形，选中胶囊围绕随文字移动的中心伸缩；较早的黑瓷关键帧 只记录共享文字飞行，当时控制轨仍然直接落位。已检查普通与减动效离屏样本，未验证实机交互或帧率。 |
+| X1 · 一致性（A1–A3） | 候选条、展开棋盘、工具栏、选择面板和设置并排观察时属于同一产品，但不能抹掉中文状态字、暖月、玻璃与黑瓷的区别。 | **部分有证据**：设置页的高透、磨砂与黑瓷预览 与实际候选窗共用候选行、选中胶囊、箭头和材质绘制；真实桌面上的组合效果尚未验证。[原设置页](evidence/settings-nav-candidate-wide.png)是只复用几何、未渲染材质的历史样本。 |
 
 色值来自 [`accents.rs`](../../platforms/windows/server/src/accents.rs) 和 [`theme.rs`](../../platforms/windows/server/src/theme.rs)。以 WCAG 的 sRGB 相对亮度计算 `(L亮 + 0.05) / (L暗 + 0.05)`，在比较阈值后才四舍五入。色值计算不是屏幕像素测量，不涵盖抗锯齿、悬停、合成或系统自定义配色。
 
@@ -51,12 +51,16 @@ $exe = ".\target\x86_64-pc-windows-gnu\debug\lueying-server.exe"
 & $exe --visual-toolbar ceramic 1.5 ceramic-150.png
 & $exe --visual-toolbar glass-dark 1 glass-dark-100.png
 & $exe --visual-toolbar glass-light 1 glass-light-100.png
+& $exe --visual-toolbar glass-fallback 1 glass-fallback-100.png
 & $exe --visual-candidate strip candidate-strip.png
 & $exe --visual-candidate grid candidate-grid.png
 & $exe --visual-candidate column-stress candidate-column-stress.png
 $settings = ".\target\x86_64-pc-windows-gnu\debug\lueying-settings.exe"
 & $settings --visual-settings-candidate default settings-candidate.png
 & $settings --visual-settings-candidate stress settings-candidate-stress.png
+foreach ($material in 'clear','frosted','ceramic','solid','contrast') {
+    & $settings --visual-settings-candidate $material "settings-preview-$material.png"
+}
 foreach ($scene in 'input','candidate','extensions','dictionary','about','search') {
     & $settings --visual-settings-page $scene "settings-nav-$scene.png"
 }
@@ -66,6 +70,12 @@ foreach ($scene in 'input','candidate','extensions','dictionary','about','search
 ```
 
 候选窗快照走生产控件树，但固定在静止态，不接入生产事件循环；修复前的棋盘留作历史对照，当前构建不复现旧图。
+
+### 设置页材质预览
+
+三种材质对照 从上到下是同一示例背景上的最高透玻璃、最大磨砂、当时的黑瓷。每行均裁自设置页的原始 1× 快照，背景不取自桌面。第三行保留作旧光照参考；当前预览与候选窗共用下节的石墨釉面，不再从胶囊投射蓝光。
+
+`--visual-settings-candidate sequence <帧目录>` 在**同一个**离屏设置窗口内将磨砂草稿由 0 改到 1，再回到 0，不写配置。在 960×680 样本中，高透与磨砂改变了候选横条范围内的 16,831 个像素，预览区内其余像素不变；调回 0 后，整个预览区与初始图逐像素一致。另查了关闭动态效果时的实底和窄窗大字号竖排九行。这是渲染验证，不是安装版、实机拖动或帧率测试。
 
 ## 复现设置键盘路径
 
@@ -83,8 +93,10 @@ Get-Content -Encoding UTF8 $report
 
 以 60 fps 虚拟时钟渲染，0.25 秒请求展开，1.00 秒请求收起。帧带从左到右、从上到下读取，每三帧保存一张（间隔 50 ms，34 张）。使用黑瓷、固定大小窗口、向下展开；走生产控件树和 Rune 动画，调试驱动模拟形态切换，未经过 TSF 或系统窗口合成。
 
-- **普通动效**：[修复前](evidence/candidate-motion-normal-before.png)第 18 帧可见胶囊先换位置、文字还在滑，第 60 帧选中文字落在胶囊外；[修复后](evidence/candidate-motion-normal.png)文字与胶囊同帧对齐，只让外壳改变高度。展开途中，尚未展开到的行仍会被外壳裁切。
-- **减少动态效果**：[修复前](evidence/candidate-motion-reduced-before.png)第 60 帧还能看到滑块残段；[修复后](evidence/candidate-motion-reduced.png)收起帧只剩横条控件。采样帧中没有中间高度。
+本节下列 2026-11-24 帧带是历史对照：`*-before` 记录更早的「移动但错位」行为，其余帧带记录格子在形态切换提交里瞬移到终态、只有外壳过渡的方案。
+
+- **历史普通动效**：[修复前](evidence/candidate-motion-normal-before.png)第 18 帧可见胶囊先换位置、文字还在滑，第 60 帧选中文字落在胶囊外；[历史即时落地](evidence/candidate-motion-normal.png)文字与胶囊同帧对齐，只让外壳改变高度。展开途中，尚未展开到的行仍会被外壳裁切。
+- **历史减少动态效果**：[修复前](evidence/candidate-motion-reduced-before.png)第 60 帧还能看到滑块残段；[历史即时落地](evidence/candidate-motion-reduced.png)收起帧只剩横条控件。采样帧中没有中间高度。
 
 ```powershell
 New-Item -ItemType Directory -Path motion-normal,motion-reduced
@@ -92,15 +104,81 @@ New-Item -ItemType Directory -Path motion-normal,motion-reduced
 & $exe --visual-candidate-motion reduced candidate-motion-reduced.png motion-reduced
 ```
 
+### 黑瓷换字与切换选中项
+
+同一候选、同一主题色的静态对照：上为之前的点光源与全窗光照，下为当前石墨釉面。选中胶囊不再向周围投光；只换候选字的帧也直接绘制，不拆出两张浮点背景和文字纹理。工具栏的暖月不在这条渲染路径里。
+
+- `typing`：固定选中第 2 项，将第 1 项换字六次。126 帧中没有开启选中动画；42 张输出图包含七种不同的第 1 项，其余候选区域像素不变。
+- `flight` / `flight-page`：同页移动、移动中改向与翻页时，始终为同一个可见胶囊，没有重新挂载。`flight-reduced` 的胶囊只出现在目标槽。常规滑动场景留出弹簧收尾时间后，210 帧 Rune 动效审计无告警。
+- 这些是 Windows 离屏调试场景，不是从真实按键到屏幕的延迟测量。
+
+```powershell
+$env:LYFRAMES = '210'
+foreach ($scene in 'typing','flight','flight-page','flight-reduced') {
+    $env:LYMOTIONTRACE = "$scene.jsonl"
+    Start-Process -Wait $exe -ArgumentList "--visual-candidate-motion $scene $scene.png frames-$scene"
+}
+Remove-Item Env:LYMOTIONTRACE, Env:LYFRAMES
+python docs/visual-audit/check-candidate-selection.py typing.jsonl flight-page.jsonl
+# $rune 指向所用版本的 Rune 源码目录。
+python "$rune/scripts/motion-audit/analyze.py" --script docs/visual-audit/candidate-selection-scenario.json --fail flight.jsonl
+```
+
+### 箭头变滚动条、选中胶囊伸缩
+
+展开和收起动图 为 1× 向下展开的合成玻璃样本，保留每三帧一张的原始图像；在支持 APNG 的浏览器中可循环播放。板内不足一屏时没有滚动条，右端仍是按钮。
+
+60 Hz 的 126 帧轨迹里，右端控件的高度从 22 点长到 200 点，再缩回 22 点。选中「略映」时，胶囊宽度从 70 点拉到 112 点后停在 108 点；收起时缩到 66 点再回到 70 点。全程胶囊中心与所选格子中心之差不超过 0.02 点，两个箭头笔画各自的转轴没有挪位。减动效样本的 34 张图里，胶囊只有横条和棋盘两种终态矩形。
+
+```powershell
+New-Item -ItemType Directory -Force morph-frames | Out-Null
+$env:LYMOTIONTRACE = 'morph.jsonl'
+$env:LYFRAMES = '126'
+& $exe --visual-candidate-motion glass-down morph.png morph-frames
+Remove-Item Env:LYMOTIONTRACE, Env:LYFRAMES
+python docs/visual-audit/check-candidate-morph.py morph.jsonl
+```
+
+[几何回归检查](check-candidate-morph.py) 会检查节点未重挂载、轨道双向连续、胶囊双向弹性与落点对齐。另有 [Rune motion-audit 场景](candidate-morph-scenario.json)，用其 `analyze.py --script` 可检查同一份轨迹。两次形变都没有 `snap` 或 `expect-missing`；整窗通用审计并非全绿，仍报告切换时序号与棋盘格卸载、不可见图层仍在采样，以及一次离屏慢帧。这些样本不能证明真实桌面的交互或性能。
+
 ### 向上展开与玻璃背板
 
 用同一虚拟时间表，把生产光学处理的输入换为按桌面坐标生成的三色明暗条纹，面板贴固定窗口底边向上展开。对照收起的第 60 帧：[修复前](evidence/candidate-glass-collapse-before.png)外壳仍接近棋盘高度，背板却已换成横条大小；[首次修复后](evidence/candidate-glass-collapse.png)外壳内的条纹保持连续，但背板像素会短暂停在旧画面。
 
-现在普通动效同窗收起时，保留的是原棋盘**采样范围**（450 ms），不是旧像素；仍按原有节奏更新，随后恢复为横条采样。合成条纹在虚拟时间滚动，[完整帧带](evidence/candidate-glass-up-live.png)和第 [60 帧](evidence/candidate-glass-live-0060.png) / [66 帧](evidence/candidate-glass-live-0066.png)显示收起期间纹理继续变化。两帧中 `(x=240, y=166)` 的 PNG RGB 从 `(88, 43, 28)` 变为 `(68, 36, 25)`；同坐标静止条纹对照仅从 `(56, 31, 21)` 变为 `(58, 33, 22)`（外壳压光也随尺寸变化）。两帧在 `x=240` 的最后一个非透明像素都在 `y=209`，即该样本的窗口底边；这不是 TSF 光标位置测量。原有静止条纹普通及减动态帧带均逐字节不变。这些证据验证离屏渲染，不替代 Windows 实机录屏。
+历史玻璃捕获中，普通动效同窗收起时保留的是原棋盘**采样范围**（450 ms），不是旧像素；仍按原有节奏更新，随后恢复为横条采样。合成条纹在虚拟时间滚动，[完整帧带](evidence/candidate-glass-up-live.png)和第 [60 帧](evidence/candidate-glass-live-0060.png) / [66 帧](evidence/candidate-glass-live-0066.png)显示收起期间纹理继续变化。两帧中 `(x=240, y=166)` 的 PNG RGB 从 `(88, 43, 28)` 变为 `(68, 36, 25)`；同坐标静止条纹对照仅从 `(56, 31, 21)` 变为 `(58, 33, 22)`（外壳压光也随尺寸变化）。两帧在 `x=240` 的最后一个非透明像素都在 `y=209`，即该样本的窗口底边；这不是 TSF 光标位置测量。原有静止条纹普通及减动态帧带均逐字节不变。这些证据验证离屏渲染，不替代 Windows 实机录屏。
 
 ```powershell
 New-Item -ItemType Directory -Path glass-up,glass-up-reduced,glass-up-live
 & $exe --visual-candidate-motion glass-up candidate-glass-up.png glass-up
 & $exe --visual-candidate-motion glass-up-reduced candidate-glass-up-reduced.png glass-up-reduced
 & $exe --visual-candidate-motion glass-up-live candidate-glass-up-live.png glass-up-live
+```
+
+### 候选条的灰角和底边
+
+修复前后对照：左列是修复前，右列是修复后。上行的候选条向上展开，叠在浅底上；下行向下展开，叠在深底上。两版均以透明窗口输出同一组 RGBA 样本，未改变折射用的合成条纹。旧动效帧使用不透明黑色清屏，不能证明面板外的透明度。
+
+在 1× 的 480×210 窗口中，静止横条高 40 像素。修复前，向上样本在条上方有 24 行非透明像素，向下样本在条下方有 28 行；两个样本的四个角点 alpha 均为 255。修复后，上下两种摆位的外部空白区非透明像素数均为 **0**，四个角点的 alpha 也均为 **0**。这是 Windows 离屏渲染的结果，不含真实桌面捕获或 DWM 合成。
+
+在仓库根目录用调试构建复测。脚本从独立的黑瓷参考帧读取动画中的实际高度，检查展开、收起途中的轮廓外 alpha（弧边允许 1 像素抗锯齿），同时检查横条下缘仍有玻璃折射，没有露出未经处理的采样图。
+
+```powershell
+New-Item -ItemType Directory -Force edge-ref,edge-up,edge-down | Out-Null
+& $exe --visual-candidate-motion normal edge-ref.png edge-ref
+& $exe --visual-candidate-motion glass-up edge-up.png edge-up
+& $exe --visual-candidate-motion glass-down edge-down.png edge-down
+.\docs\visual-audit\check-candidate-edges.ps1 -Reference edge-ref -Up edge-up -Down edge-down
+```
+
+### 最高透明度下的候选字
+
+候选条对照：左列修复前，右列修复后；上行是白底，下行是左白右暗底。两版都使用最高透明度（磨砂为 0）。分区样本的采样外环全部是暗色；可以区分按文字下方的面板区域换色和按外环换色。白底条的玻璃透明度通道、选中词区域与修复前一致；纯暗底条的 RGBA 输出逐像素不变。
+
+在 1× 的白底离屏样本中，未选中词「掠影」的笔画与玻璃背景对比度从 **1.49:1** 提升到 **9.93:1**，序号「1」从 **1.16:1** 提升到 **6.48:1**。测法：在暗底参考图中分别找最接近正文色或序号色的五个笔画像素，固定坐标，在两张白底图上与同一行的无字背景（`x=70`）按 sRGB 相对亮度计算对比度，取中位数。这是特定字形与背景的实测，不是对所有抗锯齿边缘或任意壁纸的保证。
+
+```powershell
+& $exe --visual-candidate glass-white white.png
+& $exe --visual-candidate glass-dark dark.png
+& $exe --visual-candidate glass-split split.png
+& $exe --visual-candidate glass-grid-white grid.png
 ```

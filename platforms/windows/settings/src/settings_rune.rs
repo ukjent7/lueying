@@ -25,8 +25,9 @@ use crate::settings::model::{self as model, ButtonKind, Control};
 use crate::settings::view::{Action, ConsentState, Notice, PageColors, PageId};
 use crate::settings::view::{Settings, UpdateState};
 use crate::update::{self, Check, Release};
-use lueying_render::panel::{self, Estimate, Item, Layout, Metrics, PanelSpec};
 use lueying_server::accents::ACCENTS;
+use lueying_server::candidate_panel::preview::{PreviewStyle, stage_art};
+use lueying_server::candidate_panel::preview_fx::{PREVIEW_SLOT, PreviewFx};
 use lueying_server::config::{self, AppConfig};
 use lueying_server::theme::{self, Colors};
 
@@ -121,6 +122,8 @@ struct State {
     appearance: Option<theme::Appearance>,
     /// 系统「减少动态效果」缓存;None 时视图回退到框架快照。
     reduced_motion: Option<bool>,
+    /// 系统透明效果缓存;减少动态效果不单独关闭候选玻璃。
+    transparency: Option<bool>,
     /// 系统偏好和背景装饰的下一次采样时间。
     next_poll_at: f64,
     /// 启动统计尚未落地;用户先导入词库时置 false,迟到的启动值不再覆盖。
@@ -253,6 +256,7 @@ pub fn run() {
     // 真实窗口先填系统偏好;测试/缺省状态仍回退到框架快照。
     state.appearance = Some(theme::Appearance::of_system());
     state.reduced_motion = Some(!theme::client_area_animation());
+    state.transparency = Some(theme::transparency_enabled());
     state.initial_groups_pending = true;
     let spec = AppSpec {
         families: ("Noto Sans SC", "Noto Sans SC"),
@@ -263,7 +267,10 @@ pub fn run() {
         poll: Some(settings_poll),
         ..AppSpec::new("掠影设置", (960.0, 680.0), State::default, view)
     };
-    let app = App::new(spec).tab_visits_controls(true).init(move || state);
+    let app = App::new(spec)
+        .tab_visits_controls(true)
+        .compositor(PreviewFx::new(preview_fetch))
+        .init(move || state);
     let handle = app.handle();
     HANDLE.with(|slot| *slot.borrow_mut() = Some(handle.clone()));
     // 首帧后再跑引擎状态与重排模型,首屏不被管道请求阻塞;Option 保证只一次。
@@ -390,6 +397,7 @@ fn settings_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.next_poll_at = now + SETTINGS_POLL_INTERVAL.as_secs_f64();
     let appearance = theme::Appearance::of_system();
     let reduced = !theme::client_area_animation();
+    let transparency = theme::transparency_enabled();
     let mut changed = false;
     if s.appearance != Some(appearance) {
         s.appearance = Some(appearance);
@@ -397,6 +405,10 @@ fn settings_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     if s.reduced_motion != Some(reduced) {
         s.reduced_motion = Some(reduced);
+        changed = true;
+    }
+    if s.transparency != Some(transparency) {
+        s.transparency = Some(transparency);
         changed = true;
     }
     if !reduced && !matches!(appearance, theme::Appearance::HighContrast) {
@@ -751,107 +763,66 @@ fn setting_row(
     }
 }
 
-/// 候选窗预览:用真实 panel 布局量出固定条/竖排的每条矩形与圆角;
-/// 预览按 0.9 缩放画,最小设置宽度也留得下横排,竖排预算更窄。
-/// 不画可点的条尾箭头——结构性预览不是交互件,模型已留了同样的尾宽。
+/// 候选窗预览:真实候选面板由 PreviewFx 在 GPU 子场景绘制;这里只铺
+/// 同一归一化坐标系的示例背景并放一个 painter 顺序正确的 effect slot。
 fn candidate_preview(
     style: &model::CandidatePreview,
     colors: &Colors,
     appearance: theme::Appearance,
 ) -> El {
-    let metrics = Metrics::scaled(style.font_scale * 0.9);
-    let scale = metrics.scale();
-    let max_text_width = 380.0 * scale;
-    let spec = PanelSpec {
-        width: 0.0,
-        max_text_width,
-        expand: false,
-        items: style
-            .candidates
-            .iter()
-            .take(style.page_size.clamp(1, 9))
-            .enumerate()
-            .map(|(i, candidate)| Item {
-                text: panel::ellipsize(candidate, max_text_width, metrics.text, &Estimate),
-                hint: String::new(),
-                selected: i == 0,
-            })
-            .collect(),
-        grid: Vec::new(),
-        scroll: None,
-        layout: if style.vertical {
-            Layout::Column
-        } else {
-            Layout::Wrap
-        },
-    };
-    let (w, h) = (
-        panel::panel_width(&spec, &metrics, &Estimate),
-        panel::panel_height(&spec, &metrics, &Estimate),
-    );
-    let radius = panel::surface_radius(spec.is_strip(), w, h, scale);
     let high_contrast = matches!(appearance, theme::Appearance::HighContrast);
-    let (selected_fill, selected_ink) = if high_contrast {
-        (color(colors.selected_bg), color(colors.selected_text))
+    let height = if style.vertical {
+        (40.0 + 34.0 * style.page_size as f32 * style.font_scale).clamp(130.0, 300.0)
     } else {
-        theme::capsule_colors(style.accent)
+        104.0
     };
-    let mut surface = el()
-        .key("candidate-preview")
-        .w(w)
-        .h(h)
-        .radius(radius)
-        .continuous_corners()
-        .clip_rounded(radius)
-        .fill(color(colors.surface))
-        .border(1.0, color(colors.border));
-    for (i, (item, rect)) in spec
-        .items
-        .iter()
-        .zip(panel::item_rects(&spec, &metrics, &Estimate))
-        .enumerate()
-    {
-        let mut cell = if item.selected {
-            lueying_server::capsule::selection_capsule(rect, scale, selected_fill, high_contrast)
-                .key(format!("candidate-{i}"))
-        } else {
-            el().absolute(rect.left, rect.top)
-                .w(rect.width())
-                .h(rect.height())
-                .key(format!("candidate-{i}"))
-        };
-        cell = cell
-            .child(
-                text(format!("{}", i + 1))
-                    .absolute(
-                        panel::ITEM_PAD * scale,
-                        panel::ink_y(rect.height(), metrics.small),
-                    )
-                    .font(TextStyle::new(metrics.small, 400.0))
-                    .color(if item.selected {
-                        selected_ink
-                    } else {
-                        color(colors.text_tertiary)
-                    }),
-            )
-            .child(
-                text(item.text.clone())
-                    .absolute(
-                        panel::TEXT_X * scale,
-                        panel::ink_y(rect.height(), metrics.text),
-                    )
-                    .w((rect.width() - (panel::TEXT_X + panel::ITEM_PAD) * scale).max(1.0))
-                    .font(TextStyle::new(metrics.text, 400.0))
-                    .color(if item.selected {
-                        selected_ink
-                    } else {
-                        color(colors.text)
-                    })
-                    .truncate(),
-            );
-        surface = surface.child(cell);
+    let mut stage = el()
+        .key("candidate-preview-stage")
+        .w_full()
+        .h(height)
+        .radius(12.0)
+        .clip_rounded(12.0)
+        .role("img")
+        .label("候选窗预览（只读）");
+    if !high_contrast {
+        stage = stage.child(
+            el().absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .pixels_fit(&stage_art(), rune::SurfaceFit::Fill)
+                .key("candidate-preview-art")
+                .a11y_hidden(),
+        );
+    } else {
+        stage = stage.fill(color(colors.surface));
     }
-    surface
+    stage.child(
+        rune::effect(PREVIEW_SLOT)
+            .key("candidate-preview")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .a11y_hidden(),
+    )
+}
+
+/// 从设置草稿取候选预览样式;不读磁盘、不构造 Page。槽位是否存在由
+/// 当前视图决定,其它页面不会创建子场景。
+fn preview_fetch(s: &State) -> Option<PreviewStyle> {
+    let style = model::CandidatePreview::from_config(&s.core.settings.cfg);
+    let high_contrast = s.appearance == Some(theme::Appearance::HighContrast);
+    Some(PreviewStyle {
+        accent: style.accent,
+        font_scale: style.font_scale,
+        vertical: style.vertical,
+        page_size: style.page_size,
+        candidates: style.candidates,
+        material: style.material,
+        frost: style.frost,
+        effects: style.effects,
+        transparency: s.transparency.unwrap_or(true),
+        high_contrast,
+    })
 }
 
 fn control_el(

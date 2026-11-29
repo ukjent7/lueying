@@ -5,18 +5,20 @@ use super::*;
 
 /// 每帧重建候选窗的控件树;几何全部来自 panel.rs,所指即所画。
 pub(super) fn view(s: &Candidate, cx: &mut rune::Cx<Candidate>) -> El {
+    let high_contrast = matches!(
+        s.appearance,
+        lueying_server::theme::Appearance::HighContrast
+    );
     // 减少动态效果用 poll 的运行时读取(s.fx.reduce);host 的建窗
-    // 快照可能落后于刚改的系统设置。用户关闭特效同样走即时档,
+    // 快照可能落后于刚改的系统设置。用户关闭特效与高对比同样走即时档,
     // 不把空间移动强加给关动效的人。
-    cx.reduced_motion(s.fx.reduce || !s.effects());
+    cx.reduced_motion(high_contrast || s.fx.reduce || !s.effects());
     if s.fx.last.is_none() {
         return el();
     }
     let Some(geom) = &s.geom else {
         return el();
     };
-    let appearance = s.appearance;
-    let high_contrast = matches!(appearance, lueying_server::theme::Appearance::HighContrast);
     // 选中胶囊的实色与字色不依赖捕获,首帧就固定;真实玻璃面依赖当前这帧
     // 已采到的背板,采不到时走实底,不在空底上画半透明假玻璃。
     let glass = !s.private
@@ -33,94 +35,35 @@ pub(super) fn view(s: &Candidate, cx: &mut rune::Cx<Candidate>) -> El {
     // 布局弹簧,展开/收起的形变由 Rune 原生推进。
     let bx = (s.fx.placement.panel.0 - s.fx.placement.window.0) as f32 / dpi;
     let by = (s.fx.placement.panel.1 - s.fx.placement.window.1) as f32 / dpi;
+    let (w, h) = (
+        s.fx.placement.panel.2 as f32 / dpi,
+        s.fx.placement.panel.3 as f32 / dpi,
+    );
     if glass && let Some(backdrop) = &s.backdrop {
-        // 活背板只铺面板矩形:它只给玻璃的 backdrop_blur 当底图。
-        // 面板外的空带不画任何东西,alpha=0 直接透出真桌面——铺整张
-        // 捕获图反而会把错位的残影留在候选页即将展开的位置。
-        // transition/motion 与 body 同款:展开/收起与入场时跟面板走同一条
-        // 轨迹,否则方角补丁会在圆角面板外闪一下。
-        // 背板贴屏不贴形:截图按最终面板矩形一次抓成,展开/收起时
-        // 元素矩形仍跟 body 同一条弹簧,但像素 1:1 不缩放(真玻璃是
-        // 光圈在屏上滑,折射图样不跟着拉伸)。锚边取贴光标的一侧:
-        // 向上展开钉底、向下展开钉顶,收起时正好停在固定条的位置。
-        // 元素外扩捕获 margin:棱缘折射要在形状外沿几像素内采到真桌面,
-        // 铺到棱缘采样半径为止;裁圆半径同步外扩。像素 1:1 锚贴光标侧,
-        // 展开/收起与活桌面重捕都保持屏幕对齐。
-        let pl = capture_pad(dpi) as f32 / dpi;
-        root = root.child(crate::ui::material::rounded_surface(
-            el().absolute(bx - pl, by - pl)
-                .w(s.fx.placement.panel.2 as f32 / dpi + 2.0 * pl)
-                .h(s.fx.placement.panel.3 as f32 / dpi + 2.0 * pl)
-                .transition(Transition::offset(0.0, 6.0).combined(Transition::opacity()))
-                .motion(motion::SETTLE)
-                // 方形图像补丁垫在圆角面板下,角上会戳出来——同半径裁圆。
-                .pixels_fit(backdrop, SurfaceFit::Fill)
-                .surface_unscaled(true)
-                .surface_anchor(
-                    Align::Start,
-                    if s.fx.above == Some(true) {
-                        Align::End
-                    } else {
-                        Align::Start
-                    },
-                ),
-            radius + pl,
+        root = root.child(lueying_server::candidate_panel::optics(
+            backdrop,
+            Rect::from_xywh(bx, by, w, h),
+            radius,
+            capture_pad(dpi) as f32 / dpi,
+            s.fx.above == Some(true),
+            s.frost,
+            s.glass_env,
         ));
     }
-    let mut body = crate::ui::material::rounded_surface(
-        col()
-            .absolute(bx, by)
-            .w(s.fx.placement.panel.2 as f32 / dpi)
-            .h(s.fx.placement.panel.3 as f32 / dpi)
-            // key 锚定 key 路径:sel/格子的 keyed 祖先两侧一致,条↔棋盘
-            // 是同一节点——sel 才能持久化做矩形渐变拉伸。
-            .key("body")
-            .hit()
-            // 入场:从光标侧滑入并淡入;挂载过渡只在 animated 提交里播,
-            // fresh 路径显式打 tx.animated()。顺带盖住复显首帧的透明空窗。
-            .transition(Transition::offset(0.0, 6.0).combined(Transition::opacity()))
-            .motion(motion::SETTLE)
-            .on_wheel(|s: &mut Candidate, e, _| s.on_wheel_points(e.dy))
-            .on_secondary_press_local(|s: &mut Candidate, p, _| s.on_secondary(p.x, p.y)),
-        radius,
-    );
-    // 玻璃的光学面:独立 effect slot 兄弟元素,盖在捕获层之上、内容
-    // 之下。折射、色散、frost 与 rim 全在 rune-fx lens 的 GPU 着色器;
-    // 滑杆 frost 经 effect_data 连续进 shader;slot 矩形与圆角跟随
-    // 面板弹簧(同款 transition/motion),形状同步零手写代码。
-    if glass && matches!(s.material, UiMaterial::Glass) {
-        root = root.child(
-            rune::effect(crate::ui::lens::LENS)
-                .absolute(bx, by)
-                .w(s.fx.placement.panel.2 as f32 / dpi)
-                .h(s.fx.placement.panel.3 as f32 / dpi)
-                .radius(radius)
-                .transition(Transition::offset(0.0, 6.0).combined(Transition::opacity()))
-                .motion(motion::SETTLE)
-                .effect_backdrop(true)
-                .effect_bleed(28.0)
-                .effect_data([s.frost, s.glass_env, 0.0, 0.0]),
-        );
-    }
-    match (s.material, glass) {
-        // 玻璃激活:面板表面就是 lens 的输出,body 本身不画任何底——
-        // 画实底会把 lens 盖住。内容(文字/选中胶囊)照常画在最上层。
-        (UiMaterial::Glass, true) => {}
-        // 黑瓷:不透的共享石墨胎体,同构釉面。釉面的光全部来自环境
-        // 采样:面板上方亮则光泽与上缘亮,环境暗则哑光,没有凭空的光。
-        (UiMaterial::Ceramic, _) if !high_contrast => {
-            body = crate::ui::material::ceramic_face(body, &palette, scale)
-                // 瓷面受光 primitive:rune-light 的 bevel/gloss 参数在
-                // compositor 侧,这里只声明身份。
-                .mark(lueying_server::lighting::MARK_SHELL);
-        }
-        // 背板/动效不可用:实底主题兜底,绝不露原始桌面。
-        _ => {
-            body = body
-                .fill(rgb(palette.bg))
-                .border(1.0 * scale, rgb(palette.border));
-        }
-    }
+    let body_frame = col()
+        .absolute(bx, by)
+        .w(w)
+        .h(h)
+        // key 锚定 key 路径:sel/格子的 keyed 祖先两侧一致,条↔棋盘
+        // 是同一节点——sel 才能持久化做矩形渐变拉伸。
+        .key("body")
+        .hit()
+        // 入场:从光标侧滑入并淡入;挂载过渡只在 animated 提交里播,
+        // fresh 路径显式打 tx.animated()。顺带盖住复显首帧的透明空窗。
+        .transition(Transition::offset(0.0, 6.0).combined(Transition::opacity()))
+        .motion(motion::SETTLE)
+        .on_wheel(|s: &mut Candidate, e, _| s.on_wheel_points(e.dy))
+        .on_secondary_press_local(|s: &mut Candidate, p, _| s.on_secondary(p.x, p.y));
     let (selected_fill, selected_ink) = if high_contrast {
         (rgb(palette.selected_bg), rgb(palette.selected_text))
     } else {
@@ -131,7 +74,11 @@ pub(super) fn view(s: &Candidate, cx: &mut rune::Cx<Candidate>) -> El {
         selected_fill,
         selected_ink,
         high_contrast,
+        glass_ink: glass.then_some(&s.glass_ink),
+        panel_size: (w, h),
     };
+    let mut body =
+        lueying_server::candidate_panel::shell(body_frame, radius, scale, &look, s.material, glass);
     body = body.child(content(s, geom, &look));
     root = root.child(body);
     if let Menu::Open { gidx, text, .. } = &s.fx.menu
@@ -150,10 +97,13 @@ pub(super) fn view(s: &Candidate, cx: &mut rune::Cx<Candidate>) -> El {
 fn content(s: &Candidate, geom: &Geom, look: &Look) -> El {
     let meas: &dyn Measure = s;
     // 条与棋盘共用同一层视口:格子与字的父路径两侧一致,key 才能跨翻转
-    // 持久——移除/新增的子节点靠同一 key 原地落位,而不是重挂载(父路径
-    // 一变就走重挂载;当年 sel 同理)。形态切换的提交里视口走
-    // instant_changes,字不再跨条↔棋盘飞行。
+    // 持久——同一候选在条/棋盘间是同一条 keyed 矩形轨迹,与选中胶囊同轴
+    // 同曲线;只在棋盘出现的槽位原地进出。形态切换的提交里视口走
+    // instant_changes,控件与其它内容同帧落位,格子显式回到动画车道。
     let expanded = geom.spec.expand && matches!(geom.spec.layout, Layout::Wrap);
+    // 只有普通动效里的条→棋盘切换让新进场格子延迟淡入:持久格子立即
+    // 飞行,棋盘滚动、减动效与静态快照都不等待。
+    let reveal_new = expanded && s.fx.form_changed && !s.fx.reduce && s.effects();
     let scale = geom.metrics.scale();
     // 视口与控制层都是 absolute(0,0) 覆盖:el() 的子节点纵向排流,
     // 流内的第二个全尺寸子节点会被推到面板外——控制轨(箭头/滚动条)
@@ -177,27 +127,17 @@ fn content(s: &Candidate, geom: &Geom, look: &Look) -> El {
     if s.fx.form_changed {
         viewport = viewport.instant_changes();
     }
-    // 条、竖排与棋盘共用同一个原生 flex-wrap 流:格子始终是 flow 的直接
-    // 子节点,父路径不随形态变化;宽度/间距仍取 panel 的同一份矩形。
-    let (first, cells) = if expanded {
-        let cells = panel::grid_cells(&geom.spec, &geom.metrics, meas);
-        (cells.first().copied(), cells)
+    // 格子直接采用 panel 预计算的同一份矩形:命中、选中胶囊与绘制不再有
+    // 第二套 flex 重排;条尾留白、非标准倍率与残缺棋盘的末行因此逐项一致。
+    let cells = if expanded {
+        panel::grid_cells(&geom.spec, &geom.metrics, meas)
     } else {
-        let rects = panel::item_rects(&geom.spec, &geom.metrics, meas);
-        (rects.first().copied(), rects)
+        panel::item_rects(&geom.spec, &geom.metrics, meas)
     };
-    let mut flow = row()
-        .key("flow")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .flex_wrap()
-        .px(first.map_or(0.0, |r| r.left))
-        .py(first.map_or(0.0, |r| r.top))
-        .gap(panel::GAP * scale);
+    let mut flow = el().key("flow").absolute(0.0, 0.0).w_full().h_full();
     if expanded {
         for (candidate, rect) in geom.spec.grid.iter().zip(&cells) {
-            flow = flow.child(cell_el(
+            let cell = cell_el(
                 s,
                 geom,
                 look,
@@ -205,57 +145,89 @@ fn content(s: &Candidate, geom: &Geom, look: &Look) -> El {
                 *rect,
                 candidate.selected,
                 candidate.index,
-            ));
+            )
+            .paint_order(i16::from(candidate.selected));
+            let cell = if reveal_new && !candidate.selected {
+                // asymmetric 沿用插入侧的弹簧对;退出单拍改成 NONE,收起时
+                // 棋盘-only 格子当帧消失,不留全亮残影。
+                let mut transition =
+                    Transition::asymmetric(Transition::opacity(), Transition::none());
+                transition.springs.exit = rune::Spring::NONE;
+                cell.transition(transition).enter_delay(0.12)
+            } else {
+                cell
+            };
+            flow = flow.child(cell);
         }
     } else {
         let page_start = s.page_start();
-        for (index, (item, rect)) in geom.spec.items.iter().zip(&cells).enumerate() {
-            flow = flow.child(item_el(
-                s,
-                geom,
-                look,
-                item,
-                &Cell {
-                    rect: *rect,
-                    index,
-                    gidx: page_start + index,
-                    hovered: s.fx.hover == Some(index),
-                },
-            ));
-        }
+        flow = lueying_server::candidate_panel::item_rows(
+            flow,
+            &geom.spec,
+            &geom.metrics,
+            meas,
+            look,
+            |index, item, rect| {
+                let gidx = page_start + index;
+                (
+                    item_frame(
+                        s,
+                        look,
+                        item,
+                        &Cell {
+                            rect,
+                            index,
+                            gidx,
+                            hovered: s.fx.hover == Some(index),
+                        },
+                    ),
+                    format!("word-{}-{gidx}-{}", s.comp, item.text),
+                )
+            },
+        );
     }
     viewport = viewport.child(flow);
     // 选中胶囊垫在格子下,两侧都挂 layer(父路径一致才持久);先于视口画。
-    // 中心保持实心主题色,光只沿轮廓与外溢光走;高对比直接用系统
-    // 选中实底/字色,不加装饰光。
+    // 中心保持实心主题色,黑瓷只有轻棱线与同色阴影;高对比直接用系统
+    // 选中实底/字色,不加装饰。
     let mut layer = el().w_full().h_full();
     if let Some(rect) = s.fx.sel_rect {
-        // 目标矩形直接喂给 keyed 胶囊,矩形渐变拉伸由 Rune 原生
-        // motion 推进。key 带页/形态身份:跨页、条↔棋盘、布局切换
-        // 是旧节点退出 + 新节点进入(淡入淡出),只有同形态内的槽间
-        // 迁移做矩形飞行——正是手写弹簧时代的 reset/retarget 语义。
-        let capsule = lueying_server::capsule::selection_capsule(
-            rect,
-            scale,
-            look.selected_fill,
-            look.high_contrast,
+        // 中心载体沿用原 keyed 身份并与文字走同一条 SETTLE 矩形轨迹;
+        // 真实胶囊是它居中溢出的子节点,形态切换时只有尺寸走一段有意
+        // 过冲的弹簧,横向长距离飞行不被拉成果冻。
+        let local = Rect::from_xywh(
+            -rect.width() * 0.5,
+            -rect.height() * 0.5,
+            rect.width(),
+            rect.height(),
         );
-        // 黑瓷里胶囊是唯一光源:标记 emitter,灯位每帧取自它的矩形,
-        // 弹簧飞行时光跟着飞。玻璃模式不标——lens 光学的边缘光自足。
-        let capsule = if matches!(s.material, UiMaterial::Ceramic) && !look.high_contrast {
-            capsule.mark(lueying_server::lighting::MARK_EMITTER)
+        let elastic = s.fx.form_changed && !s.fx.reduce && !look.high_contrast && s.effects();
+        let face_motion = if elastic {
+            Spring::new(0.26, 0.42)
+        } else {
+            motion::SETTLE
+        };
+        let capsule =
+            lueying_server::candidate_panel::selected_face(local, scale, look, s.material);
+        let capsule = if elastic {
+            capsule.motion_intent(rune::MotionIntent::BOUNCE)
         } else {
             capsule
         };
+        let carrier = el()
+            .key(format!("sel-{}", s.comp))
+            .absolute(rect.center_x(), rect.center_y())
+            .w(0.0)
+            .h(0.0)
+            .motion(motion::SETTLE)
+            .transition(Transition::none());
         layer = layer.child(
-            capsule
-                .key(format!(
-                    "sel-{}-{}-{:?}",
-                    s.fx.last.as_ref().map(|l| l.view.page).unwrap_or(0),
-                    s.fx.last.as_ref().map(|l| l.view.expanded).unwrap_or(false),
-                    geom.spec.layout,
-                ))
-                .motion(motion::SETTLE),
+            carrier.child(
+                capsule
+                    .key("face")
+                    .frame_motion(face_motion)
+                    .transition(Transition::none()),
+            ),
         );
     }
     layer = layer.child(viewport);
@@ -273,15 +245,15 @@ struct Cell {
 }
 
 /// 固定条的一条候选:序号、文字与注音;选中垫实心主题色胶囊。
-fn item_el(s: &Candidate, geom: &Geom, look: &Look, item: &Item, at: &Cell) -> El {
+fn item_frame(s: &Candidate, look: &Look, item: &Item, at: &Cell) -> El {
     let Cell {
         rect,
         index,
         gidx,
         hovered,
     } = *at;
-    let scale = geom.metrics.scale();
     let mut cell = col()
+        .absolute(rect.left, rect.top)
         .w(rect.width())
         .h(rect.height())
         .radius(rect.height() * 0.5)
@@ -289,92 +261,31 @@ fn item_el(s: &Candidate, geom: &Geom, look: &Look, item: &Item, at: &Cell) -> E
         .role("button")
         .label(item.text.clone())
         // key 持久身份:无 key 的格子 id 会被回收,撞上退出中节点的
-        // id 就继承它在途的动画位置(日志实测 486)——整个格子带字从
-        // 右边滑回来。同 key 让条↔棋盘是同一节点:形态切换提交里节点
-        // 原地落位,不重挂载也不飞。不配 motion:格子矩形瞬间到位。
+        // id 就继承它在途的动画位置。同一 comp/全局序号/正文在条↔棋盘
+        // 是同一节点;视口即时落位时,格子显式回到 animated 车道,与
+        // 选中胶囊共用 SETTLE 矩形轨迹。transition 关闭,进出不叠淡影。
         .key(format!("cell-{}-{gidx}-{}", s.comp, item.text))
+        .animated_changes()
+        .motion(motion::SETTLE)
+        .transition(Transition::none())
+        .paint_order(i16::from(item.selected))
         .press_on_down()
         .on_press(move |s: &mut Candidate| s.pick_slot(index));
-    // 格子本身透明不可见,不需要动效;身份由 key 保持,形态切换时原地落位。
-    // 悬停高亮:原生路径交给 El::hover 悬停叠加(零视图提交);
-    // 回落注入路径没有元素悬停,仍读 fx.hover 画 fill。
+    // 格子本身透明不可见;动画只搬矩形,不画额外出入场。悬停只给
+    // 细 rim,不再填第二个实底胶囊:选中在指针下移动时也不会出现双 pill。
     if !item.selected {
-        cell = if hovered {
-            cell.fill(look.tint(look.palette.hover, 0x66))
+        let hover = if look.dark_at(rect) {
+            Color::WHITE.alpha(0.28)
         } else {
-            cell.hover(look.tint(look.palette.hover, 0x66))
+            look.tint(look.palette.hover, 0xaa)
+        };
+        cell = if hovered {
+            cell.border(1.0, hover)
+        } else {
+            cell.border(1.0, Color::TRANSPARENT).hover_border(hover)
         };
     }
-    // 选中语义在按键当帧就成立:索引与正文用实心胶囊上的高对比字色,
-    // 不跟随胶囊位置换色。未选中序号保持原弱字样式。
-    let index_ink = if item.selected {
-        look.selected_ink
-    } else if look.high_contrast {
-        rgb(look.palette.text)
-    } else {
-        rgb(look.palette.text_tertiary)
-    };
-    cell = cell
-        .child(
-            text(format!("{}", index + 1))
-                .absolute(
-                    panel::ITEM_PAD * scale,
-                    ink_y(rect.height(), geom.metrics.small),
-                )
-                .w(20.0 * scale)
-                .font(TextStyle::new(geom.metrics.small, 400.0))
-                .color(index_ink)
-                .a11y_hidden(),
-        )
-        .child(
-            // 字的持久节点:条与棋盘两侧同一个 key,翻转时节点不重挂,
-            // 形态切换提交里原地落位。这里仍用 key 而不是 El::matched:
-            // 条↔棋盘是同一节点原地改矩形,不需要配对飞行;上游 #2314
-            // 修的是 matched 自身 offset/在途重匹配,不改变这个选择。
-            text(ellipsized(s, geom, &item.text))
-                .absolute(
-                    panel::TEXT_X * scale,
-                    ink_y(rect.height(), geom.metrics.text),
-                )
-                .key(format!("word-{}-{gidx}-{}", s.comp, item.text))
-                .font(TextStyle::new(geom.metrics.text, 400.0))
-                .color(if item.selected {
-                    look.selected_ink
-                } else {
-                    rgb(look.palette.text)
-                })
-                .a11y_hidden(),
-        );
-    if !geom.spec.is_strip() && !item.hint.is_empty() {
-        let shown = ellipsized(s, geom, &item.text);
-        let hint_x = panel::TEXT_X * scale + s.text_width(&shown, geom.metrics.text) + 4.0 * scale;
-        cell = cell.child(
-            text(item.hint.clone())
-                .absolute(hint_x, ink_y(rect.height(), geom.metrics.small))
-                .w(100.0 * scale)
-                .font(TextStyle::new(geom.metrics.small, 400.0))
-                .color(if item.selected {
-                    look.selected_ink
-                } else if look.high_contrast {
-                    rgb(look.palette.text)
-                } else {
-                    rgb(look.palette.text_tertiary)
-                }),
-        );
-    }
     cell
-}
-
-/// 候选文字按可宽截断;固定条截到条尾,展开与竖排用 max_text_width 兜底。
-fn ellipsized(s: &Candidate, geom: &Geom, text: &str) -> String {
-    let scale = geom.metrics.scale();
-    let budget = if geom.spec.is_strip() {
-        (geom.width - panel::PAD_X * scale - panel::TEXT_X * scale - panel::ITEM_PAD * scale)
-            .max(1.0)
-    } else {
-        geom.spec.max_text_width.max(1.0)
-    };
-    panel::ellipsize(text, budget, geom.metrics.text, s)
 }
 
 /// 右侧控制轨:竖槽 + 滚动条 + 条尾箭头;拖动与悬停都挂在这条轨上。
@@ -387,204 +298,204 @@ fn control_tree(s: &Candidate, geom: &Geom, look: &Look) -> El {
         layer = layer.instant_changes();
     }
     let rail = panel::rail_rect(&geom.spec, &geom.metrics, meas, geom.height);
-    let cap = panel::chevron_rect(&geom.spec, &geom.metrics, meas);
-    if let Some(scroll) = geom.spec.scroll
-        // 视觉宽度用悬停态几何;命中仍由 panel 的 16px 隐形区负责。
-        && let Some((track, thumb)) = panel::scrollbar_rects(
-            scroll,
-            geom.width,
-            geom.height,
-            &geom.metrics,
-            true,
-        )
-    {
-        let (track_core, thumb_core) =
-            panel::scrollbar_rects(scroll, geom.width, geom.height, &geom.metrics, false)
-                .unwrap_or((track, thumb));
-        // 悬停加宽不重跑 view:外层保持 7px 的透明命中框,原生 hover
-        // 只点亮外圈;内层 3px 是静止态的实心条。chev 的
-        // hover_passes_below 把 hover 透到这一层,press 仍归 chev。
-        layer = layer
-            .child(
-                el().absolute(track.left, track.top)
-                    .w(track.width())
-                    .h(track.height())
-                    .radius(track.width() * 0.5)
-                    .hit()
-                    .hover(if look.high_contrast {
-                        rgb(look.palette.bg)
-                    } else {
-                        look.tint(look.palette.text_tertiary, 0x22)
-                    })
-                    .a11y_hidden()
-                    .child(
-                        el().absolute((track.width() - track_core.width()) * 0.5, 0.0)
-                            .w(track_core.width())
-                            .h_full()
-                            .radius(track_core.width() * 0.5)
-                            .fill(if look.high_contrast {
-                                rgb(look.palette.bg)
-                            } else {
-                                look.tint(look.palette.text_tertiary, 0x40)
-                            })
-                            .a11y_hidden(),
-                    ),
-            )
-            .child({
-                // 键控滑块:位置交元素布局动画。行进时后缘欠阻尼,撞端
-                // 过冲就是压缩、回弹复原;帧由 rt.animating 保,不押在
-                // 会被宿主滤掉的定时器唤醒上。拖动与减动态即时跟手。
-                let mut thumb_el = el()
-                    .key("grid-thumb")
-                    .absolute(thumb.left, thumb.top)
-                    .w(thumb.width())
-                    .h(thumb.height())
-                    .radius(thumb.width() * 0.5)
-                    .hit()
-                    .hover(if look.high_contrast {
-                        rgb(look.palette.text)
-                    } else {
-                        look.tint(look.palette.text_tertiary, 0x33)
-                    })
-                    .a11y_hidden()
-                    .child(
-                        el().absolute((thumb.width() - thumb_core.width()) * 0.5, 0.0)
-                            .w(thumb_core.width())
-                            .h_full()
-                            .radius(thumb_core.width() * 0.5)
-                            .fill(if look.high_contrast {
-                                rgb(look.palette.text)
-                            } else {
-                                look.tint(look.palette.text_tertiary, 0xbb)
-                            })
-                            .a11y_hidden(),
-                    )
-                    .motion(THUMB_LEAD)
-                    .lead(THUMB_LEAD, THUMB_TRAIL);
-                if s.fx.reduce || s.fx.scroll_drag.is_some() {
-                    thumb_el = thumb_el.instant_changes();
-                }
-                thumb_el
-            });
-    }
-    if let Some(cap) = cap {
-        let expanded = geom.spec.expand && matches!(geom.spec.layout, Layout::Wrap);
-        // 箭头和 rail 是同一元素:展开+可滚时它的矩形就是整条 rail;
-        // 形态切换提交里控制层同帧落位,弹簧不参与,非切换几何变化才拉伸。
-        let track = rail.unwrap_or(cap);
-        let is_rail = expanded && rail.is_some();
-        let mut chev = el()
-            .absolute(track.left, track.top)
-            .w(track.width())
-            .h(track.height())
-            .cursor(Cursor::Pointer)
-            .role("button")
-            .label_static(if expanded {
-                "收起候选窗"
-            } else {
-                "展开候选窗"
-            })
-            // 同一 key 持久节点:rect 从按钮形变到 rail 走 motion;
-            // 无 transition 不淡入淡出。慢弹簧只作用于非切换的几何变化:
-            // 前半段被生长的 body 裁剪边盖住,后半段在面板定型后可见地
-            // 拉伸;切换提交里控制层同帧落位,按钮不会延迟长成轨道。
-            .key("chev")
-            .motion(Spring::new(0.5, 0.35))
-            .transition(Transition::none())
-            // 命中顶帽=收起/展开,命中轨道=拖滚;Down 即判定。
-            // 正常会话真实输入直达元素,不走 fallback。
-            .on_drag(move |s: &mut Candidate, drag, _| match drag.phase {
-                rune::Phase::Down => {
-                    // drag.x/y 已相对当前绘制元素(轨道)本地,加上轨道原点
-                    // 即面板本地;window_point 在向上展开时含顶部留白。
-                    let (x, y) = (track.left + drag.x, track.top + drag.y);
-                    if x >= cap.left
-                        && x <= cap.left + cap.width()
-                        && y >= cap.top
-                        && y <= cap.top + cap.height()
-                    {
-                        s.expand_toggle();
-                    } else {
-                        s.scroll_grab_at(x, y);
-                    }
-                }
-                rune::Phase::Move => s.scroll_drag_to(track.top + drag.y),
-                rune::Phase::Up => s.fx.scroll_drag = None,
-            });
-        if is_rail {
-            chev = chev
-                .radius(track.width() * 0.5)
-                // 轨道自己不变色;hover 透到下面 7px 的滚动条外圈,
-                // 滚轮/拖动仍由这条 rail 接收。
-                .hover_passes_below();
-            if look.high_contrast {
-                chev = chev.border(1.0 * scale, rgb(look.palette.text));
-            } else {
-                chev = chev
-                    .fill(tint(0x000000, 0x34))
-                    .border(1.0 * scale, tint(0xffffff, 0x14));
-            }
-        } else {
-            chev = chev.radius(track.height() * 0.5);
-            let (rest, hover) = if expanded { (0x38, 0x66) } else { (0x00, 0x4d) };
-            if !look.high_contrast {
-                if rest > 0 {
-                    chev = chev.fill(look.tint(look.palette.border, rest));
-                }
-                chev = chev.hover_fill(look.tint(look.palette.border, hover));
-            }
-        }
-        // 箭头折线钉在顶帽(cap)内,再换算进元素(track)本地坐标。
-        let turn = if geom.spec.expand {
-            std::f32::consts::PI
-        } else {
-            0.0
-        };
-        let [a, b, c] = panel::chevron_points_turn(cap, turn, scale);
-        let (a, b, c) = (
-            (a.x - track.left, a.y - track.top),
-            (b.x - track.left, b.y - track.top),
-            (c.x - track.left, c.y - track.top),
-        );
-        let (color, width) = (
-            rgb(if look.high_contrast {
-                look.palette.text
-            } else {
-                look.palette.text_secondary
-            }),
-            1.6 * scale,
-        );
-        // 折线画成 canvas 子元素:交互元素自己挂 shape 不渲染(探针对照
-        // 实锤,非交互才画);canvas 子节点不受影响,坐标同是 track 本地。
-        chev = chev.child(
-            canvas(chevron_segment(
-                chevron_segment(Shape::new(), a, b, width, color),
-                b,
-                c,
-                width,
-                color,
-            ))
-            .w(track.width())
-            .h(track.height()),
-        );
-        layer = layer.child(chev);
-    }
-    layer
-}
+    let Some(cap) = panel::chevron_rect(&geom.spec, &geom.metrics, meas) else {
+        return layer;
+    };
+    let expanded = geom.spec.expand && matches!(geom.spec.layout, Layout::Wrap);
+    // 命中矩形始终立即落最终位置;下面这棵 keyed 视觉面才做按钮↔轨道的
+    // 连续形变。cap 与 rail 圆心同 x,收起目标就是缩回顶帽。
+    let track = rail.unwrap_or(cap);
+    let to_rail = rail.is_some();
+    let anim = !s.fx.reduce && !look.high_contrast && s.effects();
+    let morph = if to_rail {
+        motion::REFLOW
+    } else {
+        motion::SNAP
+    };
 
-/// Preserve the former rotated capsule's outer endpoints with the vector stroke's round caps.
-fn chevron_segment(shape: Shape, a: (f32, f32), b: (f32, f32), width: f32, color: Color) -> Shape {
-    let dx = b.0 - a.0;
-    let dy = b.1 - a.1;
-    let len = (dx * dx + dy * dy).sqrt().max(0.001);
-    let t = (width * 0.5 / len).min(0.49);
-    shape.line(
-        [a.0 + dx * t, a.1 + dy * t],
-        [b.0 - dx * t, b.1 - dy * t],
-        width,
-        LineCap::Round,
-        color,
-    )
+    let hover_w = panel::SCROLLBAR_HOVER * scale;
+    let idle_w = panel::SCROLLBAR_IDLE * scale;
+    let collapsed_bar =
+        Rect::from_xywh(cap.center_x() - hover_w * 0.5, cap.center_y(), hover_w, 0.0);
+    let (bar, thumb, bar_core_w, thumb_core_w) = if to_rail
+        && let Some(scroll) = geom.spec.scroll
+        // 视觉宽度用悬停态几何;命中仍由 panel 的 16px 隐形区负责。
+        && let Some((bar, thumb)) =
+            panel::scrollbar_rects(scroll, geom.width, geom.height, &geom.metrics, true)
+    {
+        let (bar_core, thumb_core) =
+            panel::scrollbar_rects(scroll, geom.width, geom.height, &geom.metrics, false)
+                .unwrap_or((bar, thumb));
+        (bar, thumb, bar_core.width(), thumb_core.width())
+    } else {
+        // 无真实滚动轨时不卸载节点:外轨与滑块都缩成顶帽中心的一条
+        // 零高目标, keyed 子树在两种形态间连续回收。
+        (collapsed_bar, collapsed_bar, idle_w, idle_w)
+    };
+
+    let mut surface = el()
+        .key("chev-surface")
+        .absolute(track.left, track.top)
+        .w(track.width())
+        .h(track.height())
+        .radius(track.width() * 0.5)
+        .clip_rounded(track.width() * 0.5)
+        .transition(Transition::none())
+        .a11y_hidden();
+    surface = if anim {
+        surface.animated_changes().frame_motion(morph)
+    } else {
+        surface.instant_changes()
+    };
+
+    // 坐标以视觉 rail 的当前目标左上角为本地原点。悬停加宽不重跑 view:
+    // 外层 7px 透明命中框只点亮外圈,内层 3px 是静止态实心条。
+    let mut track_el = el()
+        .key("track")
+        .absolute(bar.left - track.left, bar.top - track.top)
+        .w(bar.width())
+        .h(bar.height())
+        .radius(bar.width() * 0.5)
+        .transition(Transition::none())
+        .a11y_hidden()
+        .child(
+            el().absolute((bar.width() - bar_core_w) * 0.5, 0.0)
+                .w(bar_core_w)
+                .h_full()
+                .radius(bar_core_w * 0.5)
+                .fill(if look.high_contrast {
+                    rgb(look.palette.bg)
+                } else {
+                    look.tint(look.palette.text_tertiary, 0x40)
+                })
+                .a11y_hidden(),
+        );
+    if to_rail {
+        track_el = track_el.hit().hover(if look.high_contrast {
+            rgb(look.palette.bg)
+        } else {
+            look.tint(look.palette.text_tertiary, 0x22)
+        });
+    }
+    if !anim {
+        track_el = track_el.instant_changes();
+    } else if s.fx.form_changed {
+        track_el = track_el.frame_motion(morph);
+    }
+
+    let mut thumb_el = el()
+        .key("grid-thumb")
+        .absolute(thumb.left - track.left, thumb.top - track.top)
+        .w(thumb.width())
+        .h(thumb.height())
+        .radius(thumb.width() * 0.5)
+        .transition(Transition::none())
+        .a11y_hidden()
+        .child(
+            el().absolute((thumb.width() - thumb_core_w) * 0.5, 0.0)
+                .w(thumb_core_w)
+                .h_full()
+                .radius(thumb_core_w * 0.5)
+                .fill(if look.high_contrast {
+                    rgb(look.palette.text)
+                } else {
+                    look.tint(look.palette.text_tertiary, 0xbb)
+                })
+                .a11y_hidden(),
+        );
+    if to_rail {
+        thumb_el = thumb_el.hit().hover(if look.high_contrast {
+            rgb(look.palette.text)
+        } else {
+            look.tint(look.palette.text_tertiary, 0x33)
+        });
+    }
+    if !anim || s.fx.scroll_drag.is_some() {
+        thumb_el = thumb_el.instant_changes();
+    } else if s.fx.form_changed {
+        thumb_el = thumb_el.frame_motion(morph);
+    } else {
+        // 普通滚动保持原有的先后缘弹簧;形态切换才改用父级同一个 morph,
+        // 并被父级圆角裁剪,末端不会先弹出尚未长成的轨道。
+        thumb_el = thumb_el.motion(THUMB_LEAD).lead(THUMB_LEAD, THUMB_TRAIL);
+    }
+
+    // 展开态原本的黑色轨道罩面/描边作为持久装饰层最后盖上;收起时只把
+    // 不透明度归零,不卸载,形态两端都保持同一棵子树。
+    let mut scrim = el()
+        .key("rail-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .radius(track.width() * 0.5)
+        .opacity(if to_rail { 1.0 } else { 0.0 })
+        .transition(Transition::none())
+        .a11y_hidden();
+    if look.high_contrast {
+        scrim = scrim.border(1.0 * scale, rgb(look.palette.text));
+    } else {
+        scrim = scrim
+            .fill(tint(0x000000, 0x34))
+            .border(1.0 * scale, tint(0xffffff, 0x14));
+    }
+
+    layer = layer.child(surface.child(track_el).child(thumb_el).child(scrim));
+
+    // 顶部命中按钮永远即时落最终 rail/cap 矩形;视觉透明时把 hover 透给
+    // 下面的滚动条, Down 按顶帽/轨道分流为展开切换或拖滚。
+    let mut chev = el()
+        .absolute(track.left, track.top)
+        .w(track.width())
+        .h(track.height())
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .label_static(if expanded {
+            "收起候选窗"
+        } else {
+            "展开候选窗"
+        })
+        .key("chev")
+        .transition(Transition::none())
+        .instant_changes()
+        .on_drag(move |s: &mut Candidate, drag, _| match drag.phase {
+            rune::Phase::Down => {
+                // drag.x/y 已相对当前命中元素(轨道)本地,加上轨道原点即
+                // 面板本地;window_point 在向上展开时含顶部留白。
+                let (x, y) = (track.left + drag.x, track.top + drag.y);
+                if x >= cap.left
+                    && x <= cap.left + cap.width()
+                    && y >= cap.top
+                    && y <= cap.top + cap.height()
+                {
+                    s.expand_toggle();
+                } else {
+                    s.scroll_grab_at(x, y);
+                }
+            }
+            rune::Phase::Move => s.scroll_drag_to(track.top + drag.y),
+            rune::Phase::Up => s.fx.scroll_drag = None,
+        });
+    if to_rail {
+        chev = chev.radius(track.width() * 0.5).hover_passes_below();
+    } else {
+        chev = chev.radius(track.height() * 0.5);
+        let (rest, hover) = if expanded { (0x38, 0x66) } else { (0x00, 0x4d) };
+        if !look.high_contrast {
+            if rest > 0 {
+                chev = chev.fill(look.tint(look.palette.border, rest));
+            }
+            chev = chev.hover_fill(look.tint(look.palette.border, hover));
+        }
+    }
+
+    layer = layer.child(chev);
+
+    let color = rgb(if look.high_contrast {
+        look.palette.text
+    } else {
+        look.palette.text_secondary
+    });
+    lueying_server::candidate_panel::chevron_arms(layer, cap, scale, expanded, anim, color)
 }
 
 /// 右键菜单:固定形状,外层 10px、行内缩 4px;玻璃上也用实底。

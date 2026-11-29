@@ -1,0 +1,8 @@
+{
+  "events": [
+    { "t": 0.25, "type": "mark", "name": "expand", "expect": "smooth", "element": "chev-surface" },
+    { "t": 0.25, "type": "mark", "name": "expand", "expect": "smooth", "element": "face" },
+    { "t": 1.00, "type": "mark", "name": "collapse", "expect": "smooth", "element": "chev-surface" },
+    { "t": 1.00, "type": "mark", "name": "collapse", "expect": "smooth", "element": "face" }
+  ]
+}

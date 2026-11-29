@@ -1,0 +1,7 @@
+{
+  "events": [
+    { "t": 0.30, "type": "mark", "name": "select-four", "expect": "smooth", "element": "face" },
+    { "t": 0.90, "type": "mark", "name": "select-zero", "expect": "smooth", "element": "face" },
+    { "t": 1.50, "type": "mark", "name": "select-two", "expect": "smooth", "element": "face" }
+  ]
+}
