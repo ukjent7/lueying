@@ -8,8 +8,11 @@ import sys
 def check(path, typing):
     live, faces, words, cells = {}, set(), set(), set()
     positions = []
+    page_slide = {"left": False, "right": False}
+    width = None
     with open(path, encoding="utf-8") as stream:
         header = json.loads(next(stream))
+        width = header["width"]
         for frame in map(json.loads, stream):
             for meta in frame.get("m", []):
                 name = meta["nm"].rsplit("/", 1)[-1]
@@ -23,30 +26,40 @@ def check(path, typing):
                 live[row[0]] = row[1:6]
             for gone in frame.get("g", []):
                 live.pop(gone, None)
-            if len(faces) != 1 or not faces.issubset(live):
-                raise ValueError(f"{path}: selection disappeared or remounted at {frame['t']}")
-            x, y, w, h, opacity = live[next(iter(faces))]
-            if min(w, h) <= 0 or opacity < 0.99:
-                raise ValueError(f"{path}: selection is not fully visible at {frame['t']}")
-            positions.append((x, y, w, h))
+            current_faces = [face for face in faces if face in live]
+            if not current_faces:
+                raise ValueError(f"{path}: selection disappeared at {frame['t']}")
+            if typing and len(current_faces) != 1:
+                raise ValueError(f"{path}: typing selection remounted at {frame['t']}")
             # Same-page selection flights intentionally move the fill away
             # from the stationary selected cell. Check alignment for typing
             # (width changes) and across both page changes, where the text
             # identity changes and the fill must snap with it.
             t = frame["t"] / 1000.0
             check_alignment = typing or 0.84 <= t <= 1.45
-            if check_alignment:
-                centers = [
-                    (rect[0] + rect[2] / 2, rect[1] + rect[3] / 2)
-                    for cell in cells
-                    if (rect := live.get(cell)) is not None
-                ]
-                if centers:
+            centers = [
+                (rect[0] + rect[2] / 2, rect[1] + rect[3] / 2)
+                for cell in cells
+                if (rect := live.get(cell)) is not None
+            ]
+            for face in current_faces:
+                x, y, w, h, opacity = live[face]
+                if min(w, h) <= 0 or (typing and opacity < 0.99):
+                    raise ValueError(f"{path}: selection is not fully visible at {frame['t']}")
+                positions.append((x, y, w, h))
+                if check_alignment and centers:
                     fx, fy = x + w / 2, y + h / 2
                     if min(math.hypot(fx - cx, fy - cy) for cx, cy in centers) > 1.5:
                         raise ValueError(
-                            f"{path}: selection fill left the selected cell at {frame['t']}"
+                            f"{path}: selection fill left its page cell at {frame['t']}"
                         )
+            if not typing and (0.85 <= t <= 1.05 or 1.25 <= t <= 1.45):
+                for cell in cells:
+                    if (rect := live.get(cell)) is not None:
+                        if rect[0] < 0:
+                            page_slide["left"] = True
+                        if rect[0] + rect[2] > width:
+                            page_slide["right"] = True
             if typing and frame["quality"]["animating"]:
                 raise ValueError(f"{path}: text-only update started motion at {frame['t']}")
     if header["hz"] != 60 or len(positions) < 120:
@@ -58,6 +71,8 @@ def check(path, typing):
             raise ValueError(f"{path}: replacement words never changed the selection width")
     elif not any(w.startswith("word-0-7-") for w in words) or len(set(positions)) <= 4:
         raise ValueError(f"{path}: expected a page change and intermediate selection positions")
+    elif not all(page_slide.values()):
+        raise ValueError(f"{path}: expected page content to move through both edges")
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 //! 候选窗无头快照:真实材质、几何与运动帧,供视觉审计。
 
 use super::placement::{
-    apply_backdrop, backdrop_area, begin_glass_collapse, geom_of, sync_selection,
+    apply_backdrop, backdrop_area, begin_glass_collapse, geom_of, sync_page_slide, sync_selection,
 };
 use super::*;
 
@@ -337,6 +337,7 @@ fn shot_flight_page_poll(s: &mut Candidate, now: f64, tx: &mut Tx) -> bool {
     let mut published = (**published).clone();
     published.view.highlight = highlight;
     published.view.page = highlight / published.view.page_size.max(1);
+    sync_page_slide(s, &published.view, tx);
     sync_shot_selection(s, &published.view, tx);
     s.fx.last = Some(Arc::new(published));
     true

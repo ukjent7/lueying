@@ -21,7 +21,7 @@ use lueying_protocol::{Request, SessionView};
 use lueying_render::panel::{self, Item, Layout, Measure, Metrics, PanelSpec, Rect};
 use rune::tok::motion;
 use rune::{
-    Align, App, AppSpec, Color, Cursor, El, OverlayHandle, OverlayInput, OverlayOptions,
+    Align, App, AppSpec, Color, Cursor, Edge, El, OverlayHandle, OverlayInput, OverlayOptions,
     OverlayPlacement, OverlaySpec, OverlaySupport, Pixels, Side, Spring, TextStyle, Transition, Tx,
     anchor_rect, col, el, text,
 };
@@ -96,6 +96,8 @@ struct Fx {
     /// 最后一份组合内容;淡出期间冻结,平时跟最新一帧。与引擎的
     /// 发布队列同住一份 Arc,不逐帧克隆候选列表。
     last: Option<Arc<imp::Published>>,
+    /// 固定条翻页的页级 key;换页时递增,让旧页整体退出、新页整体进入。
+    page_epoch: u64,
     /// 本次摆位(窗口+面板,屏幕物理像素);总是整体赋值。
     placement: Placement,
     /// 本次组合里候选窗在光标上方还是下方;同一次组合内保持不变。

@@ -368,6 +368,7 @@ pub fn panel_preview_view(s: &PanelPreview, _cx: &mut Cx<PanelPreview>) -> El {
         &s.metrics,
         s,
         &look,
+        false,
         |index, item, rect| {
             (
                 el().absolute(rect.left, rect.top)
