@@ -372,37 +372,69 @@ def _bucket(group: str) -> str:
     return group or "other"
 
 
+def _length_bucket(chars: int) -> str:
+    if chars <= 2:
+        return "1-2"
+    if chars <= 5:
+        return "3-5"
+    if chars <= 10:
+        return "6-10"
+    if chars <= 20:
+        return "11-20"
+    return "21+"
+
+
+def _selection_row(label: str, scope: list[Case], base: dict, head: dict) -> str:
+    pairs = []
+    for c in scope:
+        before = kyss(base[c.ref]["picks"], base[c.ref]["pages"])
+        after = kyss(head[c.ref]["picks"], head[c.ref]["pages"])
+        if before is not None and after is not None:
+            pairs.append((before, after))
+    base_stuck = sum(base[c.ref]["picks"] < 0 for c in scope)
+    head_stuck = sum(head[c.ref]["picks"] < 0 for c in scope)
+    if not pairs:
+        return f"| {label} | 0 | - | - | - | - | {base_stuck} | {head_stuck} |"
+    before_mean = sum(a for a, _ in pairs) / len(pairs)
+    after_mean = sum(b for _, b in pairs) / len(pairs)
+    diffs = [b - a for a, b in pairs]
+    _, half = _mean_ci(diffs)
+    delta = 100 * sum(diffs) / len(diffs)
+    return (
+        f"| {label} | {len(pairs)} | {before_mean:.3f} | {after_mean:.3f} | "
+        f"{delta:+.2f} | [{100 * (sum(diffs) / len(diffs) - half):+.2f}, "
+        f"{100 * (sum(diffs) / len(diffs) + half):+.2f}] | {base_stuck} | {head_stuck} |"
+    )
+
+
 def selection_report(cases: list[Case], base: dict, head: dict) -> list[str]:
+    header = (
+        "| Group | n | Base KySS | Head KySS | Delta pp | 95% CI pp | Base stuck | Head stuck |\n"
+        "|---|---:|---:|---:|---:|---:|---:|---:|"
+    )
     lines = [
         "### Selection cost (KySS)",
         "",
         "KySS = 理想选择键 / 实际选择键；1 表示每次都在当前页首项，翻页越多越低。",
+        "Delta 为 Head - Base；CI 是逐用例差值的 95% 正态近似，未做多重比较校正。",
         "",
-        "| Group | n | Base KySS | Head KySS | Delta pp | Base stuck | Head stuck |",
-        "|---|---:|---:|---:|---:|---:|---:|",
+        header,
     ]
     groups = sorted({"all", *(_bucket(c.group) for c in cases)})
     for group in groups:
         scope = cases if group == "all" else [c for c in cases if _bucket(c.group) == group]
-        pairs = []
-        for c in scope:
-            before = kyss(base[c.ref]["picks"], base[c.ref]["pages"])
-            after = kyss(head[c.ref]["picks"], head[c.ref]["pages"])
-            if before is not None and after is not None:
-                pairs.append((before, after))
-        # stuck 统计按本组全部用例，而不是只除以可完成的用例。
-        base_stuck = sum(base[c.ref]["picks"] < 0 for c in scope)
-        head_stuck = sum(head[c.ref]["picks"] < 0 for c in scope)
-        if pairs:
-            before_mean = sum(a for a, _ in pairs) / len(pairs)
-            after_mean = sum(b for _, b in pairs) / len(pairs)
-            delta = 100 * (after_mean - before_mean)
-            lines.append(
-                f"| {group} | {len(pairs)} | {before_mean:.3f} | {after_mean:.3f} | "
-                f"{delta:+.2f} | {base_stuck} | {head_stuck} |"
-            )
-        else:
-            lines.append(f"| {group} | 0 | - | - | - | {base_stuck} | {head_stuck} |")
+        lines.append(_selection_row(group, scope, base, head))
+
+    lines += [
+        "",
+        "### KySS by expected length",
+        "",
+        "| Chars | n | Base KySS | Head KySS | Delta pp | 95% CI pp | Base stuck | Head stuck |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for bucket in ("1-2", "3-5", "6-10", "11-20", "21+"):
+        scope = [c for c in cases if _length_bucket(len(c.gold)) == bucket]
+        lines.append(_selection_row(bucket, scope, base, head))
 
     lines += [
         "",

@@ -75,7 +75,7 @@ class AccuracyTests(unittest.TestCase):
         head = {case.ref: {"picks": 1, "pages": 1, "error_pos": 1}}
         lines = "\n".join(accuracy.selection_report([case], base, head))
         self.assertIn("### Selection cost (KySS)", lines)
-        self.assertIn("| clean | 1 | 1.000 | 0.500 | -50.00 | 0 | 0 |", lines)
+        self.assertIn("| clean | 1 | 1.000 | 0.500 | -50.00 | [-50.00, -50.00] | 0 | 0 |", lines)
         self.assertIn("| 0 | 1 | 0 |", lines)
         self.assertIn("| 1 | 0 | 1 |", lines)
 
