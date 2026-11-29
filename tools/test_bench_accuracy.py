@@ -30,7 +30,7 @@ class AccuracyTests(unittest.TestCase):
         base = {}
         head = {}
         for i, (case, _) in enumerate(cases):
-            ranks = dict(dict.fromkeys(accuracy.RANKS, 0), picks=1, pages=0)
+            ranks = dict(dict.fromkeys(accuracy.RANKS, 0), picks=1, pages=0, error_pos=-1)
             base[case.ref] = dict(ranks)
             head[case.ref] = dict(ranks)
             if i < 24:
@@ -66,10 +66,23 @@ class AccuracyTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(Exception):
                 accuracy.parse_shard(bad)
 
+    def test_kyss_and_error_position_report(self):
+        self.assertAlmostEqual(1.0, accuracy.kyss(1, 0))
+        self.assertAlmostEqual(0.5, accuracy.kyss(1, 1))
+        self.assertIsNone(accuracy.kyss(-1, 0))
+        case = accuracy.Case("fixture", 0, "word-full-writing", "gov", "a", "阿", "")
+        base = {case.ref: {"picks": 1, "pages": 0, "error_pos": 0}}
+        head = {case.ref: {"picks": 1, "pages": 1, "error_pos": 1}}
+        lines = "\n".join(accuracy.selection_report([case], base, head))
+        self.assertIn("### Selection cost (KySS)", lines)
+        self.assertIn("| clean | 1 | 1.000 | 0.500 | -50.00 | 0 | 0 |", lines)
+        self.assertIn("| 0 | 1 | 0 |", lines)
+        self.assertIn("| 1 | 0 | 1 |", lines)
+
     def test_inconclusive_interval_stops_release_but_not_nightly(self):
         cases = [(accuracy.Case("fixture", i, "word-full-writing", "gov", "a", "阿", str(i)), True)
                  for i in range(100)]
-        scores = {case.ref: dict(dict.fromkeys(accuracy.RANKS, 0), picks=1, pages=0) for case, _ in cases}
+        scores = {case.ref: dict(dict.fromkeys(accuracy.RANKS, 0), picks=1, pages=0, error_pos=-1) for case, _ in cases}
         nightly, failures = accuracy.compare("nightly", cases, scores, scores)
         self.assertFalse(failures)
         self.assertIn("settled/all P@1: inconclusive at -2 pp", "\n".join(nightly))

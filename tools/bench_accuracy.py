@@ -39,7 +39,7 @@ MANIFESTS = {
 }
 STAGES = {"engine": "rank", "8m": "rank_8m", "settled": "rank_settled"}
 RANKS = tuple(STAGES.values()) + tuple(f"strict_{s}" for s in STAGES.values())
-VALUES = (*RANKS, "picks", "pages")
+VALUES = (*RANKS, "picks", "pages", "error_pos")
 FULL_MARGIN = -0.02
 FULL_ALPHA = 0.025  # Two co-primary intervals, Bonferroni family coverage >= .95.
 CACHE_DIR = ROOT / "target" / "accuracy-cache"  # 同一份二进制/数据/用例清单只跑一次
@@ -283,6 +283,8 @@ def validate(results: dict, expected: dict) -> None:
                 raise ValueError(f"strict/normalized ranks inconsistent: {ref}")
         if row["picks"] not in {-1, *range(1, 17)} or row["pages"] < 0:
             raise ValueError(f"invalid selection cost: {ref}")
+        if row["error_pos"] < -1:
+            raise ValueError(f"invalid error position: {ref}")
 
 
 @lru_cache(maxsize=None)
@@ -343,6 +345,100 @@ def pair(scope: list[Case], before: dict, after: dict, metric: str, k: int,
     return old, new, up, down, (up - down) / n, mcnemar_exact(up, down), lo, hi
 
 
+def kyss(picks: int, pages: int) -> float | None:
+    """每个已选中的用例的理想选择键 / 实际选择键。
+
+    picks 是数字键次数, pages 是翻页次数; 理想情况下每次都从当前页首项选,
+    所以理想键数等于 picks。返回 None 表示这条用例没打出来。
+    """
+    if picks < 0:
+        return None
+    return picks / (picks + pages)
+
+
+def _mean_ci(values: list[float]) -> tuple[float, float]:
+    n = len(values)
+    if n == 0:
+        return 0.0, 0.0
+    mean = sum(values) / n
+    if n == 1:
+        return mean, 0.0
+    var = sum((value - mean) ** 2 for value in values) / (n - 1)
+    half = 1.959963984540054 * (var / n) ** 0.5
+    return mean, half
+
+
+def _bucket(group: str) -> str:
+    return group or "other"
+
+
+def selection_report(cases: list[Case], base: dict, head: dict) -> list[str]:
+    lines = [
+        "### Selection cost (KySS)",
+        "",
+        "KySS = 理想选择键 / 实际选择键；1 表示每次都在当前页首项，翻页越多越低。",
+        "",
+        "| Group | n | Base KySS | Head KySS | Delta pp | Base stuck | Head stuck |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    groups = sorted({"all", *(_bucket(c.group) for c in cases)})
+    for group in groups:
+        scope = cases if group == "all" else [c for c in cases if _bucket(c.group) == group]
+        pairs = []
+        for c in scope:
+            before = kyss(base[c.ref]["picks"], base[c.ref]["pages"])
+            after = kyss(head[c.ref]["picks"], head[c.ref]["pages"])
+            if before is not None and after is not None:
+                pairs.append((before, after))
+        # stuck 统计按本组全部用例，而不是只除以可完成的用例。
+        base_stuck = sum(base[c.ref]["picks"] < 0 for c in scope)
+        head_stuck = sum(head[c.ref]["picks"] < 0 for c in scope)
+        if pairs:
+            before_mean = sum(a for a, _ in pairs) / len(pairs)
+            after_mean = sum(b for _, b in pairs) / len(pairs)
+            delta = 100 * (after_mean - before_mean)
+            lines.append(
+                f"| {group} | {len(pairs)} | {before_mean:.3f} | {after_mean:.3f} | "
+                f"{delta:+.2f} | {base_stuck} | {head_stuck} |"
+            )
+        else:
+            lines.append(f"| {group} | 0 | - | - | - | {base_stuck} | {head_stuck} |")
+
+    lines += [
+        "",
+        "### First error position",
+        "",
+        "只为 top-1 未命中的用例统计首个位置（字），用于发现长句中段的结构性错误。",
+        "",
+        "| First error | Base misses | Head misses |",
+        "|---|---:|---:|",
+    ]
+    buckets = ["0", "1", "2", "3-5", "6-10", "11+"]
+    for bucket in buckets:
+        counts = []
+        for arm in (base, head):
+            count = 0
+            for c in cases:
+                pos = arm[c.ref]["error_pos"]
+                if pos < 0:
+                    continue
+                if bucket == "0" and pos == 0:
+                    count += 1
+                elif bucket == "1" and pos == 1:
+                    count += 1
+                elif bucket == "2" and pos == 2:
+                    count += 1
+                elif bucket == "3-5" and 3 <= pos <= 5:
+                    count += 1
+                elif bucket == "6-10" and 6 <= pos <= 10:
+                    count += 1
+                elif bucket == "11+" and pos >= 11:
+                    count += 1
+            counts.append(count)
+        lines.append(f"| {bucket} | {counts[0]} | {counts[1]} |")
+    return lines
+
+
 def compare(suite: str, cases: list[tuple[Case, bool]], base: dict, head: dict) -> tuple[list[str], list[str]]:
     lines = [
         "### Paired accuracy",
@@ -391,6 +487,7 @@ def compare(suite: str, cases: list[tuple[Case, bool]], base: dict, head: dict) 
             chars = sum(len(c.gold) for c in completed)
             lines.append(f"- {name}: conditional oracle keys/character {keys / chars:.3f}; "
                          f"stuck {len(all_cases) - len(completed)}/{len(all_cases)}.")
+    lines += selection_report(all_cases, base, head)
     lines += ["", "### Diagnostic cells (no gates)",
               "", "| Cell | n | Base/Head P@1 hits | P@1 delta 95% CI pp | + / - P@1 "
               "| Base/Head P@5 hits | P@5 delta 95% CI pp | + / - P@5 | Warning |",

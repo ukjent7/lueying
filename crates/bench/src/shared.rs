@@ -21,7 +21,7 @@ const CORPUS_NAME: &str = "eval-shared-v1";
 const SCHEMA: &str = "lueying-bench-v2";
 const COLUMNS: &str = "category\tinput\texpected\trank\ttop1\tms\t\
     rank_8m\trank_settled\ttop1_settled\tpool_rank\tpool_len\tms_8m\tms_25m\tpicks\tpages\t\
-    case_ref\tstrict_rank\tstrict_rank_8m\tstrict_rank_settled";
+    case_ref\tstrict_rank\tstrict_rank_8m\tstrict_rank_settled\terror_pos";
 /// 逐段选词的上限,足够覆盖语料里最长的句子。
 const MAX_PICKS: usize = 16;
 pub(crate) struct Case<'a> {
@@ -146,6 +146,8 @@ struct Outcome {
     rank_settled: i64,
     strict_rank_settled: i64,
     top1_settled: String,
+    /// top-1 与期望文本的首个不同字位置；-1 表示完全一致。
+    error_pos: i64,
     pool_rank: i64,
     pool_len: usize,
     ms_8m: f64,
@@ -210,6 +212,22 @@ fn strict_rank_of(engine: &Engine, expected: &str) -> i64 {
         .map_or(-1, |rank| rank as i64)
 }
 
+/// top-1 的首个错字位置；-1 表示一致，0 表示第一个字就错。
+fn first_error_position(text: &str, expected: &str) -> i64 {
+    let text = bench::normalize(text);
+    let expected = bench::normalize(expected);
+    if text == expected {
+        return -1;
+    }
+    text.chars()
+        .zip(expected.chars())
+        .position(|(a, b)| a != b)
+        .map_or_else(
+            || text.chars().count().min(expected.chars().count()) as i64,
+            |at| at as i64,
+        )
+}
+
 /// 一片用例的评测;每片自带引擎与模型句柄,片间无共享可变状态。
 fn run_chunk(
     chunk: &[&Case],
@@ -270,6 +288,8 @@ fn run_chunk(
         let top1_settled = bench::eval_texts(&engine)
             .first()
             .map_or(String::new(), |text| (*text).to_string());
+        let final_top = if case.settle { &top1_settled } else { &top1 };
+        let error_pos = first_error_position(final_top, &expected);
         let (rank_settled, strict_rank_settled) = if case.settle {
             (
                 rank_of(&engine, &expected),
@@ -289,6 +309,7 @@ fn run_chunk(
             rank_settled,
             strict_rank_settled,
             top1_settled,
+            error_pos,
             pool_rank,
             pool_len,
             ms_8m,
@@ -368,7 +389,7 @@ pub fn run(
         };
         let _ = writeln!(
             tsv,
-            "{}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             case.category,
             escape(case.input),
             escape(case.expected),
@@ -388,6 +409,7 @@ pub fn run(
             item.strict_rank,
             item.strict_rank_8m,
             item.strict_rank_settled,
+            item.error_pos,
         );
     }
     let path = format!("target/bench/{name}.{at}.tsv");
