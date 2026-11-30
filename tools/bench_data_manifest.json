@@ -1,0 +1,139 @@
+{
+  "schema": "bench-data-v1",
+  "updated": "2026-11-30",
+  "private": {
+    "path": "dicts/eval-private.tar.gpg",
+    "role": "private holdout archive",
+    "version": "v1",
+    "rotated": "2026-11-29",
+    "contents": [
+      "eval-private-dev.tsv",
+      "eval-private-test.tsv"
+    ],
+    "key_env": "EVAL_KEY",
+    "bytes": 930081,
+    "sha256": "04a7569b71bcbda91f7b5e3d54aa59bf46b110d30ec12e87832346ba8b069b0f"
+  },
+  "corpora": [
+    {
+      "path": "dicts/eval-shared-v1.tsv",
+      "role": "shared dev/test source; public",
+      "source": "msime+windinput/frost/neutral/context",
+      "rows": 1544,
+      "bytes": 163188,
+      "sha256": "045859ddfd6b9be1b68297ff44e3eae3f911bfa87ca7d512274edd616f8828f2"
+    },
+    {
+      "path": "dicts/eval-v2-dev.tsv",
+      "role": "development",
+      "source": "legacy v2",
+      "rows": 7746,
+      "bytes": 1200656,
+      "sha256": "effdeb6381e64a580e43d1ac6836260deef73d876dcff9304913a6f4e1e28c10"
+    },
+    {
+      "path": "dicts/eval-v2-test.tsv",
+      "role": "public test pool",
+      "source": "legacy v2",
+      "rows": 7122,
+      "bytes": 1036559,
+      "sha256": "2749feb87b526ec0fd872531cc0d28be96aa3e66897aadad4ab3adda2f33a7f1"
+    },
+    {
+      "path": "dicts/eval-v3-dev.tsv",
+      "role": "development",
+      "source": "legacy v3",
+      "rows": 2000,
+      "bytes": 328217,
+      "sha256": "138814d745d9d17c64d0cd91f3fb22a3009cf2aa9a055cda8df205df67df3d1e"
+    },
+    {
+      "path": "dicts/eval-v3-test.tsv",
+      "role": "public test pool",
+      "source": "legacy v3",
+      "rows": 2000,
+      "bytes": 327875,
+      "sha256": "0d995d30eb0d794e7bc6fe2d35cb23162819ed18b390a3ad13f10b4caaae0682"
+    },
+    {
+      "path": "dicts/eval-dev-v4.tsv",
+      "role": "development",
+      "source": "v4",
+      "rows": 3600,
+      "bytes": 556699,
+      "sha256": "eae6766edf8d57d8e49c0a9a588a28da834921e359e436505fc128e668b20dbe"
+    },
+    {
+      "path": "dicts/eval-extra-v1.tsv",
+      "role": "public extra / overlap inventory",
+      "source": "mixed",
+      "rows": 2894,
+      "bytes": 109481,
+      "sha256": "8173c2bfcf3653aaae4444ba071ae2ffaa68bebd32a381a5265b78d8ac89f001"
+    },
+    {
+      "path": "dicts/eval.txt",
+      "role": "legacy sentence eval",
+      "source": "legacy",
+      "rows": 80,
+      "bytes": 2954,
+      "sha256": "2fc435fb0cbc17e58bcfe7652855da8921cbbe4948e16966de290e2796509d1c"
+    },
+    {
+      "path": "dicts/eval-words.tsv",
+      "role": "legacy word eval",
+      "source": "legacy",
+      "rows": 2998,
+      "bytes": 52298,
+      "sha256": "0807b23fd4fffa109c146c6662376dc42b97b3dd1e3739d7b20e91f2c43b9de8"
+    },
+    {
+      "path": "dicts/eval-clean-extra.tsv",
+      "role": "shared source: daily",
+      "source": "msime+windinput",
+      "rows": 247,
+      "bytes": 9667,
+      "sha256": "082c62488686ba11db24d0cf0a7f72045edc93475155e6df4ecaa1d129b44903"
+    },
+    {
+      "path": "dicts/eval-context.tsv",
+      "role": "shared source: context",
+      "source": "sentences-ctx-v1",
+      "rows": 100,
+      "bytes": 57018,
+      "sha256": "2b83a1bdcc80aa4ccad54bb23e6ed7b6649408aa11cd893c8b6475b057e4be87"
+    },
+    {
+      "path": "dicts/eval-frost.tsv",
+      "role": "shared source: frost",
+      "source": "rime-frost",
+      "rows": 93,
+      "bytes": 7485,
+      "sha256": "974ce69828f2c79fdfbbf47b88bef61af30d53f2dcdcbcce3d1b976696afe43d"
+    },
+    {
+      "path": "dicts/eval-neutral.tsv",
+      "role": "shared source: neutral",
+      "source": "C4-neutral",
+      "rows": 1105,
+      "bytes": 62541,
+      "sha256": "f5e356a7b9dbdc0b404124ed5066751ac90e7372b3f95b1a9df510ee0a3af2f4"
+    },
+    {
+      "path": "dicts/eval-probes-v1.jsonl",
+      "role": "probe design review",
+      "source": "curated",
+      "rows": 16,
+      "bytes": 4322,
+      "sha256": "354ce5f03c7f4cd82d8146821fc1e03077bea5bffa1792aa872e1cb872183871"
+    },
+    {
+      "path": "dicts/mini.txt",
+      "role": "built-in scenario fixture",
+      "source": "internal",
+      "rows": 101,
+      "bytes": 1870,
+      "sha256": "44387db174a1aaaa2f14cb387af1cb81206fbb83a7c3e0730b028194fbada4a6"
+    }
+  ]
+}
