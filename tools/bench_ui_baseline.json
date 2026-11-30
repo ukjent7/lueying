@@ -1,0 +1,16 @@
+{
+  "schema": "ui-order-eval-v1",
+  "corpus": "dicts/eval-shared-v1.tsv",
+  "metrics": {
+    "cases": 1544,
+    "top1": 1077,
+    "top5": 1340,
+    "found": 1526,
+    "completed": 1539,
+    "selection_keys": 1569,
+    "page_keys": 5619,
+    "kyss": 0.21828,
+    "first_page_hits": 1225,
+    "grid_first_screen": 1407
+  }
+}
