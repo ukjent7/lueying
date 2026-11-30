@@ -18,12 +18,12 @@ use serde_json::json;
 mod bench;
 
 const USAGE: &str = "ui-order-eval --dict PATH [--gram PATH] [--corpus PATH] \
-    [--page-size 1..9] [--adaptive-strip] [--no-sentence-summary] [--train PATH] [--suggestion-size 1..9] [--rows NEW_PATH]\n\
-    Defaults: dicts/eval-shared-v1.tsv, configured product page size, 5 suggestions.\n\
+    [--page-size 1..9] [--adaptive-strip] [--sentence-summary] [--train PATH] [--suggestion-size 1..9] [--rows NEW_PATH]\n\
+    Defaults: dicts/eval-shared-v1.tsv, configured product page size, 5 suggestions, no summary.\n\
     TSV: input/expected[/context] or category/source/input/expected[/context].\n\
     Prints JSON summary; --rows writes per-case metrics without input or expected text.\n\
     --adaptive-strip uses the real candidate-strip capacity (1..9) instead of fixed --page-size.\n\
-    --no-sentence-summary disables the server's first-window duplicate-sentence summary.\n\
+    --sentence-summary opts into the old first-window duplicate-sentence summary.\n\
     --train enables the hypothetical, unpaged NextWord bar; one key accepts any visible slot.";
 const DEFAULT_CORPUS: &str = "dicts/eval-shared-v1.tsv";
 const MAX_PICKS: usize = 16;
@@ -242,7 +242,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let mut flags = HashMap::new();
     let mut adaptive_strip = false;
-    let mut sentence_summary = true;
+    let mut sentence_summary = false;
     let mut summary_flag_seen = false;
     while let Some(flag) = args.next() {
         if flag == "--help" || flag == "-h" {
@@ -256,12 +256,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             adaptive_strip = true;
             continue;
         }
-        if flag == "--no-sentence-summary" {
+        if flag == "--sentence-summary" {
             if summary_flag_seen {
-                return Err("repeated option: --no-sentence-summary".into());
+                return Err("repeated option: --sentence-summary".into());
             }
             summary_flag_seen = true;
-            sentence_summary = false;
+            sentence_summary = true;
             continue;
         }
         if !matches!(

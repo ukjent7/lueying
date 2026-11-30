@@ -12,9 +12,9 @@ pub(crate) fn panel_geometry(checks: &mut Vec<(&'static str, bool, String)>) {
     let metrics = Metrics::standard();
     let estimate = Estimate;
 
-    // 条容量自适应:单字候选窄,一条里能排七八条;长句整词宽,只放得下一
-    // 条。数字键最多选到 9,条数上限也是 9。单字候选就是一个字,别拿两字
-    // 词当代理(两字词实测六条,与微信输入法一致)。
+    // 条容量自适应:单字候选窄,一条里能排七八条;长句正文截到约 10 字,
+    // 一页放两条。数字键最多选到 9,条数上限也是 9。单字候选就是一个字,
+    // 别拿两字词当代理(两字词实测六条,与微信输入法一致)。
     let chars = ["是", "时", "事", "实", "式", "视", "试", "市", "示"]
         .iter()
         .map(|t| estimate.width(t, metrics.text));
@@ -30,8 +30,8 @@ pub(crate) fn panel_geometry(checks: &mut Vec<(&'static str, bool, String)>) {
     let long_fit = panel::strip_capacity(longs, &metrics);
     push(
         checks,
-        "长句候选整条占满",
-        long_fit == 1,
+        "长句候选一页两条",
+        long_fit == 2,
         format!("long_fit={long_fit}"),
     );
 
