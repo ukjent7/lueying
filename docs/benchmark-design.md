@@ -125,6 +125,7 @@ ProbeKind::Contains  // 只要求候选里能出现，不规定第一
 - 不反复用同一批 probe 调词典
 - 保留 held-out；有条件时加动态挑战集
 - 定期做 contamination 检查
+- 数据卡与私有 holdout 规则见 [基准数据卡](benchmark-data.md)
 - 报告样本量和不确定性；25 条不能代表 2000 条
 - 做错误分类：未入池、解码没组出、重排没顶上、门控拦下
 
