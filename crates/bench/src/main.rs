@@ -4,6 +4,7 @@
 mod actions;
 mod address;
 mod attribution;
+mod behavioral;
 mod bench;
 #[cfg(feature = "product-e2e")]
 mod consent;
@@ -543,6 +544,8 @@ fn main() {
             if typo_ok { "PASS" } else { "FAIL" }
         ));
         engine.process(Key::Esc);
+        // CheckList 的 INV/DIR：与准确率分开，只查行为方向。
+        failures += behavioral::run(&mut report, &dict, gram.as_ref());
         let count = samples.len();
         samples.sort_by(f64::total_cmp);
         let pct = |p: f64| {
