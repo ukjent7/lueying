@@ -173,6 +173,29 @@ ProbeKind::Contains  // 只要求候选里能出现，不规定第一
 
 旧实验不要无差别重跑；先看 [旧实验重跑清单](benchmark-reevaluation.md)。KySS 只可能改判“候选顺序/页数/选择路径”相关的实验。
 
+## 9. 基线与快照
+
+准确率基准不再在 CI 里把当前 bench 源码复制进旧引擎树重新编译。`a51ba9e8` 的
+逐条结果冻结在：
+
+```text
+tools/accuracy-base-nightly.json.gz
+tools/accuracy-base-release.json.gz
+```
+
+CI 只构建当前 head，base 行直接从快照读。这样引擎 API 变化不会再把 base
+构建弄坏，也不会出现“旧引擎 + 当前 bench”的混合二进制。
+
+需要有意更新基线时：
+
+```bash
+python3 tools/freeze_accuracy_base.py --base-bin /path/to/accuracy-base
+```
+
+只在移动 `BASE_REV` 或改变共享结果 schema 时做；更新后同时检查
+`protocol`/`manifest`/`revision` 与报告，不要为了消红改快照。本地调试仍可用
+`--base-bin` 临时覆盖快照。
+
 ## 9. 参考文献
 
 - CheckList: https://aclanthology.org/2020.acl-main.442/

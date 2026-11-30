@@ -196,23 +196,7 @@ pub(crate) fn panel_geometry(checks: &mut Vec<(&'static str, bool, String)>) {
         selected: false,
     }];
     let huge_rect = panel::item_rects(&huge, &metrics, &estimate)[0];
-    // baseline 用旧引擎 + 当前 bench，不能依赖旧引擎没有的新 helper；
-    // 这里内联同一份正文预算公式，保证两边都能编译。
-    let scale = metrics.scale();
-    let hint = if !huge.is_strip() && !huge.items[0].hint.is_empty() {
-        4.0 * scale
-            + estimate
-                .width(&huge.items[0].hint, metrics.small)
-                .min(100.0 * scale)
-    } else {
-        0.0
-    };
-    let room = (huge_rect.width() - (panel::TEXT_X + panel::ITEM_PAD) * scale - hint).max(0.0);
-    let budget = if !huge.is_strip() && huge.max_text_width > 0.0 {
-        room.min(huge.max_text_width)
-    } else {
-        room
-    };
+    let budget = panel::item_text_budget(&huge, &huge.items[0], huge_rect, &metrics, &estimate);
     let shown = panel::ellipsize(&huge.items[0].text, budget, metrics.text, &estimate);
     push(
         checks,
