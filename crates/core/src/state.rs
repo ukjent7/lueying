@@ -311,7 +311,9 @@ impl Engine {
             let cand = self.cands.remove(index);
             self.cands.insert(0, cand);
         }
-        crate::sentence_summary::arrange(&mut self.cands, self.sentence_summary_window);
+        // 摘要只清理当前页；页大小为 1 时不把变体推到下一页之后。
+        let summary_window = self.sentence_summary_window.min(self.cfg.page_size.max(1));
+        crate::sentence_summary::arrange(&mut self.cands, summary_window);
         if let Some(comp) = self.comp.as_mut()
             && let Some(top) = self.cands.first()
         {
@@ -354,7 +356,9 @@ impl Engine {
             self.cands.swap(slots[dest], slots[source]);
             current.swap(dest, source);
         }
-        crate::sentence_summary::arrange(&mut self.cands, self.sentence_summary_window);
+        // 摘要只清理当前页；页大小为 1 时不把变体推到下一页之后。
+        let summary_window = self.sentence_summary_window.min(self.cfg.page_size.max(1));
+        crate::sentence_summary::arrange(&mut self.cands, summary_window);
         self.sync_spans();
         self.rev = self.rev.wrapping_add(1);
         true

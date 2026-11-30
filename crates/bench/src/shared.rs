@@ -136,7 +136,7 @@ pub(crate) fn input_cost(engine: &mut Engine, expected: &str) -> (i64, i64) {
     (-1, pages)
 }
 
-/// 固定条按当前候选自然宽度能放几条(1..=9),与产品 UI 的 `strip_capacity` 同口径。
+/// 固定条按 10 字上限截断后的宽度能放几条(1..=9),与产品 UI 的 `strip_capacity` 同口径。
 fn strip_page_size(engine: &Engine) -> usize {
     let metrics = Metrics::standard();
     let estimate = Estimate;
@@ -150,7 +150,7 @@ fn strip_page_size(engine: &Engine) -> usize {
     .max(1)
 }
 
-/// 候选条真实分页成本:每次选词前按当前候选宽度重算每页条数。
+/// 候选条真实分页成本:每次选词前按当前候选截断后的宽度重算每页条数。
 ///
 /// 固定 `page_size` 只适合竖排/引擎内部模拟;横排候选条会由 UI
 /// 覆盖成 1..=9 条。这里用与 UI 相同的 strip_capacity,避免把长句

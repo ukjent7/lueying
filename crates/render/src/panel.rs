@@ -670,17 +670,26 @@ pub fn scrollbar_offset(
     ((frac * max_scroll as f32).round() as usize / GRID_COLS * GRID_COLS).min(max_scroll)
 }
 
-/// 固定条能放下几条候选:按自然宽度从左往右排,放不下为止。
+/// 固定条单条正文的显示上限:约 10 个全角字。长句不再整条占满,
+/// 让同一页至少能放下两条;完整文本仍在展开棋盘里可选。
+const STRIP_TEXT_CHARS: f32 = 10.0;
+
+fn strip_text_max(metrics: &Metrics) -> f32 {
+    STRIP_TEXT_CHARS * metrics.text
+}
+
+/// 固定条能放下几条候选:按截断后的显示宽度从左往右排,放不下为止。
 /// 数字键最多选到 9,条数也就到 9;单字输入时窄候选多,自然能排上七八条。
 pub fn strip_capacity(widths: impl Iterator<Item = f32>, metrics: &Metrics) -> usize {
     let s = scale_of(metrics);
     let usable = STRIP_W * s - (PAD_X + CHEVRON_INSET + CHEVRON + 6.0) * s;
     // 单条候选的固定开销:左右留白、序号与间距。
     let chrome = (TEXT_X + ITEM_PAD) * s;
+    let text_max = strip_text_max(metrics);
     let mut count = 0usize;
     let mut used = 0.0f32;
     for text_w in widths {
-        let item_w = text_w + chrome;
+        let item_w = text_w.min(text_max) + chrome;
         if count > 0 && used + GAP * s + item_w > usable {
             break;
         }
@@ -705,8 +714,9 @@ fn strip_rects(
     let right = width - (CHEVRON_INSET + CHEVRON + 6.0) * s;
     let mut x = PAD_X * s;
     let mut rects = Vec::with_capacity(spec.items.len());
+    let item_max = strip_text_max(metrics) + (TEXT_X + ITEM_PAD) * s;
     for item in &spec.items {
-        let item_w = item_width(item, metrics, measure);
+        let item_w = item_width(item, metrics, measure).min(item_max);
         if !rects.is_empty() && x + item_w > right {
             break;
         }

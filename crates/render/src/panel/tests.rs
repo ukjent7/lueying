@@ -10,6 +10,33 @@ fn surface_rounding_tracks_form_and_bounds() {
 }
 
 #[test]
+fn strip_caps_long_items_to_two_per_page() {
+    let metrics = Metrics::standard();
+    let text = "这一条候选是很长的整句词条内容超宽";
+    let width = Estimate.width(text, metrics.text);
+    assert_eq!(strip_capacity(std::iter::repeat_n(width, 3), &metrics), 2);
+    let spec = PanelSpec {
+        width: 0.0,
+        max_text_width: 0.0,
+        expand: false,
+        items: (0..3)
+            .map(|_| Item {
+                text: text.into(),
+                hint: String::new(),
+                selected: false,
+            })
+            .collect(),
+        grid: Vec::new(),
+        scroll: None,
+        layout: Layout::Wrap,
+    };
+    let rects = item_rects(&spec, &metrics, &Estimate);
+    assert_eq!(rects.len(), 2);
+    let cap = strip_text_max(&metrics) + (TEXT_X + ITEM_PAD) * metrics.scale();
+    assert!(rects.iter().all(|rect| rect.width() <= cap + 0.001));
+}
+
+#[test]
 fn scaled_rows_keep_last_cell_inside_panel() {
     for factor in [0.88_f32, 1.15, 1.5] {
         for (layout, count) in [(Layout::Column, 9), (Layout::Wrap, 24)] {

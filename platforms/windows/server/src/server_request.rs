@@ -44,7 +44,8 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                     .with_user(Arc::clone(&state.user))
                     .with_modules(Arc::clone(&state.modules))
                     .with_scheme(scheme)
-                    .with_sentence_summary(lueying_render::panel::GRID_MAX)
+                // 句级摘要会把近似变体推到下一页之后；当前基准显示
+                // P@5 和翻页成本都回退，先不启用，代码保留待重设计。
             };
             if let Some(g) = &state.gram {
                 engine = engine.with_gram(Arc::clone(g));
