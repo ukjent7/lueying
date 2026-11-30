@@ -163,11 +163,12 @@ ProbeKind::Contains  // 只要求候选里能出现，不规定第一
 ## 7. CI 怎么放
 
 - **PR**：fmt、engine、L0/L1、必要的 Windows 编译检查；准确率门禁同时看 P@1 和 KySS
-- **main**：完整 Windows 构建、场景 E2E、探针；UI 成本任务只跑 main/schedule
+- **main**：完整 Windows 构建、场景 E2E、探针；UI 成本任务始终跑
 - **nightly/release**：全量共享语料、延迟、学习、模型；KySS 退步会判红
 - **UI 成本**：`ui-cost` job 跑 `ui-order-eval --adaptive-strip`，基线在
   `tools/bench_ui_baseline.json`；P@5、棋盘首屏、KySS 任一超过容差即失败。
-  这个 job 暂不跑 PR，避免每次提交多花约 9 分钟；UI 改动仍应在合并前手动跑一次。
+  PR 只在碰到候选条/棋盘/共享语料/成本工具时跑全量，无关改动快速成功；
+  main/schedule 始终跑。
 - **不确定的偏好**：只报告，不判红
 
 ## 8. 旧实验重跑
