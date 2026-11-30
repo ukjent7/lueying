@@ -8,6 +8,7 @@ combined rows. A shard never certifies anything by itself; only the merged repor
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 import math
@@ -45,6 +46,7 @@ FULL_MARGIN = -0.02
 KYSS_MARGIN = -0.02
 FULL_ALPHA = 0.025  # Two co-primary intervals, Bonferroni family coverage >= .95.
 CACHE_DIR = ROOT / "target" / "accuracy-cache"  # 同一份二进制/数据/用例清单只跑一次
+BASE_SNAPSHOT = ROOT / "tools" / "accuracy-base-{suite}.json.gz"
 
 
 def sha(data: bytes) -> str:
@@ -221,6 +223,29 @@ def store_cached(path: Path, binary_sha: str, contract: dict, seconds: float, ro
         json.dump(payload, file, sort_keys=True, separators=(",", ":"))
         temp = Path(file.name)
     temp.replace(path)
+
+
+def load_base_snapshot(suite: str, contract: dict) -> dict:
+    """Frozen a51 rows; avoids compiling current bench against an old engine."""
+    path = Path(str(BASE_SNAPSHOT).format(suite=suite))
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as file:
+            payload = json.load(file)
+    except (OSError, ValueError) as error:
+        raise ValueError(f"cannot read base snapshot {path}: {error}") from error
+    checks = (
+        payload.get("schema") == "accuracy-base-v1",
+        payload.get("suite") == suite,
+        payload.get("protocol") == contract["protocol"],
+        payload.get("revision") == contract["reference_revision"],
+        payload.get("manifest") == contract["manifest"],
+    )
+    if not all(checks):
+        raise ValueError(f"base snapshot contract mismatch: {path}")
+    rows = payload.get("rows")
+    if not isinstance(rows, dict):
+        raise ValueError(f"invalid base snapshot rows: {path}")
+    return rows
 
 
 def run_arm(binary: Path, data: Path, inputs: str, cases: list[tuple[Case, bool]],
@@ -677,7 +702,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=(*QUOTAS, "overlap"))
     parser.add_argument("--bin", type=Path)
-    parser.add_argument("--base-bin", type=Path)
+    parser.add_argument("--base-bin", type=Path,
+                        help="optional; otherwise use the frozen tools/accuracy-base-<suite>.json.gz")
     parser.add_argument("--data", type=Path, default=ROOT / "data")
     parser.add_argument("--report", type=Path)
     parser.add_argument("--shard", type=parse_shard, default=(0, 1),
@@ -692,8 +718,8 @@ def main() -> int:
     if args.merge:
         return merge(args)
     suite = args.suite
-    if not args.bin or not args.base_bin:
-        parser.error("--bin and --base-bin are required")
+    if not args.bin:
+        parser.error("--bin is required")
     if args.shard != (0, 1) and not args.partial_out:
         parser.error("--partial-out is required with --shard")
     t0 = time.monotonic()
@@ -713,7 +739,17 @@ def main() -> int:
                     if index % args.shard[1] == args.shard[0]]
         spec = payload(selected)
         head = run_arm(args.bin.resolve(), args.data.resolve(), spec, selected, suite, contract, args.shard)
-        base = run_arm(args.base_bin.resolve(), args.data.resolve(), spec, selected, suite, contract, args.shard)
+        if args.base_bin:
+            base = run_arm(args.base_bin.resolve(), args.data.resolve(), spec, selected, suite, contract, args.shard)
+        else:
+            frozen = load_base_snapshot(suite, contract)
+            validate(frozen, {c.ref: (c, settle) for c, settle in cases})
+            base = {
+                "binary": f"snapshot:{contract['reference_revision']}",
+                "seconds": 0.0,
+                "rows": {c.ref: frozen[c.ref] for c, _ in selected},
+                "cached": True,
+            }
         if args.partial_out:
             partial = {
                 "suite": suite, "contract": contract, "shard": list(args.shard),
@@ -730,7 +766,12 @@ def main() -> int:
         head_time = f"cached (original {head['seconds']:.2f}s)" if head.get("cached") else f"{head['seconds']:.2f}s"
         base_time = f"cached (original {base['seconds']:.2f}s)" if base.get("cached") else f"{base['seconds']:.2f}s"
         report += [f"- Head run: {head_time}; binary SHA-256 `{head['binary']}`."]
-        report += [f"- Base (local reference arm): {base_time}; binary SHA-256 `{base['binary']}`.", ""]
+        if args.base_bin:
+            report += [f"- Base (local reference arm): {base_time}; binary SHA-256 `{base['binary']}`."]
+        else:
+            report += [f"- Base: frozen snapshot `{contract['reference_revision']}`; "
+                       "no base compile in CI."]
+        report += [""]
         stats, failures = compare(suite, cases, base["rows"], head["rows"])
         report.extend(stats)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError, SystemExit) as error:

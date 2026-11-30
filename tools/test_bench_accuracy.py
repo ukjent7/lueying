@@ -18,6 +18,19 @@ class AccuracyTests(unittest.TestCase):
                     for case, _ in cases:
                         self.assertFalse(overlaps.get(case.ref, {}).keys() - {"same_key_gold_only"})
 
+    def test_frozen_base_snapshot_matches_contract(self):
+        for suite in ("nightly", "release"):
+            with self.subTest(suite=suite):
+                cases, _ = accuracy.choose(suite)
+                contract = {
+                    "protocol": accuracy.PROTOCOL,
+                    "manifest": accuracy.MANIFESTS[suite],
+                    "reference_revision": accuracy.BASE_REV,
+                }
+                rows = accuracy.load_base_snapshot(suite, contract)
+                self.assertEqual(len(cases), len(rows))
+                accuracy.validate(rows, {case.ref: (case, settle) for case, settle in cases})
+
     def test_numerical_interval_keeps_uncertainty_when_there_are_no_flips(self):
         lo, hi = accuracy.paired_interval(600, 0, 0, 0.025)
         self.assertAlmostEqual(-0.00842295, lo, places=7)
