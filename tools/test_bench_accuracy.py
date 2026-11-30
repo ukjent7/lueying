@@ -93,6 +93,17 @@ class AccuracyTests(unittest.TestCase):
         # 2 个理想键 / (2 个理想键 + 9 次翻页) = 0.182；不是 (1 + 0.1) / 2。
         self.assertIn("| all | 2 | 0.182 | 0.182 |", lines)
 
+    def test_kyss_regression_fails_gate(self):
+        cases = [(accuracy.Case("fixture", i, "word-full-writing", "gov", "a", "阿", str(i)), True)
+                 for i in range(100)]
+        base = {case.ref: dict(dict.fromkeys(accuracy.RANKS, 0), picks=1, pages=0, error_pos=-1)
+                for case, _ in cases}
+        head = {case.ref: dict(dict.fromkeys(accuracy.RANKS, 0), picks=1, pages=1, error_pos=-1)
+                for case, _ in cases}
+        lines, failures = accuracy.compare("nightly", cases, base, head)
+        self.assertTrue(any("all KySS" in failure for failure in failures), failures)
+        self.assertIn("all KySS", "\n".join(lines + failures))
+
     def test_inconclusive_interval_stops_release_but_not_nightly(self):
         cases = [(accuracy.Case("fixture", i, "word-full-writing", "gov", "a", "阿", str(i)), True)
                  for i in range(100)]

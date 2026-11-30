@@ -23,7 +23,7 @@ from pathlib import Path
 
 from bench_shared import ROOT, mcnemar_exact, normalize, read_result
 
-PROTOCOL = "accuracy-v1"
+PROTOCOL = "accuracy-v2"
 BASE_REV = "a51ba9e8b91f370d6c460c0768391422766506ad"
 DEV = ("eval-v2-dev.tsv", "eval-v3-dev.tsv")
 TEST = ("eval-v2-test.tsv", "eval-v3-test.tsv")
@@ -42,6 +42,7 @@ STAGES = {"engine": "rank", "8m": "rank_8m", "settled": "rank_settled"}
 RANKS = tuple(STAGES.values()) + tuple(f"strict_{s}" for s in STAGES.values())
 VALUES = (*RANKS, "picks", "pages", "error_pos")
 FULL_MARGIN = -0.02
+KYSS_MARGIN = -0.02
 FULL_ALPHA = 0.025  # Two co-primary intervals, Bonferroni family coverage >= .95.
 CACHE_DIR = ROOT / "target" / "accuracy-cache"  # 同一份二进制/数据/用例清单只跑一次
 
@@ -373,7 +374,9 @@ def _length_bucket(chars: int) -> str:
     return "21+"
 
 
-def _selection_row(label: str, scope: list[Case], base: dict, head: dict) -> str:
+def _kyss_stats(
+    scope: list[Case], base: dict, head: dict
+) -> tuple[int, float, float, float, float, float, int, int]:
     # KySS 是语料级比值:总理想键 / 总实际键；不是每条用例比值的平均。
     rows = []
     for c in scope:
@@ -384,14 +387,13 @@ def _selection_row(label: str, scope: list[Case], base: dict, head: dict) -> str
     base_stuck = sum(base[c.ref]["picks"] < 0 for c in scope)
     head_stuck = sum(head[c.ref]["picks"] < 0 for c in scope)
     if not rows:
-        return f"| {label} | 0 | - | - | - | - | {base_stuck} | {head_stuck} |"
+        return 0, 0.0, 0.0, 0.0, 0.0, 0.0, base_stuck, head_stuck
     base_keys = sum(r[0] for r in rows)
     base_pages = sum(r[1] for r in rows)
     head_keys = sum(r[2] for r in rows)
     head_pages = sum(r[3] for r in rows)
     before = base_keys / (base_keys + base_pages)
     after = head_keys / (head_keys + head_pages)
-    diffs = []
     # 固定种子，报告可复现；bootstrap 单位是用例，不是独立用户。
     rng = random.Random(20261129)
     n = len(rows)
@@ -407,6 +409,13 @@ def _selection_row(label: str, scope: list[Case], base: dict, head: dict) -> str
     boot.sort()
     lo = boot[int(0.025 * (len(boot) - 1))]
     hi = boot[int(0.975 * (len(boot) - 1))]
+    return n, before, after, observed, lo, hi, base_stuck, head_stuck
+
+
+def _selection_row(label: str, scope: list[Case], base: dict, head: dict) -> str:
+    n, before, after, observed, lo, hi, base_stuck, head_stuck = _kyss_stats(scope, base, head)
+    if n == 0:
+        return f"| {label} | 0 | - | - | - | - | {base_stuck} | {head_stuck} |"
     return (
         f"| {label} | {n} | {before:.3f} | {after:.3f} | {100 * observed:+.2f} | "
         f"[{100 * lo:+.2f}, {100 * hi:+.2f}] | {base_stuck} | {head_stuck} |"
@@ -477,6 +486,16 @@ def selection_report(cases: list[Case], base: dict, head: dict) -> list[str]:
     return lines
 
 
+def _kyss_failures(cases: list[Case], base: dict, head: dict) -> list[str]:
+    n, before, after, delta, _, hi, _, _ = _kyss_stats(cases, base, head)
+    if n == 0 or hi >= KYSS_MARGIN:
+        return []
+    return [
+        f"all KySS: upper bound {hi:+.2%} below -2 pp "
+        f"(base {before:.3f}, head {after:.3f}, delta {100 * delta:+.2f} pp)"
+    ]
+
+
 def compare(suite: str, cases: list[tuple[Case, bool]], base: dict, head: dict) -> tuple[list[str], list[str]]:
     lines = [
         "### Paired accuracy",
@@ -526,6 +545,7 @@ def compare(suite: str, cases: list[tuple[Case, bool]], base: dict, head: dict) 
             lines.append(f"- {name}: conditional oracle keys/character {keys / chars:.3f}; "
                          f"stuck {len(all_cases) - len(completed)}/{len(all_cases)}.")
     lines += selection_report(all_cases, base, head)
+    failures += _kyss_failures(all_cases, base, head)
     lines += ["", "### Diagnostic cells (no gates)",
               "", "| Cell | n | Base/Head P@1 hits | P@1 delta 95% CI pp | + / - P@1 "
               "| Base/Head P@5 hits | P@5 delta 95% CI pp | + / - P@5 | Warning |",
@@ -580,6 +600,8 @@ def report_footer(failures: list[str], seconds: float, label: str = "evaluation 
         "Full gate: normalized settled P@1 overall and clean, with simultaneous 97.5% "
         "paired intervals per endpoint and a -2 pp margin. Crossing the margin is "
         "inconclusive (warning in nightly, stop in release).",
+        "Selection-cost guardrail: corpus-level KySS all may not fall more than 2 pp "
+        "below base (bootstrap 95% upper bound must stay above -2 pp).",
         "Intervals: paired difference from Bonferroni-combined exact binomial bounds; "
         "intervals and exact McNemar p-values use an independent proxy-unit model, not independent users/sessions.",
         "Power illustration (two-sided alpha=.05, 80%, no multiplicity adjustment): "

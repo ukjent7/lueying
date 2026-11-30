@@ -146,6 +146,7 @@ ProbeKind::Contains  // 只要求候选里能出现，不规定第一
 - KySS 分组：`segment`（词/短语）、`daily`、`clean`、`noise`、`mixed`
 - KySS 长度分层：`1-2 / 3-5 / 6-10 / 11-20 / 21+` 字
 - KySS 差值 95% CI：固定种子的用例级 bootstrap，未做多重比较校正
+- KySS 门禁：全体用例的语料级 KySS 不得比 base 低超过 2pp；95% bootstrap 上界低于 -2pp 即失败
 - 棋盘不走候选条分页；棋盘成本应另算滚动/移动键，不能混进这个 KySS
 - 首错位置：按 `0 / 1 / 2 / 3-5 / 6-10 / 11+` 分桶
 
@@ -157,9 +158,12 @@ ProbeKind::Contains  // 只要求候选里能出现，不规定第一
 
 ## 7. CI 怎么放
 
-- **PR**：fmt、engine、L0/L1、必要的 Windows 编译检查
-- **main**：完整 Windows 构建、场景 E2E、探针
-- **nightly/release**：全量共享语料、延迟、学习、模型
+- **PR**：fmt、engine、L0/L1、必要的 Windows 编译检查；准确率门禁同时看 P@1 和 KySS
+- **main**：完整 Windows 构建、场景 E2E、探针；UI 成本任务只跑 main/schedule
+- **nightly/release**：全量共享语料、延迟、学习、模型；KySS 退步会判红
+- **UI 成本**：`ui-cost` job 跑 `ui-order-eval --adaptive-strip`，基线在
+  `tools/bench_ui_baseline.json`；P@5、棋盘首屏、KySS 任一超过容差即失败。
+  这个 job 暂不跑 PR，避免每次提交多花约 9 分钟；UI 改动仍应在合并前手动跑一次。
 - **不确定的偏好**：只报告，不判红
 
 ## 8. 旧实验重跑
@@ -174,3 +178,14 @@ ProbeKind::Contains  // 只要求候选里能出现，不规定第一
 - Dynabench: https://aclanthology.org/2021.naacl-main.324/
 - IME benchmark (LREC 2026): https://aclanthology.org/2026.lrec-1.337.pdf
 - Chinese GPT for Pinyin IME (ACL 2022): https://aclanthology.org/2022.acl-long.133/
+- KySS 1.0 (IJCNLP 2013): https://aclanthology.org/I13-1170/
+- KSPC/MSD (CHI 2003): https://dl.acm.org/doi/10.1145/642611.642632
+- Wobbrock, Measures of text entry performance (2007)
+- Dror et al., The Hitchhiker's Guide to Testing Statistical Significance in NLP (ACL 2018): https://aclanthology.org/P18-1128/
+- Card et al., With Little Power Comes Great Responsibility (EMNLP 2020): https://aclanthology.org/2020.emnlp-main.750/
+- The Benchmark Lottery (2021): https://arxiv.org/abs/2107.07002
+- Datasheets for Datasets (2021): https://arxiv.org/abs/1803.09010
+- Data Statements for NLP (TACL 2018): https://aclanthology.org/Q18-1041/
+
+其中 KySS/KSPC/MSD 是当前尺子的直接来源；Dror/Card/Benchmark Lottery 是统计与
+防过拟合的待落地项；Datasheets/Data Statements 是数据治理的待落地项。
