@@ -172,6 +172,46 @@ def lccc():
         print(f"[warn] lccc stopped: {exc}", flush=True)
 
 
+def local_corpus(path: str, lccc_json: bool = False):
+    """读本地已经落盘的语料，离线复算用。
+
+    远端源每次都要重下几个 GB，验证一个统计口径的改动不该付这个代价。
+    `--file` 指向本地文件时走这里，产出与远端源同格式的 pkl。
+
+    本地抓取件没经过行级清洗：`all.txt` 这类文件里 74% 是乱码和导航行，
+    直接喂进统计会把词频拉偏。所以这里复用 commoncrawl 的同一套行判据。
+    """
+    if lccc_json:
+        with gzip.open(path, "rt", encoding="utf-8") as f:
+            for raw in f:
+                row = json.loads(raw)
+                dialog = row if isinstance(row, list) else row["dialog"]
+                yield "，".join(s.replace(" ", "") for s in dialog)
+        return
+    if path.endswith(".gz"):
+        stream = io.TextIOWrapper(gzip.GzipFile(path), encoding="utf-8", errors="replace")
+    else:
+        stream = open(path, encoding="utf-8", errors="replace")
+    with stream:
+        for line in stream:
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith("{"):
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    page = clean_page(line)
+                    if page:
+                        yield page
+                    continue
+                yield row.get("content") or row.get("text") or ""
+            else:
+                page = clean_page(line)
+                if page:
+                    yield page
+
+
 def fetch(url: str):
     """Common Crawl 限流时返回 503，退避几次通常就能过。"""
     req = urllib.request.Request(url, headers={"User-Agent": "lueying-dict"})
@@ -243,7 +283,44 @@ def commoncrawl(seed: int = 0, per_crawl: int = 400):
                 yield page
 
 
-SOURCES = {"ultra": ultra, "fineweb2": fineweb2, "lccc": lccc, "commoncrawl": commoncrawl}
+ZHIHU_SHARD = "https://huggingface.co/datasets/KrisTHL181/zhihu-qa/resolve/main/shards/"
+# 知乎答案正文是 Markdown：图片链接和标题符号都会变成孤立词进 1 元表。
+MD_IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+MD_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+MD_MARKS = re.compile(r"[#*>`_~|]+")
+HTML_TAG = re.compile(r"<[^>]{1,60}>")
+
+
+def zhihu(shards: int = 93):
+    """知乎答案：2010–2026 的社媒长文，负能量、口语、新词都在这里。
+
+    Ultra/LCCC/CommonCrawl 都把脏话和情绪删干净了，模型在这些语域上必然失准；
+    知乎是公开语料里少数还留着完整口语的地方。只读正文，不读问题标题——标题被
+    运营改写过，词频不是自然语言。
+    """
+    import zstandard
+
+    index = [f"part-{i:06d}.jsonl.zst" for i in range(1, shards + 1)]
+    for name in index:
+        with fetch(ZHIHU_SHARD + name) as resp:
+            body = zstandard.ZstdDecompressor().decompress(resp.read(), max_output_size=1 << 31)
+        for line in body.decode("utf-8", "replace").splitlines():
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            text = row.get("content") or ""
+            if len(text) < 40:
+                continue
+            text = MD_IMAGE.sub("", text)
+            text = MD_LINK.sub(r"\1", text)
+            text = HTML_TAG.sub("", text)
+            text = MD_MARKS.sub("\n", text)
+            yield text
+
+
+SOURCES = {"ultra": ultra, "fineweb2": fineweb2, "lccc": lccc, "commoncrawl": commoncrawl,
+           "zhihu": zhihu}
 
 
 def send(queue, item) -> None:
@@ -285,7 +362,10 @@ def merge(paths: list[str], out: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--source", choices=SOURCES, required=True)
+    parser.add_argument("--source", choices=("ultra", "fineweb2", "lccc", "commoncrawl", "zhihu", "local"),
+                        required=True)
+    parser.add_argument("--file", default="", help="--source local 时读的本地语料；lccc jsonl 用 --lccc-json 解码")
+    parser.add_argument("--lccc-json", action="store_true", help="本地文件是 LCCC 的 jsonl 对话格式")
     parser.add_argument("--max-chars", type=int, default=500_000_000)
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--seed", type=int, default=0, help="commoncrawl 抽样种子")
@@ -305,7 +385,14 @@ def main() -> None:
     batch: list[str] = []
     started = time.time()
     try:
-        stream = commoncrawl(args.seed) if args.source == "commoncrawl" else SOURCES[args.source]()
+        if args.source == "commoncrawl":
+            stream = commoncrawl(args.seed)
+        elif args.source == "local":
+            if not args.file:
+                raise SystemExit("--source local 需要 --file")
+            stream = local_corpus(args.file, args.lccc_json)
+        else:
+            stream = SOURCES[args.source]()
         for text in stream:
             text = text[:MAX_DOC]
             cjk = sum(1 for ch in text if "一" <= ch <= "鿿")

@@ -28,10 +28,11 @@ DATASET = f"{USER}/lueying-dict-work"
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONTINUE = 75
 # 产物名、来源、规模；cc 开头的名字让 build.py 按网页来源处理。
+# 三个源分工：ultra 给书面词频底座，lccc 给对话，zhihu 给负能量语域和新词。
 SCANS = {
-    "fineweb2": {"source": "fineweb2", "chars": 200_000_000},
+    "ultra": {"source": "ultra", "chars": 300_000_000},
     "lccc": {"source": "lccc", "chars": 200_000_000},
-    "ultra": {"source": "ultra", "chars": 100_000_000},
+    "zhihu": {"source": "zhihu", "chars": 400_000_000},
 }
 FRESH = {
     "cc1": {"source": "commoncrawl", "chars": 300_000_000, "seed": 1},

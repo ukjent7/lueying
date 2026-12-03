@@ -27,6 +27,19 @@ import zlib
 from collections import Counter, defaultdict
 
 HANZI = re.compile(r"^[一-鿿]+$")
+# 语域覆盖探针：这些词必须能被同键选中，且不能沉到同类候选的后段。
+# 与 PROBES 不同——PROBES 查读音对不对，这里查「这个词在不在、排第几」。
+# 排在前面的是最常用的词；模型在这些词上排错，用户就得翻页。
+REGISTER = {
+    # 性描写：口语/网络语域的主力，书面语料里密度很低，靠 Steam 和社区词库补。
+    "小穴": 3, "肉棒": 2, "龟头": 2, "阴蒂": 2, "射精": 2, "口交": 2, "肛交": 3,
+    "抽插": 2, "自慰": 4, "撸管": 2, "打飞机": 2, "约炮": 1, "情趣": 2, "前戏": 8,
+    "高潮": 2, "淫荡": 2, "骚货": 1, "呻吟": 3, "精液": 4, "乳头": 2, "乳房": 2,
+    # 辱骂：Steam/里屋的主要贡献。
+    "傻逼": 2, "妈的": 1, "他妈": 2, "卧槽": 2, "尼玛": 2, "垃圾": 3,
+}
+# 同键排名的上限：放宽一半，避免把「同键候选多」误判成退步。
+REGISTER_SLACK = 2.0
 # 高频词读音探针：任何一条错了都说明注音阶段出了系统性问题。
 PROBES = {
     "女生": "nv'sheng", "考虑": "kao'lv", "效率": "xiao'lv", "旅游": "lv'you", "法律": "fa'lv",
@@ -250,6 +263,27 @@ def main() -> int:
         values = {name: aggregate(units[name], name) for name in METRICS}
         cis = {name: bootstrap_ci(units[name], name, args.bootstrap, args.seed) for name in METRICS}
         result = {"probes": 1 - len(probes) / len(PROBES), **values}
+        # 语域探针：同键候选数差别很大，所以同时看绝对名次和相对位置，取宽松的那个。
+        # 失败条件写成 rank > limit && rank > 该键候选数的一半，避免候选多时把正常名次判成退步。
+        by_key: dict[str, list[tuple[int, str]]] = defaultdict(list)
+        for w, ks in words.items():
+            for k, f in ks.items():
+                by_key[k].append((f, w))
+        register_bad = []
+        for word, limit in REGISTER.items():
+            keys = words.get(word)
+            if not keys:
+                register_bad.append(f"{word}:缺失")
+                continue
+            key, rank = "", 0
+            for k in keys:
+                order = sorted(by_key[k], reverse=True)
+                at = next((i for i, (_, w) in enumerate(order, 1) if w == word), len(order))
+                if not key or at < rank:
+                    key, rank = k, at
+            if rank > limit and rank * 2 > len(by_key[key]):
+                register_bad.append(f"{word}:{rank}/{len(by_key[key])}")
+        result["register"] = 1 - len(register_bad) / len(REGISTER)
         gates = dict(GATES)
         if args.macro_gate is not None:
             gates["macro_char"] = args.macro_gate
@@ -261,7 +295,10 @@ def main() -> int:
               f"top1 {values['top1']:.2%} top5 {values['top5']:.2%} 可达 {values['reach']:.2%} "
               f"词读音 {values['reading']:.2%} 宏词 {values['macro_word']:.2%} "
               f"宏字 {values['macro_char']:.2%} 探针 {result['probes']:.0%} "
+              f"语域 {result['register']:.0%} "
               f"{'通过' if not bad else '失败: ' + ','.join(bad)}")
+        if register_bad:
+            print(f"  语域探针: {register_bad}")
         print("  CI95 " + " ".join(f"{k}=[{lo:.2%},{hi:.2%}]" for k, (lo, hi) in cis.items()))
 
         tier = {"words": len(words),

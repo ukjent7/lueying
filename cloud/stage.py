@@ -12,13 +12,14 @@ from collections import Counter, defaultdict
 OUT = "/kaggle/working"
 REPO = "/kaggle/temp/lueying-dict"
 CACHE = "/kaggle/temp/cache"
-STATS = ("fineweb2", "lccc", "ultra", "cc1", "cc2")
+STATS = ("ultra", "lccc", "zhihu", "cc1", "cc2")
 # 新词候选，半年更新一次：万象（CC BY 4.0）与白霜（GPL-3.0），只取词形。
 RAW = "https://raw.githubusercontent.com"
 SEEDS = (f"{RAW}/amzxyz/rime-wanxiang/b41495a9d257920eca6d5f50ef2fb693d6d6f779/dicts/jichu.dict.yaml",
          f"{RAW}/gaboolic/rime-frost/3ba4f1df224823079b947ce1553441c36097b124/cn_dicts/base.dict.yaml",
          f"{RAW}/gaboolic/rime-frost/3ba4f1df224823079b947ce1553441c36097b124/cn_dicts/ext.dict.yaml",
          f"{RAW}/gaboolic/rime-frost/3ba4f1df224823079b947ce1553441c36097b124/cn_dicts/tencent.dict.yaml")
+SEED_NAMES = ("wanxiang-jichu.yaml", "frost-base.yaml", "frost-ext.yaml", "frost-tencent.yaml")
 
 
 def sh(cmd: str) -> None:
@@ -44,21 +45,30 @@ def checkout() -> None:
         shutil.copy(find(source), f"{CACHE}/{target}")
 
 
+def seed_files() -> list[str]:
+    paths = []
+    for name, url in zip(SEED_NAMES, SEEDS):
+        path = f"{CACHE}/{name}"
+        sh(f"curl -fsSL --retry 3 -o {path} {url}")
+        paths.append(path)
+    return paths
+
+
 def corpus_args(readings: str) -> str:
     stats = " ".join(find(f"{name}.pkl") for name in STATS)
     return (f"--stats {stats} --dev {CACHE}/sampled.jsonl.gz --exclude {find('eval-shared-v1.tsv')} "
             f"--readings {readings} --cache {CACHE} "
             f"--colloquial ../wordlists/colloquial.tsv "
-            f"--blocked ../wordlists/blocked.txt "
-            f"--spike-scheme pow --colloquial-freq ../wordlists/colloquial_freq.tsv --lex-floor 300 --trusted-redundant 0.3")
+            f"--blocked ../wordlists/blocked.txt")
 
 
 def scan() -> None:
-    sh("pip install -q jieba zhconv datasets")
+    sh("pip install -q jieba zhconv datasets zstandard")
     checkout()
     seed = f"--seed {ARGS['seed']}" if "seed" in ARGS else ""
-    sh(f"python scan.py --source {ARGS['source']} --max-chars {ARGS['chars']} {seed} --workers 4 "
-       f"--out {OUT}/{ARGS['name']}.pkl")
+    seeds = " ".join(seed_files())
+    sh(f"python scan2.py --source {ARGS['source']} --max-chars {ARGS['chars']} {seed} --workers 4 "
+       f"--dict {CACHE}/cedict.gz {seeds} --agreed --out {OUT}/{ARGS['name']}.pkl")
 
 
 def need() -> None:
@@ -110,11 +120,7 @@ def annotate() -> None:
 def build() -> None:
     sh("pip install -q jieba zhconv datasets")
     checkout()
-    seeds = []
-    for i, url in enumerate(SEEDS):
-        seeds.append(f"{CACHE}/seed{i}.yaml")
-        sh(f"curl -fsSL --retry 3 -o {seeds[-1]} {url}")
-    sh(f"python build.py {corpus_args(find('readings.pkl'))} --seeds {' '.join(seeds)} "
+    sh(f"python build.py {corpus_args(find('readings.pkl'))} --seeds {' '.join(seed_files())} "
        f"--sizes {ARGS['sizes']} --out {OUT}")
     tier = f"{int(ARGS['default']) // 1000}k"
     gate = "" if ARGS["gate"] else " || true"

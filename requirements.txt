@@ -3,3 +3,4 @@ g2pw>=0.1
 jieba>=0.42
 onnxruntime-gpu>=1.21
 zhconv>=1.4
+zstandard>=0.23
