@@ -127,7 +127,9 @@ def main() -> None:
     scale = 0.001 if args.smoke else 1.0
     deadline = time.time() + args.budget * 60
     sources = SCANS
-    run([Kernel(tag, "scan", name, {**spec, "name": name, "chars": int(spec["chars"] * scale)}, ref,
+    # 扫描不随 smoke 缩小：共用语料本身只有 100M 字，扫一遍十几分钟，
+    # 缩小后只会扫到第一个源，测不出按源分流与显式权重。
+    run([Kernel(tag, "scan", name, {**spec, "name": name}, ref,
                 datasets=(DATASET, CORPUS)) for name, spec in sources.items()], deadline)
     scans = tuple(sources)
     run([Kernel(tag, "need", "need", {}, ref, scans)], deadline)
