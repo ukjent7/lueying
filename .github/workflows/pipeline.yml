@@ -11,15 +11,11 @@ on:
       default:
         description: main.pyd 用哪一档(多字词条数)
         required: true
-        default: "600000"
+        default: "1000000"
       hours:
         description: 注音时长
         required: true
         default: "3"
-      cc:
-        description: 重扫 Common Crawl(默认用数据集里的统计)
-        type: boolean
-        default: false
 
 permissions:
   actions: write
@@ -40,7 +36,6 @@ jobs:
       TAG: ${{ inputs.tag }}
       TIER: ${{ inputs.default }}
       HOURS: ${{ inputs.hours }}
-      CC: ${{ inputs.cc }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # kaggle 漏声明了 six。
@@ -49,8 +44,7 @@ jobs:
         id: build
         run: |
           code=0
-          python3 cloud/pipeline.py --tag "$TAG" --default "$TIER" --hours "$HOURS" --budget 330 --out dist \
-            ${{ inputs.cc && '--cc' || '' }} || code=$?
+          python3 cloud/pipeline.py --tag "$TAG" --default "$TIER" --hours "$HOURS" --budget 330 --out dist || code=$?
           if [ "$code" = 75 ]; then
             echo "again=true" >> "$GITHUB_OUTPUT"
           elif [ "$code" != 0 ]; then
@@ -58,7 +52,7 @@ jobs:
           fi
       - name: 续跑
         if: steps.build.outputs.again == 'true'
-        run: gh workflow run pipeline.yml --ref main -f tag="$TAG" -f default="$TIER" -f hours="$HOURS" -f cc="$CC"
+        run: gh workflow run pipeline.yml --ref main -f tag="$TAG" -f default="$TIER" -f hours="$HOURS"
       - name: 发布
         if: steps.build.outputs.again != 'true'
         env:
@@ -73,4 +67,4 @@ jobs:
     uses: ukjent7/lueying/.github/workflows/dict-bench.yml@main
     with:
       tag: ${{ inputs.tag }}
-      tiers: 200k 400k 600k 800k
+      tiers: 200k 400k 600k 800k 1000k 1200k

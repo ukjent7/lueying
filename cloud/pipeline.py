@@ -4,11 +4,11 @@
 幂等：内核名带标签，已完成的阶段跳过，运行中的接着等，失败的重推。GitHub Actions
 单个作业最多 6 小时：等到 --budget 分钟就以退出码 75 结束，工作流据此自己续跑。
 
-静态输入在私有数据集 DATASET：字表与词表、开发集、评测集、readings-seed.pkl、cc1/cc2 统计。
-Common Crawl 整体限流时扫不动（S3 SlowDown，换平台也一样），默认用数据集里的统计，
-要更新新词时加 --cc 重扫。
+静态输入在私有数据集 DATASET（字表、词表、开发集、评测集、readings-seed.pkl）；
+共用语料在 CORPUS 数据集，由 merge.py 产出，带 `s` 来源标签。scan2 单遍扫描后
+按源分流成 per-source pkl，build.py 用显式配额混合——词典与决策模型训练读同一份语料。
 
-用法：python3 cloud/pipeline.py --tag v0.2.0 --out dist
+用法：python3 cloud/pipeline.py --tag v0.4.0 --out dist
       python3 cloud/pipeline.py --tag smoke1 --smoke --out dist   # 千分之一规模走通流程
 """
 
@@ -25,19 +25,15 @@ import time
 
 USER = "ukjent"
 DATASET = f"{USER}/lueying-dict-work"
+# merge.py 打好的共用语料，单独一个数据集：词典与决策模型训练读同一份。
+CORPUS = f"{USER}/lueying-dict-corpus"
+# 外部词形金标（微软 SampleIME 全量 25,119 条），只给 build 内核挂载做对照评测。
+EVAL = f"{USER}/lueying-dict-eval"
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONTINUE = 75
-# 产物名、来源、规模；cc 开头的名字让 build.py 按网页来源处理。
-# 三个源分工：ultra 给书面词频底座，lccc 给对话，zhihu 给负能量语域和新词。
-SCANS = {
-    "ultra": {"source": "ultra", "chars": 300_000_000},
-    "lccc": {"source": "lccc", "chars": 200_000_000},
-    "zhihu": {"source": "zhihu", "chars": 400_000_000},
-}
-FRESH = {
-    "cc1": {"source": "commoncrawl", "chars": 300_000_000, "seed": 1},
-    "cc2": {"source": "commoncrawl", "chars": 300_000_000, "seed": 2},
-}
+# 只有一个扫描内核：merge.py 的共用语料已经按 `s` 打了来源标签，scan2 单遍扫完再按源分流。
+# 分开按源扫描会把同一份语料读五遍，且 df 口径随语料规模漂移。
+SCANS = {"merged": {"chars": 400_000_000}}
 
 
 def kaggle(*args: str) -> subprocess.CompletedProcess:
@@ -46,11 +42,13 @@ def kaggle(*args: str) -> subprocess.CompletedProcess:
 
 class Kernel:
     def __init__(self, tag: str, stage: str, name: str, args: dict, ref: str,
-                 needs: tuple[str, ...] = (), gpu: bool = False):
+                 needs: tuple[str, ...] = (), gpu: bool = False,
+                 datasets: tuple[str, ...] = (DATASET,)):
         self.stage, self.args, self.ref, self.gpu = stage, args, ref, gpu
         self.slug = f"lueying-{tag}-{name}"
         self.id = f"{USER}/{self.slug}"
         self.needs = [f"{USER}/lueying-{tag}-{n}" for n in needs]
+        self.datasets = list(datasets)
 
     def status(self) -> str:
         result = kaggle("kernels", "status", self.id)
@@ -73,7 +71,7 @@ class Kernel:
             with open(f"{folder}/kernel-metadata.json", "w", encoding="utf-8") as f:
                 json.dump({"id": self.id, "title": self.slug, "code_file": "kernel.py", "language": "python",
                            "kernel_type": "script", "is_private": True, "enable_gpu": self.gpu,
-                           "enable_internet": True, "dataset_sources": [DATASET],
+                           "enable_internet": True, "dataset_sources": self.datasets,
                            "competition_sources": [], "kernel_sources": self.needs}, f)
             extra = ["--accelerator", "NvidiaTeslaT4"] if self.gpu else []
             result = kaggle("kernels", "push", "-p", folder, *extra)
@@ -116,11 +114,10 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--tag", required=True)
     parser.add_argument("--out", required=True)
-    parser.add_argument("--sizes", default="200000,400000,600000,800000")
-    parser.add_argument("--default", default="600000", help="main.pyd 用哪一档")
+    parser.add_argument("--sizes", default="200000,400000,600000,800000,1000000,1200000")
+    parser.add_argument("--default", default="1000000", help="main.pyd 用哪一档")
     parser.add_argument("--hours", type=float, default=3.0, help="注音时长")
     parser.add_argument("--budget", type=float, default=1e6, help="最多等多少分钟")
-    parser.add_argument("--cc", action="store_true", help="重扫 Common Crawl")
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
 
@@ -129,9 +126,9 @@ def main() -> None:
                          check=True).stdout.strip()
     scale = 0.001 if args.smoke else 1.0
     deadline = time.time() + args.budget * 60
-    sources = {**SCANS, **FRESH} if args.cc else SCANS
-    run([Kernel(tag, "scan", name, {**spec, "name": name, "chars": int(spec["chars"] * scale)}, ref)
-         for name, spec in sources.items()], deadline)
+    sources = SCANS
+    run([Kernel(tag, "scan", name, {**spec, "name": name, "chars": int(spec["chars"] * scale)}, ref,
+                datasets=(DATASET, CORPUS)) for name, spec in sources.items()], deadline)
     scans = tuple(sources)
     run([Kernel(tag, "need", "need", {}, ref, scans)], deadline)
     run([Kernel(tag, "annotate", "annotate", {"hours": 0.05 if args.smoke else args.hours}, ref,
@@ -140,7 +137,8 @@ def main() -> None:
                    {"sizes": "2000,4000" if args.smoke else args.sizes,
                     "default": "4000" if args.smoke else args.default,
                     "chars": int(200_000_000 * scale), "pairs": 10_000 if args.smoke else 1_000_000,
-                    "gate": not args.smoke}, ref, (*scans, "annotate"))
+                    "gate": not args.smoke}, ref, (*scans, "annotate"),
+                   datasets=(DATASET, EVAL))
     run([build], deadline)
     os.makedirs(args.out, exist_ok=True)
     result = kaggle("kernels", "output", build.id, "-p", args.out, "-o")
