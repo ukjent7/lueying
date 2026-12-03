@@ -37,7 +37,14 @@ def sh(cmd: str) -> None:
 def find(name: str) -> str:
     """内核产物优先于数据集里的同名文件。"""
     paths = glob.glob(f"/kaggle/input/**/{name}", recursive=True)
+    if not paths:
+        raise SystemExit(f"数据集与上游内核产物里都找不到 {name}")
     return sorted(paths, key=lambda path: "lueying-dict-work" in path)[0]
+
+
+def find_opt(name: str) -> str:
+    paths = glob.glob(f"/kaggle/input/**/{name}", recursive=True)
+    return sorted(paths, key=lambda path: "lueying-dict-work" in path)[0] if paths else ""
 
 
 def checkout() -> None:
@@ -62,8 +69,20 @@ def seed_files() -> list[str]:
 
 
 def corpus_args(readings: str) -> str:
-    stats = " ".join(find(f"{name}.pkl") for name in STATS)
-    return (f"--stats {stats} --weights {WEIGHTS} --web {WEB} "
+    """build/need 阶段的统计输入：上游 scan 内核产出的 per-source pkl 优先，
+
+    没有时才退回数据集里的旧统计（spike1 时代的 cc1/cc2 等）。`need` 阶段只
+    用来导出待注音词表，统计可以粗；build 阶段要求三源齐全，缺就直接报错。
+    """
+    stats = [find_opt(f"{name}.pkl") for name in STATS]
+    if all(stats):
+        mix = f"--weights {WEIGHTS} --web {WEB} "
+    elif STAGE == "need":
+        # need 只导出待注音词表，回到数据集里的旧统计把候选捞全即可。
+        stats, mix = [find("cc1.pkl"), find("cc2.pkl")], "--web cc1 cc2 "
+    else:
+        raise SystemExit(f"build 需要 scan 内核产出的 {STATS}，只找到 {[s for s in stats if s]}")
+    return (f"--stats {' '.join(stats)} {mix}"
             f"--dev {CACHE}/sampled.jsonl.gz --exclude {find('eval-shared-v1.tsv')} "
             f"--readings {readings} --cache {CACHE} "
             f"--colloquial ../wordlists/colloquial.tsv "
