@@ -1,6 +1,7 @@
 """Kaggle 内核主体。pipeline.py 在文件开头写入 STAGE、REF 与 ARGS。"""
 
 import glob
+import json
 import os
 import pickle
 import shutil
@@ -12,7 +13,13 @@ from collections import Counter, defaultdict
 OUT = "/kaggle/working"
 REPO = "/kaggle/temp/lueying-dict"
 CACHE = "/kaggle/temp/cache"
-STATS = ("ultra", "lccc", "zhihu", "cc1", "cc2")
+# 词典只收可再分发的三个源；Steam/B站/领域源留在共用语料里给模型训练用。
+STATS = ("ultra", "zhihu", "mnbvc")
+# 显式配额：ultra 给书面词频底座，zhihu 给负能量语域与新词，mnbvc 给论坛口语。
+# 开发集 EM 权重只作漂移告警（build.py 会打印）。
+WEIGHTS = "ultra=32,zhihu=20,mnbvc=8"
+# 网页抓取源：成词门槛按站点多样性判，人工整理过的源只看出现次数。
+WEB = "ultra"
 # 新词候选，半年更新一次：万象（CC BY 4.0）与白霜（GPL-3.0），只取词形。
 RAW = "https://raw.githubusercontent.com"
 SEEDS = (f"{RAW}/amzxyz/rime-wanxiang/b41495a9d257920eca6d5f50ef2fb693d6d6f779/dicts/jichu.dict.yaml",
@@ -56,10 +63,34 @@ def seed_files() -> list[str]:
 
 def corpus_args(readings: str) -> str:
     stats = " ".join(find(f"{name}.pkl") for name in STATS)
-    return (f"--stats {stats} --dev {CACHE}/sampled.jsonl.gz --exclude {find('eval-shared-v1.tsv')} "
+    return (f"--stats {stats} --weights {WEIGHTS} --web {WEB} "
+            f"--dev {CACHE}/sampled.jsonl.gz --exclude {find('eval-shared-v1.tsv')} "
             f"--readings {readings} --cache {CACHE} "
             f"--colloquial ../wordlists/colloquial.tsv "
             f"--blocked ../wordlists/blocked.txt")
+
+
+def corpus_file() -> tuple[str, int]:
+    """共用语料：merge.py 的 part-*.jsonl 顺序拼成一份，供 scan2 单遍扫描。
+
+    Kaggle 数据集会把 .gz 解压，所以上传后是纯 .jsonl；这里两种都认，拼完统一
+    按 gzip 重压。总字数取自 manifest.json，scan2 的「读得太少直接失败」判据
+    需要它，不能沿用与语料无关的固定预算。
+    """
+    parts = sorted(glob.glob(f"/kaggle/input/**/part-*.jsonl*", recursive=True))
+    if not parts:
+        raise SystemExit("数据集里没有 merge.py 的 part-*.jsonl(.gz)")
+    total = 0
+    manifests = glob.glob("/kaggle/input/lueying-dict-corpus/manifest.json")
+    if manifests:
+        with open(manifests[0], encoding="utf-8") as f:
+            total = int(json.load(f).get("total_chars") or 0)
+    merged = f"{CACHE}/merged.jsonl.gz"
+    sh(f"python -c \"import gzip,shutil; "
+       f"out=gzip.open('{merged}','wb'); "
+       f"[shutil.copyfileobj(gzip.open(p,'rb') if p.endswith('.gz') else open(p,'rb'), out) "
+       f"for p in {parts!r}]; out.close()\"")
+    return merged, total
 
 
 def scan() -> None:
@@ -67,8 +98,11 @@ def scan() -> None:
     checkout()
     seed = f"--seed {ARGS['seed']}" if "seed" in ARGS else ""
     seeds = " ".join(seed_files())
-    sh(f"python scan2.py --source {ARGS['source']} --max-chars {ARGS['chars']} {seed} --workers 4 "
-       f"--dict {CACHE}/cedict.gz {seeds} --agreed --out {OUT}/{ARGS['name']}.pkl")
+    corpus, total = corpus_file()
+    budget = min(ARGS["chars"], total) if total else ARGS["chars"]
+    sh(f"python scan2.py --source local --file {corpus} --max-chars {budget} {seed} "
+       f"--workers 2 --dict {CACHE}/cedict.gz {seeds} --agreed --split-tags "
+       f"--out {OUT}/merged.pkl --split-dir {OUT}/tags")
 
 
 def need() -> None:
@@ -126,6 +160,9 @@ def build() -> None:
     gate = "" if ARGS["gate"] else " || true"
     sh(f"python evaluate.py {OUT}/main-{tier}.tsv --eval-dir {os.path.dirname(find('eval-words.tsv'))} "
        f"--context {CACHE}/sampled.jsonl.gz{gate}")
+    # 外部金标：微软 SampleIME 全量 25,119 条，与词表构建无关，比 eval-words 子集宽一倍。
+    sh(f"python evaluate_external.py {OUT}/main-{tier}.pyd --gold {find('quanpin-words-v1.tsv')} "
+       f"--cedict {CACHE}/cedict.gz")
     limit = ARGS["pairs"]
     sh(f"python collocate.py {OUT}/main-{tier}.tsv --max-chars {ARGS['chars']} --limits {limit} "
        f"--clips 6 --workers 4 --out {OUT}/colloc")
