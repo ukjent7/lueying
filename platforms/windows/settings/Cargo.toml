@@ -42,7 +42,7 @@ lueying-rerank.workspace = true
 # 设置窗界面层:Rune 普通窗口 + 控件库(与候选窗同一框架)。
 rune.workspace = true
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "e9233e3881e2eb7e6de2e6f54c9b84bc637bf68b", default-features = false }
-windows = { version = "0.62.2", features = [
+windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_System_Console",
     "Win32_System_SystemInformation",
