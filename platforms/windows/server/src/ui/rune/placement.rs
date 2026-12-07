@@ -8,6 +8,7 @@ mod tests;
 /// 组合结束或没有候选可画:reduce 直接停靠;否则窗口留在原地淡出,
 /// 到期由轮询停靠。后续键补上内容时,fresh 会取消排队中的 Hide。
 pub(super) fn retract(s: &mut Candidate, tx: &mut Tx) {
+    s.fx.scroll_drag = None;
     if s.fx.reduce || s.fx.last.is_none() {
         s.fx.clear();
         park(s);
@@ -205,6 +206,11 @@ pub(super) fn place(s: &mut Candidate, tx: &mut Tx, instant_motion: bool) {
             .as_ref()
             .is_some_and(|last| last.view.expanded != view.expanded);
     s.fx.form_changed = toggled;
+    if fresh || toggled || !geom.spec.expand || geom.spec.scroll.is_none() {
+        s.fx.scroll_drag = None;
+    }
+    let dragging = s.fx.scroll_drag.is_some();
+    let instant_motion = instant_motion || dragging;
     // 页级 stage 在提交内容前换 key;翻页内容与选中一起滑。
     sync_page_slide(s, view, tx);
     // 选中矩形只是记录:胶囊元素 keyed 持久,矩形渐变由 Rune 原生
@@ -254,7 +260,8 @@ pub(super) fn place(s: &mut Candidate, tx: &mut Tx, instant_motion: bool) {
     // 棋盘滚动起点变化:animated 提交让滑块沿布局弹簧行进去——行进
     // 时后缘欠阻尼,撞端过冲即压缩、回弹复原。poll 引发的提交默认
     // 全部即时落地,必须显式要动画,否则滑块瞬移而原生果冻不播。
-    if s.effects()
+    if !instant_motion
+        && s.effects()
         && !fresh
         && s.fx.last.as_ref().is_some_and(|last| {
             last.view.grid_scroll != view.grid_scroll && last.view.expanded && view.expanded
@@ -262,8 +269,11 @@ pub(super) fn place(s: &mut Candidate, tx: &mut Tx, instant_motion: bool) {
     {
         tx.animated();
     }
+    if dragging {
+        tx.instant();
+    }
     s.fx.placement = placement;
-    // 回落钩子按面板矩形转发点击;发布给扩展的也是它。
+    // 徽标按候选窗的目标矩形避让。
     *s.state
         .candidate_rect
         .lock()
@@ -535,6 +545,7 @@ pub(super) fn park(s: &mut Candidate) {
         .candidate_rect
         .lock()
         .unwrap_or_else(|p| p.into_inner()) = None;
+    s.state.candidate_drawn.set([0.0; 4]);
     s.backdrop = None;
     s.backdrop_read = None;
     s.backdrop_spare.clear();

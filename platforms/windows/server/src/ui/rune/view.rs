@@ -58,6 +58,7 @@ pub(super) fn view(s: &Candidate, cx: &mut rune::Cx<Candidate>) -> El {
         // 是同一节点——sel 才能持久化做矩形渐变拉伸。
         .key("body")
         .hit()
+        .drawn_rect_into(&s.state.candidate_drawn)
         // 入场:从光标侧滑入并淡入;挂载过渡只在 animated 提交里播,
         // fresh 路径显式打 tx.animated()。顺带盖住复显首帧的透明空窗。
         .transition(Transition::offset(0.0, 6.0).combined(Transition::opacity()))
@@ -346,8 +347,7 @@ fn control_tree(s: &Candidate, geom: &Geom, look: &Look) -> El {
         return layer;
     };
     let expanded = geom.spec.expand && matches!(geom.spec.layout, Layout::Wrap);
-    // 命中矩形始终立即落最终位置;下面这棵 keyed 视觉面才做按钮↔轨道的
-    // 连续形变。cap 与 rail 圆心同 x,收起目标就是缩回顶帽。
+    // cap 与 rail 圆心同 x,收起目标就是缩回顶帽。
     let track = rail.unwrap_or(cap);
     let to_rail = rail.is_some();
     let anim = !s.fx.reduce && !look.high_contrast && s.effects();
@@ -427,9 +427,16 @@ fn control_tree(s: &Candidate, geom: &Geom, look: &Look) -> El {
         track_el = track_el.frame_motion(morph);
     }
 
+    let thumb_top =
+        s.fx.scroll_drag
+            .as_ref()
+            .filter(|_| to_rail)
+            .map_or(thumb.top, |drag| {
+                drag.top.clamp(bar.top, bar.bottom - thumb.height())
+            });
     let mut thumb_el = el()
         .key("grid-thumb")
-        .absolute(thumb.left - track.left, thumb.top - track.top)
+        .absolute(thumb.left - track.left, thumb_top - track.top)
         .w(thumb.width())
         .h(thumb.height())
         .radius(thumb.width() * 0.5)
@@ -485,12 +492,58 @@ fn control_tree(s: &Candidate, geom: &Geom, look: &Look) -> El {
 
     layer = layer.child(surface.child(track_el).child(thumb_el).child(scrim));
 
-    // 顶部命中按钮永远即时落最终 rail/cap 矩形;视觉透明时把 hover 透给
-    // 下面的滚动条, Down 按顶帽/轨道分流为展开切换或拖滚。
-    let mut chev = el()
+    // 轨道按自身的形变接收拖动，箭头在上层独立命中。
+    let mut rail_hit = el()
         .absolute(track.left, track.top)
         .w(track.width())
         .h(track.height())
+        .radius(track.width() * 0.5)
+        .key("rail-hit")
+        .transition(Transition::none())
+        .a11y_hidden();
+    if anim {
+        rail_hit = rail_hit.animated_changes().frame_motion(morph);
+    } else {
+        rail_hit = rail_hit.instant_changes();
+    }
+    if to_rail {
+        rail_hit = rail_hit
+            .cursor(Cursor::Pointer)
+            .hover_passes_below()
+            .on_drag(move |s: &mut Candidate, drag, tx| match drag.phase {
+                rune::Phase::Down => {
+                    let (x, y) = (track.left + drag.x, track.top + drag.y);
+                    let window_y = drag.window_point()[1];
+                    tx.read_elements(move |s: &mut Candidate, elements, tx| {
+                        let shown = elements
+                            .iter()
+                            .find(|el| !el.exiting && el.key.as_deref() == Some("grid-thumb"))
+                            .map(|el| (y + el.rect[1] - window_y, el.rect[3]));
+                        if s.scroll_grab_at(x, y, shown) {
+                            tx.instant();
+                        }
+                    });
+                }
+                rune::Phase::Move => {
+                    if s.fx.scroll_drag.is_some() {
+                        s.scroll_drag_to(track.top + drag.start_y + drag.dy);
+                        tx.instant();
+                    }
+                }
+                rune::Phase::Up => {
+                    if s.fx.scroll_drag.take().is_some() {
+                        tx.animated();
+                    }
+                }
+            });
+    }
+    layer = layer.child(rail_hit);
+
+    let mut chev = el()
+        .absolute(cap.left, cap.top)
+        .w(cap.width())
+        .h(cap.height())
+        .radius(cap.width() * 0.5)
         .cursor(Cursor::Pointer)
         .role("button")
         .label_static(if expanded {
@@ -500,29 +553,14 @@ fn control_tree(s: &Candidate, geom: &Geom, look: &Look) -> El {
         })
         .key("chev")
         .transition(Transition::none())
-        .instant_changes()
-        .on_drag(move |s: &mut Candidate, drag, _| match drag.phase {
-            rune::Phase::Down => {
-                // drag.x/y 已相对当前命中元素(轨道)本地,加上轨道原点即
-                // 面板本地;window_point 在向上展开时含顶部留白。
-                let (x, y) = (track.left + drag.x, track.top + drag.y);
-                if x >= cap.left
-                    && x <= cap.left + cap.width()
-                    && y >= cap.top
-                    && y <= cap.top + cap.height()
-                {
-                    s.expand_toggle();
-                } else {
-                    s.scroll_grab_at(x, y);
-                }
-            }
-            rune::Phase::Move => s.scroll_drag_to(track.top + drag.y),
-            rune::Phase::Up => s.fx.scroll_drag = None,
-        });
-    if to_rail {
-        chev = chev.radius(track.width() * 0.5).hover_passes_below();
+        .press_on_down()
+        .on_press(|s: &mut Candidate| s.expand_toggle());
+    if anim {
+        chev = chev.animated_changes();
     } else {
-        chev = chev.radius(track.height() * 0.5);
+        chev = chev.instant_changes();
+    }
+    if !to_rail {
         let (rest, hover) = if expanded { (0x38, 0x66) } else { (0x00, 0x4d) };
         if !look.high_contrast {
             if rest > 0 {

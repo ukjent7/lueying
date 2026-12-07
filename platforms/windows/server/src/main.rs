@@ -104,6 +104,24 @@ fn main() {
             let mut args = std::env::args().skip(2);
             let (reduce, glass_above, moving, kind) = match args.next().as_deref() {
                 Some("normal") => (false, None, false, crate::ui::rune::MotionKind::Morph),
+                Some("reverse") => (
+                    false,
+                    Some(false),
+                    false,
+                    crate::ui::rune::MotionKind::Reverse,
+                ),
+                Some("reverse-up") => (
+                    false,
+                    Some(true),
+                    false,
+                    crate::ui::rune::MotionKind::Reverse,
+                ),
+                Some("reverse-reduced") => (
+                    true,
+                    Some(false),
+                    false,
+                    crate::ui::rune::MotionKind::Reverse,
+                ),
                 Some("reduced") => (true, None, false, crate::ui::rune::MotionKind::Morph),
                 Some("difference") => (false, None, false, crate::ui::rune::MotionKind::Difference),
                 Some("difference-reduced") => {

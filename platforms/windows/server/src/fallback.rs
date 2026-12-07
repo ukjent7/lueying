@@ -159,13 +159,14 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
 fn handle_mouse(wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
     let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
     let message = wparam.0 as u32;
-    let rect = visible_candidate()?;
-    let (x, y) = (info.pt.x, info.pt.y);
-    let inside = x >= rect.0 && x < rect.0 + rect.2 && y >= rect.1 && y < rect.1 + rect.3;
-    let local = || crate::ui::rune::pointer_local((x, y));
+    let [left, top, width, height] = visible_candidate()?;
+    let screen = (info.pt.x, info.pt.y);
+    let local = crate::ui::rune::pointer_local(screen);
+    let inside =
+        local.is_some_and(|(x, y)| x >= left && x < left + width && y >= top && y < top + height);
     match message {
         WM_LBUTTONDOWN if inside => {
-            if let Some((lx, ly)) = local() {
+            if let Some((lx, ly)) = local {
                 crate::ui::rune::send_pointer(PointerInput::down(lx, ly, PointerButton::Primary));
             }
             MOUSE_CAPTURED.with(|captured| captured.set(true));
@@ -173,7 +174,7 @@ fn handle_mouse(wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(1))
         }
         WM_LBUTTONUP if MOUSE_CAPTURED.with(std::cell::Cell::get) => {
-            if let Some((lx, ly)) = local() {
+            if let Some((lx, ly)) = local {
                 crate::ui::rune::send_pointer(PointerInput::up(lx, ly, PointerButton::Primary));
             } else {
                 // overlay 在按住期间收起了:取消捕获,别把按下状态留在 Rune。
@@ -183,7 +184,7 @@ fn handle_mouse(wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(1))
         }
         WM_RBUTTONDOWN if inside => {
-            if let Some((lx, ly)) = local() {
+            if let Some((lx, ly)) = local {
                 crate::ui::rune::send_pointer(PointerInput::down(lx, ly, PointerButton::Secondary));
                 crate::ui::rune::send_pointer(PointerInput::up(lx, ly, PointerButton::Secondary));
             }
@@ -192,7 +193,7 @@ fn handle_mouse(wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         WM_MOUSEWHEEL if inside => {
             // WM_MOUSEWHEEL 的键状态在高 16 位;WHEEL_DELTA = 120。
             let delta = ((info.mouseData >> 16) & 0xffff) as u16 as i16;
-            if let Some((lx, ly)) = local() {
+            if let Some((lx, ly)) = local {
                 crate::ui::rune::send_pointer(PointerInput::wheel_lines(
                     lx,
                     ly,
@@ -204,8 +205,8 @@ fn handle_mouse(wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         }
         WM_MOUSEMOVE if inside || MOUSE_CAPTURED.with(std::cell::Cell::get) => {
             // 只转发悬停,不吞移动;同一点不重复发。
-            if LAST_MOVE.with(|last| last.replace((x, y))) != (x, y)
-                && let Some((lx, ly)) = local()
+            if LAST_MOVE.with(|last| last.replace(screen)) != screen
+                && let Some((lx, ly)) = local
             {
                 crate::ui::rune::send_pointer(PointerInput::move_to(lx, ly));
             }
@@ -223,19 +224,15 @@ fn handle_mouse(wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
     }
 }
 
-/// 可见的候选窗矩形(屏幕物理像素);停靠/收起时返回 `None`。
+/// Rune 最新绘制的候选窗矩形(窗口逻辑点)。
 /// 只有回落会话需要替候选窗接鼠标:TSF 宿主的候选窗本来就在最上面,
 /// 别去重复转发、吞掉 Normal 应用的点击。
-fn visible_candidate() -> Option<(i32, i32, i32, i32)> {
+fn visible_candidate() -> Option<[f32; 4]> {
     let state = STATE.get()?;
     if state.active.load(std::sync::atomic::Ordering::Relaxed) != SESSION {
         return None;
     }
-    state
-        .candidate_rect
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .filter(|(_, _, w, h)| *w > 0 && *h > 0)
+    Some(state.candidate_drawn.get())
 }
 
 /// 实时按键状态;钩子线程不处理普通输入消息,`GetKeyState` 在这里不更新。

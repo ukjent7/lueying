@@ -188,8 +188,12 @@ pub(crate) fn snap(scene: &str, output: String) -> Result<(), String> {
 /// 调试动效轮询:虚拟钟跨过 0.25/1.0 时按生产 toggle 提交展开/收起。
 #[cfg(debug_assertions)]
 fn shot_motion_step(s: &mut Candidate, now: f64, tx: &mut Tx, moving: bool) -> bool {
+    shot_morph(s, now, tx, moving, (0.25..1.0).contains(&now))
+}
+
+#[cfg(debug_assertions)]
+fn shot_morph(s: &mut Candidate, now: f64, tx: &mut Tx, moving: bool, expanded: bool) -> bool {
     s.fx.now = now;
-    let expanded = (0.25..1.0).contains(&now);
     let phase = if moving {
         (now * 95.0).round() as i32
     } else {
@@ -245,6 +249,7 @@ fn shot_motion_step(s: &mut Candidate, now: f64, tx: &mut Tx, moving: bool) -> b
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MotionKind {
     Morph,
+    Reverse,
     Difference,
     Typing,
     Flight,
@@ -299,6 +304,13 @@ fn shot_typing_poll(s: &mut Candidate, now: f64, tx: &mut Tx) -> bool {
 #[cfg(debug_assertions)]
 fn shot_motion_poll(s: &mut Candidate, now: f64, tx: &mut Tx) -> bool {
     shot_motion_step(s, now, tx, false)
+}
+
+/// 在展开途中收起，收起途中再展开，最后稳定回到候选条。
+#[cfg(debug_assertions)]
+fn shot_reverse_poll(s: &mut Candidate, now: f64, tx: &mut Tx) -> bool {
+    let expanded = (0.25..0.35).contains(&now) || (0.45..1.0).contains(&now);
+    shot_morph(s, now, tx, false, expanded)
 }
 
 #[cfg(debug_assertions)]
@@ -510,6 +522,7 @@ pub(crate) fn snap_motion(
         } else {
             match kind {
                 MotionKind::Morph => shot_motion_poll,
+                MotionKind::Reverse => shot_reverse_poll,
                 MotionKind::Difference => shot_difference_poll,
                 MotionKind::Typing => shot_typing_poll,
                 MotionKind::Flight => shot_flight_poll,
@@ -551,4 +564,100 @@ pub(crate) fn snap_motion(
         .init(move || s)
         .args(args)
         .try_run()
+}
+
+#[cfg(all(test, debug_assertions))]
+#[test]
+fn moving_chevron_is_the_live_click_target() {
+    let mut state = shot_state(false, false, false, 4, false);
+    state.fx.reduce = false;
+    state.fx.above = Some(true);
+    state.fx.placement.window.3 = WRAP_WINDOW_H as i32;
+    state.fx.placement.panel.1 = state.fx.placement.window.3 - state.fx.placement.panel.3;
+    let size = (state.fx.placement.window.2 as f32, WRAP_WINDOW_H);
+    let mut runtime = rune::Runtime::new(state, view, size, rune::Env::new(true, 1.0));
+    let arrow = |rt: &rune::Runtime<Candidate>| {
+        let [lx, ly, lw, lh] = rt.presented("chev-left").unwrap().0;
+        let [rx, ry, rw, rh] = rt.presented("chev-right").unwrap().0;
+        (
+            (lx + lw * 0.5 + rx + rw * 0.5) * 0.5,
+            (ly + lh * 0.5 + ry + rh * 0.5) * 0.5,
+        )
+    };
+    runtime.frame(0.0);
+    let start = arrow(&runtime).1;
+    for expanded in [true, false] {
+        runtime.update(|s, tx| {
+            shot_morph(s, 0.0, tx, false, expanded);
+        });
+        for _ in 0..6 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let (x, y) = arrow(&runtime);
+        assert!(y < start);
+        let [left, top, width, height] = runtime.state.state.candidate_drawn.get();
+        assert!(x >= left && x < left + width && y >= top && y < top + height);
+        if !expanded {
+            assert!(y < runtime.state.fx.placement.panel.1 as f32);
+        }
+        let hit = runtime
+            .element_at_with(x, y, rune::Pick::new().interactive(true))
+            .unwrap();
+        assert_eq!(hit.key(), Some("chev"));
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+#[test]
+fn scrollbar_follows_pointer_inside_a_row_and_releases_to_the_row() {
+    let mut state = shot_state(false, true, false, 4, false);
+    state.fx.reduce = false;
+    let geom = state.geom.as_ref().unwrap();
+    let scroll = geom.spec.scroll.unwrap();
+    let (track, thumb) =
+        panel::scrollbar_rects(scroll, geom.width, geom.height, &geom.metrics, true).unwrap();
+    let size = (geom.width, geom.height);
+    let mut runtime = rune::Runtime::new(state, view, size, rune::Env::new(true, 1.0));
+    runtime.frame(0.0);
+    let rendered_y = |rt: &rune::Runtime<Candidate>| rt.presented("grid-thumb").unwrap().0[1];
+    let start = rendered_y(&runtime);
+    let (x, y) = (thumb.center_x(), thumb.center_y());
+    let delta = (track.height() - thumb.height()) * 0.25;
+    runtime.pointer_down(x, y);
+    runtime.frame(0.0);
+    runtime.pointer_move(x, y + delta);
+    runtime.frame(0.0);
+    assert!((rendered_y(&runtime) - start - delta).abs() <= 1.0);
+    assert_eq!(
+        runtime
+            .state
+            .geom
+            .as_ref()
+            .unwrap()
+            .spec
+            .scroll
+            .unwrap()
+            .offset,
+        scroll.offset
+    );
+    runtime.pointer_move(x, y + delta * 0.5);
+    runtime.frame(0.0);
+    assert!((rendered_y(&runtime) - start - delta * 0.5).abs() <= 1.0);
+    runtime.pointer_up(x, y + delta * 0.5);
+    runtime.frame(1.0 / 60.0);
+    let settling = runtime.presented("grid-thumb").unwrap().0;
+    assert!(settling[1] > start && settling[1] < start + delta * 0.5);
+    let y = settling[1] + settling[3] * 0.5;
+    runtime.pointer_down(x, y);
+    runtime.frame(0.0);
+    assert!((rendered_y(&runtime) - settling[1]).abs() <= 1.0);
+    runtime.pointer_move(x, y + delta * 0.5);
+    runtime.frame(0.0);
+    assert!((rendered_y(&runtime) - settling[1] - delta * 0.5).abs() <= 1.0);
+    runtime.pointer_up(x, y + delta * 0.5);
+    for _ in 0..60 {
+        runtime.frame(1.0 / 60.0);
+    }
+    assert!(runtime.state.fx.scroll_drag.is_none());
+    assert!((rendered_y(&runtime) - start).abs() <= 1.0);
 }

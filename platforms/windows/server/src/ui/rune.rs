@@ -107,8 +107,7 @@ struct Fx {
     reduce: bool,
     /// 页内悬停候选。
     hover: Option<usize>,
-    /// 拖动滚动条时鼠标相对滑块顶部的偏移(逻辑点)。
-    scroll_drag: Option<f32>,
+    scroll_drag: Option<ScrollDrag>,
     /// 右键菜单状态。
     menu: Menu,
     /// 本次组合的起点;外观扩展的时钟从这儿算。
@@ -129,6 +128,19 @@ struct Fx {
     /// 形态切换提交:控件同帧落位,共享格子与胶囊继续走各自的矩形弹簧。
     form_changed: bool,
     sentence_reveal: sentence_diff::Reveal,
+}
+
+struct ScrollDrag {
+    /// 指针和滑块顶部的距离，保持按住的位置。
+    grab: f32,
+    /// 面板本地坐标，拖动中的滑块位置不受换行取整影响。
+    top: f32,
+}
+
+impl ScrollDrag {
+    fn move_to(&mut self, y: f32, track: Rect, thumb: Rect) {
+        self.top = (y - self.grab).clamp(track.top, track.bottom - thumb.height());
+    }
 }
 
 /// 棋盘滑块的果冻弹簧:后缘(相对行进方向,下行是上沿)走更慢的
@@ -700,37 +712,37 @@ impl Candidate {
     }
 
     /// 按下滚动条:滑块直接拖,轨道空白处跳转后继续拖。
-    fn scroll_grab_at(&mut self, x: f32, y: f32) -> bool {
+    fn scroll_grab_at(&mut self, x: f32, y: f32, shown: Option<(f32, f32)>) -> bool {
         let plan = self.geom.as_ref().and_then(|geom| {
             let scroll = geom.spec.scroll?;
             let hit = panel::scrollbar_hit(scroll, geom.width, geom.height, &geom.metrics, x, y);
             let hit = hit?;
-            let (_, thumb) =
+            let (track, thumb) =
                 panel::scrollbar_rects(scroll, geom.width, geom.height, &geom.metrics, true)?;
-            Some(match hit {
-                panel::ScrollHit::Thumb => ((y - thumb.top).clamp(0.0, thumb.height()), None),
-                panel::ScrollHit::Track => {
-                    let offset = panel::scrollbar_offset(
-                        scroll,
-                        geom.width,
-                        geom.height,
-                        &geom.metrics,
-                        y,
-                        Some(thumb.height() * 0.5),
-                    );
-                    (thumb.height() * 0.5, Some((offset, scroll.offset)))
-                }
-            })
+            let (top, height) = shown.unwrap_or((thumb.top, thumb.height()));
+            let on_thumb = if shown.is_some() {
+                y >= top && y <= top + height
+            } else {
+                hit == panel::ScrollHit::Thumb
+            };
+            let mut drag = ScrollDrag {
+                grab: if on_thumb {
+                    y - top
+                } else {
+                    thumb.height() * 0.5
+                },
+                top: thumb.top,
+            };
+            drag.move_to(y, track, thumb);
+            Some((drag, on_thumb))
         });
-        let Some((grab, jump)) = plan else {
+        let Some((drag, on_thumb)) = plan else {
             return false;
         };
-        if let Some((offset, current)) = jump
-            && offset != current
-        {
-            self.scroll_to(offset);
+        self.fx.scroll_drag = Some(drag);
+        if !on_thumb {
+            self.scroll_drag_to(y);
         }
-        self.fx.scroll_drag = Some(grab);
         true
     }
 
@@ -738,7 +750,10 @@ impl Candidate {
     fn scroll_drag_to(&mut self, y: f32) {
         let plan = self.geom.as_ref().and_then(|geom| {
             let scroll = geom.spec.scroll?;
-            let grab = self.fx.scroll_drag?;
+            let drag = self.fx.scroll_drag.as_mut()?;
+            let (track, thumb) =
+                panel::scrollbar_rects(scroll, geom.width, geom.height, &geom.metrics, true)?;
+            drag.move_to(y, track, thumb);
             Some((
                 panel::scrollbar_offset(
                     scroll,
@@ -746,7 +761,7 @@ impl Candidate {
                     geom.height,
                     &geom.metrics,
                     y,
-                    Some(grab),
+                    Some(drag.grab),
                 ),
                 scroll.offset,
             ))
@@ -782,11 +797,15 @@ fn cell_el(
         // 视口即时落位时,格子显式回到 animated 车道,与选中胶囊共用
         // SETTLE 矩形轨迹。transition 关闭,只在棋盘的槽位进出不留淡影。
         .key(format!("cell-{}-{index}-{candidate}", s.comp))
-        .animated_changes()
         .motion(motion::SETTLE)
         .transition(Transition::none())
         .press_on_down()
         .on_press(move |s: &mut Candidate| s.pick_index(index));
+    let cell = if s.fx.scroll_drag.is_some() {
+        cell.instant_changes()
+    } else {
+        cell.animated_changes()
+    };
     // 格子本身透明不可见;动画只搬矩形,不画额外出入场。
     // 与条侧同一结构(cell > 字):文字 key 两侧一致,节点跨翻转持久,
     // 跟随格子的矩形轨迹。居中用实测宽度,不走 row 的 grow。

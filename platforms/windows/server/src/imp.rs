@@ -198,8 +198,10 @@ pub(super) struct State {
     pub(super) mode_hud: Mutex<Option<ModeHud>>,
     /// 候选窗当前贴光标的上方还是下方;模式徽标据此躲到另一侧。
     pub(super) candidate_above: AtomicBool,
-    /// 候选窗的可见矩形(屏幕物理像素);None 为停靠。回落钩子据此替它接鼠标。
+    /// 候选窗的目标矩形(屏幕物理像素);None 为停靠。
     pub(super) candidate_rect: Mutex<Option<(i32, i32, i32, i32)>>,
+    /// Rune 本帧绘制的面板矩形(窗口逻辑点)，供回落钩子筛选鼠标事件。
+    pub(super) candidate_drawn: rune::Live<[f32; 4]>,
     /// 最近收到按键/光标上报的会话,候选窗只跟它。
     pub(super) active: AtomicU64,
     /// 三档降级后实际生效的主词典来源:`pyd`、`tsv` 或 `builtin`。
@@ -268,6 +270,7 @@ pub(crate) fn visual_state() -> Arc<State> {
         mode_hud: Mutex::new(None),
         candidate_above: AtomicBool::new(false),
         candidate_rect: Mutex::new(None),
+        candidate_drawn: rune::Live::new([0.0; 4]),
         active: AtomicU64::new(0),
         sync_model: None,
         settled_model: None,
@@ -611,6 +614,7 @@ pub(super) fn real_main() {
         mode_hud: Mutex::new(None),
         candidate_above: AtomicBool::new(false),
         candidate_rect: Mutex::new(None),
+        candidate_drawn: rune::Live::new([0.0; 4]),
         active: AtomicU64::new(0),
         sync_model,
         settled_model,
