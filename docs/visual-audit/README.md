@@ -177,6 +177,24 @@ python docs/visual-audit/check-candidate-morph.py morph.jsonl
 
 [几何回归检查](check-candidate-morph.py) 会检查节点未重挂载、轨道双向连续、胶囊双向弹性与落点对齐。另有 [Rune motion-audit 场景](candidate-morph-scenario.json)，用其 `analyze.py --script` 可检查同一份轨迹。两次形变都没有 `snap` 或 `expect-missing`；整窗通用审计并非全绿，仍报告切换时序号与棋盘格卸载、不可见图层仍在采样，以及一次离屏慢帧。这些样本不能证明真实桌面的交互或性能。
 
+### 中途反向与滑块跟手
+
+同一虚拟时间表依次展开、途中收起、收起途中再展开，最后回到横条。向下和向上摆位各采 210 帧。外壳和控制轨两次都从中间高度接着走，固定边最大漂移 0.02 点，胶囊中心与选中格中心最大偏差 0.02 点。箭头和滚动轨的点击区也跟着画面走。减少动态效果时，外壳和控制轨直接切到终点。
+
+Rune 的命中测试会在向上展开和回收中定位正在移动的箭头，确认该位置能命中展开按钮。测试也确认收起时，箭头还在同一帧绘制的面板内，但已经超出终点矩形。Windows 回落输入直接使用 Rune 发布的绘制矩形转发鼠标。指针测试覆盖一行内前后拖动、松手回到行位置、回落中重新抓住滑块。拖动中的位置在下一次绘制跟住指针，重新按住时使用已呈现的位置。真实桌面的鼠标到屏幕延迟未测。
+
+Windows 发行构建带现有词典和 8M + 25M 模型运行内存探针。黑瓷空闲 124.00 MiB、峰值 192.99 MiB，玻璃空闲 123.90 MiB、峰值 193.97 MiB。两个样本都低于 130 / 200 MiB，均完成 24 次上屏，候选序列校验值相同。
+
+```powershell
+$env:LYFRAMES = '210'
+foreach ($scene in 'reverse', 'reverse-up', 'reverse-reduced') {
+    $env:LYMOTIONTRACE = "$scene.jsonl"
+    Start-Process -Wait $exe -ArgumentList "--visual-candidate-motion $scene $scene.png frames-$scene"
+}
+Remove-Item Env:LYMOTIONTRACE, Env:LYFRAMES
+python docs/visual-audit/check-candidate-morph.py --reverse reverse.jsonl reverse-up.jsonl reverse-reduced.jsonl
+```
+
 ### 向上展开与玻璃背板
 
 用同一虚拟时间表，把生产光学处理的输入换为按桌面坐标生成的三色明暗条纹，面板贴固定窗口底边向上展开。对照收起的第 60 帧：[修复前](evidence/candidate-glass-collapse-before.png)外壳仍接近棋盘高度，背板却已换成横条大小；[首次修复后](evidence/candidate-glass-collapse.png)外壳内的条纹保持连续，但背板像素会短暂停在旧画面。
