@@ -11,8 +11,8 @@ use std::time::Duration;
 use lueying_protocol::Request;
 use rune::tok::motion;
 use rune::{
-    App, AppHandle, AppSpec, Color, Cursor, Cx, El, Live, ScrollSpec, TextEdit, TextStyle, Tx, col,
-    el, row, text,
+    App, AppHandle, AppSpec, Color, Cursor, Cx, El, ScrollSpec, TextEdit, TextStyle, Tx, col, el,
+    row, text,
 };
 use rune_kit::{
     Button as KitButton, ButtonVariant, ControlSize, Kit, PaletteSeed, SegmentedControl, Slider,
@@ -124,7 +124,7 @@ struct State {
     reduced_motion: Option<bool>,
     /// 系统透明效果缓存;减少动态效果不单独关闭候选玻璃。
     transparency: Option<bool>,
-    /// 系统偏好和背景装饰的下一次采样时间。
+    /// 系统偏好的下一次采样时间。
     next_poll_at: f64,
     /// 启动统计尚未落地;用户先导入词库时置 false,迟到的启动值不再覆盖。
     initial_groups_pending: bool,
@@ -135,108 +135,9 @@ struct State {
     text: TextEdit,
     overlay: Overlay,
     downloading_extension: Option<&'static str>,
-    /// 窗顶日月的实时位置/颜色;poll 只更新 Live,不重建整页。
-    sky: Sky,
 }
 
-/// 窗顶日月的实时值。几何/颜色走 `Live`,poll 更新这些源时不重跑 view;
-/// 只有跨过日出/日落切换日/月节点时才提交一次重绘。
-struct Sky {
-    disc: Live<[f32; 2]>,
-    corona: Live<[f32; 2]>,
-    craters: [Live<[f32; 2]>; 3],
-    fill: Live<Color>,
-    fade: Live<f32>,
-    width: f32,
-    base: f64,
-    cycle: f64,
-    is_day: bool,
-}
-
-impl Default for Sky {
-    fn default() -> Self {
-        let mut sky = Self {
-            disc: Live::new([0.0; 2]),
-            corona: Live::new([0.0; 2]),
-            craters: std::array::from_fn(|_| Live::new([0.0; 2])),
-            fill: Live::new(Color::TRANSPARENT),
-            fade: Live::new(0.0),
-            width: 950.0,
-            base: 0.0,
-            cycle: 0.0,
-            is_day: true,
-        };
-        sky.base = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0)
-            + std::env::var("LYSKY_SHIFT")
-                .ok()
-                .and_then(|v| v.parse::<f64>().ok())
-                .unwrap_or(0.0);
-        let cycle = (sky.base % SKY_CYCLE) / SKY_CYCLE;
-        sky.place(cycle);
-        sky
-    }
-}
-
-impl Sky {
-    fn set_width(&mut self, width: f32) {
-        if width > 0.0 && self.width != width {
-            self.width = width;
-            self.place(self.cycle);
-        }
-    }
-
-    /// 按 app 时钟推进;只改 Live,不要求 view 重跑。
-    fn advance(&mut self, now: f64) {
-        let cycle = ((self.base + now) % SKY_CYCLE) / SKY_CYCLE;
-        if (cycle - self.cycle).abs() > f64::EPSILON {
-            self.place(cycle);
-        }
-    }
-
-    fn place(&mut self, cycle: f64) {
-        let is_day = cycle < 0.5;
-        let p = ((cycle % 0.5) * 2.0) as f32;
-        let elev = (std::f32::consts::PI * p).sin();
-        let x0 = self.width * 0.07;
-        let x1 = self.width * 0.90;
-        let x = x0 + p * (x1 - x0) - SKY_D / 2.0;
-        let y = 72.0 - elev * 40.0 - SKY_D / 2.0;
-        let fade = elev.powf(0.6).clamp(0.0, 1.0);
-        let hex = if is_day {
-            let t = elev.powf(0.7);
-            let ch = |shift: u32| -> u32 {
-                let ca = ((0xff9a50u32 >> shift) & 0xff) as f32;
-                let cb = ((0xffe9a0u32 >> shift) & 0xff) as f32;
-                (ca + (cb - ca) * t) as u32
-            };
-            (ch(16) << 16) | (ch(8) << 8) | ch(0)
-        } else {
-            0xaebcd6
-        };
-        self.disc.set([x, y]);
-        let cd = SKY_D * 1.9;
-        self.corona
-            .set([x + SKY_D / 2.0 - cd / 2.0, y + SKY_D / 2.0 - cd / 2.0]);
-        for (crater, (fx, fy, fd)) in self.craters.iter().zip([
-            (0.66f32, 0.70f32, 0.17f32),
-            (0.76, 0.45, 0.12),
-            (0.56, 0.80, 0.09),
-        ]) {
-            crater.set([x + (fx - fd / 2.0) * SKY_D, y + (fy - fd / 2.0) * SKY_D]);
-        }
-        self.fill.set(color(hex).alpha(fade));
-        self.fade.set(fade);
-        self.cycle = cycle;
-        self.is_day = is_day;
-    }
-}
-
-const SKY_CYCLE: f64 = 720.0;
 const SETTINGS_POLL_INTERVAL: Duration = Duration::from_millis(500);
-const SKY_D: f32 = 26.0;
 
 thread_local! {
     /// UI 线程保存句柄;控件回调用它启动后台任务或关窗。
@@ -313,66 +214,6 @@ fn load_core() -> Core {
     }
 }
 
-/// 窗顶装饰日月。12 分钟一整圈(720 秒):前半圈太阳、后半圈
-/// 月亮,各走正弦弧从左升右落,接近地平线时渐隐。
-fn sky_body(values: &Sky) -> Vec<El> {
-    const D: f32 = SKY_D;
-    let is_day = values.is_day;
-    let mut bodies: Vec<El> = Vec::new();
-    if is_day {
-        // 太阳日冕由透明渐变绘制。
-        let cd = D * 1.9;
-        bodies.push(
-            el().absolute(0.0, 0.0)
-                .w(cd)
-                .h(cd)
-                .radius(cd / 2.0)
-                .radial_gradient(
-                    [0.5, 0.5],
-                    cd / 2.0,
-                    [
-                        (0.0, color(0xff9a50).alpha(0.35)),
-                        (0.55, color(0xff9a50).alpha(0.12)),
-                        (1.0, color(0xff9a50).alpha(0.0)),
-                    ],
-                )
-                .live_offset(&values.corona)
-                .live_opacity(&values.fade)
-                .key("sun-corona")
-                .a11y_hidden(),
-        );
-    }
-    let disc = el()
-        .absolute(0.0, 0.0)
-        .w(D)
-        .h(D)
-        .radius(D / 2.0)
-        .live_offset(&values.disc)
-        .live_fill(&values.fill)
-        .key(if is_day { "sun" } else { "moon" })
-        .a11y_hidden();
-    bodies.push(disc);
-    if !is_day {
-        // 月坑三粒,比例照抄工具栏月亮:两个月亮是同一个月亮。
-        // 坑在盘之上(后画),全部绝对坐标平铺,不套层。
-        for (ci, fd) in [0.17f32, 0.12, 0.09].into_iter().enumerate() {
-            let d = fd * D;
-            bodies.push(
-                el().absolute(0.0, 0.0)
-                    .w(d)
-                    .h(d)
-                    .radius(d / 2.0)
-                    .fill(color(0x4a5568).alpha(0.7))
-                    .live_offset(&values.craters[ci])
-                    .live_opacity(&values.fade)
-                    .key(format!("crater{ci}"))
-                    .a11y_hidden(),
-            );
-        }
-    }
-    bodies
-}
-
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     // 系统关掉"动画效果"时,框架把弹簧动效降级为淡出;真实窗口用
     // poll 缓存的运行时值,默认/测试状态回退到宿主快照。
@@ -383,9 +224,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     scene(s)
 }
 
-/// 前台按半秒期限复查系统外观、减少动态与日月相位;未到期限、窗口隐藏、
-/// 减少动态或高对比时都不推进日月,隐藏时也不读注册表。外观/减动效真的
-/// 变了才返回 true;日月只更新 Live 源,只有昼夜切换才提交一次重绘。
+/// 仅在窗口可见时复查系统外观、动态效果和透明度。
 fn settings_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if !tx.window_visible() {
         s.next_poll_at = 0.0;
@@ -410,11 +249,6 @@ fn settings_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.transparency != Some(transparency) {
         s.transparency = Some(transparency);
         changed = true;
-    }
-    if !reduced && !matches!(appearance, theme::Appearance::HighContrast) {
-        let was_day = s.sky.is_day;
-        s.sky.advance(now);
-        changed |= s.sky.is_day != was_day;
     }
     tx.wake_after(SETTINGS_POLL_INTERVAL);
     changed
@@ -452,11 +286,12 @@ fn scene(s: &State) -> El {
     } else {
         theme::ceramic_colors()
     };
-    let kit = Kit::from_palette(PaletteSeed {
+    let mut kit = Kit::from_palette(PaletteSeed {
         bg: color(colors.bg),
         fg: color(colors.text),
         accent: color(colors.accent),
     });
+    kit.c.text_faint = color(colors.text_tertiary);
     let page_colors = page_colors(&colors, appearance);
     let page = s.core.settings.page(&page_colors);
     let notice_color = if page.notice_tint == page_colors.notice_error {
@@ -467,7 +302,7 @@ fn scene(s: &State) -> El {
         colors.text_secondary
     };
 
-    let header = row()
+    let mut header = row()
         .key("header")
         .w_full()
         .h(58.0)
@@ -497,6 +332,7 @@ fn scene(s: &State) -> El {
             TextInput::new(&s.search)
                 .placeholder("搜索设置")
                 .label("搜索设置")
+                .leading_icon(&rune_kit::glyphs::SEARCH)
                 .width(Some(240.0))
                 .on_edit(|s: &mut State| &mut s.search)
                 .on_change(|s: &mut State, _| {
@@ -505,12 +341,10 @@ fn scene(s: &State) -> El {
                 })
                 .build(&kit)
                 .key("search"),
-        )
-        .child(
-            page.header_button
-                .as_ref()
-                .map_or_else(el, |button| button_el(button, &kit)),
         );
+    if let Some(button) = &page.header_button {
+        header = header.child(button_el(button, &kit));
+    }
 
     // 侧栏导航是一个 list 焦点组:Tab 只停一次,方向键在条目间巡游,
     // 回车/空格激活,选中项即 a11y 的 selected。
@@ -587,25 +421,15 @@ fn scene(s: &State) -> El {
         footer = footer.child(footer_button_el(button, &kit));
     }
 
-    let mut base = col()
+    let base = col()
         .key("window")
         .role("window")
         .w_full()
         .h_full()
-        .fill(color(colors.bg));
-    // 窗宽变化只更新 Live 位置,不重建整页;live_only 让 resize 走 Rune 的
-    // 只重排不重跑 view 路径。
-    base = base.on_layout_tx(|s: &mut State, [_, _, width, _], tx| {
-        s.sky.set_width(width);
-        tx.live_only();
-    });
-    base = base.child(header).child(body).child(footer);
-    // 天体放在搜索框之后绘制,以免被搜索框挡住。
-    if !matches!(appearance, theme::Appearance::HighContrast) {
-        for body in sky_body(&s.sky) {
-            base = base.child(body);
-        }
-    }
+        .fill(color(colors.bg))
+        .child(header)
+        .child(body)
+        .child(footer);
 
     let mut layers = Vec::new();
     overlay_scene(
@@ -630,15 +454,17 @@ fn page_scene(page: &model::Page, kit: &Kit, colors: &Colors, appearance: theme:
         cards = cards.child(group_card(group, kit, colors, appearance, show_title));
         previous_title = Some(group.title.as_str());
     }
-    col()
+    let mut viewport = col()
         .key("page")
         .grow(1.0)
         .min_h(0.0)
         .w_full()
         .px(14.0)
-        .pb(14.0)
-        // 滚动边缘渐隐,官方 settings 示例的内容列同款:提示还有没滚到的卡片。
-        .clip_fade(0.0, 8.0, 0.0, 16.0)
+        .pb(14.0);
+    if !matches!(appearance, theme::Appearance::HighContrast) {
+        viewport = viewport.clip_fade(0.0, 8.0, 0.0, 16.0);
+    }
+    viewport
         .scroll_margin(18.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
@@ -671,8 +497,7 @@ fn group_card(
         || group.title.clone(),
         |button| format!("{}-{}", button.id.base, button.id.index),
     );
-    // 卡片铺在不透黑瓷窗底上:层级由表面色与结构描边承担,不再从
-    // 窗底色伪造一层环境釉光;真实光只来自界面发光体本身。
+    // 表面色和描边给卡片分组,与窗底拉开层次。
     let mut card = col()
         .key(format!("group-{key}"))
         .w_full()

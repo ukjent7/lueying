@@ -78,6 +78,11 @@ fn fetch(args: FetchArgs) -> Result<FetchResult, String> {
         ),
         None => None,
     };
+    #[expect(
+        deprecated,
+        reason = "Retain the existing ring TLS backend during the ureq upgrade"
+    )]
+    let crypto = rustls::crypto::ring::default_provider();
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_millis(u64::from(
             args.timeout_ms.unwrap_or(FETCH_DEFAULT_TIMEOUT_MS),
@@ -91,6 +96,7 @@ fn fetch(args: FetchArgs) -> Result<FetchResult, String> {
         .tls_config(
             TlsConfig::builder()
                 .root_certs(RootCerts::PlatformVerifier)
+                .unversioned_rustls_crypto_provider(crypto.into())
                 .build(),
         )
         .build()

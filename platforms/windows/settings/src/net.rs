@@ -14,6 +14,11 @@ pub fn agent(url: &str, timeout: Duration) -> Result<Agent, String> {
         ),
         None => None,
     };
+    #[expect(
+        deprecated,
+        reason = "Retain the existing ring TLS backend during the ureq upgrade"
+    )]
+    let crypto = rustls::crypto::ring::default_provider();
     Ok(Agent::config_builder()
         .timeout_global(Some(timeout))
         .https_only(true)
@@ -21,6 +26,7 @@ pub fn agent(url: &str, timeout: Duration) -> Result<Agent, String> {
         .tls_config(
             TlsConfig::builder()
                 .root_certs(RootCerts::PlatformVerifier)
+                .unversioned_rustls_crypto_provider(crypto.into())
                 .build(),
         )
         .build()

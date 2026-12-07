@@ -20,6 +20,7 @@ lueying-core.workspace = true
 lueying-render.workspace = true
 # 更新检查、安装包下载与扩展安装(`ext add`)的 HTTPS;常驻 Server 不引用。
 ureq.workspace = true
+rustls.workspace = true
 # 更新清单的 Ed25519 验签;发布侧签名在 xtask,共用同一条实现。
 ed25519-dalek = "3.0.0"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -29,7 +30,7 @@ tar = "0.4.46"
 lueying-protocol = { path = "../../../crates/protocol" }
 # 扩展清单与场景协议:设置页与指标快照共用,不带宿主运行时。
 lueying-ext = { workspace = true, default-features = false }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 toml = "1.2.3"
 # 词表解码:UTF-8 / UTF-16 / GB18030 一份实现。
 encoding_rs = "0.8.44"
@@ -41,7 +42,7 @@ lueying-ext = { workspace = true, default-features = false, features = ["host"] 
 lueying-rerank.workspace = true
 # 设置窗界面层:Rune 普通窗口 + 控件库(与候选窗同一框架)。
 rune.workspace = true
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "e9233e3881e2eb7e6de2e6f54c9b84bc637bf68b", default-features = false }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "2c23e0a197e7024dfa247111e3a484e9d9e5d1bb", default-features = false }
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_System_Console",

@@ -358,9 +358,7 @@ pub fn panel_preview_view(s: &PanelPreview, _cx: &mut Cx<PanelPreview>) -> El {
     }
     let mut content = el().absolute(0.0, 0.0).w(s.panel_size.0).h(s.panel_size.1);
     if let Some(rect) = super::selected_rect(&s.spec, &s.metrics, s) {
-        content = content.child(
-            super::selected_face(rect, scale, &look, s.style.material).key("preview-selection"),
-        );
+        content = content.child(super::selected_face(rect, scale, &look).key("preview-selection"));
     }
     content = super::item_rows(
         content,
@@ -386,18 +384,7 @@ pub fn panel_preview_view(s: &PanelPreview, _cx: &mut Cx<PanelPreview>) -> El {
     if s.spec.is_strip()
         && let Some(cap) = panel::chevron_rect(&s.spec, &s.metrics, s)
     {
-        content = chevron_arms(
-            content,
-            cap,
-            scale,
-            false,
-            false,
-            rgb(if s.style.high_contrast {
-                s.palette.text
-            } else {
-                s.palette.text_secondary
-            }),
-        );
+        content = chevron_arms(content, cap, scale, false, false, look.control_ink(cap));
     }
     let frame = el()
         .absolute(s.origin.0, s.origin.1)

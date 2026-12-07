@@ -202,7 +202,7 @@ pub(super) fn register<T: 'static>(app: &mut rune::App<T>, state: Arc<State>) {
             ..Default::default()
         })
         .release_gpu_when_hidden()
-        .compositor(super::lens::SurfaceFx::new())
+        .compositor(super::lens::LensFx::new())
         .poll(toolbar_poll)
         // 事件循环一起就走一遍既有的 kick 路径(排空更新→首轮 poll→show);
         // 不然工具栏要等到第一次模式切换或设置保存才出现(升级装完服务
@@ -585,10 +585,9 @@ fn toolbar_surface(s: ToolbarVisual<'_>, interactive: bool) -> El {
     match (s.material, s.glass) {
         // 真玻璃的面就是捕获 + lens;条体不再垫整板 scrim。
         (UiMaterial::Glass, true) => {}
-        // 黑瓷:不透的共享石墨胎体,受光面身份交给光照 compositor。
+        // 黑瓷:沿用候选窗的石墨釉面。
         (UiMaterial::Ceramic, _) if !high_contrast => {
-            bar =
-                material::ceramic_face(bar, &palette, t).mark(lueying_server::lighting::MARK_SHELL);
+            bar = lueying_server::candidate_panel::ceramic_fill(bar, &palette, t, (w, h));
         }
         // 关闭特效、私密与高对比:实底主题兜底,不采桌面。
         _ => {
@@ -598,7 +597,7 @@ fn toolbar_surface(s: ToolbarVisual<'_>, interactive: bool) -> El {
         }
     }
     let moon_rect = toolbar::button_rect(1, t);
-    // 缺口、亮区与暖光共用同一份月相几何:算一次,两处按各自字段取用。
+    // 月盘和描边使用同一份月相几何。
     let moon = toolbar::moon_illumination(moon_rect.height() * 0.62 / 2.0, s.phase);
     bar = bar.child(
         el().absolute(
@@ -672,7 +671,6 @@ fn button_el(s: &ToolbarVisual<'_>, frame: &ButtonFrame, button: Button, index: 
     let high_contrast = frame.high_contrast;
     let palette = frame.palette;
     let real_glass = s.glass && matches!(s.material, UiMaterial::Glass);
-    let ceramic_light = s.material == UiMaterial::Ceramic && !high_contrast;
     // 悬停亮底交给 El::hover 的悬停叠加(零视图提交);月亮的
     // cutout 是子元素挖空,露出的正是这层悬停底,不需要再维护 hover 状态。
     let mut cell = el()
@@ -739,14 +737,10 @@ fn button_el(s: &ToolbarVisual<'_>, frame: &ButtonFrame, button: Button, index: 
     cell = if button == Button::FullWidth {
         if real_glass {
             cell = cell.child(moon::moon_outline(frame.moon, size, t));
+        } else if s.material == UiMaterial::Ceramic && !high_contrast {
+            cell = cell.child(moon::ceramic_reflection(size));
         }
-        cell.child(moon_el(
-            frame.moon,
-            size,
-            high_contrast,
-            palette,
-            ceramic_light,
-        ))
+        cell.child(moon_el(frame.moon, size, high_contrast, palette))
     } else {
         let glyph = |ink| {
             if matches!(button, Button::Settings | Button::Hide) {
@@ -761,14 +755,11 @@ fn button_el(s: &ToolbarVisual<'_>, frame: &ButtonFrame, button: Button, index: 
                     .a11y_hidden()
             }
         };
-        let mut glyph = if real_glass && !mode_on {
+        let glyph = if real_glass && !mode_on {
             outlined_glyph(size, t, ink, glyph)
         } else {
             glyph(ink)
         };
-        if ceramic_light {
-            glyph = glyph.mark(lueying_server::lighting::MARK_TOOLBAR_INK);
-        }
         cell.child(glyph)
     };
     // 瓷面与高对比沿用替换式悬停填充;真玻璃选中态在上面的薄叠加

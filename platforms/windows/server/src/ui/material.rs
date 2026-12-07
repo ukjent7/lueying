@@ -4,8 +4,6 @@
 //! frost 全部在 rune-fx lens 的 GPU 着色器里。这里只放纯采样与
 //! 共用渲染构件,窗口摆位、节流与生命周期由各自 overlay 管理。
 
-use lueying_render::panel::Palette;
-use lueying_server::theme::{self};
 use rune::{El, OverlayHandle, OverlaySupport, Pixels};
 
 /// 窗口的捕获排除是否已足以安全 BitBlt:Requested 与 Supported 都
@@ -46,13 +44,6 @@ pub(super) fn rounded_surface(el: El, radius: f32) -> El {
 /// BitBlt 读屏幕外的区域为黑,条体贴屏幕边缘时会略低估。
 pub(super) fn ring_luma(raw: &[u8], w: u32, h: u32, pad: i32) -> f32 {
     lueying_server::candidate_panel::ring_luma(raw, w, h, pad)
-}
-
-/// 黑瓷面:不透的共享石墨胎体配结构描边;釉光只来自真实环境采样,
-/// 采不到保持哑光。`height` 是面板逻辑高度,决定顶部光泽的渐隐范围。
-pub(super) fn ceramic_face(face: El, palette: &Palette, stroke: f32) -> El {
-    face.fill(theme::srgb(palette.bg))
-        .border(1.0 * stroke, theme::srgb(palette.border))
 }
 
 /// 抓取一块屏幕区域的桌面像素(RGBA,straight alpha)。

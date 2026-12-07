@@ -193,7 +193,7 @@ fn content(s: &Candidate, geom: &Geom, look: &Look) -> El {
     }
     viewport = viewport.child(flow);
     // 选中胶囊垫在格子下,和视口同属页级 stage(父路径一致才持久);
-    // 中心保持实心主题色,黑瓷只有轻棱线与同色阴影;高对比直接用系统
+    // 中心保持实心主题色,黑瓷只有轻棱线;高对比直接用系统
     // 选中实底/字色,不加装饰。
     // 页级 stage:页面内容与选中胶囊同属一棵 keyed 子树,换页时一起
     // 退出/进入。这样胶囊不需要跨页飞,选中文字也始终在同一个位移里。
@@ -228,8 +228,7 @@ fn content(s: &Candidate, geom: &Geom, look: &Look) -> El {
         } else {
             motion::SETTLE
         };
-        let mut capsule =
-            lueying_server::candidate_panel::selected_face(local, scale, look, s.material);
+        let mut capsule = lueying_server::candidate_panel::selected_face(local, scale, look);
         if !expanded && let Some(index) = geom.spec.items.iter().position(|item| item.selected) {
             // 序号画在胶囊自己的圆角裁剪内:换页/形变时跟随蓝底,
             // 不会像选中格里的序号那样跨到蓝边外。
@@ -441,8 +440,8 @@ fn control_tree(s: &Candidate, geom: &Geom, look: &Look) -> El {
                 .w(thumb_core_w)
                 .h_full()
                 .radius(thumb_core_w * 0.5)
-                .fill(if look.high_contrast {
-                    rgb(look.palette.text)
+                .fill(if look.high_contrast || look.dark_at(thumb) {
+                    look.control_ink(thumb)
                 } else {
                     look.tint(look.palette.text_tertiary, 0xbb)
                 })
@@ -535,12 +534,14 @@ fn control_tree(s: &Candidate, geom: &Geom, look: &Look) -> El {
 
     layer = layer.child(chev);
 
-    let color = rgb(if look.high_contrast {
-        look.palette.text
-    } else {
-        look.palette.text_secondary
-    });
-    lueying_server::candidate_panel::chevron_arms(layer, cap, scale, expanded, anim, color)
+    lueying_server::candidate_panel::chevron_arms(
+        layer,
+        cap,
+        scale,
+        expanded,
+        anim,
+        look.control_ink(cap),
+    )
 }
 
 /// 右键菜单:固定形状,外层 10px、行内缩 4px;玻璃上也用实底。
