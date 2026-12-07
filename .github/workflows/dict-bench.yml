@@ -76,8 +76,10 @@ jobs:
           # 需要父提交:配对对照从 HEAD^ 取。
           fetch-depth: 2
           persist-credentials: false
+      - uses: ./.github/actions/setup-cargo
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          cache-targets: false
           prefix-key: linux
       - name: 应用补丁
         if: inputs.diff != ''
@@ -116,7 +118,7 @@ jobs:
           path: target/release/lueying-bench
           retention-days: 1
       # 父提交的基准二进制:父提交的引擎配当前的基准代码,与当前提交用同一批用例,差别只在引擎。
-      # 同一个构建目录(依赖已编好,只重编改动的 crate)。
+      # worktree 复用 Cargo 缓存，两个二进制各自暂存。
       - name: 构建父提交的 E2E
         env:
           BASE: ${{ steps.base.outputs.base-sha }}
@@ -124,11 +126,11 @@ jobs:
           git worktree add --detach "$RUNNER_TEMP/base-src" "$BASE"
           rm -rf "$RUNNER_TEMP/base-src/crates/bench"
           cp -r crates/bench "$RUNNER_TEMP/base-src/crates/bench"
-          (cd "$RUNNER_TEMP/base-src" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo build -p lueying-bench --release --locked)
+          (cd "$RUNNER_TEMP/base-src" && python "$GITHUB_WORKSPACE/tools/cargo_artifact.py" --output "$GITHUB_WORKSPACE/target/bench-base/lueying-bench" lueying-bench -- -p lueying-bench --release --locked)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bench-base-bin
-          path: target/release/lueying-bench
+          path: target/bench-base/lueying-bench
           retention-days: 1
 
   # 带补丁的基准同时跑静态检查、单元测试与场景 E2E,结果好再提交时不用再等一轮。
@@ -141,8 +143,10 @@ jobs:
         with:
           repository: ukjent7/lueying
           persist-credentials: false
+      - uses: ./.github/actions/setup-cargo
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          cache-targets: false
           prefix-key: linux
       - name: 应用补丁
         env:
@@ -175,10 +179,10 @@ jobs:
       # 组件测试客人:场景 E2E 的扩展行为检查由它驱动。
       - name: 组件测试客人构建
         run: |
-          CARGO_TARGET_DIR=target cargo build --release --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown
-          wasm-tools component new target/wasm32-unknown-unknown/release/fixture_guest.wasm -o target/fixture-a.wasm
-          CARGO_TARGET_DIR=target cargo build --release --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown --features variant-b
-          wasm-tools component new target/wasm32-unknown-unknown/release/fixture_guest.wasm -o target/fixture-b.wasm
+          python tools/cargo_artifact.py --output target/fixture_guest.wasm fixture_guest.wasm -- --release --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown
+          wasm-tools component new target/fixture_guest.wasm -o target/fixture-a.wasm
+          python tools/cargo_artifact.py --output target/fixture_guest.wasm fixture_guest.wasm -- --release --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown --features variant-b
+          wasm-tools component new target/fixture_guest.wasm -o target/fixture-b.wasm
           echo "LUEYING_FIXTURE_WASM=$PWD/target/fixture-a.wasm" >> "$GITHUB_ENV"
           echo "LUEYING_FIXTURE_B_WASM=$PWD/target/fixture-b.wasm" >> "$GITHUB_ENV"
       - name: 场景 E2E

@@ -28,6 +28,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-cargo
       - name: Install pinned Rust toolchain and targets
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -35,6 +36,7 @@ jobs:
           rustup target add x86_64-pc-windows-msvc wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          cache-targets: false
           lookup-only: ${{ github.event_name == 'pull_request' }}
           prefix-key: windows-workspace
       - name: Build native workspace
@@ -46,12 +48,11 @@ jobs:
       - name: Build Rust component test fixtures
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $env:CARGO_TARGET_DIR = Join-Path $PWD 'target'
           $manifest = 'crates/ext/tests/fixture-guest/Cargo.toml'
-          $wasm = 'target/wasm32-unknown-unknown/release/fixture_guest.wasm'
-          cargo build --release --manifest-path $manifest --target wasm32-unknown-unknown
+          $wasm = 'target/fixture_guest.wasm'
+          python tools/cargo_artifact.py --output $wasm fixture_guest.wasm -- --release --manifest-path $manifest --target wasm32-unknown-unknown
           wasm-tools component new $wasm -o target/fixture-a.wasm
-          cargo build --release --manifest-path $manifest --target wasm32-unknown-unknown --features variant-b
+          python tools/cargo_artifact.py --output $wasm fixture_guest.wasm -- --release --manifest-path $manifest --target wasm32-unknown-unknown --features variant-b
           wasm-tools component new $wasm -o target/fixture-b.wasm
           "LUEYING_FIXTURE_WASM=$PWD/target/fixture-a.wasm" >> $env:GITHUB_ENV
           "LUEYING_FIXTURE_B_WASM=$PWD/target/fixture-b.wasm" >> $env:GITHUB_ENV
@@ -65,12 +66,8 @@ jobs:
           --skip hotkey_user_binding_fires --skip hotkey_press_resolves_on_fire
       - name: Build and test TSF with static CRT
         env:
-          CARGO_TARGET_DIR: target/tsf
           RUSTFLAGS: -C target-feature=+crt-static
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          cargo build -p lueying-tsf --target x86_64-pc-windows-msvc --locked
-          if (-not (Test-Path 'target/tsf/x86_64-pc-windows-msvc/debug/lueying_tsf.dll' -PathType Leaf)) {
-            throw 'Missing lueying_tsf.dll'
-          }
+          python tools/cargo_artifact.py lueying_tsf.dll -- -p lueying-tsf --target x86_64-pc-windows-msvc --locked
           cargo test -p lueying-tsf --target x86_64-pc-windows-msvc --locked
