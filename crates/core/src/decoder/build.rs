@@ -367,8 +367,8 @@ fn completion_candidates(
             let mut cand = Candidate::whole(raw.len(), entry.word, score);
             cand.channel = cost;
             cand.freq = entry.freq;
-            cand.hint = Some(format!("补全 {}", entry.key.replace('\'', " ")));
-            cand.learn_key = Some(entry.key.to_string());
+            cand.hint = Some(format!("补全 {}", key.replace('\'', " ")));
+            cand.learn_key = Some(key.clone());
             cand.completion = true;
             // 末音节补全是猜出来的读法,不享受词序加分。
             cand.exact = false;

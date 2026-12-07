@@ -86,6 +86,7 @@ Source: "{#PayloadDir}\licenses\*"; DestDir: "{app}\licenses"; \
     Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 ; 安装冒烟只验证安装/注册/卸载;发版时 xtask 会先确认词典与搭配表齐全,
 ; --allow-missing-data 只用于本地调试。
+Source: "{#PayloadDir}\main.pyd3"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#PayloadDir}\main.pyd"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#PayloadDir}\collocation.bin"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 ; 两档神经重排模型与 PP-OCR 模型都不随包:体积大且很少变动,由设置窗按需

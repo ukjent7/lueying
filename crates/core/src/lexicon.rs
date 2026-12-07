@@ -240,34 +240,50 @@ impl<'a> Lexicon<'a> {
             return Arc::clone(hits);
         }
         let users = self.user_matches(units, eligible);
-        let key = joined(units);
-        let dict = self.dict;
-        let entries: Vec<Entry<'a>> = if units.iter().any(|unit| unit.abbrev) {
-            let scanned = self.scan(&signature(&key));
-            within_first_unit(&scanned, units)
-                .iter()
-                .filter(|entry| entry_matches(entry.key, units))
-                .copied()
+        let total = self.total;
+        let make_hit = |word: &str, key: Arc<str>, freq: u64| {
+            let user = users.get(word);
+            let level = user.map_or(0.0, |found| found.level);
+            Hit {
+                word: Arc::from(word),
+                key,
+                prior: prior(word, freq.max(1) as f64, level, total),
+                dictionary: true,
+                freq,
+                level,
+                learned: user.is_some(),
+            }
+        };
+        let mut hits: Vec<Hit> = if let Some(modern) = self.dict.modern() {
+            let dict_units = dict_units(units);
+            modern
+                .lookup(&dict_units)
+                .into_iter()
+                .map(|found| {
+                    make_hit(
+                        found.word,
+                        Arc::from(found.syllables().join("'")),
+                        found.freq,
+                    )
+                })
                 .collect()
         } else {
-            dict.lookup_exact(&key)
+            let key = joined(units);
+            let entries = if units.iter().any(|unit| unit.abbrev) {
+                let scanned = self.scan(&signature(&key));
+                within_first_unit(&scanned, units)
+                    .iter()
+                    .filter(|entry| entry_matches(entry.key, units))
+                    .copied()
+                    .collect()
+            } else {
+                self.dict.lookup_exact(&key)
+            };
+            entries
+                .iter()
+                .map(|entry| make_hit(entry.word, Arc::from(entry.key), entry.freq))
+                .collect()
         };
-        let mut hits: Vec<Hit> = entries
-            .iter()
-            .map(|entry| {
-                let user = users.get(entry.word);
-                let level = user.map_or(0.0, |found| found.level);
-                Hit {
-                    word: Arc::from(entry.word),
-                    key: Arc::from(entry.key),
-                    prior: prior(entry.word, entry.freq.max(1) as f64, level, self.total),
-                    dictionary: true,
-                    freq: entry.freq,
-                    level,
-                    learned: user.is_some(),
-                }
-            })
-            .collect();
         // 用户词并入:词典已有的词已带上提频,只补词典没有的。
         for (word, found) in &users {
             // 只用过一次的纯用户词还没有证据:不加入候选,否则它会以基准分盖过切分出的整句。
@@ -367,10 +383,23 @@ impl<'a> Lexicon<'a> {
         if self.user.may_extend(&lookups) {
             return true;
         }
+        if let Some(modern) = self.dict.modern() {
+            return modern.has_extension(&dict_units(units));
+        }
         let key = joined(units);
         if units.iter().any(|unit| unit.abbrev) {
             return self.dict.has_sig_prefix(&signature(&key));
         }
         self.dict.has_key_prefix(&format!("{key}'"))
     }
+}
+
+fn dict_units<'a>(units: &[&'a Unit]) -> Vec<lueying_dict::Unit<'a>> {
+    units
+        .iter()
+        .map(|unit| lueying_dict::Unit {
+            text: &unit.text,
+            abbrev: unit.abbrev,
+        })
+        .collect()
 }

@@ -105,6 +105,21 @@ fn reads_hanzi_only_list_from_main_dictionary() {
 }
 
 #[test]
+fn reads_hanzi_only_list_from_pyd3() {
+    let bytes = lueying_dict::Dictionary3::pack(&[
+        ("重庆".to_string(), 100, "chong'qing".to_string()),
+        ("重庆市".to_string(), 100, "chong'qing'shi".to_string()),
+    ]);
+    let dict = Dictionary::from_binary(&bytes).unwrap();
+    let mut report = parse("重庆\n重庆市\n不认识\n");
+    report.resolve(Some(&dict));
+    assert_eq!(report.imported, 2);
+    assert_eq!(report.no_pinyin, 1);
+    assert!(report.text.contains("w\tchong'qing\t重庆\t"));
+    assert!(report.text.contains("w\tchong'qing'shi\t重庆市\t"));
+}
+
+#[test]
 fn hanzi_only_list_without_dictionary_is_skipped() {
     let mut report = parse("重庆\n");
     report.resolve(None);
