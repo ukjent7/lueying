@@ -1,0 +1,9 @@
+name: Set up Cargo
+description: Add the pinned Lueying Cargo fork to the runner PATH
+runs:
+  using: composite
+  steps:
+    - run: python "${{ github.action_path }}/../../../tools/cargo_fork.py" --github-actions
+      shell: bash
+    - run: cargo --version
+      shell: bash

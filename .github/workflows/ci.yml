@@ -35,6 +35,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-cargo
       - name: Format 校验
         shell: bash
         run: |
@@ -101,8 +102,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-cargo
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          cache-targets: false
           lookup-only: ${{ github.event_name == 'pull_request' }}
           prefix-key: linux
       # 工具链固定,警告即失败;偶发的新 lint 先修再合。
@@ -146,10 +149,10 @@ jobs:
       # 独立 crate,自带锁文件生成,不加 --locked。
       - name: 组件测试客人构建
         run: |
-          CARGO_TARGET_DIR=target cargo build --release --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown
-          wasm-tools component new target/wasm32-unknown-unknown/release/fixture_guest.wasm -o target/fixture-a.wasm
-          CARGO_TARGET_DIR=target cargo build --release --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown --features variant-b
-          wasm-tools component new target/wasm32-unknown-unknown/release/fixture_guest.wasm -o target/fixture-b.wasm
+          python tools/cargo_artifact.py --output target/fixture_guest.wasm fixture_guest.wasm -- --release --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown
+          wasm-tools component new target/fixture_guest.wasm -o target/fixture-a.wasm
+          python tools/cargo_artifact.py --output target/fixture_guest.wasm fixture_guest.wasm -- --release --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown --features variant-b
+          wasm-tools component new target/fixture_guest.wasm -o target/fixture-b.wasm
           echo "LUEYING_FIXTURE_WASM=$PWD/target/fixture-a.wasm" >> "$GITHUB_ENV"
           echo "LUEYING_FIXTURE_B_WASM=$PWD/target/fixture-b.wasm" >> "$GITHUB_ENV"
       # JS 组件客人:非 Rust 工具链(componentize-qjs)的端到端验证。
@@ -179,9 +182,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-cargo
       # 只读缓存:windows job 负责保存,这里恢复后直接跑测试。
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          cache-targets: false
           lookup-only: true
       - name: 服务端单元测试(Windows)
         # 测试二进制同样不能被 uiAccess 清单拦住;它只验证库逻辑,不需要真实候选窗资格。
@@ -210,10 +215,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-cargo
       # 缓存只留 windows job(Windows 原生链路编译最慢,Linux job 全量也只要几分钟);
       # PR 时 lookup-only 只恢复不保存,否则 PR 作用域会另存一份 1.5GB,挤爆 10GB 免费配额
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          cache-targets: false
           lookup-only: ${{ github.event_name == 'pull_request' }}
       # PR 只验证 Windows 编译面,不产出 release/安装包;链接、体积、导入表与 E2E
       # 由 main/tag 的完整流程负责。Linux engine job 已经编过 wasm guest。
@@ -223,9 +230,8 @@ jobs:
       - name: PR TSF 编译检查 (Windows)
         if: github.event_name == 'pull_request'
         env:
-          CARGO_TARGET_DIR: target/tsf
           RUSTFLAGS: -C target-feature=+crt-static
-        run: cargo check --release --locked -p lueying-tsf
+        run: cargo check --release --locked -p lueying-tsf --target x86_64-pc-windows-msvc
       # 官方 guest:win-e2e 装扩展与发布包都要它;产物拷进仓库路径供运行期读取。
       - name: 安装 wasm-tools
         if: github.event_name != 'pull_request'
@@ -247,9 +253,9 @@ jobs:
         if: github.event_name != 'pull_request'
         shell: pwsh
         run: |
-          $env:CARGO_TARGET_DIR = "target"
-          cargo build --release --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown
-          wasm-tools component new target/wasm32-unknown-unknown/release/fixture_guest.wasm -o target/fixture-a.wasm
+          $PSNativeCommandUseErrorActionPreference = $true
+          python tools/cargo_artifact.py --output target/fixture_guest.wasm fixture_guest.wasm -- --release --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown
+          wasm-tools component new target/fixture_guest.wasm -o target/fixture-a.wasm
           "LUEYING_SELFTEST_WASM=$PWD/target/fixture-a.wasm" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       # 测试安装包(push 到 main)与发版打包共用同一份 Inno 脚本;PR 不需要安装器。
       # 直接下载固定版本,避免 choco 包版本漂移。
@@ -273,11 +279,10 @@ jobs:
       # 视图,原生宿主能加载的 TSF 得做成 ARM64X DLL,目前没有。这里仍做真实
       # 链接而不只是 check,保证该目标随时可产出可用的原生 DLL。
       # TSF DLL 装在宿主进程里,必须静态链接 CRT(见 .cargo/config.toml),
-      # 所以单独一个 target 目录 + 显式 RUSTFLAGS,不碰主构建目录。
+      # 显式目标三元组与 RUSTFLAGS 保留各架构的产物。
       - name: ARM64 TSF 构建
         if: github.event_name != 'pull_request'
         env:
-          CARGO_TARGET_DIR: target/tsf
           RUSTFLAGS: -C target-feature=+crt-static
         run: |
           rustup target add aarch64-pc-windows-msvc
@@ -309,15 +314,13 @@ jobs:
           }
       # 服务提供者(服务缝 T3)的 Windows 集成验证在 windows-test job:真 GDI 截图、
       # 真 WinRT 识别与热键注册语义;语言包缺失时只接受确定性的「没有可用引擎」失败。
-      # TSF DLL(64 位):静态 CRT,独立 target 目录;产物拷回 target/release 供打包用。
+      # 从 Cargo 的产物消息定位静态 CRT 的 TSF DLL，放入发布暂存目录。
       - name: TSF 构建(静态 CRT)
         if: github.event_name != 'pull_request'
         env:
-          CARGO_TARGET_DIR: target/tsf
           RUSTFLAGS: -C target-feature=+crt-static
         run: |
-          cargo build --release --locked -p lueying-tsf
-          Copy-Item target/tsf/release/lueying_tsf.dll target/release/lueying_tsf.dll -Force
+          python tools/cargo_artifact.py --output target/release/lueying_tsf.dll lueying_tsf.dll -- --release --locked -p lueying-tsf --target x86_64-pc-windows-msvc
       # 运行时体积基线:2026-10-31 实测 server 33.6 + settings 22.1 +
       # user 0.6 + TSF 0.7 ≈ 57 MiB(自研更新器已砍,更新改设置窗直接
       # 下载安装包)。候选窗早已走 D2D,Skia 现已整条删除。设置窗用
@@ -340,7 +343,7 @@ jobs:
         id: build_e2e
         if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
         run: cargo build --release --locked -p lueying-win-e2e
-      # E2E 在独立 target 目录里编一份无 uiAccess 的测试 server:uiAccess 清单
+      # E2E 用显式目标构建无 uiAccess 的测试 server，发布版保留在宿主构建目录。uiAccess 清单
       # 要求受信任签名,CI 的未签名产品 server 会被进程创建直接拒绝。
       # 测试逻辑继续留在 lueying-win-e2e;workflow 只构建并调用一次,避免每来
       # 一项 Windows 验证就往 YAML 里加一步。
@@ -349,13 +352,11 @@ jobs:
         shell: pwsh
         env:
           LUEYING_NO_UIACCESS: "1"
-          CARGO_TARGET_DIR: target/e2e
         run: |
-          cargo build --release --locked -p lueying-server
+          $PSNativeCommandUseErrorActionPreference = $true
           $stage = Join-Path $PWD "target/e2e-bin"
-          New-Item -ItemType Directory -Force $stage | Out-Null
-          Copy-Item "target/e2e/release/lueying-server.exe", `
-            "target/release/lueying-win-e2e.exe", `
+          python tools/cargo_artifact.py --output "$stage/lueying-server.exe" lueying-server.exe -- --release --locked -p lueying-server --target x86_64-pc-windows-msvc
+          Copy-Item "target/release/lueying-win-e2e.exe", `
             "target/release/lueying_tsf.dll", `
             "target/release/lueying-settings.exe", `
             "target/release/lueying-ext-host.exe" $stage -Force
