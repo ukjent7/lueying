@@ -1,0 +1,127 @@
+//! PYD2 / PYD3 行为一致性:同一批词条、同一串按键,候选必须逐项相同。
+//!
+//! PYD3 不存读音键,查询时按单字读音集合复核。这里用一份很小的词典把两种
+//! 格式并排跑,锁住「换格式不换行为」这条底线;真实词典的召回对照见
+//! `lueying-dict/examples/recall.rs`。
+
+use std::sync::Arc;
+
+use lueying_dict::{Dictionary, Dictionary3};
+
+use crate::{Config, Engine, Key};
+
+const WORDS: &str = "\
+你\t9000\tni
+拟\t600\tni
+好\t9000\thao
+你好\t5000\tni'hao
+拟好\t800\tni'hao
+世\t3000\tshi
+界\t2500\tjie
+世界\t4000\tshi'jie
+视界\t400\tshi'jie
+中\t6000\tzhong
+国\t5000\tguo
+中国\t4000\tzhong'guo
+中过\t300\tzhong'guo
+总过\t200\tzong'guo
+还\t2000\thai
+回\t2500\thui
+去\t3000\tqu
+还回去\t500\thai'hui'qu
+长\t3000\tchang
+安\t2000\tan
+街\t1500\tjie
+长安街\t900\tchang'an'jie
+";
+
+fn entries() -> Vec<(String, u64, String)> {
+    WORDS
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let mut fields = line.split('\t');
+            let word = fields.next().unwrap().to_string();
+            let freq = fields.next().unwrap().parse().unwrap();
+            let key = fields.next().unwrap().to_string();
+            (word, freq, key)
+        })
+        .collect()
+}
+
+fn pyd2() -> Arc<Dictionary> {
+    let (dict, bad) = Dictionary::from_text(WORDS);
+    assert_eq!(bad, 0);
+    Arc::new(dict)
+}
+
+fn pyd3() -> Arc<Dictionary> {
+    let packed = Dictionary3::pack(&entries());
+    let dict = Dictionary::from_binary(&packed).expect("PYD3 字节应能建立词典");
+    assert!(dict.is_modern());
+    Arc::new(dict)
+}
+
+fn engine(dict: &Arc<Dictionary>) -> Engine {
+    let mut engine = Engine::new(Arc::clone(dict), Config::default());
+    engine.set_learning(false);
+    engine
+}
+
+/// 候选的可比较摘要:文字、分数位模式、切分区间与标记。
+fn digest(engine: &Engine) -> Vec<String> {
+    engine
+        .candidates_detailed()
+        .iter()
+        .map(|cand| {
+            format!(
+                "{}|{:x}|{:?}|{}|{}|{}",
+                cand.text,
+                cand.score.to_bits(),
+                cand.spans,
+                cand.full,
+                cand.correction,
+                cand.completion
+            )
+        })
+        .collect()
+}
+
+fn type_into(engine: &mut Engine, raw: &str) {
+    for ch in raw.chars() {
+        assert!(engine.process(Key::Letter(ch)).is_empty());
+    }
+}
+
+fn assert_same(raw: &str) {
+    let mut a = engine(&pyd2());
+    let mut b = engine(&pyd3());
+    type_into(&mut a, raw);
+    type_into(&mut b, raw);
+    assert_eq!(digest(&a), digest(&b), "按键 {raw} 下 PYD2/PYD3 候选不一致");
+}
+
+#[test]
+fn candidates_match_for_full_pinyin() {
+    assert_same("nihaoshijie");
+    assert_same("zhongguo");
+    assert_same("changanjie");
+}
+
+#[test]
+fn candidates_match_for_abbreviations() {
+    assert_same("nhsj");
+    assert_same("zg");
+}
+
+#[test]
+fn pyd3_bytes_round_trip_keeps_behavior() {
+    let source = pyd3();
+    let bytes = source.to_binary();
+    let reloaded = Arc::new(Dictionary::from_binary(&bytes).expect("PYD3 字节应能重新加载"));
+    let mut a = engine(&source);
+    let mut b = engine(&reloaded);
+    type_into(&mut a, "nihaoshijie");
+    type_into(&mut b, "nihaoshijie");
+    assert_eq!(digest(&a), digest(&b));
+}

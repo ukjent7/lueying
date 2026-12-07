@@ -27,6 +27,8 @@ mod input_shift_tests;
 mod lexicon;
 pub mod module;
 mod punct;
+#[cfg(test)]
+mod pyd3_tests;
 mod query;
 pub mod scheme;
 pub mod schemes;

@@ -118,21 +118,29 @@ impl Report {
             return;
         };
         let wanted: HashSet<&str> = pending.iter().map(String::as_str).collect();
-        // 主词典按键排序,同一个词的不同读音散在各处,取词频最高的那条。
-        let mut found: HashMap<&str, (&str, u64)> = HashMap::new();
-        for entry in dict.iter() {
-            if !wanted.contains(entry.word) {
-                continue;
+        let found = if let Some(modern) = dict.modern() {
+            modern.reading_keys_for(&wanted)
+        } else {
+            // 同一个词的不同读音散在各处，取词频最高的那条。
+            let mut found: HashMap<&str, (&str, u64)> = HashMap::new();
+            for entry in dict.iter() {
+                if !wanted.contains(entry.word) {
+                    continue;
+                }
+                let slot = found.entry(entry.word).or_insert((entry.key, entry.freq));
+                if entry.freq > slot.1 {
+                    *slot = (entry.key, entry.freq);
+                }
             }
-            let slot = found.entry(entry.word).or_insert((entry.key, entry.freq));
-            if entry.freq > slot.1 {
-                *slot = (entry.key, entry.freq);
-            }
-        }
+            found
+                .into_iter()
+                .map(|(word, (key, _))| (word, key.to_string()))
+                .collect()
+        };
         let now = now_secs();
         for word in pending {
             match found.get(word.as_str()) {
-                Some((key, _)) => self.push(key, &word, weight_to_freq(None), now),
+                Some(key) => self.push(key, &word, weight_to_freq(None), now),
                 None => {
                     self.skipped += 1;
                     self.no_pinyin += 1;
@@ -172,9 +180,9 @@ pub fn split(text: &str, budget: usize) -> Vec<&str> {
     out
 }
 
-/// 主词典(exe 同目录的 main.pyd / main.tsv);给纯汉字词表反查读音用。
+/// 主词典(exe 同目录的 main.pyd3 / main.pyd / main.tsv);给纯汉字词表反查读音用。
 pub fn open_main_dict() -> Option<Dictionary> {
-    for name in ["main.pyd", "main.tsv"] {
+    for name in ["main.pyd3", "main.pyd", "main.tsv"] {
         let mut path = std::env::current_exe().ok()?;
         path.set_file_name(name);
         if !path.exists() {
