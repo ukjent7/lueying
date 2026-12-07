@@ -150,9 +150,10 @@ impl SessionHandle {
 }
 
 /// 一次用户主动的模式变化;候选窗同进程的徽标据此短暂显示「中」「英」「全」「半」。
+#[derive(Clone, Copy)]
 pub(super) struct ModeHud {
     pub(super) label: &'static str,
-    /// 切换时的宿主光标矩形(物理像素);没有可用光标时退到主屏。
+    pub(super) foreground: usize,
     pub(super) caret: Option<(i32, i32, i32, i32)>,
 }
 

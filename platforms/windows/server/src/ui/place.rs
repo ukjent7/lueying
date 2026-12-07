@@ -7,9 +7,10 @@ use lueying_protocol::SessionView;
 use lueying_render::panel::{self, GridItem, Item, Layout, Measure, Metrics, PanelSpec};
 use lueying_server::config::{UiFont, UiLayout};
 use rune::{Display, displays};
-use windows::Win32::Foundation::{POINT, RECT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -41,13 +42,6 @@ pub(super) fn snapshot(state: &State) -> Option<Arc<imp::Published>> {
 pub(super) fn ui_options(state: &State) -> (UiLayout, UiFont, usize) {
     let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
     (cfg.ui_layout, cfg.ui_font, cfg.ui_accent)
-}
-
-/// 组合仍在进行;淡出窗口里的旧候选不能响应鼠标。
-pub(super) fn in_composition(state: &State) -> bool {
-    state
-        .active_published()
-        .is_some_and(|published| published.composing)
 }
 
 thread_local! {
@@ -167,6 +161,15 @@ pub(super) fn scale_at(x: i32, y: i32) -> f32 {
 /// 光标所在显示器的工作区(物理像素);取不到时给主屏。
 pub(super) fn work_area_at(x: i32, y: i32) -> RECT {
     display_at(x, y).map_or_else(primary_work_area, |display| work_area_of(&display))
+}
+
+/// 前台窗口跨屏时，Windows 按窗口在各屏上的占用面积选择显示器。
+pub(super) fn foreground_work_area(window: HWND) -> (RECT, f32) {
+    let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+    let work = win32_monitor_info(monitor).map_or_else(primary_work_area, |info| info.rcWork);
+    let x = work.left + (work.right - work.left) / 2;
+    let y = work.top + (work.bottom - work.top) / 2;
+    (work, scale_at(x, y))
 }
 
 fn win32_monitor_info(monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Option<MONITORINFO> {

@@ -262,12 +262,15 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 fill_view(&mut reply, &s.view);
                 crate::settle::schedule(state, session, s);
                 if s.engine.mode() != before_mode {
-                    switched = Some(s.engine.mode() == Mode::Chinese);
+                    switched = Some((
+                        s.engine.mode() == Mode::Chinese,
+                        s.view.caret.filter(|_| was_composing),
+                    ));
                 }
                 reply
             });
-            if let Some(chinese) = switched {
-                set_global_mode(state, chinese);
+            if let Some((chinese, caret)) = switched {
+                set_global_mode(state, chinese, caret);
             }
             reply
         }
@@ -276,13 +279,15 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             // Focus{false} 清零)时工具栏与全局热键仍要能切模式:只翻全局位并
             // 遍历所有存活会话,新会话上线时跟随(current_mode)。
             if state.session(session).is_none() {
-                set_global_mode(state, !state.chinese.load(Ordering::Relaxed));
+                set_global_mode(state, !state.chinese.load(Ordering::Relaxed), None);
                 return neutral(state);
             }
             state.activate(session);
             let Some(handle) = state.session(session) else {
                 return neutral(state);
             };
+            let caret = handle.published();
+            let caret = caret.view.caret.filter(|_| caret.composing);
             let reply = handle.with(state, |s| {
                 let carried = s.ui_reply.take();
                 let before_rev = s.engine.revision();
@@ -303,7 +308,7 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 crate::settle::schedule(state, session, s);
                 reply
             });
-            set_global_mode(state, reply.chinese);
+            set_global_mode(state, reply.chinese, caret);
             reply
         }
         Request::Sync { session } => {
@@ -369,6 +374,8 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             let Some(handle) = state.session(session) else {
                 return neutral(state);
             };
+            let caret = handle.published();
+            let caret = caret.view.caret.filter(|_| caret.composing);
             let reply = handle.with(state, |s| {
                 let carried = s.ui_reply.take();
                 let before_rev = s.engine.revision();
@@ -388,7 +395,7 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 crate::settle::schedule(state, session, s);
                 reply
             });
-            set_global_mode(state, chinese);
+            set_global_mode(state, chinese, caret);
             reply
         }
         Request::ToggleFullwidth { session } => {
