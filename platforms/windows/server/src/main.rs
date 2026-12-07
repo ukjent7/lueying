@@ -11,6 +11,19 @@ fn main() {
             imp::panel_selftest();
             return;
         }
+        #[cfg(debug_assertions)]
+        if std::env::args().nth(1).as_deref() == Some("--visual-badge") {
+            let mut args = std::env::args().skip(2);
+            let (Some(scene), Some(output), Some(frames)) = (args.next(), args.next(), args.next())
+            else {
+                std::process::exit(2);
+            };
+            if let Err(error) = crate::ui::badge::snap(&scene, output, frames) {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+            return;
+        }
         // 调试快照:独立进程渲染真实选择面板,不碰管道、单实例锁与 TSF。
         #[cfg(debug_assertions)]
         if std::env::args().nth(1).as_deref() == Some("--visual-picker") {

@@ -102,15 +102,8 @@ pub(crate) fn switch_mode(s: &mut Session, chinese: bool) -> Vec<Event> {
 }
 
 /// 中/英是全局状态:一个应用里切了,所有会话与之后的候选窗都跟着变。
-pub(crate) fn set_global_mode(state: &State, chinese: bool) {
+pub(crate) fn set_global_mode(state: &State, chinese: bool, caret: Option<(i32, i32, i32, i32)>) {
     let changed = state.chinese.swap(chinese, Ordering::Relaxed) != chinese;
-    let caret = if changed {
-        state
-            .active_published()
-            .and_then(|published| published.view.caret)
-    } else {
-        None
-    };
     let target = if chinese {
         Mode::Chinese
     } else {
@@ -153,8 +146,18 @@ pub(crate) fn set_global_mode(state: &State, chinese: bool) {
 
 /// 让模式徽标在光标旁短暂显示一个标记。
 pub(crate) fn show_hud(state: &State, label: &'static str, caret: Option<(i32, i32, i32, i32)>) {
-    let caret = caret.or_else(|| state.active_published().and_then(|p| p.view.caret));
-    *state.mode_hud.lock().unwrap_or_else(|p| p.into_inner()) = Some(ModeHud { label, caret });
+    let foreground = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+    let caret = caret.or_else(|| {
+        state
+            .active_published()
+            .filter(|published| published.composing)
+            .and_then(|published| published.view.caret)
+    });
+    *state.mode_hud.lock().unwrap_or_else(|p| p.into_inner()) = Some(ModeHud {
+        label,
+        foreground: foreground.0 as usize,
+        caret,
+    });
     touch_hud(state);
 }
 

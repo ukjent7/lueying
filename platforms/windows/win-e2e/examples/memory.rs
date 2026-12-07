@@ -94,10 +94,12 @@ mod probe {
             .unwrap();
         let mode = args.next().unwrap().into_string().unwrap();
         assert!(matches!(mode.as_str(), "ceramic" | "glass" | "headless"));
-        let (mut measure_only, mut rounds) = (false, 8usize);
+        let (mut measure_only, mut rounds, mut badge) = (false, 8usize, false);
         while let Some(arg) = args.next() {
             if arg == "--measure-only" {
                 measure_only = true;
+            } else if arg == "--badge" {
+                badge = true;
             } else if arg == "--rounds" {
                 rounds = args
                     .next()
@@ -108,6 +110,7 @@ mod probe {
                 panic!("unknown option: {arg:?}");
             }
         }
+        assert!(!badge || mode != "headless", "--badge requires Windows UI");
         let suffix = format!("mem{}", std::process::id());
         let dir = std::env::temp_dir().join(format!(
             "lueying-{suffix}-{}",
@@ -243,6 +246,12 @@ mod probe {
                     );
                     if round == 0 {
                         sample(&p, "grid");
+                        if badge {
+                            send(&mut pipe, Request::ToggleFullwidth { session });
+                            wait_visible(&p, "lueying-mode-hud");
+                            sample(&p, "grid-with-mode-badge");
+                            send(&mut pipe, Request::ToggleFullwidth { session });
+                        }
                     }
                     send(
                         &mut pipe,

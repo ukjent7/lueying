@@ -21,8 +21,8 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
-    TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Character,
-    UIA_EditControlTypeId, UIA_TextPatternId,
+    IUIAutomationTextPattern2, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
+    TextUnit_Character, UIA_EditControlTypeId, UIA_TextPattern2Id, UIA_TextPatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 use windows::core::Interface;
@@ -66,8 +66,12 @@ pub(super) struct AnchorJob {
     pub(super) pid: u32,
     pub(super) hwnd: u64,
     pub(super) delay_ms: u64,
-    pub(super) reply: mpsc::Sender<Option<(i32, i32, i32, i32)>>,
+    pub(super) insertion_only: bool,
+    pub(super) reply: Box<dyn FnOnce(Option<(i32, i32, i32, i32)>) + Send>,
 }
+
+/// 最多等一次已预热的跨进程插入点查询。
+pub(super) const ANCHOR_WAIT: Duration = Duration::from_millis(120);
 
 pub(super) fn spawn_anchor(rx: mpsc::Receiver<AnchorJob>) {
     let spawned = std::thread::Builder::new()
@@ -108,10 +112,10 @@ fn anchor_worker(rx: &mpsc::Receiver<AnchorJob>) {
             std::thread::sleep(Duration::from_millis(job.delay_ms));
         }
         let rect = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            anchor(&automation, job.pid, job.hwnd)
+            anchor(&automation, job.pid, job.hwnd, job.insertion_only)
         }))
         .unwrap_or(None);
-        let _ = job.reply.send(rect);
+        (job.reply)(rect);
     }
     unsafe { CoUninitialize() };
 }
@@ -249,14 +253,23 @@ fn read(automation: &IUIAutomation, job: &Job) -> Option<String> {
 
 /// 回落宿主的候选窗锚点:焦点元素的文本光标矩形。XAML 的 RichEditBox
 /// 不建 Win32 光标(`GetGUIThreadInfo` 拿不到),UIA 的 TextPattern 才有。
-fn anchor(automation: &IUIAutomation, host_pid: u32, hwnd: u64) -> Option<(i32, i32, i32, i32)> {
+fn anchor(
+    automation: &IUIAutomation,
+    host_pid: u32,
+    hwnd: u64,
+    insertion_only: bool,
+) -> Option<(i32, i32, i32, i32)> {
     let window = HWND(hwnd as usize as *mut c_void);
     let element = unsafe { automation.GetFocusedElement() }.ok()?;
     if pid(&element) != Some(host_pid) {
         return None;
     }
     let pattern = text_pattern(&element, host_pid)?;
-    let rect = caret_rect(&pattern)?;
+    let rect = if insertion_only {
+        insertion_rect(&element, &pattern)?
+    } else {
+        caret_rect(&pattern)?
+    };
     // 光标必须落在焦点元素与前台窗口里:动画中的中间位置、别的控件
     // 报上来的矩形都不采纳,候选窗不会跳到奇怪的地方。
     let bounds = unsafe { element.CurrentBoundingRectangle() }.ok()?;
@@ -294,6 +307,39 @@ fn caret_rect(pattern: &IUIAutomationTextPattern) -> Option<(i32, i32, i32, i32)
     let range = unsafe { ranges.GetElement(0) }.ok()?;
     let array = unsafe { range.GetBoundingRectangles() }.ok()?;
     first_rect(array)
+}
+
+fn insertion_rect(
+    element: &IUIAutomationElement,
+    text: &IUIAutomationTextPattern,
+) -> Option<(i32, i32, i32, i32)> {
+    if let Ok(pattern) =
+        unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id) }
+    {
+        let mut active = windows::core::BOOL::default();
+        let range = unsafe { pattern.GetCaretRange(&mut active) }.ok()?;
+        if !active.as_bool() {
+            return None;
+        }
+        return first_rect(unsafe { range.GetBoundingRectangles() }.ok()?);
+    }
+    let ranges = unsafe { text.GetSelection() }.ok()?;
+    if unsafe { ranges.Length() }.ok()? != 1 {
+        return None;
+    }
+    let range = unsafe { ranges.GetElement(0) }.ok()?;
+    let length = unsafe {
+        range.CompareEndpoints(
+            TextPatternRangeEndpoint_Start,
+            &range,
+            TextPatternRangeEndpoint_End,
+        )
+    }
+    .ok()?;
+    if length != 0 {
+        return None;
+    }
+    first_rect(unsafe { range.GetBoundingRectangles() }.ok()?)
 }
 
 /// `GetBoundingRectangles` 返回 [left, top, width, height, …] 的 double 数组,

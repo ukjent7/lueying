@@ -411,14 +411,17 @@ fn refresh_anchor(state: &State) {
         pid,
         hwnd: fg.0 as u64,
         delay_ms: 0,
-        reply,
+        insertion_only: false,
+        reply: Box::new(move |rect| {
+            let _ = reply.send(rect);
+        }),
     });
     if sent.is_err() {
         return;
     }
     // 一个会话里第一次跨进程查询要 60ms 左右,后面的都在 3ms 内;
     // 等不到就先用旧光标,不为此把键卡更久。
-    let Ok(Some((left, top, right, bottom))) = wait.recv_timeout(Duration::from_millis(120)) else {
+    let Ok(Some((left, top, right, bottom))) = wait.recv_timeout(crate::uia::ANCHOR_WAIT) else {
         return;
     };
     // 等结果这段时间用户已经切走:不能把候选窗摆到旧窗口上。

@@ -11,9 +11,9 @@ pub const WIDTH: f32 = 46.0;
 /// 徽标卡片高度(逻辑像素)。
 pub const HEIGHT: f32 = 32.0;
 /// 圆角半径(逻辑像素)。
-const RADIUS: f32 = 8.0;
+pub const RADIUS: f32 = 8.0;
 /// 徽标字号(逻辑像素)。
-const TEXT_SIZE: f32 = 17.0;
+pub const TEXT_SIZE: f32 = 17.0;
 /// 投影扩散半径(逻辑像素)。
 const SHADOW_BLUR: f32 = 6.0;
 
