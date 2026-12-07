@@ -120,6 +120,14 @@ impl Look<'_> {
             rgb(self.palette.text)
         }
     }
+
+    pub fn control_ink(&self, rect: Rect) -> Color {
+        if self.high_contrast || self.dark_at(rect) {
+            self.word_ink(rect, false, false)
+        } else {
+            rgb(self.palette.text_secondary)
+        }
+    }
 }
 
 /// 候选窗调色板:实底跟系统主题,玻璃/黑瓷用材质自己的墨色;
@@ -239,14 +247,7 @@ pub fn shell(
     match (material, glass) {
         (UiMaterial::Glass, true) => {}
         (UiMaterial::Ceramic, _) if !look.high_contrast => {
-            body = body
-                .fill(rgb(look.palette.bg))
-                .gradient(rgb(look.palette.surface_alt), rgb(look.palette.bg))
-                .border_gradient(
-                    scale,
-                    rgb(look.palette.border_strong),
-                    rgb(look.palette.border),
-                );
+            body = ceramic_fill(body, &look.palette, scale, look.panel_size);
         }
         _ => {
             body = body
@@ -255,6 +256,17 @@ pub fn shell(
         }
     }
     body
+}
+
+/// 候选窗、工具栏与预览共用同一片黑瓷表面。
+pub fn ceramic_fill(face: El, palette: &Palette, stroke: f32, (width, height): (f32, f32)) -> El {
+    face.fill(rgb(palette.bg))
+        .radial_gradient(
+            [0.5, 0.0],
+            [width, height],
+            [(0.0, rgb(palette.surface_alt)), (1.0, rgb(palette.bg))],
+        )
+        .border_gradient(stroke, rgb(palette.border_strong), rgb(palette.border))
 }
 
 /// 一条带序号的候选行文字。调用方拥有外壳 key、事件与命中;这里只放
@@ -358,19 +370,9 @@ pub fn chevron_arms(
     layer
 }
 
-/// 共享选中胶囊面:真实窗把它挂在运动 carrier 下,预览直接挂在静态
-/// 内容层。中心始终是实心主题色;黑瓷只保留极轻的瓷质棱线与同色阴影,
-/// 不再是光源,也没有全窗光照扫描。
-pub fn selected_face(rect: Rect, scale: f32, look: &Look, material: UiMaterial) -> El {
-    let capsule =
-        crate::capsule::selection_capsule(rect, scale, look.selected_fill, look.high_contrast);
-    if matches!(material, UiMaterial::Ceramic) && !look.high_contrast {
-        capsule
-            .border_gradient(scale, Color::WHITE.alpha(0.20), Color::BLACK.alpha(0.16))
-            .shadow(0.0, 4.0 * scale, look.selected_fill.alpha(0.13))
-    } else {
-        capsule
-    }
+/// 共享选中胶囊面。实心主题色与原生描边覆盖两种材质。
+pub fn selected_face(rect: Rect, scale: f32, look: &Look) -> El {
+    crate::capsule::selection_capsule(rect, scale, look.selected_fill, look.high_contrast)
 }
 
 /// 当前选中槽的矩形;真实窗命中/运动与只读预览共用同一份 panel 计算。

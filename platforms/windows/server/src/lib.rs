@@ -26,9 +26,6 @@ pub mod host_panel;
 pub mod candidate_panel;
 
 #[cfg(windows)]
-pub mod lighting;
-
-#[cfg(windows)]
 pub mod services;
 
 #[cfg(windows)]

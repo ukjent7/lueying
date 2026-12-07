@@ -213,7 +213,7 @@ impl Settings {
         let _ = colors;
         Row {
             label: "候选窗预览".to_string(),
-            detail: "使用示例背景展示真实候选窗；调整材质和磨砂可直接查看效果。".to_string(),
+            detail: "预览使用示例背景。".to_string(),
             control: Control::Preview {
                 id: Id::new("candidate-preview", 0),
                 style: CandidatePreview::from_config(&self.cfg),

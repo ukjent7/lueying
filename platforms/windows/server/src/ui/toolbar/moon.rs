@@ -3,7 +3,24 @@
 use lueying_render::panel::Palette;
 use lueying_render::toolbar;
 use lueying_server::theme;
-use rune::{El, el};
+use rune::{Color, El, el};
+
+/// 月面暖色在按钮大小内落到釉面，向四周收尽。
+pub(super) fn ceramic_reflection(size: f32) -> El {
+    let radius = size * 0.5;
+    el().absolute(0.0, 0.0)
+        .size(size, size)
+        .radius(radius)
+        .radial_gradient(
+            [0.5, 0.5],
+            radius,
+            [
+                (0.0, theme::srgb_alpha(0xfac738, 0.16)),
+                (1.0, Color::TRANSPARENT),
+            ],
+        )
+        .a11y_hidden()
+}
 
 /// 玻璃上的月亮轮廓:扩大真实月盘、收窄影圆后挖空,留下的只是贴着
 /// 可见弯月外沿的一圈深色描边;缺月部分保持透明,不再垫黑整盘。
@@ -23,31 +40,19 @@ pub(super) fn moon_outline(moon: toolbar::MoonIllumination, size: f32, scale: f3
         .a11y_hidden()
 }
 
-/// 月亮按钮:固定的暖黄光源,不跟主题色走——月亮是自己的天体;候选窗
-/// 选中胶囊的光沿用主题色,两者互不借色。
-/// 盘与月坑放在同一块 d×d 局部层里,
-/// 月相只在外面用 `cutout_circle` 挖掉影圆覆盖的部分:缺月处是真
-/// 透明,露出条体材料/悬停底,绝不用背景色填出一块假月盘。
-/// 盘的高光是盘自身的偏心渐变;条体上的暖光由 `moon_light` 单独铺。
+/// 暖月用 Rune 的原生径向渐变和挖空绘制，月坑跟随月盘一起裁切。
 pub(super) fn moon_el(
     moon: toolbar::MoonIllumination,
     box_size: f32,
     high_contrast: bool,
     palette: Palette,
-    ceramic_light: bool,
 ) -> El {
     let d = box_size * 0.62;
     let r = d / 2.0;
     let at = (box_size - d) / 2.0;
     let yellow = theme::srgb(0xfac738);
-    // 暖月只在黑瓷里做光源:emitter 标记落在真实月盘实例上,灯位每帧
-    // 取自盘心。玻璃兜底与高对比是原生实底 UI,不把暖灯引进光照管线。
-    let mut disc = el().absolute(0.0, 0.0).w(d).h(d).radius(r).key("moon-disc");
-    if ceramic_light {
-        disc = disc.mark(lueying_server::lighting::MARK_EMITTER_WARM);
-    }
-    disc = if high_contrast {
-        // 高对比只保留系统色月相,不加暖光。
+    let disc = el().absolute(0.0, 0.0).w(d).h(d).radius(r).key("moon-disc");
+    let disc = if high_contrast {
         disc.fill(theme::srgb(palette.text))
     } else {
         disc.fill(yellow).radial_gradient(

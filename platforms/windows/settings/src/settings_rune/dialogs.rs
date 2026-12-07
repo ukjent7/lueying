@@ -726,14 +726,13 @@ mod tests {
     }
 
     #[test]
-    fn early_poll_does_not_advance_the_sky() {
+    fn early_poll_does_not_sample_system_preferences() {
         let mut state = State {
             next_poll_at: 0.5,
             ..State::default()
         };
-        let cycle = state.sky.cycle;
         assert!(!settings_poll(&mut state, 0.25, &mut Tx::default()));
-        assert_eq!(state.sky.cycle, cycle);
+        assert_eq!(state.next_poll_at, 0.5);
         assert!(
             state.appearance.is_none(),
             "must not query system preferences yet"

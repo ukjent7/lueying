@@ -106,7 +106,7 @@ pub(crate) fn snap(scene: &str, scale: f32, output: String) -> Result<(), String
         )
     };
     rune::App::new(spec)
-        .compositor(crate::ui::lens::SurfaceFx::new())
+        .compositor(crate::ui::lens::LensFx::new())
         .init(move || state)
         .args([
             "--snap".to_string(),
