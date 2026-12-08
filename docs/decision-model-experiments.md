@@ -69,7 +69,7 @@
 - 学习字母代价解决上游容错。相同 50 句历史 v4 样本只切换代价表时，候选池含答案 34→38，原生停顿首选 30→34。真实 v1–v3 参与代价统计，v4 已用于挑配置。旧报告把字母表、换首开关和模拟路线捆在一起，识别收益先看逐项对照。 [字母代价实验](../target/decision-e2e/EXPERIMENT-LEARNED-CHANNEL.md) · [独立对照记录](../target/decision-e2e/handoff.YfLkKp/)
 - 学习代价、二次手误、整串读法保护和换首门槛已有扫描。长句尾延迟和干净输入误改仍需单列。构造噪声只覆盖生成器的错型，历史用户自测不再是新留出。 [替换计划](../target/decision-e2e/REPLACE-PLAN.md) · [条件放开](../target/decision-e2e/GATE-CONDITIONAL.md) · [留出重测](../target/decision-e2e/HELDOUT-RETEST.md)
 - 非精确首位的一张同代价提名位也已测过。699 条中只有 11 条能触发，目标进前二从 125 到 126，精确首位样本的提名逐条相同。该结果只能指导相近读音代价的诊断。 [同代价席位](../tools/phrase_fit/contrast/CHANNEL_SLOT.md)
-- 词库体积与排序模型体积分开记账。PYD3 已有同词条、保留读音的测量。共用语料有分来源持久缓存和同键数据生成器。排序实验可以复用词库与解码器的路径证据，先检查目标能否通过合法读音或分段选词生成。 [词库现有流程](../../lueying-dict/README.md) · [同键数据生成](../../lueying-dict/scripts/decision_pairs.py) · [词条与频次证据](../../lueying-dict/DICT_MODERN_DEFINITION.md) · [候选路径回放](../tools/phrase_fit/shape_shortlist/PATHS.md)
+- 词库体积与排序模型体积分开记账。PYD3 已有同词条、保留读音的测量。共用语料有分来源持久缓存和同键数据生成器。排序实验可以复用词库与解码器的路径证据，先检查目标能否通过合法读音或分段选词生成。 [词库现有流程](../dict/README.md) · [同键数据生成](../dict/scripts/decision_pairs.py) · [词条与频次证据](../dict/DICT_MODERN_DEFINITION.md) · [候选路径回放](../tools/phrase_fit/shape_shortlist/PATHS.md)
 
 ## 用已有东西接下一轮
 

@@ -11,7 +11,7 @@
 //!
 //! ```text
 //! python3 - <<'PY'
-//! import sys; sys.path.insert(0, "lueying-dict/scripts")
+//! import sys; sys.path.insert(0, "dict/scripts")
 //! import pyd3, pyd4
 //! E = [("你","ni",900000), ...]   # 见 tiny.tsv
 //! pyd3.pack_pyd3(E, "/tmp/tiny.pyd3")

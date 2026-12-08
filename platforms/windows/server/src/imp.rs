@@ -516,7 +516,7 @@ pub(super) fn real_main() {
     // `main.pyd4` / `main.pyd` / `main.tsv` 查询接口相同,谁在都能启动;
     // 打包时优先放 `.pyd4`(6.62 MiB,等价性已验,同质量),`main.pyd`(21.50)
     // 只为旧版本回滚保留。PYD3 已退役:读路径删除,回滚档要先转成 PYD4
-    // (`lueying-dict/scripts/pyd4.py`)。
+    // (`dict/scripts/pyd4.py`)。
     let loaded = ["main.pyd4", "main.pyd", "main.tsv"]
         .iter()
         .find_map(|name| {
