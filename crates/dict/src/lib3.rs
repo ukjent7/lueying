@@ -31,24 +31,8 @@ use memmap2::Mmap;
 use crate::Backing;
 use crate::readings;
 
-/// 二进制格式魔数:`PYD3` + 版本 2。
-///
-/// 版本 2 在版本 1 之后追加「词级尾部例外」:大多数词的尾音等于逐字规范首选音,
-/// 只有少数词需要把真实词键的尾音存下来。这样既省掉完整读音键,又保住 PYD2
-/// 的「词级读音精确匹配」语义。
-pub const MAGIC3: &[u8; 8] = b"PYD3\x00\x00\x00\x02";
-/// 版本 1:只存词与词频,尾部逐字按全部读音核对。仍可读,用于回滚旧文件。
-pub const MAGIC3_V1: &[u8; 8] = b"PYD3\x00\x00\x00\x01";
-/// 记录字节数:词池偏移、词频。
-const REC3: usize = 8;
-/// 桶表条目:桶键池偏移、起始记录号。
-const BUCKET: usize = 8;
 /// PYD4 词池里的宽字哨兵:该槽位不是定长正文,后两字节是宽字池偏移。
 const WIDE: u8 = 0xFF;
-/// 版本 1 头部长度:魔数 + 词形数、词频总和、记录数、词池长、桶数、桶键池长。
-const HEAD3_V1: usize = MAGIC3.len() + 4 + 8 + 16;
-/// 版本 2 头部长度:再追加例外记录数、例外尾音池长度、默认读音表长度。
-const HEAD3: usize = MAGIC3.len() + 4 + 8 + 28;
 /// 例外位图的 rank 块:每 512 条记录一个前缀和。
 const RANK_BLOCK: usize = 512;
 /// 一个词最多几个音节(与 `decoder::MAX_WORD_SYL` 一致)。
@@ -451,8 +435,6 @@ fn from_v4(backing: Backing) -> Option<Dictionary3> {
         backing,
         recs,
         words,
-        buckets: 0..0,
-        keys: 0..0,
         bits,
         offsets,
         tails,
@@ -464,8 +446,7 @@ fn from_v4(backing: Backing) -> Option<Dictionary3> {
         bucket_count,
         tail_count,
         rank_blocks,
-        legacy: false,
-        v4: Some(v4),
+        v4,
     })
 }
 
@@ -473,8 +454,6 @@ pub struct Dictionary3 {
     backing: Backing,
     recs: Range<usize>,
     words: Range<usize>,
-    buckets: Range<usize>,
-    keys: Range<usize>,
     /// 不同词形数。
     count: usize,
     /// 词频总和,按不同词形计一次。
@@ -495,10 +474,8 @@ pub struct Dictionary3 {
     tail_count: usize,
     /// 每 RANK_BLOCK 条记录之前的置位数,用来把记录号换成例外序号。
     rank_blocks: Vec<u32>,
-    /// 版本 1 老文件:没有词级尾音数据,查询仍按全部读音核对。
-    legacy: bool,
-    /// PYD4 索引；`Some` 时桶与词池走另一套访问器。
-    v4: Option<V4>,
+    /// PYD4 索引:桶与词池的唯一访问路径。
+    v4: V4,
 }
 
 fn is_hanzi(word: &str) -> bool {
@@ -644,130 +621,10 @@ impl Dictionary3 {
                 return from_v4(backing);
             }
         }
-        let (
-            recs,
-            words,
-            buckets,
-            keys,
-            bits,
-            offsets,
-            tails,
-            defaults,
-            default_index,
-            count,
-            total,
-            records,
-            bucket_count,
-            tail_count,
-            rank_blocks,
-            legacy,
-        ) = {
-            let bytes: &[u8] = &backing;
-            let head = if bytes.len() >= 8 && &bytes[..8] == MAGIC3 {
-                HEAD3
-            } else if bytes.len() >= 8 && &bytes[..8] == MAGIC3_V1 {
-                HEAD3_V1
-            } else {
-                return None;
-            };
-            if bytes.len() < head {
-                return None;
-            }
-            let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-            let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
-            let count = u32_at(8) as usize;
-            let total = u64_at(12);
-            let records = u32_at(20) as usize;
-            let word_len = u32_at(24) as usize;
-            let bucket_count = u32_at(28) as usize;
-            let key_len = u32_at(32) as usize;
-            let modern = head == HEAD3;
-            let tail_count = if modern { u32_at(36) as usize } else { 0 };
-            let tail_len = if modern { u32_at(40) as usize } else { 0 };
-            let default_len = if modern { u32_at(44) as usize } else { 0 };
-            let recs_at = head;
-            let words_at = recs_at.checked_add(records.checked_mul(REC3)?)?;
-            let buckets_at = words_at.checked_add(word_len)?;
-            let keys_at = buckets_at.checked_add(bucket_count.checked_mul(BUCKET)?)?;
-            let bits_at = keys_at.checked_add(key_len)?;
-            let bits_len = if modern { records.div_ceil(8) } else { 0 };
-            let offsets_at = bits_at.checked_add(bits_len)?;
-            let offsets_len = tail_count.checked_mul(4)?;
-            let tails_at = offsets_at.checked_add(offsets_len)?;
-            let defaults_at = tails_at.checked_add(tail_len)?;
-            let end = defaults_at.checked_add(default_len)?;
-            if end > bytes.len() {
-                return None;
-            }
-            let mut default_index = Vec::new();
-            if modern {
-                let mut at = defaults_at;
-                while at + 4 <= end {
-                    let ch = u32_at(at);
-                    let text = at + 4;
-                    let len = bytes[text..end].iter().position(|&b| b == 0)?;
-                    if let Some(c) = char::from_u32(ch) {
-                        default_index.push((c, text as u32));
-                    }
-                    at = text + len + 1;
-                }
-            }
-            let mut rank_blocks = Vec::new();
-            if modern {
-                rank_blocks.reserve(records.div_ceil(RANK_BLOCK));
-                let mut seen = 0u32;
-                for block in 0..records.div_ceil(RANK_BLOCK) {
-                    rank_blocks.push(seen);
-                    let start = block * RANK_BLOCK;
-                    let stop = (start + RANK_BLOCK).min(records);
-                    for i in start..stop {
-                        if bytes[bits_at + i / 8] >> (i % 8) & 1 == 1 {
-                            seen += 1;
-                        }
-                    }
-                }
-            }
-            (
-                recs_at..words_at,
-                words_at..buckets_at,
-                buckets_at..keys_at,
-                keys_at..bits_at,
-                bits_at..offsets_at,
-                offsets_at..tails_at,
-                tails_at..defaults_at,
-                defaults_at..end,
-                default_index,
-                count,
-                total,
-                records,
-                bucket_count,
-                tail_count,
-                rank_blocks,
-                !modern,
-            )
-        };
-        Some(Self {
-            backing,
-            recs,
-            words,
-            buckets,
-            keys,
-            bits,
-            offsets,
-            tails,
-            defaults,
-            default_index,
-            count,
-            total,
-            records,
-            bucket_count,
-            tail_count,
-            rank_blocks,
-            legacy,
-            v4: None,
-        })
+        // PYD3 读路径已删除:新二进制只认 PYD4。回滚档要先转码
+        // (`lueying-dict/scripts/pyd4.py`) —— 不要在这里加回旧格式分支。
+        None
     }
-
     fn u32_at(&self, at: usize) -> u32 {
         let bytes: &[u8] = &self.backing;
         u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
@@ -776,7 +633,7 @@ impl Dictionary3 {
     // ---- PYD4 访问器 --------------------------------------------------
 
     fn v4(&self) -> &V4 {
-        self.v4.as_ref().expect("PYD4 访问器用在非 PYD4 词典上")
+        &self.v4
     }
 
     fn v4_syl(&self, id: usize) -> &str {
@@ -924,46 +781,19 @@ impl Dictionary3 {
 
     /// 记录 → 词。PYD4 要先按记录号找桶，热路径请用 `at_in`。
     fn at(&self, i: usize) -> Word<'_> {
-        match &self.v4 {
-            Some(v4) => {
-                let bucket = v4
-                    .starts
-                    .partition_point(|&s| s as usize <= i)
-                    .saturating_sub(1);
-                self.v4_at(bucket, i)
-            }
-            None => self.at_off(self.record(i)),
-        }
+        let bucket = self
+            .v4
+            .starts
+            .partition_point(|&s| s as usize <= i)
+            .saturating_sub(1);
+        self.v4_at(bucket, i)
     }
 
     /// 已知桶时的取词：PYD4 靠「桶基址 + 桶内序号」推算偏移，不读偏移字段。
     fn at_in(&self, bucket: usize, i: usize) -> Word<'_> {
-        if self.v4.is_some() {
-            self.v4_at(bucket, i)
-        } else {
-            self.at(i)
-        }
+        self.v4_at(bucket, i)
     }
 
-    fn record(&self, i: usize) -> (usize, u64) {
-        let at = self.recs.start + i * REC3;
-        (self.u32_at(at) as usize, u64::from(self.u32_at(at + 4)))
-    }
-
-
-    /// 记录里的 (词池偏移, 词频) → 词。
-    fn at_off(&self, (off, freq): (usize, u64)) -> Word<'_> {
-        let start = self.words.start + off;
-        if start >= self.words.end {
-            return Word { word: "", freq };
-        }
-        let rest = &self.backing[start..self.words.end];
-        let len = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
-        Word {
-            word: std::str::from_utf8(&rest[..len]).unwrap_or(""),
-            freq,
-        }
-    }
 
     fn exception_bit(&self, i: usize) -> bool {
         !self.bits.is_empty() && (self.backing[self.bits.start + i / 8] >> (i % 8)) & 1 == 1
@@ -1080,29 +910,14 @@ impl Dictionary3 {
 
     /// 桶名的两段读音(第一个字、第二个字);单字桶第二段为空。
     fn bucket_names(&self, bucket: usize) -> Option<(&str, &str)> {
-        if self.v4.is_some() {
-            let cell = self.v4_bucket_cell(bucket);
-            let s = self.v4().nsyl;
-            let len = self.v4_len_of_cell(cell);
-            let s2 = cell % s;
-            let s1 = (cell / s) % s;
-            let first = self.v4_syl(s1);
-            let second = if len == 1 { "" } else { self.v4_syl(s2) };
-            return Some((first, second));
-        }
-        let key = self.bucket_key(bucket);
-        if key.len() < 2 {
-            return None;
-        }
-        let body = &key[1..];
-        let (head, tail) = match body.iter().position(|&b| b == 1) {
-            Some(at) => (&body[..at], &body[at + 1..]),
-            None => (body, &[][..]),
-        };
-        Some((
-            std::str::from_utf8(head).ok()?,
-            std::str::from_utf8(tail).ok()?,
-        ))
+        let cell = self.v4_bucket_cell(bucket);
+        let s = self.v4().nsyl;
+        let len = self.v4_len_of_cell(cell);
+        let s2 = cell % s;
+        let s1 = (cell / s) % s;
+        let first = self.v4_syl(s1);
+        let second = if len == 1 { "" } else { self.v4_syl(s2) };
+        Some((first, second))
     }
 
     /// 原始字节。PYD3 不存完整读音键,重新按词条打包会丢掉桶名里的读音,
@@ -1111,22 +926,8 @@ impl Dictionary3 {
         self.backing.to_vec()
     }
 
-    fn bucket_key(&self, i: usize) -> &[u8] {
-        let at = self.buckets.start + i * BUCKET;
-        let start = self.keys.start + self.u32_at(at) as usize;
-        if start >= self.keys.end {
-            return &[];
-        }
-        let rest = &self.backing[start..self.keys.end];
-        let len = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
-        &rest[..len]
-    }
-
     fn bucket_start(&self, i: usize) -> usize {
-        match &self.v4 {
-            Some(v4) => v4.starts[i] as usize,
-            None => self.u32_at(self.buckets.start + i * BUCKET + 4) as usize,
-        }
+        self.v4.starts[i] as usize
     }
 
     fn bucket_end(&self, i: usize) -> usize {
@@ -1209,122 +1010,13 @@ impl Dictionary3 {
             .collect()
     }
 
-    /// 逐字合法判据:每个字的读音集合里都有对应单元。
-    ///
-    /// 一遍扫完:边核对边把对上的读音填进定长数组。桶里的记录绝大多数在
-    /// 第一个字就被否掉,不分配任何堆内存。返回 `(逐字读音, 字数, 有没有简拼展开)`。
-    /// 从第 `skip` 个字开始核对:前 `skip` 个字已由桶名保证。
-    fn legal_from(
-        &self,
-        word: &str,
-        units: &[Unit<'_>],
-        skip: usize,
-    ) -> Option<([&'static str; MAX_SYL], usize, bool)> {
-        let probe = crate::probe_on();
-        if probe {
-            use std::sync::atomic::Ordering::Relaxed;
-            ext_stats::LEGAL_CALLS.fetch_add(1, Relaxed);
-            ext_stats::WORD_BYTES[(word.len() / 2).min(39)].fetch_add(1, Relaxed);
-        }
-        let mut picked = [""; MAX_SYL];
-        let mut count = 0usize;
-        let mut chars = word.chars();
-        let mut rest = units.iter();
-        // 被跳过的字同样要进 `picked`:调用方拿它拼读音键。
-        for _ in 0..skip {
-            let c = chars.next()?;
-            let unit = rest.next()?;
-            if count < MAX_SYL {
-                picked[count] = unit.fits(c)?;
-            }
-            count += 1;
-        }
-        for unit in rest {
-            if count < MAX_SYL {
-                picked[count] = unit.fits(chars.next()?)?;
-            } else {
-                unit.fits(chars.next()?)?;
-            }
-            count += 1;
-        }
-        // 字数必须等于单元数:桶名只担保前两个字,余下的长度在这里收口。
-        if chars.next().is_some() || count != units.len() {
-            if probe {
-                ext_stats::LEGAL_LEN_REJECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if std::env::var_os("LUEYING_DIAG").is_some() {
-                    eprintln!(
-                        "[reject] word={word} chars={count} units={:?} skip={skip}",
-                        units.iter().map(|u| (u.text, u.abbrev)).collect::<Vec<_>>()
-                    );
-                }
-            }
-            return None;
-        }
-        // 简拼是「对上的读音比单元长」:逐字比一遍比边扫边判更省分支。
-        let abbrev = picked[..count]
-            .iter()
-            .zip(units)
-            .any(|(s, unit)| *s != unit.text);
-        Some((picked, count, abbrev))
-    }
-
     /// 第一个能装下这串单元前两个字的桶号(只判断存在,不收集)。
     ///
     /// 与 [`Self::bucket_scan`] 同一套桶名规则,但命中即返回:建图剪枝只问
     /// 「还有没有更长的词」,把整段桶收集进 `Vec` 是白费。桶名按字节有序,
     /// 除首单元是简拼外都能一次二分定位到唯一候选桶。
     fn first_bucket(&self, len: usize, first: Unit<'_>, second: Option<Unit<'_>>) -> Option<usize> {
-        if self.v4.is_some() {
-            return self.v4_scan(len, first, second).iter().next();
-        }
-        let exact = |key: String, me: &Self| {
-            let lo = me.lower_bound(key.as_bytes());
-            (lo < me.bucket_count && me.bucket_key(lo) == key.as_bytes()).then_some(lo)
-        };
-        if !first.abbrev {
-            match (len, second) {
-                (1, _) => return exact(name(1, first.text, ""), self),
-                (_, None) => {
-                    let mut prefix = Vec::with_capacity(2 + first.text.len());
-                    prefix.push(len as u8);
-                    prefix.extend_from_slice(first.text.as_bytes());
-                    prefix.push(1);
-                    return self.first_prefix(&prefix);
-                }
-                (_, Some(second)) if !second.abbrev => {
-                    return exact(name(len, first.text, second.text), self);
-                }
-                (_, Some(second)) => {
-                    let mut prefix = Vec::with_capacity(3 + first.text.len() + second.text.len());
-                    prefix.push(len as u8);
-                    prefix.extend_from_slice(first.text.as_bytes());
-                    prefix.push(1);
-                    prefix.extend_from_slice(second.text.as_bytes());
-                    return self.first_prefix(&prefix);
-                }
-            }
-        }
-        let mut prefix = Vec::with_capacity(1 + first.text.len());
-        prefix.push(len as u8);
-        prefix.extend_from_slice(first.text.as_bytes());
-        let mut at = self.lower_bound(&prefix);
-        while at < self.bucket_count {
-            let key = self.bucket_key(at);
-            if !key.starts_with(&prefix) {
-                break;
-            }
-            if Self::bucket_fits(key, first, second) {
-                return Some(at);
-            }
-            at += 1;
-        }
-        None
-    }
-
-    /// 桶名以 `prefix` 开头的第一个桶号。
-    fn first_prefix(&self, prefix: &[u8]) -> Option<usize> {
-        let at = self.lower_bound(prefix);
-        (at < self.bucket_count && self.bucket_key(at).starts_with(prefix)).then_some(at)
+        self.v4_scan(len, first, second).iter().next()
     }
 
     /// 能装下这串单元前两个词的桶号(按桶名区间扫描,不展开简拼)。
@@ -1336,114 +1028,7 @@ impl Dictionary3 {
     /// 返回结构而不是 `Vec`:精确键查询是绝大多数,老实现为此每次都分配一个
     /// 单元素 `Vec`,在每键数百次调用的热路径上是纯开销。
     fn bucket_scan(&self, len: usize, first: Unit<'_>, second: Option<Unit<'_>>) -> Buckets {
-        if self.v4.is_some() {
-            return self.v4_scan(len, first, second);
-        }
-        if !first.abbrev {
-            // 两字及以上的桶一定有第二段;`second` 为 None 时不能拿「只有首读音」
-            // 的名字做精确匹配,那永远命中不了,要让区间扫描按首读音前缀筛。
-            let Some(second) = second else {
-                if len == 1 {
-                    // 单字桶名就是「词长 + 读音」,不能再加 0x01,否则会误配
-                    // 以同一读音为前缀的其它音节(`ni` 撞上 `nian`)。
-                    return self.exact(1, first.text, "");
-                }
-                let mut prefix = Vec::with_capacity(2 + first.text.len());
-                prefix.push(len as u8);
-                prefix.extend_from_slice(first.text.as_bytes());
-                prefix.push(1);
-                return self.range(&prefix);
-            };
-            if !second.abbrev {
-                return self.exact(len, first.text, second.text);
-            }
-            let mut prefix = Vec::with_capacity(3 + first.text.len() + second.text.len());
-            prefix.push(len as u8);
-            prefix.extend_from_slice(first.text.as_bytes());
-            prefix.push(1);
-            prefix.extend_from_slice(second.text.as_bytes());
-            return self.range(&prefix);
-        }
-        let mut prefix = Vec::with_capacity(1 + first.text.len());
-        prefix.push(len as u8);
-        prefix.extend_from_slice(first.text.as_bytes());
-        let mut out = Vec::new();
-        let mut at = self.lower_bound(&prefix);
-        while at < self.bucket_count {
-            let key = self.bucket_key(at);
-            if !key.starts_with(&prefix) {
-                break;
-            }
-            if Self::bucket_fits(key, first, second) {
-                out.push(at);
-            }
-            at += 1;
-        }
-        Buckets::Sparse(out)
-    }
-
-    /// 桶名恰好等于 `name(len, first, second)` 的桶。
-    fn exact(&self, len: usize, first: &str, second: &str) -> Buckets {
-        let key = name(len, first, second);
-        let lo = self.lower_bound(key.as_bytes());
-        if lo < self.bucket_count && self.bucket_key(lo) == key.as_bytes() {
-            Buckets::One(lo)
-        } else {
-            Buckets::None
-        }
-    }
-
-    /// 桶名以 `prefix` 开头的连续区间。
-    fn range(&self, prefix: &[u8]) -> Buckets {
-        let lo = self.lower_bound(prefix);
-        let mut hi = lo;
-        while hi < self.bucket_count && self.bucket_key(hi).starts_with(prefix) {
-            hi += 1;
-        }
-        Buckets::Range(lo..hi)
-    }
-
-    /// 桶名里的两个读音是否满足单元约束(全拼要相等,简拼要比前缀)。
-    fn bucket_fits(key: &[u8], first: Unit<'_>, second: Option<Unit<'_>>) -> bool {
-        let body = &key[1..];
-        let (head, tail) = match body.iter().position(|&b| b == 1) {
-            Some(at) => (&body[..at], Some(&body[at + 1..])),
-            None => (body, None),
-        };
-        let head_ok = if first.abbrev {
-            head.starts_with(first.text.as_bytes())
-        } else {
-            head == first.text.as_bytes()
-        };
-        if !head_ok {
-            return false;
-        }
-        match (second, tail) {
-            (None, _) => true,
-            // 单字词的桶没有第二段,两字及以上的桶必须有。
-            (Some(_), None) => false,
-            (Some(unit), Some(tail)) => {
-                if unit.abbrev {
-                    tail.starts_with(unit.text.as_bytes())
-                } else {
-                    tail == unit.text.as_bytes()
-                }
-            }
-        }
-    }
-
-    /// 首个桶名 `>= prefix` 的桶号。
-    fn lower_bound(&self, prefix: &[u8]) -> usize {
-        let (mut lo, mut hi) = (0usize, self.bucket_count);
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            if self.bucket_key(mid) < prefix {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        lo
+        self.v4_scan(len, first, second)
     }
 
     /// 一串单元能读成哪些词,按词频降序。
@@ -1503,10 +1088,7 @@ impl Dictionary3 {
                     Relaxed,
                 );
             }
-            if self.legacy {
-                let mut seen = HashMap::new();
-                self.collect_bucket(bucket, units, &mut out, &mut seen);
-            } else if let Some((first, second)) = self.bucket_names(bucket) {
+            if let Some((first, second)) = self.bucket_names(bucket) {
                 for i in self.bucket_start(bucket)..self.bucket_end(bucket) {
                     let entry = self.at_in(bucket, i);
                     let Some(syllables) = self.match_record(i, entry.word, units, first, second)
@@ -1547,18 +1129,7 @@ impl Dictionary3 {
                 );
             }
         }
-        let out = if self.legacy {
-            // 老文件不保证桶内有序,只能收集后整体排序。
-            let mut out = Vec::new();
-            let mut seen = HashMap::new();
-            for bucket in buckets.iter() {
-                self.collect_bucket(bucket, units, &mut out, &mut seen);
-            }
-            out.sort_by(|a, b| b.freq.cmp(&a.freq).then(a.word.cmp(b.word)));
-            out
-        } else {
-            self.merge_buckets(&buckets, units, abbrev)
-        };
+        let out = self.merge_buckets(&buckets, units, abbrev);
         if let Some(clock) = clock {
             ext_stats::LK_NS[bin].fetch_add(
                 clock.elapsed().as_nanos() as u64,
@@ -1639,58 +1210,6 @@ impl Dictionary3 {
         out
     }
 
-    /// 扫一个桶,把逐字合法的词收进 `out`(版本 1 回滚路径)。
-    ///
-    /// 版本 1 的文件不保证桶内有序,匹配也按逐字「全部读音」判,所以这里用
-    /// 词池偏移去重后整体排序;版本 2 走 [`Self::merge_buckets`],顺序由桶内
-    /// 既定排序归并得到。
-    fn collect_bucket<'a>(
-        &'a self,
-        bucket: usize,
-        units: &[Unit<'_>],
-        out: &mut Vec<Match<'a>>,
-        seen: &mut HashMap<usize, usize>,
-    ) {
-        let skip = bucket_verified(units);
-        for i in self.bucket_start(bucket)..self.bucket_end(bucket) {
-            let record = self.record(i);
-            let entry = self.at_off(record);
-            // 版本 2 的桶内匹配走 `merge_buckets`;这里只服务版本 1 的
-            // 「全部读音」回滚路径。
-            let Some((picked, count, abbrev)) = self.legal_from(entry.word, units, skip) else {
-                continue;
-            };
-            if let Some(&at) = seen.get(&record.0) {
-                // 多音字会经多个桶命中;保留「与按键逐字相等」更多的那个读音。
-                let exact = picked[..count]
-                    .iter()
-                    .zip(units)
-                    .filter(|(s, u)| **s == u.text)
-                    .count();
-                let old = out[at]
-                    .syllables()
-                    .iter()
-                    .zip(units)
-                    .filter(|(s, u)| **s == u.text)
-                    .count();
-                if exact > old {
-                    out[at].syllables = picked;
-                    out[at].syllable_count = count;
-                    out[at].abbreviated = abbrev;
-                }
-                continue;
-            }
-            seen.insert(record.0, out.len());
-            out.push(Match {
-                word: entry.word,
-                freq: entry.freq,
-                syllables: picked,
-                syllable_count: count,
-                abbreviated: abbrev,
-            });
-        }
-    }
-
     /// 读音键 → 全拼单元(`ni'hao`)。
     pub fn lookup_key(&self, key: &str) -> Vec<Match<'_>> {
         let units: Vec<Unit<'_>> = key
@@ -1726,20 +1245,8 @@ impl Dictionary3 {
             if out.len() >= max_visits {
                 break;
             }
-            let mut head = Vec::with_capacity(1 + want[0].len());
-            head.push(len as u8);
-            head.extend_from_slice(want[0].as_bytes());
-            let candidates: Vec<usize> = if self.v4.is_some() {
-                self.v4_scan(len, Unit::full(want[0]), None).iter().collect()
-            } else {
-                let mut list = Vec::new();
-                let mut bucket = self.lower_bound(&head);
-                while bucket < self.bucket_count && self.bucket_key(bucket).starts_with(&head) {
-                    list.push(bucket);
-                    bucket += 1;
-                }
-                list
-            };
+            let candidates: Vec<usize> =
+                self.v4_scan(len, Unit::full(want[0]), None).iter().collect();
             for bucket in candidates {
                 if out.len() >= max_visits {
                     break;
