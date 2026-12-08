@@ -11,25 +11,29 @@ import argparse
 import collections
 import gzip
 import re
-import struct
 
+from dump_pyd import MAGIC3_V1, load as load_binary
 from pykey import key_syllables, all_keys
 
 HANZI = re.compile(r"^[\u4e00-\u9fff]+$")
 
 
 def load_pyd(path):
-    raw = open(path, "rb").read()
-    n, _ = struct.unpack_from("<II", raw, 8)
-    off, rec = 16, 14
-    base = off + n * rec
+    """读 PYD2、PYD3 v2、PYD4 或 TSV，按完整读音建索引。"""
+    if path.endswith(".tsv"):
+        keyed = collections.defaultdict(dict)
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                word, freq, key = line.rstrip("\n").split("\t")
+                keyed[key][word] = max(keyed[key].get(word, 0), int(freq))
+        return keyed
+    with open(path, "rb") as f:
+        if f.read(8) == MAGIC3_V1:
+            raise ValueError("PYD3 v1 只有桶首音节，无法评测完整读音")
     keyed = collections.defaultdict(dict)
-    for i in range(n):
-        wo, ko, f, lw, lk = struct.unpack_from("<IIIBB", raw, off + i * rec)
-        w = raw[base + wo:base + wo + lw].decode("utf-8")
-        k = raw[base + ko:base + ko + lk].decode("utf-8")
-        if f > keyed[k].get(w, 0):
-            keyed[k][w] = f
+    for key, word, freq in load_binary(path):
+        if freq > keyed[key].get(word, 0):
+            keyed[key][word] = freq
     return keyed
 
 
@@ -61,15 +65,13 @@ def load_gold(path):
 
 class Scorer:
     def __init__(self, path):
-        self.keyed = load_pyd(path)
-        self.sylls = key_syllables(self.keyed)
-        self.maxlen = max(len(s) for s in self.sylls)
-        self.ranks = {}
-        for key, bucket in self.keyed.items():
-            ordered = sorted(bucket.items(), key=lambda kv: (-kv[1], kv[0]))
-            for i, (w, _) in enumerate(ordered, 1):
-                if w not in self.ranks:
-                    self.ranks[w] = (i, key)
+        keyed = load_pyd(path)
+        for key, bucket in keyed.items():
+            ordered = sorted(bucket, key=lambda word: (-bucket[word], word))
+            keyed[key] = {word: i for i, word in enumerate(ordered, 1)}
+        self.keyed = keyed
+        self.sylls = key_syllables(keyed)
+        self.maxlen = max(map(len, self.sylls), default=0)
 
     def rank(self, pinyin, word):
         """命中返回排名；在桶里找不到返回 -1；键都切不出返回 None。"""
@@ -81,12 +83,9 @@ class Scorer:
             return None
         best = None
         for key in keys:
-            bucket = self.keyed[key]
-            if word not in bucket:
-                continue
-            ordered = sorted(bucket.items(), key=lambda kv: (-kv[1], kv[0]))
-            r = [w for w, _ in ordered].index(word) + 1
-            best = r if best is None else min(best, r)
+            rank = self.keyed[key].get(word)
+            if rank is not None:
+                best = rank if best is None else min(best, rank)
         return -1 if best is None else best
 
 
@@ -105,7 +104,7 @@ def score(scorer, gold):
 
 def main():
     parser = argparse.ArgumentParser(description="用外部金标衡量词典，不拿旧词典考自己。")
-    parser.add_argument("dicts", nargs="+", help="一个或多个 main-*.pyd")
+    parser.add_argument("dicts", nargs="+", help="一个或多个 PYD2、PYD3 v2、PYD4 或 TSV 词典")
     parser.add_argument("--gold", default="/tmp/dictwork/eval-words.tsv",
                         help="全拼<TAB>期望词；来源 Microsoft SampleIMESimplifiedQuanPin (MIT)")
     parser.add_argument("--cedict", default="/tmp/cache/cedict.gz",
@@ -128,7 +127,7 @@ def main():
     scorers = [(p, Scorer(p)) for p in args.dicts]
     head = f"{'层':26s} {'n':>5s}"
     for path, _ in scorers:
-        tag = path.rsplit("/", 1)[-1].replace(".pyd", "")
+        tag = path.rsplit("/", 1)[-1].rsplit(".", 1)[0]
         head += f" {tag[:11]:>11s}"
     print(head)
     for name, rows in tiers:
