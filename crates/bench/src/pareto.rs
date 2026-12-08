@@ -256,6 +256,7 @@ fn accuracy_chunk(
     dict: &Arc<Dictionary>,
     gram: &Option<Arc<Gram>>,
     models: &rerank::Models,
+    production_models: &rerank::Models,
     budget_indexes: &[usize],
     include_both: bool,
 ) -> Vec<AccuracyOutcome> {
@@ -265,9 +266,9 @@ fn accuracy_chunk(
     // whether they are recomputed or resumed, so this changes sweep cost rather than results.
     let mut scorer = Rerank::new(&models.four);
     let mut filter = Rerank::new(&models.four);
-    let mut production_four = Rerank::new(&models.four);
-    let mut production_five = Rerank::new(&models.five);
-    let mut production_filter = Rerank::new(&models.four);
+    let mut production_four = Rerank::new(&production_models.four);
+    let mut production_five = Rerank::new(&production_models.five);
+    let mut production_filter = Rerank::new(&production_models.four);
     for &case in cases {
         let empty = case.context.is_empty();
         for &budget_index in budget_indexes {
@@ -319,6 +320,9 @@ fn accuracy(args: &[String]) -> Result<(), String> {
     let corpus = value(args, "--corpus").ok_or("accuracy 需要 --corpus")?;
     let out = value(args, "--out").ok_or("accuracy 需要 --out")?;
     let (dict, gram, models) = load_inputs(args)?;
+    let production_models = rerank::load(Path::new(
+        value(args, "--rerank-dir").unwrap_or("data/rerank"),
+    ))?;
     let mut body = String::new();
     for path in corpus.split(',') {
         body.push_str(&std::fs::read_to_string(path).map_err(|err| format!("{path}: {err}"))?);
@@ -357,8 +361,17 @@ fn accuracy(args: &[String]) -> Result<(), String> {
                 let dict = &dict;
                 let gram = &gram;
                 let models = &models;
+                let production_models = &production_models;
                 scope.spawn(move || {
-                    accuracy_chunk(chunk, dict, gram, models, budget_indexes, include_both)
+                    accuracy_chunk(
+                        chunk,
+                        dict,
+                        gram,
+                        models,
+                        production_models,
+                        budget_indexes,
+                        include_both,
+                    )
                 })
             })
             .collect();
