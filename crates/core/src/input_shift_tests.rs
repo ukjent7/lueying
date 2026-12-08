@@ -7,7 +7,9 @@ use lueying_dict::Dictionary;
 
 fn engine() -> Engine {
     let (dict, bad) = Dictionary::from_text(
-        "你\t9000\tni\n拟\t600\tni\n好\t9000\thao\n你好\t5000\tni'hao\n拟好\t800\tni'hao\n",
+        "你\t9000\tni\n拟\t600\tni\n好\t9000\thao\n你好\t5000\tni'hao\n拟好\t800\tni'hao\n\
+         世界\t9000\tshi'jie\n时间\t8000\tshi'jian\n中国\t9000\tzhong'guo\n国人\t7000\tguo'ren\n\
+         人民\t9000\tren'min\n你好吗\t6000\tni'hao'ma\n新的一天\t5000\txin'de'yi'tian\n",
     );
     assert_eq!(bad, 0);
     Engine::new(Arc::new(dict), Config::default())
@@ -96,9 +98,7 @@ enum Arm {
 fn commit_first(raw: &str, arm: Arm) -> Option<String> {
     let mut e = engine();
     type_into(&mut e, raw);
-    if e.composition().is_none() {
-        return None;
-    }
+    e.composition()?;
     let events = match arm {
         Arm::Shift => e.process(Key::Shift),
         Arm::Upper => e.process(Key::Letter('A')),
@@ -113,18 +113,24 @@ fn commit_first(raw: &str, arm: Arm) -> Option<String> {
 /// 不变量:任意输入串在组合中被落定,上屏的第一条必须是用户敲的原串。
 ///
 /// 这条把「原样上屏」从三个手写例子泛化成对任意输入成立;失败时先收缩到最短反例。
+/// 输入串从音节表拼出来而不是随机字母:随机字母大多拼不出候选,属性就落不到
+/// 「有候选时上屏的是不是原串」这件事上,门禁会退化成对覆盖度的检查。
 #[test]
 fn any_composition_commits_the_typed_raw_verbatim() {
-    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz";
+    const SYLLABLES: &[&str] = &[
+        "ni", "hao", "shi", "jie", "zhong", "guo", "ren", "min", "xin", "ma", "yi", "tian",
+    ];
     let mut rng = Lcg(0xC0FFEE);
     let mut checked = 0;
-    for _ in 0..40 {
-        let len = 1 + rng.next(8);
+    let mut attempts = 0;
+    for _ in 0..60 {
+        let len = 1 + rng.next(3);
         let mut raw = String::new();
         for _ in 0..len {
-            raw.push(ALPHABET[rng.next(ALPHABET.len())] as char);
+            raw.push_str(SYLLABLES[rng.next(SYLLABLES.len())]);
         }
         for arm in [Arm::Shift, Arm::Upper, Arm::Enter] {
+            attempts += 1;
             let Some(got) = commit_first(&raw, arm) else {
                 continue;
             };
@@ -150,8 +156,13 @@ fn any_composition_commits_the_typed_raw_verbatim() {
                     }
                 }
             }
-            panic!("{arm:?} 下原样上屏失效:最短反例 {worst:?} -> {got:?}");
+            // 反例与它对应的结果必须成对报出来,否则读的人对不上号。
+            let worst_got = commit_first(&worst, arm);
+            panic!("{arm:?} 下原样上屏失效:最短反例 {worst:?} -> {worst_got:?}");
         }
     }
-    assert!(checked > 100, "只验证了 {checked} 次");
+    assert!(
+        checked * 2 > attempts,
+        "只验证了 {checked}/{attempts} 次,覆盖度不够,属性可能落空"
+    );
 }

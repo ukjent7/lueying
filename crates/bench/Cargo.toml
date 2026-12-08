@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 description = "拼音引擎基准与端到端运行器,产出 Markdown 报告"
 
+default-run = "lueying-bench"
+
 [[bin]]
 name = "lueying-bench"
 path = "src/main.rs"

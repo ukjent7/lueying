@@ -51,8 +51,8 @@ type Record = (String, u64, String);
 
 /// 生成器的字表:只挑常用字,保证读音表里有足够读音,又不至于让桶太稀。
 const CHARS: &[char] = &[
-    '你', '好', '还', '回', '去', '说', '不', '亦', '长', '安', '行', '了', '得', '中', '国',
-    '人', '一', '是', '个', '和', '大', '上', '为', '以', '会',
+    '你', '好', '还', '回', '去', '说', '不', '亦', '长', '安', '行', '了', '得', '中', '国', '人',
+    '一', '是', '个', '和', '大', '上', '为', '以', '会',
 ];
 
 /// 这个字**合法**的读音(建桶要求每段都是合法音节,否则键会被改判)。
@@ -94,8 +94,7 @@ fn generate(rng: &mut Rng) -> Vec<Record> {
     if let Some((word, _, _)) = out.first().cloned() {
         let len = word.chars().count();
         let mut alts: Vec<String> = Vec::new();
-        let mut idx = 0;
-        for ch in word.chars() {
+        for (idx, ch) in word.chars().enumerate() {
             let pool = valid_readings(ch);
             // 优先挑一个和第一条记录不同的音节。
             let pick = pool
@@ -108,7 +107,6 @@ fn generate(rng: &mut Rng) -> Vec<Record> {
                 })
                 .unwrap_or_else(|| pool[0]);
             alts.push(pick.to_string());
-            idx += 1;
         }
         let _ = len;
         out.push((word.clone(), 7, alts.join("'")));
@@ -178,7 +176,11 @@ fn distinct_words_survive_packing() {
         let want: BTreeSet<&str> = case.iter().map(|(w, _, _)| w.as_str()).collect();
         let got: BTreeSet<&str> = dict.iter().map(|e| e.word).collect();
         if want != got {
-            return Err(format!("词形集合不同:少 {:?},多 {:?}", want.difference(&got), got.difference(&want)));
+            return Err(format!(
+                "词形集合不同:少 {:?},多 {:?}",
+                want.difference(&got),
+                got.difference(&want)
+            ));
         }
         Ok(())
     });
@@ -194,7 +196,11 @@ fn total_weight_counts_every_record() {
         let dict = build(case);
         let want: u64 = case.iter().map(|(_, freq, _)| (*freq).max(1)).sum();
         if dict.total_weight() != want {
-            return Err(format!("total_weight {} != 记录求和 {}", dict.total_weight(), want));
+            return Err(format!(
+                "total_weight {} != 记录求和 {}",
+                dict.total_weight(),
+                want
+            ));
         }
         Ok(())
     });
@@ -268,7 +274,10 @@ fn results_are_sorted_and_deduplicated() {
             for pair in hits.windows(2) {
                 let (a, b) = (&pair[0], &pair[1]);
                 if a.freq < b.freq || (a.freq == b.freq && a.word > b.word) {
-                    return Err(format!("顺序错:{} ({}) 排在 {} ({}) 前面", a.word, a.freq, b.word, b.freq));
+                    return Err(format!(
+                        "顺序错:{} ({}) 排在 {} ({}) 前面",
+                        a.word, a.freq, b.word, b.freq
+                    ));
                 }
             }
             for hit in &hits {
@@ -328,29 +337,34 @@ fn frequency_is_the_max_over_all_records_within_one_bucket_of_error() {
 /// 打首字母出不来」。
 #[test]
 fn abbreviation_is_a_superset_of_the_full_spelling() {
-    property("abbreviation_is_a_superset_of_the_full_spelling", 300, |case| {
-        let dict = build(case);
-        for (_, _, key) in case {
-            let parts: Vec<&str> = key.split('\'').collect();
-            let Some(first) = parts.first() else { continue };
-            if first.len() < 2 {
-                continue;
+    property(
+        "abbreviation_is_a_superset_of_the_full_spelling",
+        300,
+        |case| {
+            let dict = build(case);
+            for (_, _, key) in case {
+                let parts: Vec<&str> = key.split('\'').collect();
+                let Some(first) = parts.first() else { continue };
+                if first.len() < 2 {
+                    continue;
+                }
+                let full: BTreeSet<&str> = dict
+                    .lookup(&key_units(key))
+                    .into_iter()
+                    .map(|m| m.word)
+                    .collect();
+                let mut units = key_units(key);
+                units[0] = Unit::abbrev(&first[..1]);
+                let abbrev: BTreeSet<&str> =
+                    dict.lookup(&units).into_iter().map(|m| m.word).collect();
+                let missing: Vec<&&str> = full.difference(&abbrev).collect();
+                if !missing.is_empty() {
+                    return Err(format!("打 {} 能出但打缩写出不来:{missing:?}", key));
+                }
             }
-            let full: BTreeSet<&str> = dict
-                .lookup(&key_units(key))
-                .into_iter()
-                .map(|m| m.word)
-                .collect();
-            let mut units = key_units(key);
-            units[0] = Unit::abbrev(&first[..1]);
-            let abbrev: BTreeSet<&str> = dict.lookup(&units).into_iter().map(|m| m.word).collect();
-            let missing: Vec<&&str> = full.difference(&abbrev).collect();
-            if !missing.is_empty() {
-                return Err(format!("打 {} 能出但打缩写出不来:{missing:?}", key));
-            }
-        }
-        Ok(())
-    });
+            Ok(())
+        },
+    );
 }
 
 /// `has_extension` 只回答「还有没有更长的词」:它自己不能当查词用,
@@ -360,22 +374,29 @@ fn abbreviation_is_a_superset_of_the_full_spelling() {
 /// 后续音节永远接不上。
 #[test]
 fn extension_is_true_whenever_a_longer_word_exists() {
-    property("extension_is_true_whenever_a_longer_word_exists", 300, |case| {
-        let dict = build(case);
-        for (_, _, key) in case {
-            let parts: Vec<&str> = key.split('\'').collect();
-            // 前缀:去掉最后一个音节。存在更长词(本词自己)时就该有扩展。
-            if parts.len() < 2 {
-                continue;
+    property(
+        "extension_is_true_whenever_a_longer_word_exists",
+        300,
+        |case| {
+            let dict = build(case);
+            for (_, _, key) in case {
+                let parts: Vec<&str> = key.split('\'').collect();
+                // 前缀:去掉最后一个音节。存在更长词(本词自己)时就该有扩展。
+                if parts.len() < 2 {
+                    continue;
+                }
+                let head = parts[..parts.len() - 1].join("'");
+                let prefix = key_units(&head);
+                if !dict.has_extension(&prefix) {
+                    return Err(format!(
+                        "{key} 的前缀 {} 应该还有扩展",
+                        prefix.iter().map(|u| u.text).collect::<Vec<_>>().join("'")
+                    ));
+                }
             }
-            let head = parts[..parts.len() - 1].join("'");
-            let prefix = key_units(&head);
-            if !dict.has_extension(&prefix) {
-                return Err(format!("{key} 的前缀 {} 应该还有扩展", prefix.iter().map(|u| u.text).collect::<Vec<_>>().join("'")));
-            }
-        }
-        Ok(())
-    });
+            Ok(())
+        },
+    );
 }
 
 /// `lookup_key` 与手工切分单元必须给出同一组结果。
@@ -394,7 +415,9 @@ fn lookup_key_agrees_with_manual_units() {
                 .map(|m| m.word)
                 .collect();
             if by_key != by_units {
-                return Err(format!("{key}: lookup_key {by_key:?} != lookup {by_units:?}"));
+                return Err(format!(
+                    "{key}: lookup_key {by_key:?} != lookup {by_units:?}"
+                ));
             }
         }
         Ok(())
@@ -459,7 +482,13 @@ fn hostile_input_never_panics() {
         let units: Vec<Unit<'_>> = text
             .split('\'')
             .filter(|s| !s.is_empty())
-            .map(|s| if s.len() == 1 { Unit::abbrev(s) } else { Unit::full(s) })
+            .map(|s| {
+                if s.len() == 1 {
+                    Unit::abbrev(s)
+                } else {
+                    Unit::full(s)
+                }
+            })
             .collect();
         let hits = dict.lookup(&units);
         for hit in &hits {
