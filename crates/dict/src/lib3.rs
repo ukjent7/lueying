@@ -282,6 +282,191 @@ pub mod ext_stats {
 }
 
 /// 不存读音的词典。
+
+pub const MAGIC4: &[u8; 8] = b"PYD4\x00\x00\x00\x01";
+const HEAD4: usize = 64;
+/// 词池里宽字词（CJK 扩展 B，UTF-8 四字节）的哨兵；合法 UTF-8 不出现 0xFF。
+const V4_WIDE: u8 = 0xFF;
+
+/// PYD4 的索引：桶名换成音节号，词池定长，词频一字节。
+///
+/// 桶名 = (词长, 首音节号, 次音节号)，音节表按字节序排好，所以单元号的升序
+/// 与 PYD3 的桶名字节序完全一致——桶的先后、区间语义都原样保留。
+struct V4 {
+    /// 每个音节在 backing 里的绝对起点（音节表是 UTF-8 + NUL）。
+    syl_at: Vec<u32>,
+    /// 词长表，升序。
+    lens: Range<usize>,
+    /// 存在的单元，升序；下标就是桶号。
+    cells: Vec<u32>,
+    /// 每桶首条记录号。
+    starts: Vec<u32>,
+    /// 每桶在词池里的基址（相对词池起点）。
+    base: Vec<u32>,
+    /// 宽字词池。
+    wide: Range<usize>,
+    /// 每个字的固定字节数。
+    stride: usize,
+    nsyl: usize,
+    /// u8 词频码 → 词频。
+    freq: Vec<u64>,
+}
+
+fn v4_freq_table(max: u32, bits: u8) -> Vec<u64> {
+    let steps = ((1u32 << bits) - 1).max(1) as f64;
+    let hi = (max.max(2) as f64).log2();
+    (0..(1u32 << bits))
+        .map(|q| {
+            if q == 0 {
+                1
+            } else {
+                (2f64.powf(q as f64 / steps * hi).round() as u64).max(1)
+            }
+        })
+        .collect()
+}
+
+/// 解析 PYD4 字节；长度不符或桶计数不一致返回 None。
+fn from_v4(backing: Backing) -> Option<Dictionary3> {
+    let bytes: &[u8] = &backing;
+    if bytes.len() < HEAD4 {
+        return None;
+    }
+    let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let count = u32_at(8) as usize;
+    let total = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
+    let records = u32_at(20) as usize;
+    let nsyl = u32_at(24) as usize;
+    let nlens = u32_at(28) as usize;
+    let bucket_count = u32_at(32) as usize;
+    let tail_count = u32_at(36) as usize;
+    let tail_len = u32_at(40) as usize;
+    let default_len = u32_at(44) as usize;
+    let freq_max = u32_at(48);
+    let pool_len = u32_at(52) as usize;
+    let wide_len = u32_at(56) as usize;
+    let stride = bytes[60] as usize;
+    let freq_bits = bytes[61];
+
+    let mut at = HEAD4;
+    let mut syl_at = Vec::with_capacity(nsyl);
+    for _ in 0..nsyl {
+        syl_at.push(at as u32);
+        at += bytes[at..].iter().position(|&b| b == 0)? + 1;
+    }
+    let lens = at..at + nlens;
+    at += nlens;
+    let cells_total = nlens * nsyl * nsyl;
+    let bitmap = at..at + cells_total.div_ceil(8);
+    at += cells_total.div_ceil(8);
+    let sizes = at..at + bucket_count * 2;
+    at += bucket_count * 2;
+    let recs = at..at + records;
+    at += records;
+    let words = at..at + pool_len;
+    at += pool_len;
+    let wide = at..at + wide_len;
+    at += wide_len;
+    let bits = at..at + records.div_ceil(8);
+    at += records.div_ceil(8);
+    let offsets = at..at + tail_count * 4;
+    at += tail_count * 4;
+    let tails = at..at + tail_len;
+    at += tail_len;
+    let defaults = at..at + default_len;
+    if at + default_len != bytes.len() {
+        return None;
+    }
+
+    let mut cells = Vec::with_capacity(bucket_count);
+    for cell in 0..cells_total {
+        if bytes[bitmap.start + cell / 8] >> (cell % 8) & 1 == 1 {
+            cells.push(cell as u32);
+        }
+    }
+    if cells.len() != bucket_count {
+        return None;
+    }
+
+    // 桶起点与词池基址：由每桶条数前缀和推出，磁盘上不存。
+    let mut starts = Vec::with_capacity(bucket_count + 1);
+    let mut base = Vec::with_capacity(bucket_count + 1);
+    let mut rec = 0usize;
+    let mut poo = 0usize;
+    for i in 0..bucket_count {
+        let size = u16::from_le_bytes(bytes[sizes.start + i * 2..sizes.start + i * 2 + 2].try_into().unwrap())
+            as usize;
+        let len = bytes[lens.start + (cells[i] as usize) / (nsyl * nsyl)] as usize;
+        starts.push(rec as u32);
+        base.push(poo as u32);
+        rec += size;
+        poo += size * stride * len;
+    }
+    if rec != records || poo != pool_len {
+        return None;
+    }
+    starts.push(rec as u32);
+    base.push(poo as u32);
+
+    let mut default_index = Vec::new();
+    {
+        let mut pos = defaults.start;
+        while pos + 4 <= defaults.end {
+            let ch = u32_at(pos);
+            let text = pos + 4;
+            let len = bytes[text..defaults.end].iter().position(|&b| b == 0)?;
+            if let Some(c) = char::from_u32(ch) {
+                default_index.push((c, text as u32));
+            }
+            pos = text + len + 1;
+        }
+    }
+    let mut rank_blocks = Vec::with_capacity(records.div_ceil(RANK_BLOCK));
+    let mut seen = 0u32;
+    for block in 0..records.div_ceil(RANK_BLOCK) {
+        rank_blocks.push(seen);
+        let start = block * RANK_BLOCK;
+        let stop = (start + RANK_BLOCK).min(records);
+        for i in start..stop {
+            if bytes[bits.start + i / 8] >> (i % 8) & 1 == 1 {
+                seen += 1;
+            }
+        }
+    }
+
+    let v4 = V4 {
+        syl_at,
+        lens,
+        cells,
+        starts,
+        base,
+        wide,
+        stride,
+        nsyl,
+        freq: v4_freq_table(freq_max, freq_bits),
+    };
+    Some(Dictionary3 {
+        backing,
+        recs,
+        words,
+        buckets: 0..0,
+        keys: 0..0,
+        bits,
+        offsets,
+        tails,
+        defaults,
+        default_index,
+        count,
+        total,
+        records,
+        bucket_count,
+        tail_count,
+        rank_blocks,
+        legacy: false,
+        v4: Some(v4),
+    })
+}
+
 pub struct Dictionary3 {
     backing: Backing,
     recs: Range<usize>,
@@ -310,6 +495,8 @@ pub struct Dictionary3 {
     rank_blocks: Vec<u32>,
     /// 版本 1 老文件:没有词级尾音数据,查询仍按全部读音核对。
     legacy: bool,
+    /// PYD4 索引；`Some` 时桶与词池走另一套访问器。
+    v4: Option<V4>,
 }
 
 fn is_hanzi(word: &str) -> bool {
@@ -369,6 +556,7 @@ fn bucket_verified(units: &[Unit<'_>]) -> usize {
 /// `cur..end` 是尚未检查的记录区间,`advance` 逐条核对到下一个合法词。
 struct BucketSource<'a> {
     dict: &'a Dictionary3,
+    bucket: usize,
     cur: usize,
     end: usize,
     first: &'a str,
@@ -382,7 +570,7 @@ impl<'a> BucketSource<'a> {
         while self.cur < self.end {
             let i = self.cur;
             self.cur += 1;
-            let entry = self.dict.at(i);
+            let entry = self.dict.at_in(self.bucket, i);
             let Some(syllables) =
                 self.dict
                     .match_record(i, entry.word, units, self.first, self.second)
@@ -448,6 +636,12 @@ impl Eq for HeapHead<'_> {}
 impl Dictionary3 {
     /// 从二进制字节建立视图。魔数或长度不符返回 None。
     pub fn from_bytes(backing: Backing) -> Option<Self> {
+        {
+            let bytes: &[u8] = &backing;
+            if bytes.len() >= 8 && &bytes[..8] == MAGIC4 {
+                return from_v4(backing);
+            }
+        }
         let (
             recs,
             words,
@@ -568,6 +762,7 @@ impl Dictionary3 {
             tail_count,
             rank_blocks,
             legacy,
+            v4: None,
         })
     }
 
@@ -576,15 +771,183 @@ impl Dictionary3 {
         u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
     }
 
+    // ---- PYD4 访问器 --------------------------------------------------
+
+    fn v4(&self) -> &V4 {
+        self.v4.as_ref().expect("PYD4 访问器用在非 PYD4 词典上")
+    }
+
+    fn v4_syl(&self, id: usize) -> &str {
+        let bytes: &[u8] = &self.backing;
+        let at = self.v4().syl_at[id] as usize;
+        let rest = &bytes[at..];
+        let n = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+        std::str::from_utf8(&rest[..n]).unwrap_or("")
+    }
+
+    /// 音节号区间：全拼取恰好一个，简拼取「以该串开头」的连续一段。
+    fn v4_syl_span(&self, text: &str, abbrev: bool) -> Option<(u32, u32)> {
+        let n = self.v4().nsyl;
+        let (mut lo, mut hi) = (0usize, n);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.v4_syl(mid) < text {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if !abbrev {
+            return (lo < n && self.v4_syl(lo) == text).then_some((lo as u32, lo as u32 + 1));
+        }
+        let start = lo;
+        let mut end = lo;
+        while end < n && self.v4_syl(end).starts_with(text) {
+            end += 1;
+        }
+        (end > start).then_some((start as u32, end as u32))
+    }
+
+    fn v4_len_id(&self, len: usize) -> Option<u32> {
+        let bytes: &[u8] = &self.backing;
+        let lens = self.v4().lens.clone();
+        bytes[lens]
+            .iter()
+            .position(|&l| l as usize == len)
+            .map(|i| i as u32)
+    }
+
+    fn v4_len_of_cell(&self, cell: usize) -> usize {
+        let v4 = self.v4();
+        let bytes: &[u8] = &self.backing;
+        bytes[v4.lens.start + cell / (v4.nsyl * v4.nsyl)] as usize
+    }
+
+    fn v4_bucket_cell(&self, bucket: usize) -> usize {
+        self.v4().cells[bucket] as usize
+    }
+
+    /// 单元区间 → 桶号区间。cells 升序，所以两者一一连续。
+    fn v4_cell_span(&self, lo: u32, hi: u32) -> Buckets {
+        let cells = &self.v4().cells;
+        let a = cells.partition_point(|&c| c < lo);
+        let b = cells.partition_point(|&c| c < hi);
+        if b <= a {
+            Buckets::None
+        } else if b - a == 1 {
+            Buckets::One(a)
+        } else {
+            Buckets::Range(a..b)
+        }
+    }
+
+    /// 明确列出的单元 → 桶，只保留存在的。
+    fn v4_cell_list(&self, cells: Vec<u32>) -> Buckets {
+        let all = &self.v4().cells;
+        let mut out = Vec::new();
+        for cell in cells {
+            if let Ok(i) = all.binary_search(&cell) {
+                out.push(i);
+            }
+        }
+        match out.len() {
+            0 => Buckets::None,
+            1 => Buckets::One(out[0]),
+            _ => Buckets::Sparse(out),
+        }
+    }
+
+    fn v4_scan(&self, len: usize, first: Unit<'_>, second: Option<Unit<'_>>) -> Buckets {
+        let Some(len_id) = self.v4_len_id(len) else {
+            return Buckets::None;
+        };
+        let s = self.v4().nsyl as u32;
+        let base = len_id * s * s;
+        let Some((s1lo, s1hi)) = self.v4_syl_span(first.text, first.abbrev) else {
+            return Buckets::None;
+        };
+        if len == 1 {
+            // 单字桶按约定把次音节记成首音节本身。
+            let mut cells = Vec::new();
+            for s1 in s1lo..s1hi {
+                cells.push(base + s1 * s + s1);
+            }
+            return self.v4_cell_list(cells);
+        }
+        let (s2lo, s2hi) = match second {
+            None => (0, s),
+            Some(unit) => match self.v4_syl_span(unit.text, unit.abbrev) {
+                Some(v) => v,
+                None => return Buckets::None,
+            },
+        };
+        if s2lo == 0 && s2hi == s {
+            return self.v4_cell_span(base + s1lo * s, base + s1hi * s);
+        }
+        if s1hi - s1lo == 1 {
+            let b = base + s1lo * s;
+            return self.v4_cell_span(b + s2lo, b + s2hi);
+        }
+        let mut cells = Vec::new();
+        for s1 in s1lo..s1hi {
+            let b = base + s1 * s;
+            for s2 in s2lo..s2hi {
+                cells.push(b + s2);
+            }
+        }
+        self.v4_cell_list(cells)
+    }
+
+    fn v4_at(&self, bucket: usize, i: usize) -> Word<'_> {
+        let v4 = self.v4();
+        let bytes: &[u8] = &self.backing;
+        let len = self.v4_len_of_cell(self.v4_bucket_cell(bucket));
+        let stride = v4.stride * len;
+        let base = v4.base[bucket] as usize + (i - v4.starts[bucket] as usize) * stride;
+        let at = self.words.start + base;
+        let slot = &bytes[at..at + stride];
+        let word = if slot[0] == V4_WIDE {
+            let off = slot[1] as usize | ((slot[2] as usize) << 8);
+            let rest = &bytes[v4.wide.start + off..];
+            let n = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+            std::str::from_utf8(&rest[..n]).unwrap_or("")
+        } else {
+            std::str::from_utf8(slot).unwrap_or("")
+        };
+        Word {
+            word,
+            freq: v4.freq[bytes[self.recs.start + i] as usize],
+        }
+    }
+
+    /// 记录 → 词。PYD4 要先按记录号找桶，热路径请用 `at_in`。
+    fn at(&self, i: usize) -> Word<'_> {
+        match &self.v4 {
+            Some(v4) => {
+                let bucket = v4
+                    .starts
+                    .partition_point(|&s| s as usize <= i)
+                    .saturating_sub(1);
+                self.v4_at(bucket, i)
+            }
+            None => self.at_off(self.record(i)),
+        }
+    }
+
+    /// 已知桶时的取词：PYD4 靠「桶基址 + 桶内序号」推算偏移，不读偏移字段。
+    fn at_in(&self, bucket: usize, i: usize) -> Word<'_> {
+        if self.v4.is_some() {
+            self.v4_at(bucket, i)
+        } else {
+            self.at(i)
+        }
+    }
+
     fn record(&self, i: usize) -> (usize, u64) {
         let at = self.recs.start + i * REC3;
         (self.u32_at(at) as usize, u64::from(self.u32_at(at + 4)))
     }
 
-    /// 第 `i` 条记录指向的词。
-    fn at(&self, i: usize) -> Word<'_> {
-        self.at_off(self.record(i))
-    }
 
     /// 记录里的 (词池偏移, 词频) → 词。
     fn at_off(&self, (off, freq): (usize, u64)) -> Word<'_> {
@@ -715,6 +1078,16 @@ impl Dictionary3 {
 
     /// 桶名的两段读音(第一个字、第二个字);单字桶第二段为空。
     fn bucket_names(&self, bucket: usize) -> Option<(&str, &str)> {
+        if self.v4.is_some() {
+            let cell = self.v4_bucket_cell(bucket);
+            let s = self.v4().nsyl;
+            let len = self.v4_len_of_cell(cell);
+            let s2 = cell % s;
+            let s1 = (cell / s) % s;
+            let first = self.v4_syl(s1);
+            let second = if len == 1 { "" } else { self.v4_syl(s2) };
+            return Some((first, second));
+        }
         let key = self.bucket_key(bucket);
         if key.len() < 2 {
             return None;
@@ -748,7 +1121,10 @@ impl Dictionary3 {
     }
 
     fn bucket_start(&self, i: usize) -> usize {
-        self.u32_at(self.buckets.start + i * BUCKET + 4) as usize
+        match &self.v4 {
+            Some(v4) => v4.starts[i] as usize,
+            None => self.u32_at(self.buckets.start + i * BUCKET + 4) as usize,
+        }
     }
 
     fn bucket_end(&self, i: usize) -> usize {
@@ -790,7 +1166,7 @@ impl Dictionary3 {
                 continue;
             };
             for index in self.bucket_start(bucket)..self.bucket_end(bucket) {
-                let entry = self.at(index);
+                let entry = self.at_in(bucket, index);
                 if !words.contains(entry.word)
                     || found
                         .get(entry.word)
@@ -896,6 +1272,9 @@ impl Dictionary3 {
     /// 「还有没有更长的词」,把整段桶收集进 `Vec` 是白费。桶名按字节有序,
     /// 除首单元是简拼外都能一次二分定位到唯一候选桶。
     fn first_bucket(&self, len: usize, first: Unit<'_>, second: Option<Unit<'_>>) -> Option<usize> {
+        if self.v4.is_some() {
+            return self.v4_scan(len, first, second).iter().next();
+        }
         let exact = |key: String, me: &Self| {
             let lo = me.lower_bound(key.as_bytes());
             (lo < me.bucket_count && me.bucket_key(lo) == key.as_bytes()).then_some(lo)
@@ -955,6 +1334,9 @@ impl Dictionary3 {
     /// 返回结构而不是 `Vec`:精确键查询是绝大多数,老实现为此每次都分配一个
     /// 单元素 `Vec`,在每键数百次调用的热路径上是纯开销。
     fn bucket_scan(&self, len: usize, first: Unit<'_>, second: Option<Unit<'_>>) -> Buckets {
+        if self.v4.is_some() {
+            return self.v4_scan(len, first, second);
+        }
         if !first.abbrev {
             // 两字及以上的桶一定有第二段;`second` 为 None 时不能拿「只有首读音」
             // 的名字做精确匹配,那永远命中不了,要让区间扫描按首读音前缀筛。
@@ -1124,7 +1506,7 @@ impl Dictionary3 {
                 self.collect_bucket(bucket, units, &mut out, &mut seen);
             } else if let Some((first, second)) = self.bucket_names(bucket) {
                 for i in self.bucket_start(bucket)..self.bucket_end(bucket) {
-                    let entry = self.at(i);
+                    let entry = self.at_in(bucket, i);
                     let Some(syllables) = self.match_record(i, entry.word, units, first, second)
                     else {
                         continue;
@@ -1206,6 +1588,7 @@ impl Dictionary3 {
             };
             let mut source = BucketSource {
                 dict: self,
+                bucket,
                 cur: self.bucket_start(bucket),
                 end: self.bucket_end(bucket),
                 first,
@@ -1344,13 +1727,23 @@ impl Dictionary3 {
             let mut head = Vec::with_capacity(1 + want[0].len());
             head.push(len as u8);
             head.extend_from_slice(want[0].as_bytes());
-            let mut bucket = self.lower_bound(&head);
-            while bucket < self.bucket_count
-                && self.bucket_key(bucket).starts_with(&head)
-                && out.len() < max_visits
-            {
+            let candidates: Vec<usize> = if self.v4.is_some() {
+                self.v4_scan(len, Unit::full(want[0]), None).iter().collect()
+            } else {
+                let mut list = Vec::new();
+                let mut bucket = self.lower_bound(&head);
+                while bucket < self.bucket_count && self.bucket_key(bucket).starts_with(&head) {
+                    list.push(bucket);
+                    bucket += 1;
+                }
+                list
+            };
+            for bucket in candidates {
+                if out.len() >= max_visits {
+                    break;
+                }
                 for i in self.bucket_start(bucket)..self.bucket_end(bucket) {
-                    let entry = self.at(i);
+                    let entry = self.at_in(bucket, i);
                     if entry.word.chars().count() < want.len() || !seen.insert(entry.word) {
                         continue;
                     }
@@ -1379,7 +1772,6 @@ impl Dictionary3 {
                         });
                     }
                 }
-                bucket += 1;
             }
         }
         out
@@ -1453,7 +1845,7 @@ impl Dictionary3 {
                 // 桶按词长分段,桶名第一个字节就是词长。跨词长误配在这里挡掉,
                 // 扫桶内记录时只剩「词长等于 longer」这一种可能。
                 for i in self.bucket_start(bucket)..self.bucket_end(bucket) {
-                    let word = self.at(i).word;
+                    let word = self.at_in(bucket, i).word;
                     if probe {
                         ext_stats::RECORDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
