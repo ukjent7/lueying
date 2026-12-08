@@ -23,11 +23,13 @@ use lueying_dict::syllables::SYLLABLES;
 
 use crate::channel::first_path;
 
-/// 域内已知反例总数(两音节全组合,2026-12 实测)。
-const KNOWN_GAPS: usize = 1554;
+/// 域内已知反例总数(两音节全组合,410 × 410)。
+///
+/// 历史:贪心无回溯时是 **1,554**(0.92%),全部是「取更长音节 → 下一个音节的头
+/// 被吞」。加了可达性回溯后归零。这个 0 是棘轮:再出现任何一处都会让测试失败。
+const KNOWN_GAPS: usize = 0;
 
-/// 代表性反例:都是「长得像合法音节、但尾巴被吞」的真实输入。
-/// `shangu`(山谷)、`angu`(安谷)、`zhuni`(诸你)、`xian`+`i` 类同构。
+/// 曾经的反例,现在是回归样本:必须仍然被完整覆盖。
 const KNOWN_GAP_SAMPLES: &[&str] = &[
     "shangu", "angu", "zhuni", "biei", "xiai", "ani", "eru", "jiaou",
 ];
@@ -85,8 +87,8 @@ fn every_two_syllable_spelling_is_fully_covered() {
     );
     for sample in KNOWN_GAP_SAMPLES {
         assert!(
-            gaps.contains(*sample),
-            "样本 {sample} 不再漏字节:修好了就从 KNOWN_GAP_SAMPLES 删掉"
+            !gaps.contains(*sample),
+            "回归:{sample} 又开始漏字节了"
         );
     }
     // 反例必须是「两段都合法、只是贪心选错」,不是生成器造出来的怪串。
@@ -127,13 +129,12 @@ fn u_diaeresis_alias_spellings_are_covered() {
     assert_eq!(bad, Vec::<String>::new(), "ü 别名有缺口:{bad:#?}");
 }
 
-/// 学习键的后果:漏字节意味着两个不同输入算出同一个键。
+/// 学习键不再丢掉被吞的字节:两个不同输入不许算出同一个键。
 ///
-/// 这里把现状写成断言而不是「期望行为」——它记录的是一个待修缺陷。
-/// 修好 `first_path` 之后本条会失败,提示把 `EXPECTED_COLLISION` 改成 `false`。
+/// 这是上面那条覆盖性不变量的**后果**断言。修复前 `shangu` 被切成 `shang`,
+/// 与 `shang` 同键,两个不同输入共用一条用户词记录。
 #[test]
-fn hole_bytes_are_dropped_from_the_learning_key() {
-    const EXPECTED_COLLISION: bool = true;
+fn learning_key_covers_every_typed_byte() {
     let key = |raw: &str| {
         first_path(raw)
             .iter()
@@ -141,7 +142,19 @@ fn hole_bytes_are_dropped_from_the_learning_key() {
             .collect::<Vec<_>>()
             .join("'")
     };
-    // shangu = shan+gu,但被切成 shang,于是与 shang 同键。
-    let collides = key("shangu") == key("shang");
-    assert_eq!(collides, EXPECTED_COLLISION, "学习键碰撞的现状变了:{:?}", key("shangu"));
+    for (raw, want) in [
+        ("shangu", "shan'gu"),
+        ("angu", "an'gu"),
+        ("zhuni", "zhu'ni"),
+        ("biei", "bi'ei"),
+        ("nihaoma", "ni'hao'ma"),
+        ("chang'an", "chang'an"),
+    ] {
+        assert_eq!(key(raw), want, "{raw} 的学习键不对");
+    }
+    assert_ne!(
+        key("shangu"),
+        key("shang"),
+        "两个不同输入不许共用学习键"
+    );
 }

@@ -283,28 +283,43 @@ fn results_are_sorted_and_deduplicated() {
 
 /// 同一个词无论在哪个桶里出现,报出的词频都是它在输入里的**最大值**。
 ///
-/// 反例形态:桶内去重时取先遇到的那条记录,低词频的读音压掉高词频的,
-/// 同一个词在不同读音下排序不一致。
+/// PYD4 把词频压成 8 位对数分档,还原值与输入不等,所以判据是「一档之内」:
+/// 取先遇到的那条记录会让词频任意偏低(反例形态:低词频读音压掉高词频的),
+/// 而分档误差只有一个固定步长。输入 200 / 900 这种差距必须仍然报 900 那档。
 #[test]
-fn frequency_is_the_max_over_all_records() {
-    property("frequency_is_the_max_over_all_records", 300, |case| {
-        let dict = build(case);
-        let mut peak: HashMap<&str, u64> = HashMap::new();
-        for (word, freq, _) in case {
-            let slot = peak.entry(word.as_str()).or_insert(0);
-            *slot = (*slot).max(*freq);
-        }
-        for (_, _, key) in case {
-            for hit in dict.lookup(&key_units(key)) {
-                if let Some(&want) = peak.get(hit.word)
-                    && hit.freq != want
-                {
-                    return Err(format!("{} 报词频 {} != 最大值 {want}", hit.word, hit.freq));
+fn frequency_is_the_max_over_all_records_within_one_bucket_of_error() {
+    property(
+        "frequency_is_the_max_over_all_records_within_one_bucket",
+        300,
+        |case| {
+            let dict = build(case);
+            let mut peak: HashMap<&str, u64> = HashMap::new();
+            for (word, freq, _) in case {
+                let slot = peak.entry(word.as_str()).or_insert(0);
+                *slot = (*slot).max(*freq);
+            }
+            let freq_max = peak.values().copied().max().unwrap_or(2).max(2);
+            // 8 位对数分档的步长:2^(log2(上限)/255)。
+            let step = 2f64.powf((freq_max as f64).log2() / 255.0);
+            for (_, _, key) in case {
+                for hit in dict.lookup(&key_units(key)) {
+                    let Some(&want) = peak.get(hit.word) else {
+                        continue;
+                    };
+                    let low = want as f64 / step - 1.0;
+                    let high = want as f64 * step + 1.0;
+                    let got = hit.freq as f64;
+                    if got < low || got > high {
+                        return Err(format!(
+                            "{} 报词频 {} 偏离最大值 {want} 超过一档(步长 ×{step:.4})",
+                            hit.word, hit.freq
+                        ));
+                    }
                 }
             }
-        }
-        Ok(())
-    });
+            Ok(())
+        },
+    );
 }
 
 /// 简拼是精确查询的**超集**:全拼查得到,缩写同一首音节也必须查得到。
