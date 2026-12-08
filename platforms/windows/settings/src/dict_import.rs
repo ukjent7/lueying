@@ -180,9 +180,9 @@ pub fn split(text: &str, budget: usize) -> Vec<&str> {
     out
 }
 
-/// 主词典(exe 同目录的 main.pyd4 / main.pyd3 / main.pyd / main.tsv);给纯汉字词表反查读音用。
+/// 主词典(exe 同目录的 main.pyd4 / main.pyd / main.tsv);给纯汉字词表反查读音用。
 pub fn open_main_dict() -> Option<Dictionary> {
-    for name in ["main.pyd4", "main.pyd3", "main.pyd", "main.tsv"] {
+    for name in ["main.pyd4", "main.pyd", "main.tsv"] {
         let mut path = std::env::current_exe().ok()?;
         path.set_file_name(name);
         if !path.exists() {
