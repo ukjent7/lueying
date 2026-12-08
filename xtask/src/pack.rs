@@ -52,9 +52,9 @@ const PACK_DLLS: &[&str] = &["lueying_tsf.dll", "lueying-tsf.dll"];
 /// `platforms/windows/settings/src/models.rs`)。`collocation.bin` 缺失时
 /// 引擎退回纯词频;词典与搭配表由 `tools/fetch_dict.sh` 钉版本。
 /// PP-OCR 模型体积大,同样不随包分发。
-const PACK_DATA: &[&str] = &["main.pyd3", "collocation.bin"];
-/// 老格式的回滚档:没有 `.pyd3` 时用 `.pyd` 顶上,别让缺文件把打包卡死。
-const PACK_DATA_FALLBACK: &[&str] = &["main.pyd"];
+const PACK_DATA: &[&str] = &["main.pyd4", "main.pyd3", "collocation.bin"];
+/// 回滚档:没有 `.pyd4` 用 `.pyd3`,再没有用老格式 `.pyd`,别让缺文件把打包卡死。
+const PACK_DATA_FALLBACK: &[&str] = &["main.pyd3", "main.pyd"];
 /// 发布体积门禁:只带词典后发布目录约 80 MiB、安装包约 25 MB。
 /// 产品上限是安装包 200 MB;发布目录按当前压缩比约一半折算,只防失控。
 const MAX_PAYLOAD_BYTES: u64 = 400 * 1024 * 1024;
@@ -93,13 +93,13 @@ pub(crate) fn pack(args: PackArgs) -> Result<(), String> {
             copy_file(&source, &args.out, name, &mut files)?;
             continue;
         }
-        // `.pyd3` 缺席时用老格式顶上,并按原名拷进发布目录(服务端会按顺序找)。
-        if *name == "main.pyd3"
+        // `.pyd4`/`.pyd3` 缺席时逐级回滚,并按原名拷进发布目录(服务端会按顺序找)。
+        if (*name == "main.pyd4" || *name == "main.pyd3")
             && let Some(fallback) = PACK_DATA_FALLBACK
                 .iter()
                 .find(|n| args.data.join(n).exists())
         {
-            println!("提示: 没有 main.pyd3,改用 {fallback}");
+            println!("提示: 没有 {name},改用 {fallback}");
             copy_file(&args.data.join(fallback), &args.out, fallback, &mut files)?;
             continue;
         }
