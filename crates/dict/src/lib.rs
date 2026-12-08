@@ -245,11 +245,15 @@ impl Dictionary {
         let mut magic = [0u8; lib3::MAGIC3.len()];
         let mut probe = &file;
         let count = probe.read(&mut magic)?;
-        if count == magic.len() && (&magic == lib3::MAGIC3 || &magic == lib3::MAGIC3_V1) {
+        if count == magic.len()
+            && (&magic == lib3::MAGIC3
+                || &magic == lib3::MAGIC3_V1
+                || &magic == lib3::MAGIC4)
+        {
             let mapped = unsafe { Mmap::map(&file)? };
             return Self::from_modern(
                 crate::Dictionary3::from_bytes(Backing::Mapped(mapped))
-                    .ok_or_else(|| std::io::Error::other("PYD3 词典损坏"))?,
+                    .ok_or_else(|| std::io::Error::other("PYD3/PYD4 词典损坏"))?,
             );
         }
         // 映射失败(空文件、权限等)时走下面的整份读入。
@@ -276,7 +280,8 @@ impl Dictionary {
     pub fn from_binary(bytes: &[u8]) -> Option<Dictionary> {
         if bytes.len() >= lib3::MAGIC3.len()
             && (&bytes[..lib3::MAGIC3.len()] == lib3::MAGIC3
-                || &bytes[..lib3::MAGIC3.len()] == lib3::MAGIC3_V1)
+                || &bytes[..lib3::MAGIC3.len()] == lib3::MAGIC3_V1
+                || &bytes[..lib3::MAGIC3.len()] == lib3::MAGIC4)
         {
             let modern = crate::Dictionary3::from_bytes(Backing::Owned(bytes.to_vec()))?;
             return Self::from_modern(modern).ok().map(|(dict, _)| dict);
