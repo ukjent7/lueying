@@ -37,10 +37,20 @@ WORKFLOWS = {
     # 真跑核心测试。
     "test-core": (["cargo", "test", "-q", "-p", "lueying-core", "--lib"], ".", None),
     # 词典侧 Python 测试。scan2 依赖 pyahocorasick,系统 Python 若无该包可用 PY=... 指定解释器。
-    "test-dict-py": ([os.environ.get("PY", sys.executable), "-m", "unittest", "test_dict_build"], "dict/scripts", None),
+    "test-dict-py": (["{py}", "-m", "unittest", "test_dict_build"], "dict/scripts", None),
     # 发版级重编译:改 core 后重建基准器。
     "build-bench-release": (["cargo", "build", "-q", "--release", "-p", "lueying-bench"], ".", "crates/core/src/lib.rs"),
 }
+
+
+def dict_python() -> str | None:
+    """找一个装了 pyahocorasick 的解释器;找不到就让该项跳过,而不是记成失败。"""
+    for candidate in (os.environ.get("PY"), "/tmp/dvenv/bin/python", sys.executable):
+        if candidate and Path(candidate).exists():
+            probe = subprocess.run([candidate, "-c", "import ahocorasick"], capture_output=True)
+            if probe.returncode == 0:
+                return candidate
+    return None
 
 
 def measure(cmd: list[str], cwd: str, dirty: str | None, runs: int) -> dict:
@@ -74,8 +84,15 @@ def main() -> int:
     names = [n for n in WORKFLOWS if not args.only or n in args.only]
     result = {}
     print(f"{'工作流':<22} {'中位数 ms':>10} {'首轮 ms':>10} {'最好 ms':>10}  状态")
+    py = dict_python()
     for name in names:
         cmd, cwd, dirty = WORKFLOWS[name]
+        if "{py}" in cmd:
+            if py is None:
+                print(f"{name:<22} {'-':>10} {'-':>10} {'-':>10}  skipped(没有装 pyahocorasick 的解释器,可用 PY=... 指定)")
+                result[name] = {"cmd": " ".join(cmd), "ok": True, "skipped": "pyahocorasick"}
+                continue
+            cmd = [py if c == "{py}" else c for c in cmd]
         row = measure(cmd, cwd, dirty, args.runs)
         result[name] = row
         if row["ok"]:
@@ -85,7 +102,13 @@ def main() -> int:
 
     out = ROOT / args.json
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps({"runs": args.runs, "workflows": result}, ensure_ascii=False, indent=2))
+    meta = {
+        "runs": args.runs,
+        "commit": subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip(),
+        "cargo": subprocess.run(["cargo", "--version"], cwd=ROOT, capture_output=True, text=True).stdout.strip(),
+        "workflows": result,
+    }
+    out.write_text(json.dumps(meta, ensure_ascii=False, indent=2))
     print(f"\n基线写入 {out}")
     return 0 if all(v["ok"] for v in result.values()) else 1
 

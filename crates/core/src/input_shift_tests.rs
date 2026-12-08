@@ -71,3 +71,87 @@ fn caps_lock_switch_path_commits_raw_before_english() {
         [Event::Passthrough(Key::Letter('A'))]
     );
 }
+
+/// 确定性的伪随机数,测试可复现。
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self, bound: usize) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((self.0 >> 33) as usize) % bound
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Arm {
+    Shift,
+    Upper,
+    Enter,
+}
+
+/// 落定一次组合,返回上屏事件里的第一条文本。
+fn commit_first(raw: &str, arm: Arm) -> Option<String> {
+    let mut e = engine();
+    type_into(&mut e, raw);
+    if e.composition().is_none() {
+        return None;
+    }
+    let events = match arm {
+        Arm::Shift => e.process(Key::Shift),
+        Arm::Upper => e.process(Key::Letter('A')),
+        Arm::Enter => e.process(Key::Enter),
+    };
+    events.iter().find_map(|event| match event {
+        Event::Commit(text) => Some(text.clone()),
+        _ => None,
+    })
+}
+
+/// 不变量:任意输入串在组合中被落定,上屏的第一条必须是用户敲的原串。
+///
+/// 这条把「原样上屏」从三个手写例子泛化成对任意输入成立;失败时先收缩到最短反例。
+#[test]
+fn any_composition_commits_the_typed_raw_verbatim() {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz";
+    let mut rng = Lcg(0xC0FFEE);
+    let mut checked = 0;
+    for _ in 0..40 {
+        let len = 1 + rng.next(8);
+        let mut raw = String::new();
+        for _ in 0..len {
+            raw.push(ALPHABET[rng.next(ALPHABET.len())] as char);
+        }
+        for arm in [Arm::Shift, Arm::Upper, Arm::Enter] {
+            let Some(got) = commit_first(&raw, arm) else {
+                continue;
+            };
+            checked += 1;
+            if got == raw {
+                continue;
+            }
+            // 收缩:不断删一个字符,只要还反例就继续,得到最短反例再报。
+            let mut worst = raw.clone();
+            let mut improved = true;
+            while improved {
+                improved = false;
+                for cut in 0..worst.len() {
+                    let mut candidate = worst.clone();
+                    candidate.remove(cut);
+                    match commit_first(&candidate, arm) {
+                        Some(text) if text != candidate => {
+                            worst = candidate;
+                            improved = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            panic!("{arm:?} 下原样上屏失效:最短反例 {worst:?} -> {got:?}");
+        }
+    }
+    assert!(checked > 100, "只验证了 {checked} 次");
+}

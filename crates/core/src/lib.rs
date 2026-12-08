@@ -28,6 +28,8 @@ mod input_recompute;
 mod input_shift_tests;
 mod lexicon;
 pub mod module;
+#[cfg(test)]
+mod prune_tests;
 mod punct;
 #[cfg(test)]
 mod pyd3_tests;
