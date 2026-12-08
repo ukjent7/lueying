@@ -1,7 +1,10 @@
-//! 把 PYD2 词典转成 PYD3,并报体积与查询耗时。
+//! 把 PYD2 词典转成二进制词典(PYD4),并报体积与查询耗时。
 //!
-//! `cargo run -p lueying-dict --release --example pyd3 -- in.pyd out.pyd3`
+//! `cargo run -p lueying-dict --release --example pyd3 -- in.pyd out.pyd4`
 //! 只给输入路径时只报体积,不写文件。
+//!
+//! 文件名留着历史的 `pyd3`,产物已经是 `Dictionary3::pack` 写出的 PYD4 ——
+//! 现在只有一种可写的二进制格式。
 
 use std::time::Instant;
 

@@ -43,6 +43,8 @@ pub const MAGIC3_V1: &[u8; 8] = b"PYD3\x00\x00\x00\x01";
 const REC3: usize = 8;
 /// 桶表条目:桶键池偏移、起始记录号。
 const BUCKET: usize = 8;
+/// PYD4 词池里的宽字哨兵:该槽位不是定长正文,后两字节是宽字池偏移。
+const WIDE: u8 = 0xFF;
 /// 版本 1 头部长度:魔数 + 词形数、词频总和、记录数、词池长、桶数、桶键池长。
 const HEAD3_V1: usize = MAGIC3.len() + 4 + 8 + 16;
 /// 版本 2 头部长度:再追加例外记录数、例外尾音池长度、默认读音表长度。
@@ -1876,22 +1878,33 @@ impl Dictionary3 {
     /// `words` 是 `(词, 词频, 读音键)` 的列表,**同一个词可以有多条**——多音词
     /// (`哀乐 ai'le` / `ai'yue`)的每个读音各算一条记录,它们共享词池里的一份词形。
     /// 桶按 `(词长, 前两个读音)` 建,所以每条记录只进一个桶,桶内不重复。
+    /// 物化成 PYD4 二进制。
+    ///
+    /// `words` 是 `(词, 词频, 读音键)` 的列表,**同一个词可以有多条**——多音词
+    /// 每个读音各算一条记录,它们共享词池里的一份词形。桶按 `(词长, 前两个读音)` 建,
+    /// 所以每条记录只进一个桶,桶内不重复。
+    ///
+    /// 布局与 `lueying-dict/scripts/experiments/pyd4_encode.py` 逐字节一致:
+    ///
+    /// ```text
+    /// 头 64 字节  魔数 8 | 词形数 u32 | 词频总和 u64 | 记录数 u32 | 音节数 u32 | 词长数 u32
+    ///            | 桶数 u32 | 例外数 u32 | 尾音池长 u32 | 默认表长 u32
+    ///            | 词频上限 u32 | 词池长 u32 | 宽字池长 u32 | 定长 u8 | 词频位宽 u8 | 填充 u16
+    /// 音节表    每个音节 UTF-8 + NUL,按字节升序
+    /// 词长表    每桶一种词长,升序,每项 1 字节
+    /// 桶位图    (词长数 × 音节数 × 音节数) 位,桶存在则置位
+    /// 桶长度    每桶 u16,记录数
+    /// 记录      每记录 1 字节词频码(8 位对数分档)
+    /// 词池      定长 `3 × 词长` 字节/记录,不存偏移、不存 NUL
+    /// 宽字池    非 3 字节字(扩展 B 区)的正文,UTF-8 + NUL;词池里用 0xFF + u16 偏移引用
+    /// 例外位图  每记录 1 位
+    /// 例外偏移  每条例外记录一个 u32,指向尾音池
+    /// 尾音池    真实尾音,音节用 `'`、多条用 `;`,NUL 结尾
+    /// 默认表    每字 u32 码点 + 默认读音 + NUL
+    /// ```
     pub fn pack(words: &[(String, u64, String)]) -> Vec<u8> {
-        // 词池按词形去重:同一词的多个读音共享一份词形。
-        let mut word_at: HashMap<&str, u32> = HashMap::new();
-        let mut data = Vec::new();
-        for (word, _, _) in words {
-            word_at.entry(word.as_str()).or_insert_with(|| {
-                let off = data.len() as u32;
-                data.extend_from_slice(word.as_bytes());
-                data.push(0);
-                off
-            });
-        }
-        // 与 PYD2 的 total_weight 同口径:按记录求和,不是按词形去重。
-        // 多音词的两条记录在 PYD2 里各占一份频次,这里也必须各算一次,
-        // 否则先验归一化会整体漂移。
-        let total: u64 = words.iter().map(|(_, freq, _)| (*freq).max(1)).sum();
+        const STRIDE: usize = 3;
+        const HEAD4: usize = 64;
         let mut seen_word: HashMap<&str, u64> = HashMap::new();
         for (word, freq, _) in words {
             let slot = seen_word.entry(word.as_str()).or_insert(0);
@@ -1908,9 +1921,13 @@ impl Dictionary3 {
         let default: HashMap<char, &str> = counts
             .into_iter()
             .map(|(c, seen)| {
+                // 平票取字典序**最大**的音节,与 `scripts/pyd3.py` 的
+                // `max(seen.items(), key=lambda kv: (kv[1], kv[0]))` 一致。
+                // 反过来取最小会让「说」的默认变成 shuo,「不亦说乎」白白多出
+                // 一条例外记录 —— 两份编码器就在这一点上分叉。
                 let best = seen
                     .into_iter()
-                    .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
+                    .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)))
                     .map(|(s, _)| s)
                     .unwrap_or("");
                 (c, best)
@@ -1920,37 +1937,100 @@ impl Dictionary3 {
         let mut buckets: HashMap<String, Vec<usize>> = HashMap::new();
         let mut stored: HashSet<&str> = HashSet::new();
         for (i, (word, _, key)) in words.iter().enumerate() {
-            let Some(name) = bucket_name_of(word, key) else {
+            let Some(bucket) = bucket_name_of(word, key) else {
                 continue;
             };
             stored.insert(word.as_str());
-            buckets.entry(name).or_default().push(i);
+            buckets.entry(bucket).or_default().push(i);
+        }
+        let count = stored.len();
+        // 与 PYD2 的 total_weight 同口径:按记录求和,不是按词形去重。
+        let total: u64 = words.iter().map(|(_, freq, _)| (*freq).max(1)).sum();
+
+        // ---- 桶位图的两条坐标轴:音节表与词长表 ----
+        /// 桶名 → (词长, 首读音, 次读音)。单字桶没有第二段,次读音回落到首读音。
+        fn split(bucket: &str) -> (u8, &str, &str) {
+            let len = bucket.as_bytes()[0];
+            let body = &bucket[1..];
+            match body.split_once('\u{1}') {
+                Some((first, second)) => (len, first, second),
+                None => (len, body, body),
+            }
         }
         let mut names: Vec<String> = buckets.keys().cloned().collect();
-        names.sort();
-        let mut recs = Vec::with_capacity(words.len() * REC3);
-        let mut table = Vec::with_capacity(names.len() * BUCKET);
-        let mut keys = Vec::new();
-        let mut records = 0usize;
-        let mut bits: Vec<bool> = Vec::new();
-        let mut offsets = Vec::new();
-        let mut tails = Vec::new();
-        let mut tail_at: HashMap<String, u32> = HashMap::new();
+        // 音节用自己的 String 存:下一步要排序 `names`,不能让音节借着它的生命周期。
+        let mut syllables: Vec<String> = Vec::new();
         for name in &names {
-            let mut idx = buckets[name].clone();
+            let (_, first, second) = split(name);
+            syllables.push(first.to_string());
+            syllables.push(second.to_string());
+        }
+        syllables.sort_unstable();
+        syllables.dedup();
+        let sid: HashMap<&str, usize> = syllables
+            .iter()
+            .enumerate()
+            .map(|(i, syllable)| (syllable.as_str(), i))
+            .collect();
+        let nsyl = syllables.len();
+        let mut lens: Vec<u8> = names.iter().map(|name| split(name).0).collect();
+        lens.sort_unstable();
+        lens.dedup();
+        let lid: HashMap<u8, usize> = lens.iter().enumerate().map(|(i, l)| (*l, i)).collect();
+        let cells = lens.len() * nsyl * nsyl;
+        // 桶序 = 位图坐标升序,读取端靠这条从位图还原桶。
+        names.sort_by_key(|name| {
+            let (len, first, second) = split(name);
+            lid[&len] * nsyl * nsyl + sid[first] * nsyl + sid[second]
+        });
+
+        // ---- 词频:8 位对数分档。0 是 1,255 是词典里的最大词频 ----
+        const FREQ_BITS: u8 = 8;
+        let freq_max = words
+            .iter()
+            .filter(|(word, _, _)| stored.contains(word.as_str()))
+            .map(|(word, _, _)| seen_word[word.as_str()])
+            .max()
+            .unwrap_or(2)
+            .max(2);
+        let hi = (freq_max as f64).log2().max(1.0);
+        let steps = ((1u32 << FREQ_BITS) - 1) as f64;
+        let code = |freq: u64| -> u8 {
+            if freq <= 1 {
+                return 0;
+            }
+            (((freq as f64).log2() / hi) * steps)
+                .round()
+                .clamp(0.0, steps) as u8
+        };
+
+        let mut bitmap = vec![0u8; cells.div_ceil(8)];
+        let mut sizes: Vec<u16> = Vec::with_capacity(names.len());
+        let mut records: Vec<u8> = Vec::new();
+        let mut pool: Vec<u8> = Vec::new();
+        let mut wide: Vec<u8> = Vec::new();
+        let mut wide_at: HashMap<&str, u32> = HashMap::new();
+        let mut bits: Vec<bool> = Vec::new();
+        let mut exc_offsets: Vec<u8> = Vec::new();
+        let mut tails: Vec<u8> = Vec::new();
+        let mut tail_at: HashMap<String, u32> = HashMap::new();
+        let mut tail_count = 0usize;
+        for name in &names {
+            let (len, first, second) = split(name);
+            let cell = lid[&len] * nsyl * nsyl + sid[first] * nsyl + sid[second];
+            bitmap[cell / 8] |= 1 << (cell % 8);
+            let idx_of = &buckets[name.as_str()];
+            let mut idx = idx_of.clone();
             idx.sort_by(|&a, &b| {
                 let (wa, wb) = (words[a].0.as_str(), words[b].0.as_str());
                 // 按词形最大值排序:多音词在某个桶里的原始词频可能很低,
                 // 但显示的是全词最大词频,顺序必须按显示值来。
                 seen_word[wb].cmp(&seen_word[wa]).then(wa.cmp(wb))
             });
-            table.extend_from_slice(&(keys.len() as u32).to_le_bytes());
-            table.extend_from_slice(&(records as u32).to_le_bytes());
-            keys.extend_from_slice(name.as_bytes());
-            keys.push(0);
             // 同一个词形的多条读音可能落进同一个桶(三字以上、只有后两个字
             // 读音不同)。桶里按词形只留一条,词频取全词最大值,否则查询会
             // 返回重复候选,体积也被重复记录撑大。
+            let mut rows: Vec<(&str, u64, Vec<String>, bool)> = Vec::new();
             let mut emitted: HashSet<&str> = HashSet::new();
             for i in idx {
                 let word = words[i].0.as_str();
@@ -1961,7 +2041,7 @@ impl Dictionary3 {
                 // 这样「不得了 le/liao」这种同桶双尾音两个都能查到。
                 let mut tail_set: Vec<String> = Vec::new();
                 let mut exception = false;
-                for j in buckets[name].iter().copied() {
+                for j in idx_of.iter().copied() {
                     if words[j].0 != word {
                         continue;
                     }
@@ -1980,28 +2060,52 @@ impl Dictionary3 {
                 }
                 tail_set.sort();
                 tail_set.dedup();
+                rows.push((word, seen_word[word], tail_set, exception));
+            }
+            // 桶内顺序按**量化后**的词频排,读取端只认文件里的码值。
+            rows.sort_by(|a, b| code(b.1).cmp(&code(a.1)).then(a.0.cmp(b.0)));
+            sizes.push(rows.len() as u16);
+            let stride = STRIDE * len as usize;
+            for (word, freq, tail_set, exception) in rows {
+                records.push(code(freq));
+                if word.chars().all(|c| c.len_utf8() == STRIDE) {
+                    pool.extend_from_slice(word.as_bytes());
+                } else {
+                    // 扩展 B 区的字是 4 字节 UTF-8,定长槽放不下:槽位写 0xFF
+                    // 哨兵(合法 UTF-8 里不会出现),正文进宽字池。
+                    let off = *wide_at.entry(word).or_insert_with(|| {
+                        let at = wide.len() as u32;
+                        wide.extend_from_slice(word.as_bytes());
+                        wide.push(0);
+                        at
+                    });
+                    let base = pool.len();
+                    pool.resize(base + stride, WIDE);
+                    pool[base + 1] = (off & 0xFF) as u8;
+                    pool[base + 2] = ((off >> 8) & 0xFF) as u8;
+                }
                 bits.push(exception);
                 if exception {
                     let packed = tail_set.join(";");
-                    let off = if let Some(&off) = tail_at.get(&packed) {
-                        off
-                    } else {
-                        let off = tails.len() as u32;
+                    let off = *tail_at.entry(packed.clone()).or_insert_with(|| {
+                        let at = tails.len() as u32;
                         tails.extend_from_slice(packed.as_bytes());
                         tails.push(0);
-                        tail_at.insert(packed, off);
-                        off
-                    };
-                    offsets.extend_from_slice(&off.to_le_bytes());
+                        at
+                    });
+                    exc_offsets.extend_from_slice(&off.to_le_bytes());
+                    tail_count += 1;
                 }
-                recs.extend_from_slice(&word_at[word].to_le_bytes());
-                recs.extend_from_slice(
-                    &(seen_word[word].min(u32::MAX as u64) as u32).to_le_bytes(),
-                );
-                records += 1;
             }
         }
-        let count = stored.len();
+        let record_count = records.len();
+        let mut exc_bitmap = vec![0u8; record_count.div_ceil(8)];
+        for (i, &set) in bits.iter().enumerate() {
+            if set {
+                exc_bitmap[i / 8] |= 1 << (i % 8);
+            }
+        }
+
         let mut default_data = Vec::new();
         let mut default_items: Vec<(char, &str)> = default.iter().map(|(&c, &s)| (c, s)).collect();
         default_items.sort_by_key(|&(c, _)| c);
@@ -2010,39 +2114,54 @@ impl Dictionary3 {
             default_data.extend_from_slice(syllable.as_bytes());
             default_data.push(0);
         }
-        let mut bitmap = vec![0u8; bits.len().div_ceil(8)];
-        for (i, &set) in bits.iter().enumerate() {
-            if set {
-                bitmap[i / 8] |= 1 << (i % 8);
-            }
+        let mut syl_bytes = Vec::with_capacity(nsyl * 4);
+        for syllable in &syllables {
+            syl_bytes.extend_from_slice(syllable.as_bytes());
+            syl_bytes.push(0);
         }
+
         let mut out = Vec::with_capacity(
-            HEAD3
-                + recs.len()
-                + data.len()
-                + table.len()
-                + keys.len()
+            HEAD4
+                + syl_bytes.len()
+                + lens.len()
                 + bitmap.len()
-                + offsets.len()
+                + sizes.len() * 2
+                + records.len()
+                + pool.len()
+                + wide.len()
+                + exc_bitmap.len()
+                + exc_offsets.len()
                 + tails.len()
                 + default_data.len(),
         );
-        out.extend_from_slice(MAGIC3);
+        out.extend_from_slice(MAGIC4);
         out.extend_from_slice(&(count as u32).to_le_bytes());
         out.extend_from_slice(&total.to_le_bytes());
-        out.extend_from_slice(&(records as u32).to_le_bytes());
-        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(record_count as u32).to_le_bytes());
+        out.extend_from_slice(&(nsyl as u32).to_le_bytes());
+        out.extend_from_slice(&(lens.len() as u32).to_le_bytes());
         out.extend_from_slice(&(names.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(keys.len() as u32).to_le_bytes());
-        out.extend_from_slice(&((offsets.len() / 4) as u32).to_le_bytes());
+        out.extend_from_slice(&(tail_count as u32).to_le_bytes());
         out.extend_from_slice(&(tails.len() as u32).to_le_bytes());
         out.extend_from_slice(&(default_data.len() as u32).to_le_bytes());
-        out.extend_from_slice(&recs);
-        out.extend_from_slice(&data);
-        out.extend_from_slice(&table);
-        out.extend_from_slice(&keys);
+        out.extend_from_slice(&(freq_max as u32).to_le_bytes());
+        out.extend_from_slice(&(pool.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(wide.len() as u32).to_le_bytes());
+        out.push(STRIDE as u8);
+        out.push(FREQ_BITS);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        debug_assert_eq!(out.len(), HEAD4, "PYD4 头必须正好 64 字节");
+        out.extend_from_slice(&syl_bytes);
+        out.extend_from_slice(&lens);
         out.extend_from_slice(&bitmap);
-        out.extend_from_slice(&offsets);
+        for size in &sizes {
+            out.extend_from_slice(&size.to_le_bytes());
+        }
+        out.extend_from_slice(&records);
+        out.extend_from_slice(&pool);
+        out.extend_from_slice(&wide);
+        out.extend_from_slice(&exc_bitmap);
+        out.extend_from_slice(&exc_offsets);
         out.extend_from_slice(&tails);
         out.extend_from_slice(&default_data);
         out
@@ -2157,7 +2276,18 @@ mod tests {
         got.sort();
         let mut want: Vec<(String, u64)> = sorted().into_iter().map(|(w, f, _)| (w, f)).collect();
         want.sort();
-        assert_eq!(got, want);
+        assert_eq!(got.len(), want.len(), "词形数不同");
+        // PYD4 把词频压成 8 位对数分档,还原值是同一档内的近似值。
+        let step = 2f64.powf((9620f64).log2() / 255.0);
+        for ((got_word, got_freq), (want_word, want_freq)) in got.iter().zip(&want) {
+            assert_eq!(got_word, want_word);
+            let low = *want_freq as f64 / step - 1.0;
+            let high = *want_freq as f64 * step + 1.0;
+            assert!(
+                (*got_freq as f64) >= low && (*got_freq as f64) <= high,
+                "{got_word} 词频 {got_freq} 偏离 {want_freq} 超过一档"
+            );
+        }
         assert_eq!(d.len(), 4);
         assert_eq!(d.total_weight(), 9620);
     }
@@ -2267,18 +2397,21 @@ mod tests {
         assert!(!d.has_extension(&[Unit::full("ni"), Unit::full("hao")]));
     }
 
-    /// 旧路径:收集全部命中后整体排序、按词池偏移去重。归并路径必须逐条一致。
+    /// 旧路径:收集全部命中后整体排序、按**词形**去重。归并路径必须逐条一致。
+    ///
+    /// 去重键是词形,不是词池偏移:偏移是 PYD3 的存储细节,PYD4 的偏移由桶基址
+    /// 推算,拿它当身份会随桶序变化,参照实现就跟着实现一起漂。
     fn brute_lookup<'a>(d: &'a Dictionary3, units: &[Unit<'_>]) -> Vec<Match<'a>> {
         let abbrev = units.iter().any(|u| u.abbrev);
         let buckets = d.bucket_scan(units.len(), units[0], units.get(1).copied());
         let mut out: Vec<Match<'a>> = Vec::new();
-        let mut seen: HashMap<usize, usize> = HashMap::new();
+        let mut seen: HashMap<&'a str, usize> = HashMap::new();
         for bucket in buckets.iter() {
             let Some((first, second)) = d.bucket_names(bucket) else {
                 continue;
             };
             for i in d.bucket_start(bucket)..d.bucket_end(bucket) {
-                let entry = d.at(i);
+                let entry = d.at_in(bucket, i);
                 let Some(picked) = d.match_record(i, entry.word, units, first, second) else {
                     continue;
                 };
@@ -2289,7 +2422,7 @@ mod tests {
                     syllable_count: units.len(),
                     abbreviated: abbrev,
                 };
-                match seen.get(&d.record(i).0) {
+                match seen.get(at.word) {
                     Some(&old) => {
                         let exact = exact_units(&at.syllables, at.syllable_count, units);
                         let was = exact_units(out[old].syllables(), out[old].syllable_count, units);
@@ -2298,7 +2431,7 @@ mod tests {
                         }
                     }
                     None => {
-                        seen.insert(d.record(i).0, out.len());
+                        seen.insert(at.word, out.len());
                         out.push(at);
                     }
                 }

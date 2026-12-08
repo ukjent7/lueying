@@ -51,6 +51,61 @@ impl std::fmt::Debug for Reranker {
     }
 }
 
+/// 重排工作量计数,只在 `LY_RERANK_STATS=1` 时累加。
+///
+/// 用来回答一个具体问题:跨按键的前缀缓存到底有没有命中。前缀是**已上屏**的
+/// 上下文,不是正在打的拼音,所以同一个词在几个按键之间反复打分时,前缀应当
+/// 逐 token 复用;命不中就意味着每次决策都在重跑 19 个字符的上下文。
+pub mod stats {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub static CALLS: AtomicU64 = AtomicU64::new(0);
+    /// 前缀整段重算(未命中)。
+    pub static PREFIX_FRESH: AtomicU64 = AtomicU64::new(0);
+    /// 前缀 token 完全相同,整段复用。
+    pub static PREFIX_SAME: AtomicU64 = AtomicU64::new(0);
+    /// 新前缀以旧前缀开头,只补算新增位置。
+    pub static PREFIX_EXTEND: AtomicU64 = AtomicU64::new(0);
+    /// 前缀新算 / 复用掉的 token 数。
+    pub static PREFIX_TOKENS_RUN: AtomicU64 = AtomicU64::new(0);
+    pub static PREFIX_TOKENS_REUSED: AtomicU64 = AtomicU64::new(0);
+    /// 候选:条数、尾音新跑的字符、接上上一次决策省掉的字符。
+    pub static CANDIDATES: AtomicU64 = AtomicU64::new(0);
+    pub static TAIL_CHARS: AtomicU64 = AtomicU64::new(0);
+    pub static TAIL_SPLICED: AtomicU64 = AtomicU64::new(0);
+
+    pub fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LY_RERANK_STATS").is_ok_and(|value| value == "1"))
+    }
+
+    pub fn bump(counter: &AtomicU64, by: u64) {
+        if on() {
+            counter.fetch_add(by, Ordering::Relaxed);
+        }
+    }
+
+    pub fn report() {
+        if !on() {
+            return;
+        }
+        let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        eprintln!(
+            "重排工作量:调用 {}  前缀[新算 {} / 复用 {} / 补算 {}]  token[新算 {} / 复用 {}]  候选 {} 条  尾音[新跑 {} / 接续 {}]",
+            get(&CALLS),
+            get(&PREFIX_FRESH),
+            get(&PREFIX_SAME),
+            get(&PREFIX_EXTEND),
+            get(&PREFIX_TOKENS_RUN),
+            get(&PREFIX_TOKENS_REUSED),
+            get(&CANDIDATES),
+            get(&TAIL_CHARS),
+            get(&TAIL_SPLICED),
+        );
+    }
+}
+
 /// A model plus the prefix it last ran, so that typing does not re-run the committed text.
 ///
 /// The prefix is the expensive half of a short decision — nineteen characters of context cost about
@@ -78,6 +133,12 @@ pub struct Reranker {
     /// between keystrokes instead of allocating it for every decision.
     pub(crate) scores_scratch: Vec<f32>,
     scratch: BatchScratch,
+}
+
+impl Drop for Reranker {
+    fn drop(&mut self) {
+        stats::report();
+    }
 }
 
 impl Reranker {
@@ -353,10 +414,16 @@ impl Reranker {
         // Keyed on the tokens rather than the context string, because two different contexts that
         // truncate to the same window are the same prefix and must not invalidate each other.
         let tokens = self.model.prefix_tokens(context, longest);
+        stats::bump(&stats::CALLS, 1);
+        stats::bump(&stats::CANDIDATES, indices.clone().count() as u64);
         let matched = self
             .cached
             .as_ref()
             .is_some_and(|(cached, _)| *cached == tokens);
+        if matched {
+            stats::bump(&stats::PREFIX_SAME, 1);
+            stats::bump(&stats::PREFIX_TOKENS_REUSED, tokens.len() as u64);
+        }
         if !matched {
             // 上屏让上下文变长时,旧前缀仍逐 token 是新前缀的开始:只补算新增的
             // 位置,旧 KV 与末行隐藏状态都留着。候选续跑仍要清空,它们是在旧
@@ -365,15 +432,21 @@ impl Reranker {
                 cached.len() < tokens.len() && tokens.starts_with(cached)
             });
             if extends {
+                let reused = self.cached.as_ref().map_or(0, |(cached, _)| cached.len());
                 let (_, old) = self.cached.take().expect("extend checked above");
                 let prefix = self.model.extend_prefix(&old, &tokens);
                 self.clear_resume();
+                stats::bump(&stats::PREFIX_EXTEND, 1);
+                stats::bump(&stats::PREFIX_TOKENS_RUN, tokens.len().saturating_sub(reused) as u64);
+                stats::bump(&stats::PREFIX_TOKENS_REUSED, reused as u64);
                 self.cached = Some((tokens, prefix));
             } else {
                 self.clear_history();
                 let prefix = self
                     .model
                     .run_prefix_reusing(&tokens, &mut self.scratch.feed_forward);
+                stats::bump(&stats::PREFIX_FRESH, 1);
+                stats::bump(&stats::PREFIX_TOKENS_RUN, tokens.len() as u64);
                 self.cached = Some((tokens, prefix));
             }
         }
@@ -401,6 +474,7 @@ impl Reranker {
         let mut runs: Vec<PlannedRun> = Vec::new();
         for index in indices {
             let tail = self.model.encode_limited(candidates[index], limit);
+            stats::bump(&stats::TAIL_CHARS, tail.len() as u64);
             if tail.is_empty() {
                 candidates_planned.push(false);
                 continue;
@@ -434,6 +508,10 @@ impl Reranker {
                         (known, agreed.min(tail.len() - 1))
                     })
                     .max_by_key(|(_, agreed)| *agreed);
+                stats::bump(
+                    &stats::TAIL_SPLICED,
+                    shared.map_or(0, |(_, agreed)| agreed as u64),
+                );
                 runs.push(PlannedRun {
                     entry: planned.len(),
                     from: shared.filter(|(_, agreed)| *agreed > 0),

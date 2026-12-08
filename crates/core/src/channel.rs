@@ -388,6 +388,21 @@ pub fn is_abbrev_sequence(raw: &str) -> bool {
 /// 无候选时的回删粒度:按最长音节贪心走一遍图。
 pub fn first_path(raw: &str) -> Vec<(usize, usize)> {
     let edges = literal(raw);
+    // 先算「这个位置还能不能走到串尾」,贪心只在走得通的分叉上选。
+    //
+    // 旧实现取最长边,走不动就 `pos += 1` 静默丢字节:`shangu`(shan+gu) 会被
+    // 切成 `shang` 加一个悬空的 `u`。丢掉的字节不进任何区间,于是学习键少一段
+    // (`shangu` 与 `shang` 同键)、回删粒度把它当不可删的尾巴、
+    // `canonical_bounds` 缺一个边界。全量两音节穷举里这类形态有 1,554 处。
+    let mut ok = vec![false; raw.len() + 1];
+    ok[raw.len()] = true;
+    for pos in (0..raw.len()).rev() {
+        ok[pos] = if raw.as_bytes()[pos] == b'\'' {
+            ok[pos + 1]
+        } else {
+            edges[pos].iter().any(|e| ok[e.span.1])
+        };
+    }
     let mut out = Vec::new();
     let mut pos = 0;
     while pos < raw.len() {
@@ -395,11 +410,13 @@ pub fn first_path(raw: &str) -> Vec<(usize, usize)> {
             pos += 1;
             continue;
         }
-        match edges[pos].first() {
+        match edges[pos].iter().find(|e| ok[e.span.1]) {
             Some(e) => {
                 out.push(e.span);
                 pos = e.span.1;
             }
+            // 整串确实拼不出来(末尾多打一个辅音之类):跳过这个字节,与旧行为
+            // 一致 —— 不因为一个坏字节把后面的音节一起丢掉。
             None => pos += 1,
         }
     }

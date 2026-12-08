@@ -53,6 +53,37 @@ fn units(key: &str) -> Vec<Unit<'_>> {
     key.split('\'').map(Unit::full).collect()
 }
 
+/// Rust 写入口必须逐字节复现 Python 编码器的输出。
+///
+/// 这是「单一事实源」的硬证据:编码规则只有一份(Python),Rust 侧只在运行时
+/// 把用户导入的文本词典物化成同一种字节。任何一处布局漂移都会在这里露出来,
+/// 而不是等线上两份词典行为不一致。
+#[test]
+fn rust_writer_reproduces_the_python_encoder() {
+    let words: Vec<(String, u64, String)> = source()
+        .into_iter()
+        .map(|(word, freq, key)| (word, freq, key))
+        .collect();
+    let ours = Dictionary3::pack(&words);
+    let theirs = std::fs::read(fixture("tiny.pyd4")).expect("读不到 tiny.pyd4");
+    if ours != theirs {
+        let at = ours
+            .iter()
+            .zip(&theirs)
+            .position(|(a, b)| a != b)
+            .unwrap_or(ours.len().min(theirs.len()));
+        let from = at.saturating_sub(8);
+        panic!(
+            "字节不一致:Rust {} B,Python {} B,首个差异在 {} 附近\nRust:   {:02x?}\nPython: {:02x?}",
+            ours.len(),
+            theirs.len(),
+            at,
+            &ours[from..(at + 8).min(ours.len())],
+            &theirs[from..(at + 8).min(theirs.len())],
+        );
+    }
+}
+
 /// 夹具本身先自证:文件里的词形集合 == 源表。
 #[test]
 fn word_set_matches_the_source_table() {
