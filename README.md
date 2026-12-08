@@ -30,7 +30,7 @@ Windows 是主要平台。
 
 ## 开发构建
 
-CI 固定使用 [huacnlee/cargo](https://huacnlee.github.io/cargo/zh-CN/) 的版本，编译器仍由 `rust-toolchain.toml` 选择。本地可以用同一入口运行 `python tools/cargo_fork.py check --workspace --locked`。构建命令和产物都在项目范围内，入口下载并校验固定版本，系统的 Cargo 命令照常可用。
+CI 固定使用 [huacnlee/cargo](https://huacnlee.github.io/cargo/zh-CN/) 的版本，编译器仍由 `rust-toolchain.toml` 选择。本地可以用同一入口运行 `python tools/cargo_fork.py check --workspace --locked`。构建命令和产物都在项目范围内，入口下载并校验固定版本。本地也可以把默认 `cargo` 直接换成同一版本（原版保留成 `cargo.rustup`，脚本加 `--uninstall` 回滚）：`curl -fsSL https://huacnlee.github.io/cargo/install.sh | sh -s -- --version 0.103.0-2 --no-guard`。
 
 这个分支把构建缓存放到 Cargo 的共享目录，项目的最终产物仍在各自的 `target`。使用该分支时，实验成果和需要长期保留的产物应放在构建目录之外。CI 从 Cargo 的结构化构建消息取得 TSF DLL，静态 CRT 和 Inno Setup 注册步骤照常执行。
 
