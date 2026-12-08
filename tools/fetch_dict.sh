@@ -17,5 +17,9 @@ fetch() {
   mv "${OUT}/${name}.part" "${OUT}/${name}"
 }
 
+# PYD4 是发布格式:词池定长 3 字节/字、桶索引改音节位图,体积约为 PYD2 的三成,
+# 服务端/设置/打包/安装器都优先它(见 platforms/windows/server/src/imp.rs)。
+fetch 9b5e0ba25c8ed4a217f1dd323d45958e26595a15a663b613da6cd65b9e7cb5df main.pyd4
+# PYD2 保留为回滚档:老版本 exe 只认它。
 fetch 1f52f2f218c08514eaca323c76c16a2a87b00681309eed06c6f1e9276d08d85d main.pyd
 fetch 48c9d38820a85635ade981047725a01146db404a613ab9741beab4ffe11d0545 collocation.bin
