@@ -1,5 +1,7 @@
 # 夜巡自动化（Guildmas Stop D）
 
+> English version: [nightly-patrol.en.md](nightly-patrol.en.md)
+
 本仓库接入了两个 Factory 自动化，组成一条链：定时巡检 → 节日化播报。
 
 | 自动化 | ID | 触发 | 作用 |
