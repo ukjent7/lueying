@@ -86,10 +86,7 @@ fn every_two_syllable_spelling_is_fully_covered() {
         gaps.len()
     );
     for sample in KNOWN_GAP_SAMPLES {
-        assert!(
-            !gaps.contains(*sample),
-            "回归:{sample} 又开始漏字节了"
-        );
+        assert!(!gaps.contains(*sample), "回归:{sample} 又开始漏字节了");
     }
     // 反例必须是「两段都合法、只是贪心选错」,不是生成器造出来的怪串。
     for raw in &gaps {
@@ -119,7 +116,9 @@ fn apostrophes_are_not_holes() {
 #[test]
 fn u_diaeresis_alias_spellings_are_covered() {
     let mut bad = Vec::new();
-    for raw in ["lve", "lue", "nve", "nue", "celve", "celue", "lvelve", "nvelue"] {
+    for raw in [
+        "lve", "lue", "nve", "nue", "celve", "celue", "lvelve", "nvelue",
+    ] {
         let spans = first_path(raw);
         let missing = holes(raw, &spans);
         if !missing.is_empty() {
@@ -152,9 +151,5 @@ fn learning_key_covers_every_typed_byte() {
     ] {
         assert_eq!(key(raw), want, "{raw} 的学习键不对");
     }
-    assert_ne!(
-        key("shangu"),
-        key("shang"),
-        "两个不同输入不许共用学习键"
-    );
+    assert_ne!(key("shangu"), key("shang"), "两个不同输入不许共用学习键");
 }

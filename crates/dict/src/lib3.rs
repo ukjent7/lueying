@@ -268,7 +268,6 @@ pub mod ext_stats {
 }
 
 /// 不存读音的词典。
-
 pub const MAGIC4: &[u8; 8] = b"PYD4\x00\x00\x00\x01";
 const HEAD4: usize = 64;
 /// 词池里宽字词（CJK 扩展 B，UTF-8 四字节）的哨兵；合法 UTF-8 不出现 0xFF。
@@ -380,8 +379,11 @@ fn from_v4(backing: Backing) -> Option<Dictionary3> {
     let mut rec = 0usize;
     let mut poo = 0usize;
     for i in 0..bucket_count {
-        let size = u16::from_le_bytes(bytes[sizes.start + i * 2..sizes.start + i * 2 + 2].try_into().unwrap())
-            as usize;
+        let size = u16::from_le_bytes(
+            bytes[sizes.start + i * 2..sizes.start + i * 2 + 2]
+                .try_into()
+                .unwrap(),
+        ) as usize;
         let len = bytes[lens.start + (cells[i] as usize) / (nsyl * nsyl)] as usize;
         starts.push(rec as u32);
         base.push(poo as u32);
@@ -516,7 +518,7 @@ impl Buckets {
     }
 }
 
-/// 桶名能替 [`Dictionary3::legal_from`] 担保多少个字。
+/// 桶名能替 `match_record`(私有) 担保多少个字。
 ///
 /// 桶名叫「词长 + 第一个读音 + 0x01 + 第二个读音」,是建桶时从词的实际读音算出来的;
 /// 扫描只取「词长等于单元数、且两个读音满足单元约束」的桶。于是桶内每条记录都必然:
@@ -794,7 +796,6 @@ impl Dictionary3 {
         self.v4_at(bucket, i)
     }
 
-
     fn exception_bit(&self, i: usize) -> bool {
         !self.bits.is_empty() && (self.backing[self.bits.start + i / 8] >> (i % 8)) & 1 == 1
     }
@@ -1037,7 +1038,7 @@ impl Dictionary3 {
     /// 所以一次桶扫描就能覆盖全部词条,不需要逐字展开的第二条路径。
     ///
     /// 逐字读音只在桶内做**复核**:同一个桶里的词未必都读得出这串单元,
-    /// 少数还会经多个桶命中(多音字的词),靠 [`Self::legal_from`] 收口。
+    /// 少数还会经多个桶命中(多音字的词),靠 `match_record`(私有) 收口。
     pub fn lookup(&self, units: &[Unit<'_>]) -> Vec<Match<'_>> {
         if units.is_empty() || units.len() > MAX_SYL {
             return Vec::new();
@@ -1245,8 +1246,10 @@ impl Dictionary3 {
             if out.len() >= max_visits {
                 break;
             }
-            let candidates: Vec<usize> =
-                self.v4_scan(len, Unit::full(want[0]), None).iter().collect();
+            let candidates: Vec<usize> = self
+                .v4_scan(len, Unit::full(want[0]), None)
+                .iter()
+                .collect();
             for bucket in candidates {
                 if out.len() >= max_visits {
                     break;

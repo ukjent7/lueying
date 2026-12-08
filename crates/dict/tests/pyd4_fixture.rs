@@ -60,10 +60,7 @@ fn units(key: &str) -> Vec<Unit<'_>> {
 /// 而不是等线上两份词典行为不一致。
 #[test]
 fn rust_writer_reproduces_the_python_encoder() {
-    let words: Vec<(String, u64, String)> = source()
-        .into_iter()
-        .map(|(word, freq, key)| (word, freq, key))
-        .collect();
+    let words: Vec<(String, u64, String)> = source().into_iter().collect();
     let ours = Dictionary3::pack(&words);
     let theirs = std::fs::read(fixture("tiny.pyd4")).expect("读不到 tiny.pyd4");
     if ours != theirs {
@@ -202,7 +199,8 @@ fn exception_tail_does_not_leak_to_other_words() {
         "词键真的是 yue 时必须查到"
     );
     assert!(
-        !dict.lookup(&units("bu'yi'shuo'hu"))
+        !dict
+            .lookup(&units("bu'yi'shuo'hu"))
             .iter()
             .any(|m| m.word == "不亦说乎"),
         "说 的规范音是 shuo,不该按 shuo 命中记为 yue 的词"
@@ -220,7 +218,11 @@ fn abbreviation_expands_and_never_loses_candidates() {
         .collect();
     let hits = dict.lookup(&[Unit::abbrev("n"), Unit::abbrev("h")]);
     let abbrev: BTreeSet<&str> = hits.iter().map(|m| m.word).collect();
-    assert!(full.is_subset(&abbrev), "缩写丢了 {:?}", full.difference(&abbrev).collect::<Vec<_>>());
+    assert!(
+        full.is_subset(&abbrev),
+        "缩写丢了 {:?}",
+        full.difference(&abbrev).collect::<Vec<_>>()
+    );
     for hit in &hits {
         assert!(hit.abbreviated);
         assert_eq!(hit.syllables().len(), hit.word.chars().count());
