@@ -1,0 +1,18 @@
+# 词	词频	读音键 —— 由 scripts/pyd3.py + scripts/pyd4.py 编码成 tiny.pyd4
+你	900000	ni
+好	800000	hao
+你好	700000	ni'hao
+还	600000	hai
+还	590000	huan
+回	500000	hui
+回去	450000	hui'qu
+还回去	400000	hai'hui'qu
+不	350000	bu
+说	340000	shuo
+不亦说乎	3000	bu'yi'yue'hu
+长安行	200	chang'an'xing
+长安行	900	chang'an'hang
+阿嬷	150	a'ma
+泥好	700000	ni'hao
+中国	10000	zhong'guo
+国人	10000	guo'ren
