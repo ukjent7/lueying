@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""掠影词典构建：语料统计 + 上下文读音 → 多档 main.tsv / main.pyd。
+"""掠影词典构建：语料统计 + 拼音词表 → 多档 TSV、PYD2 和 PYD3。
 
-词条与词频只来自 scan.py 的语料统计，混合权重在开发集上学出来；读音优先取 annotate.py
-在真实句子上得到的分布，其次是词级词表（phrase-pinyin-data、CC-CEDICT），最后
-按最长匹配拼接。词典档位由同一条效用排序截断：
+根据语料统计选词并计算词频。读音由词级词表（phrase-pinyin-data、CC-CEDICT）提供，
+缺少整词读音时按最长匹配拼接。词典档位由同一条效用排序截断：
 
     效用 = 混合概率 × 词表可信度 × 解码必要性
 
@@ -28,6 +27,8 @@ import zlib
 from collections import Counter, defaultdict
 
 from legal_syllables import LEGAL_SYLLABLES
+from pyd3 import MAX_SYL, pack_pyd3
+from pyd4 import pack_pyd4
 
 MAGIC = b"PYD2\x00\x00\x00\x01"
 HANZI = re.compile(r"^[一-鿿]+$")
@@ -56,13 +57,8 @@ WEB_SPIKE_RATIO = 8.0
 SPIKE = 5.0
 LONE = 0.5e-6
 MIN_SHARE = 0.08
-MIN_OBSERVED = 4
-AMBIGUOUS = 0.97
-# 规范字表也收的异读，g2pW 却几乎只给它：血液 → xie'ye。
-MAINLAND = {("血", "xie"): "xue", ("熟", "shou"): "shu"}
-NEED_LIMIT = 600_000
 WEB_MIN_DF = 8
-# 单字读音占比下限：规范字表收录的读音即使语料罕见也要能打出来。
+# 保留罕见的规范字读音，且给它可用的词频下限。
 CHAR_FLOOR = 0.002
 COMBINING_V = {"ǖ": "v", "ǘ": "v", "ǚ": "v", "ǜ": "v", "ü": "v"}
 
@@ -244,24 +240,30 @@ def dev_tokens(path: str, exclude: str) -> Counter:
 
 
 def learn_weights(paths: list[str], tokens: Counter, rounds: int = 200) -> list[float]:
-    """EM 求混合权重：让线性插值的 unigram 在开发集上似然最大。"""
-    probs: list[dict[str, float]] = []
-    for path in paths:
+    """EM 求混合权重：各源的词次排成矩阵，保留原来的更新轮数。"""
+    import numpy as np
+
+    counts = np.fromiter(tokens.values(), dtype=np.float64, count=len(tokens))
+    mass = counts.sum()
+    if not mass:
+        raise ValueError("开发集没有可用于估计语料权重的词次")
+    probs = np.empty((len(paths), len(tokens)), dtype=np.float64)
+    for i, path in enumerate(paths):
         table, total = load_stats(path)
-        probs.append({w: table[w][0] / total for w in tokens if w in table})
-    weights = [1.0 / len(paths)] * len(paths)
-    mass = sum(tokens.values())
+        probs[i] = np.fromiter(
+            (table[w][0] / total if w in table else 0.0 for w in tokens),
+            dtype=np.float64, count=len(tokens),
+        )
+    weights = np.full(len(paths), 1.0 / len(paths))
+    resp = np.empty_like(probs)
     for _ in range(rounds):
-        resp = [0.0] * len(paths)
-        for word, count in tokens.items():
-            parts = [lam * p.get(word, 0.0) for lam, p in zip(weights, probs)]
-            norm = sum(parts)
-            if norm > 0:
-                for i, part in enumerate(parts):
-                    resp[i] += count * part / norm
-        total = sum(resp) or mass
-        weights = [r / total for r in resp]
-    return weights
+        np.multiply(probs, weights[:, None], out=resp)
+        norm = resp.sum(axis=0)
+        np.divide(resp, norm, out=resp, where=norm > 0)
+        resp *= counts
+        totals = resp.sum(axis=1)
+        weights = totals / (totals.sum() or mass)
+    return weights.tolist()
 
 
 def load_seeds(paths: list[str]) -> dict[str, int]:
@@ -383,39 +385,14 @@ class Lexicon:
         return 0.5 / self.tokens if self.tokens else 1e-10
 
 
-def standardize(observed: dict[str, Counter], official: dict[str, list[str]]) -> dict[str, Counter]:
-    """把 g2pW 的台湾读音收敛到普通话：规范字表没有的读音改成表里的唯一读音。"""
-    def syllable(ch: str, s: str) -> str | None:
-        s = MAINLAND.get((ch, s), s)
-        legal = official.get(ch)
-        if not legal or s in legal:
-            return s
-        return legal[0] if len(legal) == 1 else None
-
-    result: dict[str, Counter] = defaultdict(Counter)
-    for word, seen in observed.items():
-        for key, count in seen.items():
-            keys = [syllable(ch, s) for ch, s in zip(word, key.split("'"))]
-            if all(keys):
-                result[word]["'".join(keys)] += count
-    return dict(result)
-
-
-def read_keys(word: str, observed: dict[str, Counter], phrases: dict[str, set[str]],
+def read_keys(word: str, phrases: dict[str, set[str]],
               primary: dict[str, str]) -> list[tuple[str, float]]:
-    """词的读音及占比。语料观测与词表合并，都没有时最长匹配拼接。"""
-    seen = observed.get(word, Counter())
-    total = sum(seen.values())
-    if total < MIN_OBSERVED:
-        seen, total = Counter(), 0
-    # 词表读音保底占一半：观测带模型偏差，词表又漏口语音（还款、都会），两边都留。
-    merged = seen + Counter({key: max(total, 1) for key in phrases.get(word, ())})
-    if merged:
-        total = sum(merged.values())
-        kept = [(k, c / total) for k, c in merged.most_common() if c / total >= MIN_SHARE]
-        norm = sum(s for _, s in kept)
-        if kept:
-            return [(k, s / norm) for k, s in kept]
+    """取词表读音。缺少整词读音时，优先复用较长的已有片段。"""
+    keys = phrases.get(word)
+    if keys:
+        share = 1.0 / len(keys)
+        if share >= MIN_SHARE:
+            return [(key, share) for key in sorted(keys)]
     if len(word) == 1:
         return [(primary[word], 1.0)] if word in primary else []
     parts: list[str] = []
@@ -433,8 +410,6 @@ def read_keys(word: str, observed: dict[str, Counter], phrases: dict[str, set[st
                 found = min(phrases[piece],
                             key=lambda k: (-sum(1 for ch, s in zip(piece, k.split("'"))
                                                if primary.get(ch) == s), k))
-            elif piece in observed and sum(observed[piece].values()) >= MIN_OBSERVED:
-                found = observed[piece].most_common(1)[0][0]
             if found:
                 parts.append(found)
                 i = j
@@ -526,7 +501,6 @@ def main() -> int:
                         help="哪些源算网页抓取（用 --stats 里的标签），空则所有源同一门槛")
     parser.add_argument("--dev", required=True, help="开发集 sampled.jsonl.gz，用来学混合权重")
     parser.add_argument("--exclude", required=True, help="eval-shared-v1.tsv，从开发集里剔除")
-    parser.add_argument("--readings", required=True, help="annotate.py 的输出")
     parser.add_argument("--cache", required=True, help="8105.txt pinyin-data.txt phrase-pinyin.txt cedict.gz")
     parser.add_argument("--colloquial", default="wordlists/colloquial.tsv")
     parser.add_argument("--blocked", default="wordlists/blocked.txt")
@@ -544,7 +518,6 @@ def main() -> int:
     parser.add_argument("--sizes", default="200000,400000,600000,800000", help="多字词条档位")
     parser.add_argument("--min-count", type=int, default=3)
     parser.add_argument("--min-df", type=int, default=2)
-    parser.add_argument("--need", default="", help="导出待注音词表后退出")
     parser.add_argument("--redundant", type=float, default=REDUNDANT, help="解码得出的词的效用折扣")
     parser.add_argument("--charset-gate", type=int, default=1,
                         help="多字词只收 8105 规范字表内的字（0 关闭，用于对照）")
@@ -586,14 +559,6 @@ def main() -> int:
           f"common={len(common)} seeds={len(seed_weight)} agreed={len(agreed)} "
           f"families={ {k: len(v) for k, v in families.items()} }", flush=True)
 
-    with open(args.readings, "rb") as f:
-        observed_all = pickle.load(f)
-    # 不足 MIN_OBSERVED 的观测 read_keys 不会用，先丢掉：几百万个 Counter 占内存最多。
-    observed = standardize({w: c for w, c in observed_all["grams"].items()
-                            if sum(c.values()) >= MIN_OBSERVED}, official)
-    char_seen = standardize(observed_all["chars"], official)
-    del observed_all
-
     em_weights = learn_weights(args.stats, dev_tokens(args.dev, args.exclude))
     names = [os.path.splitext(os.path.basename(p))[0] for p in args.stats]
     if args.weights:
@@ -622,23 +587,7 @@ def main() -> int:
                   web_df=args.min_df_web, web=set(args.web), known=strong)
     p = lex.p
 
-    if args.need:
-        # 实际读音已经一边倒的字（的、在、是）不算多音，别把 GPU 花在它们身上。
-        def ambiguous(ch: str, opts: list[str]) -> bool:
-            seen = char_seen.get(ch)
-            total = sum(seen.values()) if seen else 0
-            return len(opts) > 1 and (total < 50 or max(seen.values()) / total < AMBIGUOUS)
-
-        poly = {ch for ch, opts in {**pinyin_data, **official}.items() if ambiguous(ch, opts)}
-        words = [w for w in lex.supported if 2 <= len(w) <= 6 and HANZI.match(w)
-                 and w not in phrases and any(ch in poly for ch in w)]
-        words.sort(key=lambda w: -p[w])
-        with open(args.need, "w", encoding="utf-8") as f:
-            f.write("\n".join(words[:NEED_LIMIT]))
-        print(f"[need] {min(len(words), NEED_LIMIT)}/{len(words)} {words[:12]}", flush=True)
-        return 0
-
-    # 单字：规范字表全收；读音占比取语料观测，未观测的规范读音保留下限。
+    # 单字全收规范读音，以 pinyin-data 的顺序给常见读音更高的权重。
     primary: dict[str, str] = {}
     char_keys: dict[str, list[tuple[str, float]]] = {}
     for ch in set(official) | set(pinyin_data):
@@ -646,23 +595,15 @@ def main() -> int:
         usual = pinyin_data.get(ch, [])
         options = sorted(official.get(ch) or usual,
                          key=lambda s: usual.index(s) if s in usual else len(usual))
-        seen = char_seen.get(ch, Counter())
-        total = sum(seen.values())
-        shares = {s: (seen.get(s, 0) / total if total else 0.0) for s in options}
-        for s, c in seen.items():
-            if total and c / total >= MIN_SHARE and s not in shares:
-                shares[s] = c / total
-        if not total:
-            shares = {s: 1.0 / (i + 1) ** 2 for i, s in enumerate(options)}
-        ordered = sorted(shares, key=lambda s: -shares[s])
-        primary[ch] = ordered[0]
-        norm = sum(max(v, CHAR_FLOOR) for v in shares.values())
-        char_keys[ch] = [(s, max(shares[s], CHAR_FLOOR) / norm) for s in ordered]
+        primary[ch] = options[0]
+        weights_by_reading = [max(1.0 / (i + 1) ** 2, CHAR_FLOOR) for i in range(len(options))]
+        norm = sum(weights_by_reading)
+        char_keys[ch] = [(key, weight / norm) for key, weight in zip(options, weights_by_reading)]
 
     # 多字候选：语料支持的词 + 词表收录的词。
     candidates: dict[str, list[tuple[str, float]]] = {}
     floor = lex.unseen()
-    pool = {w for w in lex.supported if 2 <= len(w) <= MAX_LEN} | {w for w in common if len(w) <= 6}
+    pool = {w for w in lex.supported if 2 <= len(w) <= MAX_SYL} | {w for w in common if len(w) <= 6}
     gated = 0
     unseen_words: set[str] = set()
     for word in pool:
@@ -673,7 +614,7 @@ def main() -> int:
         if args.charset_gate and not all(ch in official for ch in word):
             gated += 1
             continue
-        keys = read_keys(word, observed, phrases, primary)
+        keys = read_keys(word, phrases, primary)
         if keys:
             candidates[word] = keys
             if word not in p and word not in lex.boundary:
@@ -725,7 +666,8 @@ def main() -> int:
     redundant = sum(1 for w in candidates if not need[w])
     print(f"[select] redundant={redundant} ({redundant/len(candidates):.1%})", flush=True)
 
-    colloquial = load_tsv(args.colloquial)
+    colloquial = [(row[0], row[1]) for row in load_tsv(args.colloquial)]
+    colloquial_words = {word for word, _ in colloquial}
     report = {}
     for size in (int(x) for x in args.sizes.split(",")):
         chosen = set(ranked[:size])
@@ -737,24 +679,40 @@ def main() -> int:
         for word in chosen:
             for key, share in candidates.get(word, []):
                 rows[(word, key)] = max(1, round(p[word] * share * SCALE))
-        for word, key in ((r[0], r[1]) for r in colloquial):
-            best = max((f for (w, _), f in rows.items() if w == word), default=0)
-            if best:
-                rows[(word, key)] = best
+        if colloquial:
+            best = {}
+            for (word, _), freq in rows.items():
+                if word in colloquial_words:
+                    best[word] = max(best.get(word, 0), freq)
+            for word, key in colloquial:
+                if word in best:
+                    rows[word, key] = best[word]
         entries = sorted(((w, k, f) for (w, k), f in rows.items()), key=lambda e: (e[1], -e[2], e[0]))
         tag = f"{size // 1000}k"
         with open(f"{args.out}/main-{tag}.tsv", "w", encoding="utf-8") as f:
             for word, key, freq in entries:
                 f.write(f"{word}\t{freq}\t{key}\n")
         pack_pyd(entries, f"{args.out}/main-{tag}.pyd")
+        packed3 = pack_pyd3(entries, f"{args.out}/main-{tag}.pyd3", primary)
+        # PYD4 从刚写出的 .pyd3 转码：词池定长 3 字节/字，体积约为 PYD3 的一半，
+        # 读取端零拷贝借用不变；编码完自带逐条等价校验。
+        packed4 = pack_pyd4(f"{args.out}/main-{tag}.pyd3", f"{args.out}/main-{tag}.pyd4")
         # 未观测词单独落盘：它们的 freq 是先验不是观测，审查和后续分层都要用。
         with open(f"{args.out}/unseen-{tag}.tsv", "w", encoding="utf-8") as f:
             for word in sorted(w for w in chosen if w in unseen_words):
                 f.write(f"{word}\n")
         mib = os.path.getsize(f"{args.out}/main-{tag}.pyd") / 2**20
+        mib3 = packed3["bytes"] / 2**20
         report[tag] = {"entries": len(entries), "mib": round(mib, 2),
-                       "words": len({w for w, _, _ in entries})}
-        print(f"[pack] {tag} entries={len(entries)} {mib:.2f} MiB", flush=True)
+                       "words": len({w for w, _, _ in entries}),
+                       "pyd3": {"words": packed3["words"], "records": packed3["records"],
+                                "buckets": packed3["buckets"], "exceptions": packed3["exceptions"],
+                                "mib": round(mib3, 2)},
+                       "pyd4": {"words": packed4["words"], "records": packed4["records"],
+                                "buckets": packed4["buckets"], "mib": round(packed4["mib"], 2)}}
+        print(f"[pack] {tag} entries={len(entries)} {mib:.2f} MiB "
+              f"| pyd3 {packed3['words']} 词 {mib3:.2f} MiB "
+              f"| pyd4 {packed4['words']} 词 {packed4['mib']:.2f} MiB", flush=True)
     with open(f"{args.out}/build_report.json", "w", encoding="utf-8") as f:
         json.dump({"tiers": report, "candidates": len(candidates), "redundant": redundant,
                    "mix": dict(zip(map(os.path.basename, args.stats), weights)),
