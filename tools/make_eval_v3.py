@@ -13,7 +13,7 @@
 
 整句级的 fuzzy-clause、typo-clause 保留,作为跨段的对照。
 
-读音与字的合法音节来自 lueying-dict 的 output/main.tsv(词<TAB>频次<TAB>拼音,只取单字行)。
+读音与字的合法音节来自词典构建(`dict/scripts/build.py`)的 output/main.tsv(词<TAB>频次<TAB>拼音,只取单字行)。
 该文件不入库,所以派生结果 dicts/eval-v3-{dev,test}.tsv 入库,
 只有换读音表时才需要重新生成。
 
@@ -237,7 +237,7 @@ HEADER = (
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--readings", type=Path, required=True, help="lueying-dict 的 output/main.tsv")
+    parser.add_argument("--readings", type=Path, required=True, help="词典构建产出的 output/main.tsv")
     parser.add_argument("--dev", type=Path, default=ROOT / "dicts" / "eval-v2-dev.tsv")
     parser.add_argument("--test", type=Path, default=ROOT / "dicts" / "eval-v2-test.tsv")
     args = parser.parse_args()

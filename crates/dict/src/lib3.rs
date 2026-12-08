@@ -622,7 +622,7 @@ impl Dictionary3 {
             }
         }
         // PYD3 读路径已删除:新二进制只认 PYD4。回滚档要先转码
-        // (`lueying-dict/scripts/pyd4.py`) —— 不要在这里加回旧格式分支。
+        // (`dict/scripts/pyd4.py`) —— 不要在这里加回旧格式分支。
         None
     }
     fn u32_at(&self, at: usize) -> u32 {
@@ -1391,7 +1391,7 @@ impl Dictionary3 {
     /// 每个读音各算一条记录,它们共享词池里的一份词形。桶按 `(词长, 前两个读音)` 建,
     /// 所以每条记录只进一个桶,桶内不重复。
     ///
-    /// 布局与 `lueying-dict/scripts/experiments/pyd4_encode.py` 逐字节一致:
+    /// 布局与 `dict/scripts/experiments/pyd4_encode.py` 逐字节一致:
     ///
     /// ```text
     /// 头 64 字节  魔数 8 | 词形数 u32 | 词频总和 u64 | 记录数 u32 | 音节数 u32 | 词长数 u32

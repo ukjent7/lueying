@@ -45,7 +45,7 @@
 
 | 文件 | MiB | 状态 |
 |---|---:|---|
-| `data/main.pyd3` | 13.46 | **已退役**：Rust 读写路径都已删除；要回滚得先用 `lueying-dict/scripts/pyd4.py` 转成 pyd4 |
+| `data/main.pyd3` | 13.46 | **已退役**：Rust 读写路径都已删除；要回滚得先用 `dict/scripts/pyd4.py` 转成 pyd4 |
 | `data/main.pyd4` | **6.62** | **已发布并接线**：`v0.3.0-beta.1` 资产，sha256 `9b5e0ba2…`；`fetch_dict.sh` 已钉；服务端/设置/打包/安装器四处优先它。尺子 `--dict` 与 assets 校验收口已切到 pyd4（2026-12-08） |
 | `data/collocation.bin` | 4.77 | 决策模型 23 维特征依赖它，**训练期间不许动** |
 | `pareto-v2-w4e8-qat.safetensors` | 5.87 | 主口径模型 |
@@ -130,8 +130,8 @@ Python 读取器；这是数据准备管线，不影响尺子与产品。
 | 现在产品怎么选候选 | `platforms/windows/server/src/sync_rerank.rs`（每键）、`crates/core/src/session.rs` |
 | 决策模型怎么接、怎么训 | `crates/rerank/src/decision.rs`、`crates/bench/src/pareto.rs`、`docs/decision-model-experiments.md` |
 | 决策模型的历史实验 | `tools/phrase_fit/`、`docs/decision-model-experiments.md` |
-| 词典体积 / 格式 | `PARETO_PYD4.md` §1–§3、§12（在 lueying-dict 仓） |
-| 词典质量（可达率 / 生存率） | `PARETO_PYD4.md` §4–§6、`scripts/allread_headroom.py` |
+| 词典体积 / 格式 | `dict/docs/PARETO_PYD4.md` §1–§3、§12 |
+| 词典质量（可达率 / 生存率） | `dict/docs/PARETO_PYD4.md` §4–§6、`dict/scripts/allread_headroom.py` |
 | 基准与尺子 | `docs/benchmark-design.md`、`docs/benchmark-data.md`、`tools/bench_accuracy.py` |
 | 哪些实验别重跑 | `docs/benchmark-reevaluation.md` |
 
