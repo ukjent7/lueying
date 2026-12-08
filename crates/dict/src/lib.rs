@@ -237,23 +237,20 @@ impl Dictionary {
 
     /// 打开词典:二进制则 mmap(零解析),否则按 UTF-8 文本解析。
     ///
-    /// 两种二进制都存在:PYD2 把读音键写进词典,PYD3 不存读音。魔数决定走哪条。
+    /// 两种二进制并存:PYD2 把读音键写进词典,PYD4 用「默认音 + 词级例外」还原。
+    /// 魔数决定走哪条。PYD3 已退役,新二进制不再读它。
     pub fn from_path(path: &Path) -> std::io::Result<(Dictionary, usize)> {
         let file = std::fs::File::open(path)?;
         // 只读魔数判断格式;别把几十 MB 的二进制词典先整份读进内存,否则
         // mmap 的启动/峰值内存优势会被抵消。
-        let mut magic = [0u8; lib3::MAGIC3.len()];
+        let mut magic = [0u8; lib3::MAGIC4.len()];
         let mut probe = &file;
         let count = probe.read(&mut magic)?;
-        if count == magic.len()
-            && (&magic == lib3::MAGIC3
-                || &magic == lib3::MAGIC3_V1
-                || &magic == lib3::MAGIC4)
-        {
+        if count == magic.len() && &magic == lib3::MAGIC4 {
             let mapped = unsafe { Mmap::map(&file)? };
             return Self::from_modern(
                 crate::Dictionary3::from_bytes(Backing::Mapped(mapped))
-                    .ok_or_else(|| std::io::Error::other("PYD3/PYD4 词典损坏"))?,
+                    .ok_or_else(|| std::io::Error::other("PYD4 词典损坏"))?,
             );
         }
         // 映射失败(空文件、权限等)时走下面的整份读入。
@@ -276,13 +273,9 @@ impl Dictionary {
         Ok(Self::from_text(&text))
     }
 
-    /// 从二进制字节建立词典(内存来源)。魔术字决定 PYD2/PYD3。
+    /// 从二进制字节建立词典(内存来源)。魔术字决定 PYD2/PYD4。
     pub fn from_binary(bytes: &[u8]) -> Option<Dictionary> {
-        if bytes.len() >= lib3::MAGIC3.len()
-            && (&bytes[..lib3::MAGIC3.len()] == lib3::MAGIC3
-                || &bytes[..lib3::MAGIC3.len()] == lib3::MAGIC3_V1
-                || &bytes[..lib3::MAGIC3.len()] == lib3::MAGIC4)
-        {
+        if bytes.len() >= lib3::MAGIC4.len() && &bytes[..lib3::MAGIC4.len()] == lib3::MAGIC4 {
             let modern = crate::Dictionary3::from_bytes(Backing::Owned(bytes.to_vec()))?;
             return Self::from_modern(modern).ok().map(|(dict, _)| dict);
         }

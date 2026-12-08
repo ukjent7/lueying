@@ -45,22 +45,22 @@
 
 | 文件 | MiB | 状态 |
 |---|---:|---|
-| `data/main.pyd3` | 13.46 | 回滚档（pyd4 已上线，见下） |
+| `data/main.pyd3` | 13.46 | **已退役**：Rust 读写路径都已删除；要回滚得先用 `lueying-dict/scripts/pyd4.py` 转成 pyd4 |
 | `data/main.pyd4` | **6.62** | **已发布并接线**：`v0.3.0-beta.1` 资产，sha256 `9b5e0ba2…`；`fetch_dict.sh` 已钉；服务端/设置/打包/安装器四处优先它。尺子 `--dict` 与 assets 校验收口已切到 pyd4（2026-12-08） |
 | `data/collocation.bin` | 4.77 | 决策模型 23 维特征依赖它，**训练期间不许动** |
 | `pareto-v2-w4e8-qat.safetensors` | 5.87 | 主口径模型 |
 | `data/main.pyd` | 21.50 | 旧格式，只作回滚 |
 | `data/rerank/*` | 37.27 | 旧架构，只作对照臂 |
 
-内存账：现在 55.50 MiB（pyd3+搭配表+8M+25M）→ 目标 17.26 MiB（pyd4+搭配表+决策模型），
+内存账：改造前基线 55.50 MiB（pyd3+搭配表+8M+25M）→ 目标 17.26 MiB（pyd4+搭配表+决策模型），
 **少 38.24 MiB**。换模型占 31.40，换词典占 6.84。
 ### 5.1 尺子、产品、发布三处都量 pyd4（2026-12-08 收口）
 
 | 谁 | 用哪份 | 证据 |
 |---|---|---|
 | **CI 准确率尺子** | `data/main.pyd4`（6.62 MiB） | `tools/bench_accuracy.py:181`（assets）与 `:265`（`--dict`），sha256 钉在 `tools/fetch_dict.sh` |
-| **运行时** | 优先 `main.pyd4`，回滚 `main.pyd3` → `main.pyd` | `platforms/windows/server/src/imp.rs:519` 优先加载列表 |
-| **本轮所有实验** | `data/main.pyd3` | 命令里的 `--dict data/main.pyd3` |
+| **运行时** | 优先 `main.pyd4`，回滚 `main.pyd`（pyd3 已退役） | `platforms/windows/server/src/imp.rs` 优先加载列表 |
+| **本轮所有实验** | `data/main.pyd4` | 命令里的 `--dict data/main.pyd4` |
 | **发布** | `data/main.pyd4`（6.62 MiB） | Release `v0.3.0-beta.1` 资产，`fetch_dict.sh` 钉 `9b5e0ba2…`，实跑下载校验通过 |
 
 **2026-12-08 之前这里是裂的**：尺子量 `main.pyd`（PYD2，11-29），产品跑 `main.pyd3`（12-04），
@@ -118,7 +118,7 @@ Python 读取器；这是数据准备管线，不影响尺子与产品。
 任何结论必须同时写清三件事，缺一条不算数：
 
 1. **走哪个入口**——`decide_unified_realtime` / `rank_with_local_context` / `decide_settled_prefiltered`。
-2. **哪份资产**——`main.pyd3` 还是 `.pyd4`，`w4e8-qat` 还是 `deq-f32`。
+2. **哪份资产**——`main.pyd4` 还是 `main.pyd`，`w4e8-qat` 还是 `deq-f32`。
 3. **什么口径**——语料文件、条数、是否带上文。
 
 反例：曾用级联入口 `decide_settled_prefiltered` 的数字去回答决策模型的问题，入口错、全段错。
@@ -139,5 +139,5 @@ Python 读取器；这是数据准备管线，不影响尺子与产品。
 
 2026-12-08：`target/` **70 GB / 70 个实验目录**，其中约 37 GB 是可再生的
 （`windows-gnu` 15G、`debug` 12G、`dependency-check-windows` 10G、`badge-commit-check` 1G）。
-`data/` 三份词典（pyd4 线上、pyd3/pyd 回滚）+ 搭配表 + 38 MB 级联权重。
+`data/` 两份活词典（pyd4 线上、pyd 回滚；pyd3 已退役）+ 搭配表 + 38 MB 级联权重。
 清 `target` 只删上面四类，别碰 `release`、`pareto*`。
