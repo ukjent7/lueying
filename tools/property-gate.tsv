@@ -1,0 +1,2 @@
+# 修复提交	包名	cargo test 过滤器	属性说明
+997eb6c3	lueying-core	channel_invariants	first_path 两音节穷举不漏字节
