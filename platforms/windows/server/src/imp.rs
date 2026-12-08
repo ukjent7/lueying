@@ -513,9 +513,10 @@ pub(super) fn real_main() {
     let memory = crate::residency::Budget::start();
     // 三档降级:二进制(mmap 零解析) → 文本(兼容旧数据) → 内置迷你词库。
     // 对应 WeType 的 "safe mode, just load buildin dict":词典坏了输入法仍可用。
-    // `main.pyd3` 与 `main.pyd` 只差读音键存不存,查询接口相同,所以谁在都能启动;
-    // 打包时优先放 `.pyd3`,`main.pyd` 留给旧版本回滚。
-    let loaded = ["main.pyd3", "main.pyd", "main.tsv"]
+    // `main.pyd4` / `.pyd3` / `main.pyd` 三者查询接口相同,谁在都能启动;
+    // 打包时优先放 `.pyd4`(6.62 MiB,等价性已验,同质量),`.pyd3`(13.46)与
+    // `main.pyd`(21.50)只为旧版本回滚保留。
+    let loaded = ["main.pyd4", "main.pyd3", "main.pyd", "main.tsv"]
         .iter()
         .find_map(|name| {
             dict_path(name)
@@ -527,6 +528,8 @@ pub(super) fn real_main() {
             dict,
             if name == "main.tsv" {
                 "tsv"
+            } else if name == "main.pyd4" {
+                "pyd4"
             } else if name == "main.pyd3" {
                 "pyd3"
             } else {
