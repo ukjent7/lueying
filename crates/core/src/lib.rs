@@ -12,6 +12,8 @@
 
 mod address;
 mod channel;
+#[cfg(test)]
+mod channel_invariants_tests;
 mod code;
 mod commit_context;
 #[cfg(test)]
