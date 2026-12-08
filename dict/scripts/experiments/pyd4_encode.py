@@ -239,6 +239,7 @@ class Reader:
         if poo != self.pool_len:
             raise ValueError("词池长度与推算不符")
         self.blob = blob
+        self._defaults = None
         self.rank = []
         seen = 0
         for i in range(self.records):
@@ -278,15 +279,20 @@ class Reader:
         return self.blob[self.tails_at + off:stop].decode()
 
     def default(self, ch: str) -> str | None:
-        pos = self.defaults_at
-        while pos < self.end:
-            code, = struct.unpack_from("<I", self.blob, pos)
-            pos += 4
-            stop = self.blob.index(b"\x00", pos)
-            if chr(code) == ch:
-                return self.blob[pos:stop].decode()
-            pos = stop + 1
-        return None
+        # 默认读音表按字乱序，逐字线性扫一遍是 O(表长)；每条记录每个字都要问一次，
+        # 于是整份词典的读取退化成 O(记录 × 字 × 表长)（main.pyd4 实测 582 秒）。
+        # 表只读一次，缓存进字典后同样的读法几秒内跑完。
+        if self._defaults is None:
+            table = {}
+            pos = self.defaults_at
+            while pos < self.end:
+                code, = struct.unpack_from("<I", self.blob, pos)
+                pos += 4
+                stop = self.blob.index(b"\x00", pos)
+                table[chr(code)] = self.blob[pos:stop].decode()
+                pos = stop + 1
+            self._defaults = table
+        return self._defaults.get(ch)
 
     def keys(self, i: int, k: int) -> list[str]:
         length, first, second = self.bucket_name(i)

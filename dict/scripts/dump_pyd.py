@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""读 main.pyd / main.pyd3：词 -> [(key, freq)]，另可模拟 unigram 路径分比较整词 vs 单字拼合。
+"""读 main.pyd / main.pyd3 / main.pyd4：词 -> [(key, freq)]，另可模拟 unigram 路径分比较整词 vs 单字拼合。
 
-PYD3 v2 从桶头、默认读音和例外尾音还原每个完整读音。
-`--check` 核对同名 TSV 的所有 (读音, 词形) 和词频。
+PYD3 v2 与 PYD4 都从桶头、默认读音和例外尾音还原每个完整读音。
+两者的差别在词频：PYD4 存 8 位对数量化档（单调，但会把相邻词频并成一档），
+要精确词频只能用 PYD3 或同名 TSV，所以 `--check` 只认 PYD3。
 """
 import math
 import os
@@ -14,6 +15,7 @@ from legal_syllables import LEGAL_SYLLABLES
 from pyd3 import HEAD3, MAGIC3, MAGIC3_V1
 
 MAGIC = b"PYD2\x00\x00\x00\x01"
+MAGIC4 = b"PYD4\x00\x00\x00\x01"
 WORD_PENALTY = 2.2  # 与 build.py / 引擎同
 SCALE = 1_000_000_000
 
@@ -23,6 +25,8 @@ def load(path):
         blob = f.read()
     if blob[:8] in (MAGIC3, MAGIC3_V1):
         return load3(blob)
+    if blob[:8] == MAGIC4:
+        return load4(blob)
     assert blob[:8] == MAGIC, blob[:8]
     n, dlen = struct.unpack_from("<II", blob, 8)
     recs = blob[16 : 16 + n * 14]
@@ -38,6 +42,25 @@ def load(path):
 
 def load3(blob):
     _words, _records, _buckets, entries = parse3(blob)
+    return entries
+
+
+def load4(blob):
+    """返回 [(键, 词形, 词频档)]。词频档是 0~255 的对数量化值，只保证单调。"""
+    experiments = os.path.join(os.path.dirname(os.path.abspath(__file__)), "experiments")
+    if experiments not in sys.path:
+        sys.path.insert(0, experiments)
+    from pyd4_encode import Reader
+
+    reader = Reader(blob)
+    entries = []
+    for i in range(reader.nbucket):
+        for k in range(reader.sizes[i]):
+            word = reader.word(i, k)
+            code = reader.freq[reader.start[i] + k]
+            # 同桶多读音在 PYD4 里是记录的例外尾音，一个记录可以还原出多个键。
+            for key in reader.keys(i, k):
+                entries.append((key, word, code))
     return entries
 
 
@@ -154,7 +177,7 @@ def check(path):
         with open(path, "rb") as f:
             blob = f.read()
         if blob[:8] != MAGIC3:
-            raise ValueError("完整读音核对需要 PYD3 v2")
+            raise ValueError("完整读音核对需要 PYD3 v2（PYD4 只存词频档）")
         n, records, buckets, entries = parse3(blob)
         total, = struct.unpack_from("<Q", blob, 12)
     except (ValueError, IndexError, struct.error) as err:
