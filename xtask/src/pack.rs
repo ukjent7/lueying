@@ -45,16 +45,17 @@ const PACK_BINS: &[&str] = &[
     "lueying-user.exe",
 ];
 const PACK_DLLS: &[&str] = &["lueying_tsf.dll", "lueying-tsf.dll"];
-/// 默认包带精确词典与原生紧凑搭配表——装完离线即可打字。词典优先打 `.pyd3`
-/// (不存读音键,体积约省四成),但 `.pyd` 仍可接受:两者查询接口相同,服务端
-/// 按 `main.pyd3` → `main.pyd` → `main.tsv` 的顺序找。两档神经重排模型
-/// (约 38 MiB)不随包:设置窗按需下载到用户数据目录,升级不重下(见
+/// 默认包带精确词典与原生紧凑搭配表——装完离线即可打字。发布格式是 `.pyd4`
+/// (定长词池 + 音节位图,体积约为 PYD2 的三成);服务端按
+/// `main.pyd4` → `main.pyd` → `main.tsv` 的顺序找。PYD3 已退役:新二进制的
+/// 读路径删除,包里不再带 `main.pyd3`。两档神经重排模型(约 38 MiB)不随包:
+/// 设置窗按需下载到用户数据目录,升级不重下(见
 /// `platforms/windows/settings/src/models.rs`)。`collocation.bin` 缺失时
 /// 引擎退回纯词频;词典与搭配表由 `tools/fetch_dict.sh` 钉版本。
 /// PP-OCR 模型体积大,同样不随包分发。
-const PACK_DATA: &[&str] = &["main.pyd4", "main.pyd3", "collocation.bin"];
-/// 回滚档:没有 `.pyd4` 用 `.pyd3`,再没有用老格式 `.pyd`,别让缺文件把打包卡死。
-const PACK_DATA_FALLBACK: &[&str] = &["main.pyd3", "main.pyd"];
+const PACK_DATA: &[&str] = &["main.pyd4", "collocation.bin"];
+/// 回滚档:没有 `.pyd4` 就用老格式 `.pyd`,别让缺文件把打包卡死。
+const PACK_DATA_FALLBACK: &[&str] = &["main.pyd"];
 /// 发布体积门禁:只带词典后发布目录约 80 MiB、安装包约 25 MB。
 /// 产品上限是安装包 200 MB;发布目录按当前压缩比约一半折算,只防失控。
 const MAX_PAYLOAD_BYTES: u64 = 400 * 1024 * 1024;
@@ -93,8 +94,8 @@ pub(crate) fn pack(args: PackArgs) -> Result<(), String> {
             copy_file(&source, &args.out, name, &mut files)?;
             continue;
         }
-        // `.pyd4`/`.pyd3` 缺席时逐级回滚,并按原名拷进发布目录(服务端会按顺序找)。
-        if (*name == "main.pyd4" || *name == "main.pyd3")
+        // `.pyd4` 缺席时回滚到 `.pyd`,并按原名拷进发布目录(服务端会按顺序找)。
+        if *name == "main.pyd4"
             && let Some(fallback) = PACK_DATA_FALLBACK
                 .iter()
                 .find(|n| args.data.join(n).exists())
