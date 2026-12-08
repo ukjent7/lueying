@@ -95,7 +95,7 @@ fn survivors_keep_their_relative_order() {
             removed.push(1 + rng.below(count - 1));
         }
         assert_eq!(
-            engine.remove_candidates(&removed),
+            engine.remove_candidates(before_rev, &removed),
             removed.len(),
             "第 {trial} 轮:合法的剪枝集合 {removed:?} 被拒"
         );
@@ -125,6 +125,7 @@ fn protected_candidates_survive_while_their_siblings_go() {
         let guarded_text = engine.candidates()[guarded].clone();
         let sibling_text = engine.candidates()[sibling].clone();
         let before_len = engine.candidates().len();
+        let before_rev = engine.revision();
         let kind = match rng.below(8) {
             0 => {
                 engine.cands[guarded].pinned = true;
@@ -162,7 +163,7 @@ fn protected_candidates_survive_while_their_siblings_go() {
             }
         };
         assert_eq!(
-            engine.remove_candidates(&[guarded, sibling]),
+            engine.remove_candidates(before_rev, &[guarded, sibling]),
             1,
             "第 {trial} 轮:{kind} 该被跳过,同批的普通候选照删"
         );
@@ -186,7 +187,7 @@ fn an_all_protected_batch_changes_nothing() {
     engine.cands[2].quick = true;
     engine.cands[3].trusted = true;
     let before = snapshot(&engine);
-    assert_eq!(engine.remove_candidates(&[1, 2, 3]), 0);
+    assert_eq!(engine.remove_candidates(engine.revision(), &[1, 2, 3]), 0);
     assert_eq!(snapshot(&engine), before);
 }
 
@@ -203,7 +204,11 @@ fn invalid_positions_are_refused_before_anything_moves() {
         vec![3, 3, 4],
         Vec::new(),
     ] {
-        assert_eq!(engine.remove_candidates(&bad), 0, "{bad:?} 不该被接受");
+        assert_eq!(
+            engine.remove_candidates(engine.revision(), &bad),
+            0,
+            "{bad:?} 不该被接受"
+        );
         assert_eq!(snapshot(&engine), before, "{bad:?} 被拒后候选被动过");
     }
 }
@@ -217,7 +222,7 @@ fn a_paged_or_highlighted_list_refuses_pruning() {
         engine.hl = hl;
         let before = snapshot(&engine);
         assert_eq!(
-            engine.remove_candidates(&[1]),
+            engine.remove_candidates(engine.revision(), &[1]),
             0,
             "page={page} hl={hl} 时不该剪"
         );
@@ -237,7 +242,7 @@ fn every_subset_of_four_is_decided_exactly() {
         let before = engine.candidates();
         let rev = engine.revision();
         let removed: Vec<usize> = (0..4).filter(|i| mask & (1 << i) != 0).collect();
-        let count = engine.remove_candidates(&removed);
+        let count = engine.remove_candidates(rev, &removed);
         // 空集无事可做,含首位的集合是形状错误:两者都必须一条不动。
         let legal = !removed.is_empty() && !removed.contains(&0);
         assert_eq!(
@@ -270,8 +275,9 @@ fn pruning_never_changes_what_space_commits() {
         .filter(|&index| engine.prunable(index))
         .collect();
     assert!(!removable.is_empty(), "词典没给出可剪的整串候选,用例失效");
+    let rev = engine.revision();
     assert_eq!(
-        engine.remove_candidates(&removable),
+        engine.remove_candidates(rev, &removable),
         removable.len(),
         "整串候选应当可剪"
     );
@@ -282,4 +288,51 @@ fn pruning_never_changes_what_space_commits() {
         "内联预览还留着被剪那条的切分"
     );
     assert_eq!(engine.process(Key::Space), [Event::Commit(leader)]);
+}
+
+/// 版本号对不上:这批位置属于另一版候选,一条都不许删。
+///
+/// 这是异步决策最典型的竞态 —— 模型算的时候引擎已经换过候选集。
+#[test]
+fn a_stale_revision_prunes_nothing() {
+    let mut engine = synthetic(5);
+    let stale_rev = engine.revision();
+    // 引擎自己往前推一格,调用方手里的版本号就过期了。
+    assert!(engine.promote(1), "先把引擎往前推一格");
+    assert_eq!(engine.revision(), stale_rev + 1);
+    let before = snapshot(&engine);
+    assert_eq!(
+        engine.remove_candidates(stale_rev, &[2, 3]),
+        0,
+        "版本过期的剪枝必须整批作废"
+    );
+    assert_eq!(snapshot(&engine), before, "版本过期的剪枝动过候选");
+    // 用当前版本号重来一次就成立。
+    assert_eq!(engine.remove_candidates(engine.revision(), &[2, 3]), 2);
+}
+
+/// 保护名单只收「有人替它说过话」的候选:纠正候选、次级读法、语气词、刚误选过的
+/// 都是同一串输入的另一种解释,正是模型该判断「哪条不可能」的对象,不该被保护。
+#[test]
+fn alternative_readings_stay_prunable() {
+    for (flag, kind) in [
+        ("rejected", "用户刚误选过"),
+        ("correction", "手误纠正候选"),
+        ("needs_clause_prefix", "只依附前文的语气词"),
+        ("weaker_reading", "次级读法"),
+    ] {
+        let mut engine = synthetic(4);
+        match flag {
+            "rejected" => engine.cands[1].rejected = true,
+            "correction" => engine.cands[1].correction = true,
+            "needs_clause_prefix" => engine.cands[1].needs_clause_prefix = true,
+            _ => engine.cands[1].weaker_reading = true,
+        }
+        let before_rev = engine.revision();
+        assert_eq!(
+            engine.remove_candidates(before_rev, &[1]),
+            1,
+            "{kind} 不在保护名单里,应当可剪"
+        );
+    }
 }

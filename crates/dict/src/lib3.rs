@@ -268,7 +268,6 @@ pub mod ext_stats {
 }
 
 /// 不存读音的词典。
-
 pub const MAGIC4: &[u8; 8] = b"PYD4\x00\x00\x00\x01";
 const HEAD4: usize = 64;
 /// 词池里宽字词（CJK 扩展 B，UTF-8 四字节）的哨兵；合法 UTF-8 不出现 0xFF。
@@ -380,8 +379,11 @@ fn from_v4(backing: Backing) -> Option<Dictionary3> {
     let mut rec = 0usize;
     let mut poo = 0usize;
     for i in 0..bucket_count {
-        let size = u16::from_le_bytes(bytes[sizes.start + i * 2..sizes.start + i * 2 + 2].try_into().unwrap())
-            as usize;
+        let size = u16::from_le_bytes(
+            bytes[sizes.start + i * 2..sizes.start + i * 2 + 2]
+                .try_into()
+                .unwrap(),
+        ) as usize;
         let len = bytes[lens.start + (cells[i] as usize) / (nsyl * nsyl)] as usize;
         starts.push(rec as u32);
         base.push(poo as u32);
@@ -793,7 +795,6 @@ impl Dictionary3 {
     fn at_in(&self, bucket: usize, i: usize) -> Word<'_> {
         self.v4_at(bucket, i)
     }
-
 
     fn exception_bit(&self, i: usize) -> bool {
         !self.bits.is_empty() && (self.backing[self.bits.start + i / 8] >> (i % 8)) & 1 == 1
@@ -1245,8 +1246,10 @@ impl Dictionary3 {
             if out.len() >= max_visits {
                 break;
             }
-            let candidates: Vec<usize> =
-                self.v4_scan(len, Unit::full(want[0]), None).iter().collect();
+            let candidates: Vec<usize> = self
+                .v4_scan(len, Unit::full(want[0]), None)
+                .iter()
+                .collect();
             for bucket in candidates {
                 if out.len() >= max_visits {
                     break;

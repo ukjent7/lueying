@@ -437,7 +437,10 @@ impl Reranker {
                 let prefix = self.model.extend_prefix(&old, &tokens);
                 self.clear_resume();
                 stats::bump(&stats::PREFIX_EXTEND, 1);
-                stats::bump(&stats::PREFIX_TOKENS_RUN, tokens.len().saturating_sub(reused) as u64);
+                stats::bump(
+                    &stats::PREFIX_TOKENS_RUN,
+                    tokens.len().saturating_sub(reused) as u64,
+                );
                 stats::bump(&stats::PREFIX_TOKENS_REUSED, reused as u64);
                 self.cached = Some((tokens, prefix));
             } else {

@@ -30,7 +30,11 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PARENT_TARGET = os.environ.get("PROPERTY_GATE_TARGET", "/home/kk/lueying-ime/target-gate")
+# 父提交那一侧必须用**独立的** CARGO_TARGET_DIR(见下面的坑)。默认放在仓库自己的
+# target/ 下,换台机器也能跑;要指到别处就用 PROPERTY_GATE_TARGET 覆盖。
+PARENT_TARGET = os.environ.get(
+    "PROPERTY_GATE_TARGET", str(ROOT / "target" / "property-gate-parent")
+)
 
 
 def declare_module(tree: Path, rel: str) -> None:
@@ -65,6 +69,16 @@ def run_test(cwd: Path, pkg: str, filt: str, target: str | None) -> tuple[int, s
     return proc.returncode, (proc.stdout + proc.stderr)[-400:]
 
 
+def is_compile_error(tail: str) -> bool:
+    """区分「属性断言失败」和「根本没编过」。
+
+    编译错误也会让 cargo 返回非零,当成「修复前失败」就是把门禁变成空转:
+    这条属性压根没跑起来,却算成了合格。
+    """
+    markers = ("could not compile", "error[E", "error: aborting", "unresolved import")
+    return any(marker in tail for marker in markers)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--list", default="tools/property-gate.tsv")
@@ -92,19 +106,27 @@ def main() -> int:
                 print(f"{fix[:8]} 检出父提交失败: {add.stderr.strip()[:200]}")
                 ok_all = False
                 continue
+            missing = False
             for rel in [f.strip() for f in files.split(",") if f.strip()]:
                 src, dst = ROOT / rel, tmp / rel
                 if not src.exists():
                     print(f"{fix[:8]} 测试文件不存在: {rel}")
                     ok_all = False
+                    missing = True
                     continue
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(src, dst)
                 declare_module(tmp, rel)
+            if missing:
+                print(f"{fix[:8]}  测试文件缺失,这一行判据无效")
+                continue
             before_code, before_tail = run_test(tmp, pkg, filt, PARENT_TARGET)
             after_code, after_tail = run_test(ROOT, pkg, filt, None)
             if before_code != 0 and after_code == 0:
-                verdict = "合格"
+                if is_compile_error(before_tail):
+                    verdict = "修复前编不过(判据无效,不算合格)"
+                else:
+                    verdict = "合格"
             elif before_code == 0:
                 verdict = "修复前也过(属性没覆盖该 bug)"
             else:
