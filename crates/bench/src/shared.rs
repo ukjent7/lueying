@@ -137,7 +137,7 @@ pub(crate) fn input_cost(engine: &mut Engine, expected: &str) -> (i64, i64) {
 }
 
 /// 固定条按 10 字上限截断后的宽度能放几条(1..=9),与产品 UI 的 `strip_capacity` 同口径。
-fn strip_page_size(engine: &Engine) -> usize {
+pub(crate) fn strip_page_size(engine: &Engine) -> usize {
     let metrics = Metrics::standard();
     let estimate = Estimate;
     panel::strip_capacity(

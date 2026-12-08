@@ -364,6 +364,59 @@ impl Engine {
         true
     }
 
+    /// Benchmark-only replay of a scorer-supplied candidate permutation.
+    /// Unlike production reordering, the exported permutation has already passed the
+    /// scorer's own eligibility rules, so this replay only validates vector bounds.
+    #[doc(hidden)]
+    pub fn reorder_candidates_benchmark(&mut self, order: &[usize]) -> bool {
+        if order.len() < 2 || order.is_sorted() {
+            return false;
+        }
+        if order.iter().any(|&index| index >= self.cands.len()) {
+            return false;
+        }
+        let mut slots = order.to_vec();
+        slots.sort_unstable();
+        if slots.windows(2).any(|pair| pair[0] == pair[1]) {
+            return false;
+        }
+        let mut current = slots.clone();
+        for (dest, &original) in order.iter().enumerate() {
+            let Some(relative) = current[dest..].iter().position(|&i| i == original) else {
+                return false;
+            };
+            let source = relative + dest;
+            self.cands.swap(slots[dest], slots[source]);
+            current.swap(dest, source);
+        }
+        let summary_window = self.sentence_summary_window.min(self.cfg.page_size.max(1));
+        crate::sentence_summary::arrange(&mut self.cands, summary_window);
+        self.sync_spans();
+        self.rev = self.rev.wrapping_add(1);
+        true
+    }
+
+    /// Benchmark-only removal of candidates by current display position.
+    /// Stage 2 offline replays use this to measure pruning without changing production policy.
+    #[doc(hidden)]
+    pub fn remove_candidates_benchmark(&mut self, indices: &[usize]) -> bool {
+        let mut indices = indices.to_vec();
+        indices.sort_unstable_by(|a, b| b.cmp(a));
+        if indices.iter().any(|&index| index >= self.cands.len())
+            || indices.windows(2).any(|pair| pair[0] == pair[1])
+        {
+            return false;
+        }
+        for index in indices {
+            self.cands.remove(index);
+        }
+        self.hl = 0;
+        self.page = 0;
+        self.sync_spans();
+        self.rev = self.rev.wrapping_add(1);
+        true
+    }
+
     pub fn highlight(&self) -> usize {
         self.hl
     }

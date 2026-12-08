@@ -20,6 +20,24 @@ fn legacy_embed(model: &SentenceModel, tokens: &[u32], offset: usize) -> Vec<f32
                 let scale = scales[token];
                 values[span].iter().map(|&v| f32::from(v) * scale).collect()
             }
+            Tensor::Quantized4 {
+                values,
+                scales,
+                zeros,
+                group_size,
+            } => {
+                let mut row = Vec::new();
+                crate::lm::math::dequant4_row(
+                    values,
+                    scales,
+                    zeros.as_deref(),
+                    token,
+                    n_embd,
+                    *group_size,
+                    &mut row,
+                );
+                row
+            }
         };
         let position_row = &model.position[position * n_embd..(position + 1) * n_embd];
         for ((out, &t), &p) in row.iter_mut().zip(&token_row).zip(position_row) {

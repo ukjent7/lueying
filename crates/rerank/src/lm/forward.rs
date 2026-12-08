@@ -7,8 +7,8 @@ use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
 use crate::lm::math::{
-    HALF_BLOCK, ROW_BLOCK, dot, dot_block, gelu, gelu_tanh, layer_norm_into, linear_into,
-    log_normalizer, row_blocks, split_qkv_with_suffix_into, widen,
+    HALF_BLOCK, ROW_BLOCK, dequant4_row, dot, dot_block, gelu, gelu_tanh, layer_norm_into,
+    linear_into, log_normalizer, row_blocks, split_qkv_with_suffix_into, widen,
 };
 use crate::lm::model::{Block, FeedForwardScratch, SentenceModel};
 use crate::lm::weights::Tensor;
@@ -629,6 +629,23 @@ impl SentenceModel {
                     Tensor::Quantized { values, scales } => {
                         widen(&values[span], &mut widened);
                         (&widened, Some(scales[index]))
+                    }
+                    Tensor::Quantized4 {
+                        values,
+                        scales,
+                        zeros,
+                        group_size,
+                    } => {
+                        dequant4_row(
+                            values,
+                            scales,
+                            zeros.as_deref(),
+                            index,
+                            n_embd,
+                            *group_size,
+                            &mut widened,
+                        );
+                        (&widened, None)
                     }
                 };
                 let mut dots = [0.0f32; ROW_BLOCK];

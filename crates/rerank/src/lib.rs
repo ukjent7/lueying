@@ -4,6 +4,7 @@
 //! 按键的候选、最多九条。8M 走同步按键路径,25M 只在下文 [`debounce`] 的停顿
 //! 槽位运行;两者共用同一套 [`Fact`] 契约。
 
+pub mod decision;
 pub mod lm;
 
 pub mod debounce;
@@ -16,6 +17,7 @@ mod metrics_tests;
 use std::sync::Arc;
 use std::time::Instant;
 
+use decision::{DecisionCandidate, DecisionHead, feature_matrix};
 pub use lm::ModelError;
 use lm::{CandidateFacts, Reranker, SentenceModel};
 
@@ -236,6 +238,7 @@ pub struct Rerank {
     metrics: Arc<LatencyMetrics>,
 }
 
+#[derive(Clone, Copy)]
 struct ContextScore {
     index: usize,
     fused: f32,
@@ -253,6 +256,65 @@ fn needs_context_evidence(anchor: &Fact, challenger: &Fact) -> bool {
 pub struct ContextRank {
     pub order: Vec<usize>,
     pub gap: Option<f32>,
+}
+
+/// Experimental one-pass ordering for benchmark replays.
+///
+/// `order` is the full reorder of scored slots. `promote` is the head-only decision
+/// for empty context, including the evidence-anchor fast path that has no scored window.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct RealtimeRank {
+    pub order: Vec<usize>,
+    pub promote: Option<usize>,
+}
+
+/// One exactly scored realtime candidate for benchmark feature export.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct RealtimeScore {
+    pub slot: usize,
+    pub index: usize,
+    pub lp: f32,
+    pub fused: f32,
+}
+
+/// Realtime ordering plus the exact scored window behind it.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct RealtimeDetailed {
+    pub order: Vec<usize>,
+    pub promote: Option<usize>,
+    pub scores: Vec<RealtimeScore>,
+}
+
+/// Experimental unified zero-settle output: scored ordering, optional empty-context
+/// head promotion, and original pool indices selected for pruning.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct UnifiedDecision {
+    pub order: Vec<usize>,
+    pub promote: Option<usize>,
+    pub pruned: Vec<usize>,
+    /// Benchmark-only `(candidate index, removal probability)` pairs before thresholding.
+    pub remove_probs: Vec<(usize, f32)>,
+    pub admitted: usize,
+    pub trie_nodes: usize,
+    pub lm_ms: f64,
+    pub head_ms: f64,
+}
+
+fn detailed_scores(scores: &[ContextScore]) -> Vec<RealtimeScore> {
+    scores
+        .iter()
+        .enumerate()
+        .map(|(slot, score)| RealtimeScore {
+            slot,
+            index: score.index,
+            lp: score.conditioned,
+            fused: score.fused,
+        })
+        .collect()
 }
 
 impl Rerank {
@@ -331,14 +393,122 @@ impl Rerank {
         prefilter: Option<&mut Rerank>,
     ) -> Option<usize> {
         let scores = self.context_scores(context, texts, facts, false, budget, prefilter)?;
+        self.pick_scored(texts, facts, left, &scores)
+    }
+
+    fn pick_scored(
+        &self,
+        texts: &[&str],
+        facts: &[Fact],
+        left: Option<&str>,
+        scores: &[ContextScore],
+    ) -> Option<usize> {
         let mut winner = scores.iter().max_by(|a, b| a.fused.total_cmp(&b.fused))?;
         if self.local_disagrees(left, texts, facts, winner.index) {
             winner = scores.iter().find(|score| score.index == 0)?;
         }
         let index = self
-            .restore_evidence_anchor(texts, facts, &scores, winner)
+            .restore_evidence_anchor(texts, facts, scores, winner)
             .unwrap_or(winner.index);
         (index != 0).then_some(index)
+    }
+
+    /// Experimental zero-settle ordering with an explicit comparison budget.
+    ///
+    /// With left context this is `rank_with_local_context` with `budget` replacing the
+    /// settled window. Without context it uses the same fusion inputs as
+    /// `decide_settled`: the evidence-anchor fast path, trusted-head guard,
+    /// same-reading masking, and the unchanged fused score; unlike the settled
+    /// production path it also exposes the full scored ordering for candidate reordering.
+    /// This entry point is benchmark-only and does not change production defaults.
+    #[doc(hidden)]
+    pub fn rank_realtime_budget(
+        &mut self,
+        context: &str,
+        texts: &[&str],
+        facts: &[Fact],
+        left: Option<&str>,
+        budget: (usize, usize),
+        prefilter: Option<&mut Rerank>,
+    ) -> RealtimeRank {
+        let detailed = self.rank_realtime_detailed(context, texts, facts, left, budget, prefilter);
+        RealtimeRank {
+            order: detailed.order,
+            promote: detailed.promote,
+        }
+    }
+
+    /// Detailed form of [`Self::rank_realtime_budget`] for benchmark-only feature export.
+    #[doc(hidden)]
+    pub fn rank_realtime_detailed(
+        &mut self,
+        context: &str,
+        texts: &[&str],
+        facts: &[Fact],
+        left: Option<&str>,
+        budget: (usize, usize),
+        prefilter: Option<&mut Rerank>,
+    ) -> RealtimeDetailed {
+        let started = Instant::now();
+        let result = if !context.is_empty() {
+            self.context_scores(context, texts, facts, true, budget, prefilter)
+                .map_or_else(RealtimeDetailed::default, |scores| {
+                    let rank = self.rank_scored(texts, facts, left, scores.clone());
+                    RealtimeDetailed {
+                        order: rank.order,
+                        promote: None,
+                        scores: detailed_scores(&scores),
+                    }
+                })
+        } else {
+            self.rank_empty_realtime_detailed(context, texts, facts, left, budget)
+        };
+        self.metrics.record(started.elapsed());
+        result
+    }
+
+    fn rank_empty_realtime_detailed(
+        &mut self,
+        context: &str,
+        texts: &[&str],
+        facts: &[Fact],
+        left: Option<&str>,
+        budget: (usize, usize),
+    ) -> RealtimeDetailed {
+        let Some(leader) = facts.first() else {
+            return RealtimeDetailed::default();
+        };
+        if texts.len() != facts.len() {
+            return RealtimeDetailed::default();
+        }
+        if leader.answers_key
+            && !leader.locked
+            && let Some(index) = facts
+                .iter()
+                .position(|fact| fact.evidence_anchor && fact.answers_key && !fact.locked)
+            && index != 0
+            && needs_context_evidence(&facts[index], leader)
+        {
+            return RealtimeDetailed {
+                order: Vec::new(),
+                promote: Some(index),
+                scores: Vec::new(),
+            };
+        }
+        if leader.trusted_dictionary_hit || !leader.answers_key {
+            return RealtimeDetailed::default();
+        }
+        let masked = same_reading(facts);
+        let Some(scores) = self.context_scores(context, texts, &masked, false, budget, None) else {
+            return RealtimeDetailed::default();
+        };
+        let promote = self.pick_scored(texts, &masked, left, &scores);
+        let order = self.rank_scored(texts, &masked, left, scores.clone()).order;
+        RealtimeDetailed {
+            order,
+            promote,
+            scores: detailed_scores(&scores),
+        }
     }
 
     /// Reorder the scored slots using the same batch and objective as head-only promotion.
@@ -387,41 +557,50 @@ impl Rerank {
         let started = Instant::now();
         let result = self
             .context_scores(context, texts, facts, true, SETTLE_BUDGET, prefilter)
-            .map_or_else(ContextRank::default, |mut order| {
-                order.sort_unstable_by(|a, b| {
-                    b.fused
-                        .total_cmp(&a.fused)
-                        .then_with(|| b.index.cmp(&a.index))
-                });
-                let mut vetoed = false;
-                if self.local_disagrees(left, texts, facts, order[0].index) {
-                    // 句末/独立位置更适合挑战者,不要拿它替换直连证据更强的首位。
-                    let head = order
-                        .iter()
-                        .position(|score| score.index == 0)
-                        .expect("leader was scored");
-                    order[..=head].rotate_right(1);
-                    vetoed = true;
-                }
-                if let Some(anchor) = self.restore_evidence_anchor(texts, facts, &order, &order[0])
-                {
-                    let at = order
-                        .iter()
-                        .position(|score| score.index == anchor)
-                        .expect("anchor was scored");
-                    order[..=at].rotate_right(1);
-                    vetoed = true;
-                }
-                let gap = (!vetoed)
-                    .then(|| order.get(1).map(|second| order[0].fused - second.fused))
-                    .flatten();
-                ContextRank {
-                    order: order.into_iter().map(|score| score.index).collect(),
-                    gap,
-                }
+            .map_or_else(ContextRank::default, |order| {
+                self.rank_scored(texts, facts, left, order)
             });
         self.metrics.record(started.elapsed());
         result
+    }
+
+    fn rank_scored(
+        &self,
+        texts: &[&str],
+        facts: &[Fact],
+        left: Option<&str>,
+        mut order: Vec<ContextScore>,
+    ) -> ContextRank {
+        order.sort_unstable_by(|a, b| {
+            b.fused
+                .total_cmp(&a.fused)
+                .then_with(|| b.index.cmp(&a.index))
+        });
+        let mut vetoed = false;
+        if self.local_disagrees(left, texts, facts, order[0].index) {
+            // 句末/独立位置更适合挑战者,不要拿它替换直连证据更强的首位。
+            let head = order
+                .iter()
+                .position(|score| score.index == 0)
+                .expect("leader was scored");
+            order[..=head].rotate_right(1);
+            vetoed = true;
+        }
+        if let Some(anchor) = self.restore_evidence_anchor(texts, facts, &order, &order[0]) {
+            let at = order
+                .iter()
+                .position(|score| score.index == anchor)
+                .expect("anchor was scored");
+            order[..=at].rotate_right(1);
+            vetoed = true;
+        }
+        let gap = (!vetoed)
+            .then(|| order.get(1).map(|second| order[0].fused - second.fused))
+            .flatten();
+        ContextRank {
+            order: order.into_iter().map(|score| score.index).collect(),
+            gap,
+        }
     }
 
     fn local_disagrees(
@@ -469,13 +648,29 @@ impl Rerank {
         {
             return None;
         }
-        let mut budget = max_chars;
-        let mut compared: Vec<usize> = Vec::with_capacity(max_cand);
         let indices: Box<dyn Iterator<Item = usize>> = match prefilter {
             Some(filter) => Box::new(prefiltered_order(context, texts, facts, filter).into_iter()),
             None => Box::new(0..texts.len()),
         };
-        let forced = anchor.filter(|&i| i != 0);
+        let compared =
+            self.window_indices(texts, facts, keep_locked, (max_cand, max_chars), indices)?;
+        self.score_indices(context, texts, facts, compared)
+    }
+
+    fn window_indices(
+        &self,
+        texts: &[&str],
+        facts: &[Fact],
+        keep_locked: bool,
+        (max_cand, max_chars): (usize, usize),
+        indices: impl Iterator<Item = usize>,
+    ) -> Option<Vec<usize>> {
+        let mut budget = max_chars;
+        let mut compared = Vec::with_capacity(max_cand);
+        let forced = facts
+            .iter()
+            .position(|fact| fact.evidence_anchor)
+            .filter(|&i| i != 0);
         let indices = std::iter::once(0)
             .chain(forced)
             .chain(indices.filter(move |&i| i != 0 && Some(i) != forced));
@@ -491,9 +686,16 @@ impl Rerank {
             budget = budget.saturating_sub(chars);
             compared.push(index);
         }
-        if compared.len() < 2 {
-            return None;
-        }
+        (compared.len() >= 2).then_some(compared)
+    }
+
+    fn score_indices(
+        &mut self,
+        context: &str,
+        texts: &[&str],
+        facts: &[Fact],
+        compared: Vec<usize>,
+    ) -> Option<Vec<ContextScore>> {
         let batch: Vec<&str> = compared.iter().map(|&index| texts[index]).collect();
         let scores = self.inner.log_probabilities(context, &batch);
         if scores.len() != compared.len() {
@@ -542,6 +744,283 @@ impl Rerank {
             [anchor.conditioned, winner.conditioned],
         ))
         .then_some(anchor.index)
+    }
+
+    fn window_indices_trie_budget(
+        &self,
+        texts: &[&str],
+        facts: &[Fact],
+        keep_locked: bool,
+        (max_cand, max_nodes): (usize, usize),
+        indices: impl Iterator<Item = usize>,
+    ) -> Option<(Vec<usize>, usize)> {
+        use std::collections::HashMap;
+        let mut nodes = 1usize;
+        let mut children: HashMap<(usize, char), usize> = HashMap::new();
+        let mut compared = Vec::with_capacity(max_cand);
+        let forced = facts
+            .iter()
+            .position(|fact| fact.evidence_anchor)
+            .filter(|&i| i != 0);
+        let indices = std::iter::once(0)
+            .chain(forced)
+            .chain(indices.filter(move |&i| i != 0 && Some(i) != forced));
+        for index in indices {
+            let fact = &facts[index];
+            if !fact.answers_key || (keep_locked && fact.locked) || !self.known_text(texts[index]) {
+                continue;
+            }
+            let mut node = 0usize;
+            let mut fresh = 0usize;
+            let mut additions = Vec::new();
+            for ch in texts[index].chars() {
+                if let Some(&next) = children.get(&(node, ch)) {
+                    node = next;
+                } else {
+                    let next = nodes + fresh;
+                    fresh += 1;
+                    additions.push((node, ch, next));
+                    node = next;
+                }
+            }
+            if compared.len() == max_cand
+                || (fresh > max_nodes.saturating_sub(nodes) && compared.len() >= 2)
+            {
+                break;
+            }
+            for (parent, ch, next) in additions {
+                children.insert((parent, ch), next);
+            }
+            nodes += fresh;
+            compared.push(index);
+        }
+        (compared.len() >= 2).then_some((compared, nodes))
+    }
+
+    /// Experimental unified single-pass zero-settle decision. This benchmark-only path
+    /// scores one trie-node-budgeted window, applies the Set-Transformer residual head,
+    /// and reports pruning decisions under the strict production guardrails.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_unified_realtime(
+        &mut self,
+        context: &str,
+        texts: &[&str],
+        facts: &[Fact],
+        left: Option<&str>,
+        budget: (usize, usize),
+        full: &[bool],
+        head: Option<&DecisionHead>,
+        prune_threshold: f32,
+    ) -> UnifiedDecision {
+        let started = Instant::now();
+        let result = self.decide_unified_inner(
+            context,
+            texts,
+            facts,
+            left,
+            budget,
+            full,
+            head,
+            prune_threshold,
+        );
+        self.metrics.record(started.elapsed());
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decide_unified_inner(
+        &mut self,
+        context: &str,
+        texts: &[&str],
+        facts: &[Fact],
+        left: Option<&str>,
+        budget: (usize, usize),
+        full: &[bool],
+        head: Option<&DecisionHead>,
+        prune_threshold: f32,
+    ) -> UnifiedDecision {
+        if texts.len() != facts.len() || full.len() != texts.len() {
+            return UnifiedDecision::default();
+        }
+        let blank = context.is_empty();
+        let original_facts = facts;
+        let masked;
+        let facts = if blank {
+            masked = same_reading(facts);
+            if let Some(leader) = masked.first() {
+                if leader.answers_key
+                    && !leader.locked
+                    && let Some(index) = masked
+                        .iter()
+                        .position(|fact| fact.evidence_anchor && fact.answers_key && !fact.locked)
+                    && index != 0
+                    && needs_context_evidence(&masked[index], leader)
+                {
+                    return UnifiedDecision {
+                        promote: Some(index),
+                        ..UnifiedDecision::default()
+                    };
+                }
+                if leader.trusted_dictionary_hit || !leader.answers_key {
+                    return UnifiedDecision::default();
+                }
+            }
+            &masked
+        } else {
+            facts
+        };
+        let leader = match facts.first() {
+            Some(leader) => leader,
+            None => return UnifiedDecision::default(),
+        };
+        if leader.locked || !leader.answers_key || !self.known_text(texts[0]) {
+            return UnifiedDecision::default();
+        }
+        let anchor = facts.iter().position(|fact| fact.evidence_anchor);
+        if anchor
+            .is_some_and(|i| facts[i].locked || !facts[i].answers_key || !self.known_text(texts[i]))
+        {
+            return UnifiedDecision::default();
+        }
+        let lm_start = Instant::now();
+        let Some((compared, trie_nodes)) =
+            self.window_indices_trie_budget(texts, facts, !blank, budget, 0..texts.len())
+        else {
+            return UnifiedDecision::default();
+        };
+        let admitted = compared.len();
+        let Some(scores) = self.score_indices(context, texts, facts, compared) else {
+            return UnifiedDecision::default();
+        };
+        let lm_ms = lm_start.elapsed().as_secs_f64() * 1000.0;
+        if scores.len() < 2 {
+            return UnifiedDecision::default();
+        }
+        let mut fused_order = scores.clone();
+        fused_order.sort_unstable_by(|a, b| {
+            b.fused
+                .total_cmp(&a.fused)
+                .then_with(|| b.index.cmp(&a.index))
+        });
+        let head_count = head.map(|_| fused_order.len().min(96)).unwrap_or(0);
+        let mut effective = scores.clone();
+        let mut remove_probs = vec![0.0f32; scores.len()];
+        let mut head_indices = Vec::new();
+        let mut head_ms = 0.0;
+        let selected_storage: Vec<ContextScore>;
+        if let Some(head) = head {
+            let mut chosen: std::collections::HashSet<usize> = fused_order[..head_count]
+                .iter()
+                .map(|score| score.index)
+                .collect();
+            // The head was trained on the admission-order window whose first row is the
+            // engine leader; keep that row even when depth-384 scoring pushes it outside
+            // the fused-score top 96.
+            if !chosen.contains(&0)
+                && let Some(last) = fused_order.get(head_count.saturating_sub(1))
+            {
+                chosen.remove(&last.index);
+            }
+            chosen.insert(0);
+            selected_storage = scores
+                .iter()
+                .filter(|score| chosen.contains(&score.index))
+                .copied()
+                .collect();
+            let selected = &selected_storage[..];
+            let input: Vec<DecisionCandidate> = selected
+                .iter()
+                .map(|score| {
+                    let fact = &facts[score.index];
+                    DecisionCandidate {
+                        lp: score.conditioned,
+                        fused: score.fused,
+                        score: fact.score,
+                        channel: fact.channel,
+                        personal: fact.personal,
+                        edited: fact.edited,
+                        composed: fact.composed,
+                        charwise: fact.charwise,
+                        trusted: fact.trusted_dictionary_hit,
+                        lexical_evidence: fact.lexical_evidence,
+                        len: texts[score.index].chars().count(),
+                    }
+                })
+                .collect();
+            let features = feature_matrix(&input, context);
+            let head_start = Instant::now();
+            let (delta, remove) = head.score(&features);
+            head_ms = head_start.elapsed().as_secs_f64() * 1000.0;
+            for ((score, delta), prob) in selected.iter().zip(delta).zip(remove) {
+                if let Some(slot) = effective.iter_mut().find(|item| item.index == score.index) {
+                    slot.fused += delta;
+                }
+                if let Some(pos) = scores.iter().position(|item| item.index == score.index) {
+                    remove_probs[pos] = prob;
+                }
+                head_indices.push(score.index);
+            }
+        }
+        let ranked_top = if head_count != 0 {
+            let top_effective: Vec<ContextScore> = effective
+                .iter()
+                .filter(|score| head_indices.contains(&score.index))
+                .copied()
+                .collect();
+            self.rank_scored(texts, facts, left, top_effective).order
+        } else {
+            self.rank_scored(texts, facts, left, effective.clone())
+                .order
+        };
+        let mut order = ranked_top.clone();
+        if head_count != 0 {
+            let mut rest: Vec<_> = fused_order
+                .iter()
+                .map(|score| score.index)
+                .filter(|index| !order.contains(index))
+                .collect();
+            order.append(&mut rest);
+        }
+        let promote = if blank {
+            self.pick_scored(texts, facts, left, &effective)
+        } else {
+            None
+        };
+        let top = order.first().copied();
+        let mut pruned = Vec::new();
+        let mut probs_out = Vec::new();
+        if head_count != 0 {
+            for (pos, score) in scores.iter().enumerate() {
+                let index = score.index;
+                if !head_indices.contains(&index) {
+                    continue;
+                }
+                let fact = original_facts[index];
+                if Some(index) == top
+                    || fact.trusted_dictionary_hit
+                    || fact.locked
+                    || fact.personal > 0.0
+                    || !full[index]
+                {
+                    continue;
+                }
+                probs_out.push((index, remove_probs[pos]));
+                if remove_probs[pos] >= prune_threshold {
+                    pruned.push(index);
+                }
+            }
+        }
+        UnifiedDecision {
+            order,
+            promote,
+            pruned,
+            remove_probs: probs_out,
+            admitted,
+            trie_nodes,
+            lm_ms,
+            head_ms,
+        }
     }
 
     /// 比选窗口内各候选的混合目标得分,按降序返回 `(候选下标, 得分)`。

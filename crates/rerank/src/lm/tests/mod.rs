@@ -800,3 +800,86 @@ fn evidence_anchor_is_restored_below_the_visible_head() {
     assert_eq!(rerank.rank_in_context("龙", &texts, &corrections)[0], 1);
     assert_eq!(rerank.decide_settled("", &texts, &corrections), Some(1));
 }
+
+#[test]
+fn packed_int4_models_match_dequantized_scores_when_present() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/pareto/stage1_v2/results");
+    let read = |name: &str| std::fs::read(root.join(name));
+    let (Ok(packed), Ok(reference)) = (
+        read("pareto-v2-w4e8-qat.safetensors"),
+        read("pareto-v2-w4e8-qat-deq-f32.safetensors"),
+    ) else {
+        return;
+    };
+    let packed = super::SentenceModel::load(&packed).unwrap();
+    let reference = super::SentenceModel::load(&reference).unwrap();
+    let words = [
+        "北京",
+        "天气",
+        "我们",
+        "输入法",
+        "北京大学",
+        "今天天气很好",
+        "这是一个测试",
+        "中华人民共和国",
+        "你好",
+        "世界",
+        "开发",
+        "模型",
+        "量化",
+        "候选",
+        "中文输入",
+        "用户体验",
+        "深度学习",
+        "神经网络",
+        " zero ",
+        "",
+    ];
+    for context in ["", "我想去", "今天的"] {
+        let a = packed.score(context, &words);
+        let b = reference.score(context, &words);
+        assert_eq!(a.len(), b.len());
+        let error = a
+            .iter()
+            .zip(&b)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(error < 1e-5, "w4e8 max error {error}");
+    }
+}
+
+#[test]
+fn packed_w4e4_model_loads_and_matches_dequantized_when_present() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/pareto/stage1_v2/results");
+    let read = |name: &str| std::fs::read(root.join(name));
+    let (Ok(packed), Ok(reference)) = (
+        read("pareto-v2-w4e4-qat.safetensors"),
+        read("pareto-v2-w4e4-qat-deq-f32.safetensors"),
+    ) else {
+        return;
+    };
+    let packed = super::SentenceModel::load(&packed).unwrap();
+    let reference = super::SentenceModel::load(&reference).unwrap();
+    let words = [
+        "北京",
+        "天气",
+        "我们",
+        "输入法",
+        "北京大学",
+        "今天天气很好",
+        "这是一个测试",
+        "中华人民共和国",
+        "你好",
+        "世界",
+    ];
+    let a = packed.score("我想去", &words);
+    let b = reference.score("我想去", &words);
+    let error = a
+        .iter()
+        .zip(&b)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(error < 1e-5, "w4e4 max error {error}");
+}

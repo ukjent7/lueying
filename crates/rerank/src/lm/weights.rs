@@ -31,7 +31,16 @@ struct Entry {
 /// extension, where expanding a 4.5 MB file to 24.5 MB resident is most of the process budget.
 pub enum Tensor {
     Float(Vec<f32>),
-    Quantized { values: Int8, scales: Vec<f32> },
+    Quantized {
+        values: Int8,
+        scales: Vec<f32>,
+    },
+    Quantized4 {
+        values: Vec<u8>,
+        scales: Vec<f32>,
+        zeros: Option<Vec<f32>>,
+        group_size: usize,
+    },
 }
 
 pub enum Int8 {
@@ -102,6 +111,7 @@ impl Tensor {
         match self {
             Tensor::Float(values) => values.len(),
             Tensor::Quantized { values, .. } => values.len(),
+            Tensor::Quantized4 { values, .. } => values.len() * 2,
         }
     }
 }
@@ -160,7 +170,10 @@ impl Weights {
 
         let mut tensors = BTreeMap::new();
         for (name, entry) in &entries {
-            if name.ends_with(".scale") {
+            if name.ends_with(".scale")
+                || name.ends_with(".int4.scales")
+                || name.ends_with(".int4.zeros")
+            {
                 continue;
             }
             let values = match entry.dtype.as_str() {
@@ -183,12 +196,46 @@ impl Weights {
                         Int8::Owned(bytes.iter().map(|&byte| byte as i8).collect())
                     })?
                 }
+                "U8" if name.ends_with(".int4") => {
+                    let scale_entry = entries.get(&format!("{name}.scales")).ok_or_else(|| {
+                        ModelError::Header(format!("{name}: missing int4 scales"))
+                    })?;
+                    let scales = read_f16(data, scale_entry)?;
+                    let zeros = entries
+                        .get(&format!("{name}.zeros"))
+                        .map(|entry| read_f16(data, entry))
+                        .transpose()?;
+                    let rows = *entry.shape.first().unwrap_or(&1);
+                    let groups = entry.shape.get(1).copied().unwrap_or(0) * 2 / 64;
+                    if rows == 0
+                        || groups == 0
+                        || scales.len() != rows * groups
+                        || zeros.as_ref().is_some_and(|z| z.len() != rows * groups)
+                    {
+                        return Err(ModelError::Header(format!("{name}: invalid int4 scales")));
+                    }
+                    Tensor::Quantized4 {
+                        values: slice(data, entry)?.to_vec(),
+                        scales,
+                        zeros,
+                        group_size: 64,
+                    }
+                }
                 other => return Err(ModelError::Header(format!("{name}: dtype {other}"))),
+            };
+            let logical_name = name.strip_suffix(".int4").unwrap_or(name).to_owned();
+            let logical_shape = if name.ends_with(".int4") {
+                let mut shape = entry.shape.clone();
+                if let Some(width) = shape.get_mut(1) {
+                    *width *= 2;
+                }
+                shape
+            } else {
+                entry.shape.clone()
             };
             // The shape comes from the file; multiplying it out unchecked overflows on a hostile
             // one, and the product is then compared against a real length and happens to match.
-            let expected = entry
-                .shape
+            let expected = logical_shape
                 .iter()
                 .try_fold(1usize, |total, dimension| total.checked_mul(*dimension))
                 .ok_or_else(|| ModelError::Header(format!("{name}: shape overflows")))?;
@@ -197,7 +244,7 @@ impl Weights {
                     "{name}: shape does not match data"
                 )));
             }
-            tensors.insert(name.clone(), (entry.shape.clone(), values));
+            tensors.insert(logical_name, (logical_shape, values));
         }
 
         Ok(Self { tensors, metadata })
@@ -209,9 +256,9 @@ impl Weights {
     pub fn take(&mut self, name: &str) -> Result<Vec<f32>, ModelError> {
         match self.take_tensor(name)? {
             Tensor::Float(values) => Ok(values),
-            Tensor::Quantized { .. } => Err(ModelError::Header(format!(
-                "{name} is quantized, but this tensor is never quantized by export.py"
-            ))),
+            Tensor::Quantized { .. } | Tensor::Quantized4 { .. } => Err(ModelError::Header(
+                format!("{name} is quantized, but this tensor is never quantized by export.py"),
+            )),
         }
     }
 
@@ -278,6 +325,29 @@ impl Pack {
             Tensor::Quantized { values, scales } => {
                 self.tensor(name, "I8", &shape, values.iter().map(|&v| v as u8));
                 self.float(&format!("{name}.scale"), &[scales.len()], scales);
+            }
+            Tensor::Quantized4 {
+                values,
+                scales,
+                zeros,
+                group_size,
+            } => {
+                let width = shape[1];
+                let mut decoded = Vec::with_capacity(shape[0] * width);
+                let mut row = Vec::new();
+                for index in 0..shape[0] {
+                    super::math::dequant4_row(
+                        values,
+                        scales,
+                        zeros.as_deref(),
+                        index,
+                        width,
+                        *group_size,
+                        &mut row,
+                    );
+                    decoded.extend_from_slice(&row);
+                }
+                self.float(name, &shape, &decoded);
             }
         }
     }
