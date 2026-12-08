@@ -45,6 +45,170 @@ pub(crate) struct Matrix {
     pub(crate) inner: Tensor,
 }
 
+fn dequant4_sym_kernel(
+    packed: &[u8],
+    scales: &[f32],
+    scale_base: usize,
+    group_size: usize,
+    out: &mut [f32],
+) {
+    let groups = out.len() / group_size;
+    let bytes_per_group = group_size / 2;
+    for g in 0..groups {
+        let scale = scales[scale_base + g];
+        let input = &packed[g * bytes_per_group..(g + 1) * bytes_per_group];
+        let target = &mut out[g * group_size..(g + 1) * group_size];
+        for (i, &byte) in input.iter().enumerate() {
+            // Shifting the nibble into the high half of an i8 and arithmetic-shifting back
+            // sign-extends the 4-bit two's-complement value without a branch.
+            let lo = ((byte & 0x0f) as i8).wrapping_shl(4) >> 4;
+            let hi = ((byte >> 4) as i8).wrapping_shl(4) >> 4;
+            target[i * 2] = f32::from(lo) * scale;
+            target[i * 2 + 1] = f32::from(hi) * scale;
+        }
+    }
+}
+
+fn dequant4_asym_kernel(
+    packed: &[u8],
+    scales: &[f32],
+    zeros: &[f32],
+    meta_base: usize,
+    group_size: usize,
+    out: &mut [f32],
+) {
+    let groups = out.len() / group_size;
+    let bytes_per_group = group_size / 2;
+    for g in 0..groups {
+        let scale = scales[meta_base + g];
+        let zero = zeros[meta_base + g];
+        let input = &packed[g * bytes_per_group..(g + 1) * bytes_per_group];
+        let target = &mut out[g * group_size..(g + 1) * group_size];
+        for (i, &byte) in input.iter().enumerate() {
+            target[i * 2] = (f32::from(byte & 0x0f) - zero) * scale;
+            target[i * 2 + 1] = (f32::from(byte >> 4) - zero) * scale;
+        }
+    }
+}
+
+dispatched! {
+    fn dequant4_sym = dequant4_sym_kernel(packed: &[u8], scales: &[f32], scale_base: usize, group_size: usize, out: &mut [f32]);
+}
+dispatched! {
+    fn dequant4_asym = dequant4_asym_kernel(packed: &[u8], scales: &[f32], zeros: &[f32], meta_base: usize, group_size: usize, out: &mut [f32]);
+}
+
+pub(crate) fn dequant4_row_slice(
+    values: &[u8],
+    scales: &[f32],
+    zeros: Option<&[f32]>,
+    row: usize,
+    width: usize,
+    group_size: usize,
+    out: &mut [f32],
+) {
+    let groups = width / group_size;
+    let row_bytes = width / 2;
+    let packed = &values[row * row_bytes..(row + 1) * row_bytes];
+    let base = row * groups;
+    if let Some(zeros) = zeros {
+        dequant4_asym(packed, scales, zeros, base, group_size, &mut out[..width]);
+    } else {
+        dequant4_sym(packed, scales, base, group_size, &mut out[..width]);
+    }
+}
+
+pub(crate) fn dequant4_row(
+    values: &[u8],
+    scales: &[f32],
+    zeros: Option<&[f32]>,
+    row: usize,
+    width: usize,
+    group_size: usize,
+    out: &mut Vec<f32>,
+) {
+    out.clear();
+    out.resize(width, 0.0);
+    dequant4_row_slice(values, scales, zeros, row, width, group_size, out);
+}
+
+fn dot4_sym_kernel(
+    packed: &[u8],
+    scales: &[f32],
+    scale_base: usize,
+    group_size: usize,
+    x: &[f32],
+) -> f32 {
+    let groups = x.len() / group_size;
+    let bytes_per_group = group_size / 2;
+    let mut partial = [0.0f32; 8];
+    for g in 0..groups {
+        let scale = scales[scale_base + g];
+        let input = &packed[g * bytes_per_group..(g + 1) * bytes_per_group];
+        let base = g * group_size;
+        for (i, &byte) in input.iter().enumerate() {
+            let lo = ((byte & 0x0f) as i8).wrapping_shl(4) >> 4;
+            let hi = ((byte >> 4) as i8).wrapping_shl(4) >> 4;
+            let even = base + i * 2;
+            partial[even % 8] += x[even] * (f32::from(lo) * scale);
+            partial[(even + 1) % 8] += x[even + 1] * (f32::from(hi) * scale);
+        }
+    }
+    partial.iter().sum()
+}
+
+fn dot4_asym_kernel(
+    packed: &[u8],
+    scales: &[f32],
+    zeros: &[f32],
+    meta_base: usize,
+    group_size: usize,
+    x: &[f32],
+) -> f32 {
+    let groups = x.len() / group_size;
+    let bytes_per_group = group_size / 2;
+    let mut partial = [0.0f32; 8];
+    for g in 0..groups {
+        let scale = scales[meta_base + g];
+        let zero = zeros[meta_base + g];
+        let input = &packed[g * bytes_per_group..(g + 1) * bytes_per_group];
+        let base = g * group_size;
+        for (i, &byte) in input.iter().enumerate() {
+            let even = base + i * 2;
+            partial[even % 8] += x[even] * ((f32::from(byte & 0x0f) - zero) * scale);
+            partial[(even + 1) % 8] += x[even + 1] * ((f32::from(byte >> 4) - zero) * scale);
+        }
+    }
+    partial.iter().sum()
+}
+
+dispatched! {
+    fn dot4_sym = dot4_sym_kernel(packed: &[u8], scales: &[f32], scale_base: usize, group_size: usize, x: &[f32]) -> f32;
+}
+dispatched! {
+    fn dot4_asym = dot4_asym_kernel(packed: &[u8], scales: &[f32], zeros: &[f32], meta_base: usize, group_size: usize, x: &[f32]) -> f32;
+}
+
+pub(crate) fn dot4_row(
+    values: &[u8],
+    scales: &[f32],
+    zeros: Option<&[f32]>,
+    row: usize,
+    width: usize,
+    group_size: usize,
+    x: &[f32],
+) -> f32 {
+    let groups = width / group_size;
+    let row_bytes = width / 2;
+    let packed = &values[row * row_bytes..(row + 1) * row_bytes];
+    let base = row * groups;
+    if let Some(zeros) = zeros {
+        dot4_asym(packed, scales, zeros, base, group_size, x)
+    } else {
+        dot4_sym(packed, scales, base, group_size, x)
+    }
+}
+
 impl Matrix {
     pub(crate) fn len(&self) -> usize {
         self.inner.len()
@@ -56,6 +220,12 @@ impl Matrix {
         match &self.inner {
             Tensor::Float(values) => dot(x, &values[span]),
             Tensor::Quantized { values, scales } => dot_i8(x, &values[span]) * scales[row],
+            Tensor::Quantized4 {
+                values,
+                scales,
+                zeros,
+                group_size,
+            } => dot4_row(values, scales, zeros.as_deref(), row, width, *group_size, x),
         }
     }
 
@@ -73,6 +243,44 @@ impl Matrix {
                 let scale = scales[index];
                 for ((out, &token), &position) in out.iter_mut().zip(&values[span]).zip(position) {
                     *out = f32::from(token) * scale + position;
+                }
+            }
+            Tensor::Quantized4 {
+                values,
+                scales,
+                zeros,
+                group_size,
+            } => {
+                if width <= 512 {
+                    let mut decoded = [0.0f32; 512];
+                    dequant4_row_slice(
+                        values,
+                        scales,
+                        zeros.as_deref(),
+                        index,
+                        width,
+                        *group_size,
+                        &mut decoded[..width],
+                    );
+                    for ((out, &token), &position) in
+                        out.iter_mut().zip(&decoded[..width]).zip(position)
+                    {
+                        *out = token + position;
+                    }
+                } else {
+                    let mut decoded = vec![0.0; width];
+                    dequant4_row_slice(
+                        values,
+                        scales,
+                        zeros.as_deref(),
+                        index,
+                        width,
+                        *group_size,
+                        &mut decoded,
+                    );
+                    for ((out, &token), &position) in out.iter_mut().zip(&decoded).zip(position) {
+                        *out = token + position;
+                    }
                 }
             }
         }
@@ -187,6 +395,23 @@ pub(crate) fn linear_into(
                 Tensor::Quantized { values, scales } => {
                     widen(&values[span], &mut scratch.row);
                     (&scratch.row, Some(scales[index]))
+                }
+                Tensor::Quantized4 {
+                    values,
+                    scales,
+                    zeros,
+                    group_size,
+                } => {
+                    dequant4_row(
+                        values,
+                        scales,
+                        zeros.as_deref(),
+                        index,
+                        inputs,
+                        *group_size,
+                        &mut scratch.row,
+                    );
+                    (&scratch.row, None)
                 }
             };
             for (start, size) in blocks.clone() {

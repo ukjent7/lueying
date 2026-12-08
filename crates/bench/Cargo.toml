@@ -28,3 +28,4 @@ lueying-settings.workspace = true
 lueying-ext-host = { workspace = true, optional = true }
 # 产品的候选快照与同步门控:基准直接走这条路径,不另写一份。
 serde_json = "1.0.157"
+flate2.workspace = true

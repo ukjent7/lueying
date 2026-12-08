@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::lm::ModelError;
 use crate::lm::forward::{BatchContext, BatchRow, HiddenState, Prefix};
-use crate::lm::math::{LinearScratch, Matrix, dot, dot_i8};
+use crate::lm::math::{LinearScratch, Matrix, dequant4_row, dot, dot_i8};
 use crate::lm::weights::{PACKED_FORMAT, Pack, Tensor, Weights};
 #[cfg(test)]
 use crate::lm::{
@@ -580,6 +580,28 @@ impl SentenceModel {
                     .take(self.config.vocab)
                 {
                     let logit = dot_i8(hidden, row) * scale;
+                    highest = highest.max(logit);
+                    logits.push(logit);
+                }
+            }
+            Tensor::Quantized4 {
+                values,
+                scales,
+                zeros,
+                group_size,
+            } => {
+                let mut decoded = Vec::new();
+                for index in 0..self.config.vocab {
+                    dequant4_row(
+                        values,
+                        scales,
+                        zeros.as_deref(),
+                        index,
+                        n_embd,
+                        *group_size,
+                        &mut decoded,
+                    );
+                    let logit = dot(hidden, &decoded);
                     highest = highest.max(logit);
                     logits.push(logit);
                 }

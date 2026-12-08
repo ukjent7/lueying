@@ -32,7 +32,7 @@
 
 mod forward;
 mod keystroke;
-mod math;
+pub(crate) mod math;
 mod model;
 mod ort;
 mod reranker;
