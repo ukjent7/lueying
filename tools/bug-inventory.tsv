@@ -1,230 +1,230 @@
-# 提交	日期	模块	属性测试	标题	涉及文件(前3)
-010735d87638854073627d949d30ef14e51b3e5d	2026-10-27	other		修复:移除 TSF 候选元素未使用的导入	crates/tsf/src/ui_element.rs
-03978d38afcc1fc7cd3c3970213605db3298dcf6	2026-11-21	other		修复(安装): 装完用原用户令牌直接拉起常驻服务	installer/lueying.iss
-03c196932d3d555357ad8dfe89014975661bc0a4	2026-11-01	other		修复: 全量编译暴露的借用冲突与类型错误	crates/cli/src/extcmd.rs,crates/extwasm/src/host.rs,crates/extwasm/src/manifest.rs
-043e7b3153e141ae645cc193138a629e5a8629dd	2026-10-27	other		修复:打通用户词全拼查询并收紧简拼切分	crates/e2e/src/rerank.rs,crates/e2e/src/scenarios.rs,crates/e2e/src/ui.rs
-0682c08c2b84bcc469e462b0fef17fc6548a81c2	2026-10-29	other		修复:Skia 预编译命中 + Windows CRT 策略按产物分开 + Clippy 报错	.cargo/config.toml,.github/workflows/ci.yml,.github/workflows/quality.yml
-068af83491c9270c7a4f67f464b0845d36b235e4	2026-11-05	other		fix(build): 屏蔽表覆盖含淫与偷拍的组合	wordlists/blocked.txt
-081ceaa974899f0e630059ca7985b4cb6921d827	2026-11-02	ui		修复:Windows 服务端场景依赖、D2D 类型与设置窗闭包借用	crates/cli/src/main.rs,platforms/windows/server/Cargo.toml,platforms/windows/server/src/imp.rs
-0b3007d42717174596f06f59dbcec328f592b00e	2026-11-30	bench		fix(bench): 修正神经重排“已在首位”的误判	crates/bench/src/rerank.rs
-0ccfe6e061249694f70aa5d82b9a8c7b72d352d6	2026-11-02	ui		修复:Service::ALL 长度、build.rs 平台门控与 Deserialize 导入	crates/extmeta/src/lib.rs,crates/protocol/src/lib.rs,platforms/windows/server/build.rs
-0ed2ffba50017b04182e8f6b58a8f3a4ffb31183	2026-10-29	other		修复:设置窗控件模块的路径声明,并让 fmt job 能补回失配的 Cargo.lock	.github/lock_in_sync.py,.github/workflows/ci.yml,crates/server/src/settings_main.rs
-0f32be841bf77a0a57eb0dffd9fa5f6b7c623f95	2026-11-03	other		修复:定时任务补编 broker,安装冒烟才有文件可打包	.github/workflows/quality.yml
-105b533ebf667e4255b3fc2f3923427f80c1c5f6	2026-11-07	other		fix(scan,build,annotate): 新词增量表喂给 jieba	scripts/annotate.py,scripts/build.py,scripts/jieba_tune.py
-11f097da46d7efae21682f340c884ccb0677becd	2026-11-02	other		修复 macOS IMK 初始化方法与 BOOL 返回	platforms/macos/ime/src/app.rs,platforms/macos/ime/src/candidate.rs,platforms/macos/ime/src/controller.rs
-15722e08a74454a54575e0956678211d156875ef	2026-10-28	other		修复:@ 直通断言与右键菜单捕获	crates/e2e/src/address.rs,crates/server/src/ui.rs
-160bfb089f17dce045a0cb864c83ee3daaf08e27	2026-11-04	ui		修复:CI 首轮编译暴露的拆分缺漏	crates/lm/src/batched_tests.rs,crates/lm/src/embedding_tests.rs,crates/lm/src/feed_forward_scratch_tests.rs
-16823388c9ca57272478c80ea44f540cbd6751fa	2026-11-05	other		fix: 流式读取后强制退出,门禁只查默认档并校准召回门限	cloud/stage.py,scripts/annotate.py,scripts/collocate.py
-18c767c7501b6082df32d2bc96098d962a436779	2026-10-31	other		修复: append_builtins 收句柄引用	crates/e2e/src/extensions.rs,crates/e2e/src/modules.rs,crates/features/src/lib.rs
-18c9619c4d51606150b22aea0725c34644370da2	2026-11-21	ui		fix: content() 补 scale 局部变量	platforms/windows/server/src/ui/rune.rs
-19870dead6c9aa958a4159ad1f7d6c739ec5644b	2026-10-31	other		修复:PP-OCR det 固定输入画布	crates/ocr/src/det.rs,crates/ocr/src/lib.rs,crates/ocr/src/model.rs
-1bcdb79d62b41945a60ba35f025e55bb449dfaf7	2026-10-31	other		修复: 管道令牌导入归属,词库临时文件可变绑定,bypass 测试改为集成测试	crates/bypass/src/lib.rs,crates/bypass/tests/bypass.rs,crates/bypass/tests/job.rs
-1d2823a1e63cdafb477a926bf3605a09e4af03de	2026-11-02	other		修复 macOS 控制器初始化中的可选返回	platforms/macos/ime/src/controller.rs
-238fa60a29c8cc211dc7f7ddbebe0b584b0e7382	2026-11-03	other		修复:Base64 测试向量抄错了期望值	crates/net/src/base64.rs
-24fdcf3eacdda42888c242d42a9b00cea6766772	2026-11-07	other		修复(engine): 旧跳过记录的键视为句首记录,导出格式与断言同步	crates/e2e/src/user_dict/reject.rs,crates/engine/src/user_io.rs,crates/engine/src/user_io_tests.rs
-2512a0d437d5fbbe300376fcf0ba0e9311d8e5f6	2026-11-04	other		fix(lm): 把协议片段写成行内代码,修复 rustdoc 断链	crates/lm/src/joint_scorer.rs,crates/lm/src/model.rs,crates/lm/src/reranker.rs
-252f3d821c34a1bdeabe5245cf63637cd524c2a1	2026-11-02	other		修复:旁路测试改用同步 Registry 接口	crates/bypass/tests/bypass.rs
-26abd0a33183dbdf61305472c7450a641f41d3f7	2026-10-31	other		修复: 多行 EDIT 的 UIA 类型断言与配置测试初始化	crates/server/src/config_tests.rs,crates/win-e2e/src/settings_a11y.rs
-26ff8ca5d3406a9841d4c5d81db93b5864dd9166	2026-11-02	ui		修复:scene 编译错误与设置页 Id 借用	crates/lm/src/sentence_model.rs,crates/scene/src/expr.rs,crates/scene/src/model.rs
-29a62153d973e6e455c295e6b2e261b8ac8d8320	2026-10-30	other		修复:验证 harness 编译与异步测试时钟	crates/e2e/src/extjs.rs,crates/extjs/src/host.rs,crates/win-e2e/src/verify.rs
-2abc364725023f1427b7c47a7813c58b23ea9cf1	2026-11-07	ui		修复(windows): 读图片时的访问权限参数改用 GENERIC_READ 常量	platforms/windows/server/src/ui_surface.rs
-2eb598521e786a56fb3bb940a092fc87ae29800e	2026-11-05	other		fix(extwasm): 补上服务缝两个trait方法的文档(missing_docs)	crates/extwasm/src/services.rs
-3286379037e47d977cb3ac875716c5739cf30b99	2026-11-01	other		修复: 更新下载补 Response 导入	crates/net/src/update.rs
-336b987278a502a8b1566e5ae01778b8dc614ef4	2026-10-31	other		修复: 回放 CLI 参数错误类型与更新清单测试导入	crates/cli/src/extcmd.rs,crates/cli/src/lib.rs,crates/server/src/settings_ext_tests.rs
-36d40467cc4c19e6a48bababc59eba8c64f243a6	2026-11-21	ui		修复(安装): 装完拉起改经 lueying-user 中转,绕开 uiAccess 740	installer/lueying.iss,platforms/windows/installer/src/main.rs,platforms/windows/server/src/ui/rune.rs
-372a21e5327cf25a341f786261cb050fd4b64ad6	2026-11-02	ui		修复 windows 0.62 绑定的材质模块编译	platforms/windows/server/src/ui_d2d_material.rs
-372dbaebed74c6a00c2d446849ffe3ebde82c2ca	2026-10-29	other		修复:Windows 侧三处编译/Clippy 报错	crates/server/src/theme.rs,crates/server/src/update.rs,crates/tsf/build.rs
-39ab884da8118c7ce3b9bc35102e758c8ccef02c	2026-11-25	ui		修复(光照): 胶囊改纯 emission——k=1 白炸根治,光池跨 dpi 一致	platforms/windows/server/src/lighting.rs
-39ae2c330fd6cda46d1d8cf9ae4bb90bb6e3e97a	2026-11-05	other		fix(annotate): 没有 CUDA 时直接失败,不再静默退回 CPU	requirements.txt,scripts/annotate.py
-3ad98f9f66399732d9e02eeb30e2bd79ba6eb184	2026-11-02	ui		修复:字节串中的非 ASCII 字面量,rustfmt 无法解析	crates/extmeta/src/container_tests.rs,platforms/windows/server/src/settings_actions_tests.rs
-3c11be9b8a73ddf9f7db8f4228d88bae17919d66	2026-11-02	other		修复:常驻扩展请求补行尾换行	crates/bypass/src/lib.rs
-3d73a7124316c7ef8a1c865767a6f9f3d43c1201	2026-11-01	other		修复: BOOL 从 windows::core 导入	crates/server/src/settings_win.rs
-3e0e4b2b7ca7c345381a05041c687820b8ebb44c	2026-11-21	ui		修复(构建): rune-text/rune-kit 两个 crate 级 pin 同步 44920b1	CHANGELOG.md,Cargo.lock,platforms/windows/server/Cargo.toml
-3e23e19beb051ceb3d9aedc8c8e2d698f1392e2e	2026-11-03	other		修复:服务失败不许被 guest 吞掉	crates/extwasm/src/host.rs,crates/extwasm/src/host_tests.rs,crates/extwasm/src/test_guest.rs
-3f2099a76c4c93d7902e91f09f4bf7599b5a1f94	2026-11-03	other		修复:清单契约版本测试跟上 API 4	crates/extmeta/src/manifest_tests.rs
-421151a4201fa207a8d6f739ad6b40cabf03d66a	2026-10-31	other		修复: 回放配置读取收拢条件与指标快照 JSON 链	crates/cli/src/replay.rs,crates/e2e/src/metrics.rs
-424cadd252744b1e846ed706b4ceb442e3a65b1c	2026-10-31	other		修复: e2e 多行调用的 checks 借用,extwasm 去 mut 与废弃 post_return,补 Debug 实现	crates/e2e/src/render_effects.rs,crates/e2e/src/render_panel.rs,crates/e2e/src/render_ui.rs
-42c965285f2aab6ae0138125349deeac5645d0b8	2026-11-03	other		修复:Job 的 CPU 速率块要连同标志一起填进 extended limit	crates/bypass/src/job.rs
-430ef7e4226fa8a042d36e4edef4b109ad768013	2026-11-01	other		修复: 设置 schema 测试覆盖三态开关并按实测基线收紧体积门禁	.github/workflows/ci.yml,Cargo.toml,crates/server/src/settings_pages.rs
-435134307021f72d468947e0cef89e77724c8c16	2026-11-02	other		修复:服务调用保留完成句柄直到超时	crates/extsvc/src/lib.rs
-435d364d4cb080ea9b2cf406dae30c2709199e92	2026-11-01	other		修复: extcmd 测试字节串字面量含非 ASCII,rustfmt 无法解析	crates/cli/src/extcmd_tests.rs
-44edf6601a4e519ba17603509926c8c4498522d8	2026-11-02	other		修复:CLI 测试适配 pretty JSON 与场景素材目录	crates/cli/src/extcmd_tests.rs,crates/cli/src/scenecmd_tests.rs
-464f6aab6f77b8c0e293ddafc924864de27ad673	2026-11-23	ui		fix(候选窗):拉伸液块改单轮廓水滴,不再是胶囊套尾巴	platforms/windows/server/src/ui/rune.rs
-4805c7f468c69f5deaa7e24bd12f9cfcc621d78b	2026-11-01	other		修复: 模糊展开缓存复用类型别名，避免 clippy 报复杂类型	crates/engine/src/query.rs,crates/engine/src/query_querier.rs,crates/lm/src/rerank.rs
-48d6894eb64c882646564d6b269f8de8ccfbd845	2026-10-27	other		修复:常驻服务不继承句柄,安装冒烟输出改文件捕获	.github/workflows/ci.yml,crates/install-e2e/src/main.rs,crates/installer/src/main.rs
-48e389fe227acd7d67ba8a578bedcfa795bdc0ff	2026-10-27	other		修复:Inno 脚本去掉非法 Run 参数,冒烟改用合成旧 DLL 验证 prune	crates/install-e2e/src/main.rs,installer/lueying.iss
-49abe1f9a5b770d8e9c83a119795b87608cef236	2026-10-31	other		修复: 基准重排样本类型化、指标包未用绑定与简繁切换重算	crates/e2e/src/features.rs,crates/e2e/src/metrics.rs,crates/e2e/src/shared.rs
-4aabbec72cdbce0882124fb901598ca933026d80	2026-10-31	other		修复: 基准并行解构、发散返回与指标快照轮询	crates/cli/src/extcmd_tests.rs,crates/e2e/src/main.rs,crates/e2e/src/shared.rs
-4b539f720d8da6cffa30533930b4de9281243e04	2026-11-04	other		fix(clippy): 修复 needless_range_loop 与 collapsible_if 告警	crates/engine/src/input_recompute.rs,crates/engine/src/user_learn.rs,crates/lm/src/joint_scorer.rs
-4c39c96509a74fe7617483842a804edc069cf144	2026-10-31	other		修复: 探针 lift 补显式类型use,备份句柄可变绑定,seam 文档死链	crates/extwasm/src/lib.rs,crates/server/src/seam.rs,crates/server/src/settings_backup.rs
-4da8f40523f4543cd273d26c0b0f4342b4fef9f7	2026-11-03	other		修复:lueying-lm 通过 Clippy 的整除数检查	crates/lm/src/lib.rs
-4daf84cca773a557771509011ac63f3d197a3767	2026-10-29	other		修复:翻页箭头悬停底色在无字体路径也画,并给候选窗补默认字型兜底	crates/render/src/panel.rs,crates/server/src/ui_skia.rs
-4e0c913e59290cbd028d198fa9d86556610f353d	2026-10-31	other		修复:OCR BMP 顶行与测试路径	.github/workflows/lock.yml,.github/workflows/quality.yml,crates/ocr/src/bmp.rs
-4e121161876a0219594669e257485dd251f522e5	2026-10-30	other		修复:触发词查重后按值收集	crates/extmeta/src/lib.rs
-4e65ab7159030609ff845736bf1a722a2d05bd92	2026-11-01	other		修复: release 剥离符号表并修正设置 schema 测试	.github/workflows/ci.yml,Cargo.toml,crates/e2e/src/settings.rs
-4f95f1bd418a0fbb08832535a2f2f361937a5671	2026-10-31	other		修复: extcmd 骨架测试按引用参数转 PathBuf	crates/cli/src/extcmd_tests.rs
-4fe8f3a30c169373e5a755f4afb3008d69368a28	2026-10-31	other		修复: 探针组件 WAT 升到 wasmtime 50 语法,TSF 校验返回布尔,清死导入	crates/e2e/src/extjs.rs,crates/extwasm/src/lib.rs,crates/tsf/src/client.rs
-51b5c2fe4595bf3ccb38a6277f647409a3be96c4	2026-11-21	ui		fix: 候选窗收起时主动归还 mimalloc 缓存页——压常驻内存水位	Cargo.lock,platforms/windows/server/Cargo.toml,platforms/windows/server/src/ui/rune.rs
-51c6266a67b4f853203242529cd9b6fc528d3393	2026-11-03	other		修复:extwasm 宿主单测按仓库惯例用 path 属性挂载	crates/extwasm/src/host.rs
-524d3bcb8e99f1b4b2c7c8a187ebd965c89631b1	2026-10-30	other		修复:热键修饰键归一与提供者 trait 强转	crates/extjs/src/bindings.rs,crates/server/src/ui_skia_script.rs
-54605dfcd211c5a3bfe4e55bde178cc66b735c83	2026-10-31	other		修复: features 编译三处(语法、重名导入与类型归一)	crates/features/src/english.rs,crates/features/src/lib.rs
-580380285d2df3fd9d02e92f0aa4f4c1e0071b2b	2026-11-03	other		修复:Linux 外壳补齐 wayland-backend 并改用 memfd 创建接口	Cargo.lock,platforms/linux/ime/Cargo.toml,platforms/linux/ime/src/wayland/app.rs
-585f4955c4f922ae28cfac0729bbb677da68b652	2026-10-31	other		修复: e2e harness 统一后的签名对齐与 xtask 死导入清理	crates/e2e/src/consent.rs,crates/e2e/src/extjs_harness.rs,crates/e2e/src/metrics.rs
-58f6e398190548b25d812d53cea6e4aeab283f84	2026-11-02	ui		修复:bypass 进程句柄封装与 installer 注册表 API;扩展独立发版	.github/workflows/ci.yml,.github/workflows/extensions.yml,crates/bypass/src/job.rs
-594ef0bc5e381785c7d4bce50ff415e9ef786aae	2026-11-02	ui		修复:D2D 离屏未使用的读回路径	platforms/windows/server/src/ui_d2d_pipe.rs
-59dc90302978cafc09c78d25eca7ea1345e60bb1	2026-10-30	other		修复:面板自检宿主的错误类型	crates/server/src/ui_panel.rs
-5a8722af9d750840c844fdfd0c128d384fff49a1	2026-11-04	ui		修复:纠错高置信判定与去重、lm未用导入、win-e2e拆分符号可见性	crates/engine/src/query.rs,crates/lm/src/lib.rs,platforms/windows/win-e2e/src/imp.rs
-5c0158a82ba1ef1cd036b181cbb85d1aed2b70f3	2026-11-07	ui		修复(render,windows): 工具栏与角色的编译和检查问题	crates/render/src/actor.rs,platforms/windows/server/src/ui/toolbar.rs
-5ceb182a25ca0278e4d80188c9d559d958b9d1e5	2026-11-02	other		修复:场景 tick 文档私有链接	crates/scene/src/runtime.rs
-5e8ace0caf6028a5e5c4e54771cb689293e1b1b8	2026-10-27	other		修复:安装冒烟旧 DLL 检查的借用	crates/install-e2e/src/main.rs
-622796065cf65ff5a81f040395702c9b0e7f76ff	2026-11-07	other		修复(render): 碰壁朝向的测试只检查真正碰到边界的情况	crates/render/src/actor.rs
-626bbe39e6ffb675866a88fc3bf8d8150fa93b01	2026-11-02	ui		修复:迁移后 path 依赖少一层,workspace 无法加载	.cargo/config.toml,platforms/windows/installer/Cargo.toml,platforms/windows/server/Cargo.toml
-62a1cde7bcf137c0ca113bc43f8b22f373b80465	2026-11-05	other		fix: 流式脚本失败时也立即退出,worker 崩溃不再阻塞	scripts/annotate.py,scripts/collocate.py,scripts/scan.py
-6345511dddb64ab0f39e1b734d7fdea50dabf750	2026-11-21	ui		修复(候选窗): 活背板改流式 Pixels,根除 pending 空帧闪烁	platforms/windows/server/src/ui/rune.rs
-63761087bc9bb7cf271fd443f2ea97bf8b5291fc	2026-10-27	other		修复:卸载冒烟从重启队列或卸载日志确认 TSF DLL 清理	crates/install-e2e/src/main.rs
-63deeb214a8b8f2966c4065cff9197ae450c6a41	2026-11-03	other		修复:Job 的 CPU 速率走独立的信息类	crates/bypass/src/job.rs
-64ebbd081907d3aa90c8d029678568b8ba83746a	2026-11-05	other		fix(build): FineWeb-2 超出其余来源的词频不计,屏蔽表只留赌博灰产	scripts/build.py,wordlists/blocked.txt
-6632b7194103753e29d811b3ce45f8d43d3d0378	2026-10-28	other		修复 ui_hud 渲染链缺分号导致的语法错误	crates/server/src/ui_hud.rs
-67e9811b53e685911db1db03dbfcf86a5f795d3e	2026-11-05	other		fix(build): 屏蔽垃圾站刷词,词表收录的词频封顶	cloud/stage.py,scripts/build.py,wordlists/blocked.txt
-68426a3ffe92e82bc383be468708c3a7fdf2c2c8	2026-11-06	other		fix(e2e): 修正搬进 extwasm/ 后失效的 include_str! 相对路径	crates/e2e/src/extwasm/services.rs
-6a5da323443a6e34bb19bc894898dc1c917ab34a	2026-10-30	other		修复:热键提供者按具体类型强转	crates/server/src/services_tests.rs,crates/server/src/ui_skia_script.rs
-6abf8a2e450eaa032995009ec35460c17f96bab7	2026-10-26	other		修复全角状态随候选上屏回包丢失的问题	crates/server/src/main.rs
-6c8039d87498b0f1fad4189b33be5494ef5d8036	2026-11-05	other		fix(ci): msime-bench 增减模型时带上对应的资源锁	.github/workflows/msime-bench.yml
-6d8633ff141e5ac5da0519bc3748abf51121737f	2026-11-30	bench		fix(bench): 基线构建兼容固定基线的 render API	crates/bench/src/render/panel.rs
-6e0e9a35c083af2747c533843df69911fd6d1879	2026-10-27	other		修复:修正安装器目录复制的自由函数调用	crates/installer/src/main.rs
-6e90ce8f7e9d5fcedd321ad155389084dc44c639	2026-11-06	other		fix(engine): 特征测试文件放回 src/,修正模块路径	crates/engine/src/user_io.rs,crates/engine/src/user_io_tests.rs
-6edf407a2f39d00f1dc79f75a4d551548166f329	2026-10-30	other		修复:extjs 绑定模块导出与测试路径	crates/e2e/src/extjs.rs,crates/extjs/src/bindings.rs,crates/extjs/src/lib.rs
-6f0e36ccea6f990610e49f528c83ead0f6c47e3f	2026-11-02	other		修复:锁同步检查漏掉 platforms 与 extensions 成员	.github/lock_in_sync.py
-700e18da630cd6ab7a1ff7469b07bc60a8a2a47f	2026-10-27	other		修复:修正 TSF 布局监听与焦点处理的编译错误	crates/engine/src/input.rs,crates/tsf/src/context_probe.rs,crates/tsf/src/langbar.rs
-71900cdf9e522dfd0c9bd825158a9e363ec881c0	2026-10-31	other		修复: xtask pack 孤儿文档注释与 Cargo.lock 的 windows-core 残留边	Cargo.lock,xtask/src/pack.rs
-72e1e4b378cb87b503c6bd7ae130acc521f1478a	2026-11-01	other		修复: 设置 E2E 传入词库分组的引用	crates/win-e2e/src/settings_a11y.rs
-7543c45db127e64862d32b55ef3b3201ea276359	2026-11-29	ui		修复 release 构建下调试快照的门控	platforms/windows/server/src/ui/rune.rs,platforms/windows/server/src/ui/toolbar.rs,platforms/windows/server/src/ui/toolbar/snap.rs
-76f687c105cd13a1900c41830d21bc7e4d4282c9	2026-12-03	other		fix(cloud): find 缺文件时明确报错，need 阶段退回旧统计	cloud/pipeline.py,cloud/stage.py
-771fb7c89f97d6877996ff0f5520c33c527a9da3	2026-11-05	other		fix(cloud): 推送被并发名额拒绝时重试,不再等不存在的内核	cloud/pipeline.py
-774c19ecccd1469cfe3f651125cb0ef37b70224f	2026-11-05	other		fix(annotate): 时间上限逐句检查,批次改小	scripts/annotate.py
-783a89c1bedb6787e584d0ed1a7a58e956a4e36a	2026-11-05	ui		fix(windows): 去掉 server Cargo.toml 中重复的 lueying-extproto 依赖	platforms/windows/server/Cargo.toml
-7880299b2d1c89d99db82e18736b321ba77ddc76	2026-10-27	other		修复:整句候选按文本去重并稳定前缀词定位	crates/e2e/src/main.rs,crates/e2e/src/scenarios.rs,crates/engine/src/query_builder.rs
-78a96d486e8e98709d091da028f82e1ebf78e4d8	2026-11-05	ui		fix(e2e): 搭配探针不再绑死具体词对;修复 Windows 服务测试访问私有字段	crates/e2e/src/main.rs,platforms/windows/server/src/services_capture.rs
-79846660de30dfeecf9dab4b41834f3eac251397	2026-11-01	other		修复: CI 首轮编译与测试问题（clippy、E2E 命名、OCR 文案、Windows BOOL 导入）	crates/e2e/src/settings.rs,crates/server/src/settings_actions.rs,crates/server/src/settings_pages.rs
-79a65bf12eae959462d26e94b4a2f625edde9a28	2026-11-05	other		fix: 远端流中途断开时换来源继续,不再崩溃	scripts/annotate.py,scripts/collocate.py,scripts/scan.py
-79e99339680d53ae60eabdf823f47b7a80342d27	2026-10-29	other		修复:候选行返回 Stateful<Div>,GetBuffer 补 unsafe	crates/server/src/ui.rs,crates/server/src/ui_skia_gpu.rs
-7b08dcc023cfc604a902c6b354e42902879bb1be	2026-11-05	other		fix(ci): 补上 kaggle 漏声明的 six	.github/workflows/pipeline.yml
-7b4ec84e71862009c350f0e76896563118541f52	2026-11-01	other		修复: 更新下载改用流式响应接口	crates/net/src/http.rs,crates/net/src/update.rs
-7b810ff7734cc371b6d34c56963094fc5177da12	2026-11-23	ui		fix(候选窗):钉住视口身份+翻页推入单拍,根治收起后元素右飞	platforms/windows/server/src/ui/rune.rs
-7bd2bd0ee65d053e8ca04ef60e8e03842ed55b75	2026-11-02	other		修复 macOS 属性名常量的 unsafe 访问	platforms/macos/ime/src/canvas.rs
-7c508f8b142ed563eaab637c3d5a26031d02b580	2026-11-01	core		修复: clippy div_ceil 与网络端口校验的嵌套 if	crates/extmeta/src/lib.rs,crates/rerank/src/metrics.rs
-7c7d91cc5f0062fb216e8f9abf5666b581cf85d0	2026-10-31	other		修复: replay 触发词测试改为两次独立回放	crates/cli/src/replay_tests.rs
-7ebb1c87fd032355694b5fa8cb4d669a13036e9f	2026-11-05	ui		fix(windows): 修复候选窗事件与停顿换首选的编译错误	platforms/windows/server/src/candidate_events.rs,platforms/windows/server/src/main.rs,platforms/windows/server/src/ui_d2d.rs
-7f0c485e2d876814912a27dcb184cb9ecb6d6f3f	2026-10-27	other		修复:可点击元素补元素 id 以启用 GPUI 按下态	crates/server/src/settings_main.rs,crates/server/src/ui.rs
-7f150af50a8163a7b8ef8e81c30bbdd240b9e288	2026-10-31	other		修复: extcmd 测试补 Path 导入	crates/cli/src/extcmd_tests.rs
-81dbb51221b77240f63b74e1706f70010cff337a	2026-11-25	ui		修复(光照): 灯强按 dpi 倍率平方补偿——跨显示器物理亮度一致	platforms/windows/server/src/lighting.rs,platforms/windows/server/src/ui/rune.rs
-84397494ba677b49eac0714a33a80b2ec5cddef9	2026-11-01	other		修复: 比较模糊变体键时避免对 &str 调用 as_str	crates/engine/src/query_querier.rs
-86bea8fb77f188505a486a3095ff15eee31a0a39	2026-11-25	ui		修复(光照): 实机验证二轮——sRGB 双重编码根因、天体高远灯、功率守恒	platforms/windows/server/src/lighting.rs,platforms/windows/settings/src/settings_rune.rs
-88354fee2ba77946fa5609727c6b936e91f0be0a	2026-11-23	ui		fix(候选窗):形态变/翻页收掉在途液桥,越界帧不画,控制轨钉 key	platforms/windows/server/src/ui/rune.rs
-8846bc3593dcc519350daa04d74ce46407def020	2026-10-27	core		修复:消除词典 mmap 与标点分支的 clippy 报错	crates/dict/src/lib.rs,crates/engine/src/input.rs
-884df03bbdb4ee138b18919b9bb19d3f4b6529e5	2026-11-02	other		修复:e2e guest 构造无需多余借用	crates/e2e/src/extwasm.rs,crates/e2e/src/extwasm_services.rs,crates/e2e/src/metrics.rs
-8987020566925907f9f9eb734ae17a704f258fc5	2026-10-29	other		修复:Skia 特性集命中预编译二进制,并修三处编译/Clippy 报错	.github/workflows/ci.yml,Cargo.toml,crates/engine/src/input.rs
-8a9758f7cf908f5e96202a30e5fba6d2abc2b05e	2026-11-27	bench		Fix noise test for inputs without fuzzy matches	crates/bench/src/noise.rs
-8b54351a0bcc61750282d0c8922a28051d81114a	2026-10-31	other		修复:32 位 E2E 补设置窗	.github/workflows/quality.yml
-8d08c731b3f89858e2e5c7b7d90ae0bdedc0a602	2026-11-01	core		修复: 25M 停顿重排在非可信首位时保留原有完整决策	crates/rerank/src/lib.rs
-8e1f0966ca7acfd542e8db9e802cfdb3673ff785	2026-11-26	core		修复(候选): 保留精确读音，按上下文和长度分层排序	crates/core/src/channel.rs,crates/core/src/commit_context.rs,crates/core/src/commit_context_tests.rs
-8e64d8b6557064637c5b9d4699e23ba93d745857	2026-11-02	other		修复:扩展包拒绝空容器并校正容器测试;质量任务留足全量基准时间	.github/workflows/quality.yml,crates/extmeta/src/container.rs,crates/extmeta/src/container_tests.rs
-8f85daeeffd4f97d2db71c4c47581db4d2c0ae8c	2026-10-31	other		修复:PP-OCR 忽略 ONNX 中间形状	crates/ocr/src/model.rs
-8f8c02c4068a33a45ada5b1ae034752a5aeaeb7a	2026-11-07	other		修复(render): 角色正好停在边上时也要换向	crates/render/src/actor.rs
-8fb1a73c62d987c81ce87778c9791f108ee6edcd	2026-11-03	other		修复:Linux 外壳通过 Clippy 门禁	platforms/linux/ime/src/model.rs,platforms/linux/ime/src/wayland/panel.rs
-926be57f99aa5f9ab3fa1cb60ff709632277324e	2026-11-02	ui		修复:安装 E2E 未定义注册表变量并清 Win E2E 警告	platforms/windows/install-e2e/src/imp.rs,platforms/windows/win-e2e/src/settings_a11y.rs,platforms/windows/win-e2e/src/verify.rs
-94d77749d5d7cfd82fca2551c705758d630cc4d1	2026-10-30	other		修复:Func 导入路径与 extsvc 测试类型	crates/extjs/src/host.rs,crates/extjs/src/pack.rs,crates/extsvc/src/registry_tests.rs
-95164c19983755ea4f0c2021dee1b18bcf895efa	2026-12-08	ui		fix(ui): 同步候选窗反向动画、滑块与命中区	docs/visual-audit/README.md,docs/visual-audit/check-candidate-morph.py,platforms/windows/server/src/fallback.rs
-96bf1e634a1763b16133585e72196081f5443138	2026-10-30	other		修复:服务端测试模块路径与 OCR 安全函数	crates/server/src/services.rs
-97528c696aabb06fabed988638714f100248a21c	2026-10-31	other		修复: extwasm 实例类型加别名,过 clippy 类型复杂度门禁	crates/extwasm/src/lib.rs
-97daf0cc34d54b099084aecc4ce6363f13ccf364	2026-10-27	other		修复:常驻服务不继承句柄,安装冒烟输出改文件捕获	crates/protocol/src/lib.rs,crates/protocol/src/spawn.rs
-9887902333f53bcb42a85b26d619cdf803f866f8	2026-11-01	other		修复: Registry::dispatch 透传 caller,搜索框补齐文本消息导入	crates/extsvc/src/lib.rs,crates/server/src/settings_search.rs
-98b2df98ff8d4faaf6ec81e15c482670232e147d	2026-10-30	other		修复:OCR 引擎属性名与多余 unsafe 块	crates/server/src/services.rs
-99eb9e055bb860fda3d88ab7c00a39b6a24ac19e	2026-11-21	ui		修复(候选窗): caret_rect 分支直接产 Placement,去掉元组解构	platforms/windows/server/src/ui/rune.rs
-9ac3c43dd11549a2342b39c28fd3143b1903dfd0	2026-10-31	other		修复: extmeta 清单测试去掉多余 mut	crates/engine/src/emoji.rs,crates/engine/src/english.rs,crates/engine/src/script.rs
-9b42c9afb782a11c276443b1376312f2628e8a09	2026-10-31	other		修复: Wasm 实例 trap 后重建,连续失败阈值断言对齐语义	crates/extwasm/src/lib.rs,crates/extwasm/src/wasm_tests.rs
-9c1640cf053b4cb8f450138ee9a536e1ee5e4807	2026-11-01	other		修复: 设置 E2E 先切到词库页再读分组	crates/win-e2e/src/settings_a11y.rs
-9c773a9b31471cb425c5b75535fe09ec37fcf271	2026-10-31	other		修复: wasmtime 50 组件 API 适配,seam promote 切片化,server 测试可见性与 Path 导入,cli 多余 mut	crates/cli/src/lib.rs,crates/extwasm/src/lib.rs,crates/server/src/settings_pages.rs
-9cd058d798a67b73de4a27c61990b4b047f13eef	2026-11-03	other		修复:OCR 语言能力安装限时,别把整轮 E2E 拖死	.github/workflows/ci.yml
-9cfb03eb24e3492f9a7ff5a3c30d7a37d66b5a36	2026-10-27	other		修复:32 位 E2E 带上 Server 运行时 DLL 并报告提前退出	.github/workflows/ci.yml,.github/workflows/quality.yml,crates/win-e2e/src/imp.rs
-a00544310184ca8b606a485ec323c458ebe572c8	2026-11-05	other		fix(cloud): 还原被改名的 gz 输入,避开 Kaggle 自动解压	cloud/stage.py
-a231360f2eab4b76f943c1eedbe5abaeb4c1de65	2026-11-21	ui		fix: 展开棋盘点选候选不上屏——PickIndex 的 Commit 没进 ui_reply	platforms/windows/server/src/server_request.rs
-a312dac48c3833ae8522dc12aa9c6556a5552c20	2026-10-31	other		修复: 恢复 implement 所需的 windows-core 直连依赖,bypass 与 features 编译错,xtask 参数结构体可见性	Cargo.lock,crates/bypass/src/lib.rs,crates/features/src/predict.rs
-a344f214ced57efd4b06bb62cfe7d39e94cdab3f	2026-11-25	ui		修复(光照): 天体渐隐时灯光跟暗——日出日落光与源不脱节	platforms/windows/server/src/lighting.rs
-a524998ea6d73fcb975d83f60ce1a9c6a659c98a	2026-11-02	other		修复 macOS 主线程标记导入与 AppKit 几何特性	platforms/macos/ime/Cargo.toml,platforms/macos/ime/src/app.rs,platforms/macos/ime/src/candidate.rs
-a5449a5b2469571713db398474fb69782a99db9c	2026-10-31	other		修复: 回放按键解析去掉未使用的 peekable	crates/cli/src/replay.rs
-a58eba2f6b215d335de2d319fa4af2101b87f75c	2026-11-05	core		fix(engine): 修复宽束下纠错失效、碎片词挡补全与序数被模糊候选覆盖	crates/e2e/src/main.rs,crates/e2e/src/rerank.rs,crates/e2e/src/scenarios.rs
-a66a44ee75d42c9b43a5f7d4a6c0445c85b02978	2026-11-05	other		fix(scan): 来源限流时退避重试,读到太少直接失败	scripts/scan.py
-a728d1843f7e01e5d15645c8942b5d9eb03ae9ce	2026-11-04	ui		修复:windows 构建暴露的管线不一致与拆分可见性	crates/extwasm/src/native/mod.rs,platforms/windows/server/src/services_capture.rs,platforms/windows/server/src/services_network.rs
-ab849d5365e0dc419e9e0a4891c65b92e5330db9	2026-10-27	other		修复:安装冒烟增加英文回退并收集 Setup 日志	.github/workflows/ci.yml,.github/workflows/quality.yml,crates/install-e2e/src/main.rs
-ac2c6db7f39673f3ac0475e8d93c231ecaea4a44	2026-10-31	other		修复: replay 在按键处理后同步动作候选,触发词测试拆行	crates/cli/src/replay.rs,crates/cli/src/replay_tests.rs
-ac322d4e05d73c596846162e48c30647794e7935	2026-11-02	other		修复:extwasm Memory 无需克隆	crates/extwasm/src/host.rs
-acf524aab57ed222d305f315996ac406ff747794	2026-11-01	core		修复: 重排指标测试补 Duration 导入，设置窗注释同步实际尺寸	crates/rerank/src/metrics_tests.rs,crates/server/src/host_panel_tests.rs,crates/server/src/settings_win.rs
-b06ad5ae5bda1aa78f2a073162f837d305c41e12	2026-11-25	ui		修复(设置): 日月元素平铺进 base,不套零尺寸容器	platforms/windows/settings/src/settings_rune.rs
-b08f1f039136a560688677cc007bc9f0d928819d	2026-11-28	core		修复: 组合中 Shift/大写字母/CapsLock 原样上屏拼音	crates/bench/src/scenarios.rs,crates/bench/src/ui.rs,crates/core/src/input.rs
-b24752da4824445b2bc654c61f9fa93459a9a28f	2026-10-30	other		修复:pump 闭包借用与卸载计数	crates/extjs/src/host.rs,crates/extjs/src/runtime.rs
-b24cd8d7e4104135852c7123e35dd580d690d9c8	2026-10-31	other		修复: build_exact 解构补 quick_trigger 忽略项	crates/engine/src/query_builder.rs
-b31e01b8a7a55284a019e52db8b9392e58fe1672	2026-11-05	other		fix(build): 读音收敛到普通话,词表读音保底占一半	scripts/annotate.py,scripts/build.py
-b41ca0754982f8ac65f1f861027e81bc7f6095da	2026-11-25	ui		修复(光照): 低吸收宽光池——「灯泡泼瓷面」方向的第一步	platforms/windows/server/src/lighting.rs
-b42a9b67e04e5dcf86b1827b52e07c73084c6583	2026-11-05	core		fix(rerank): 8M 恢复 decide,删掉未训练的联合选词头	.github/workflows/msime-bench.yml,crates/e2e/src/shared.rs,crates/lm/src/joint_scorer.rs
-b4f57b5682e5ba62755ffe24d39fdc3a8c6a3ce9	2026-11-25	ui		修复(光照): 暖月改纯 emission——工具栏暖池收敛、月亮自发亮	platforms/windows/server/src/lighting.rs,platforms/windows/server/src/ui/rune.rs,platforms/windows/server/src/ui/toolbar.rs
-b52e303262ecb3793650fbb70bc690ffaf23d20c	2026-11-01	other		修复: workspace 暴露 lueying-protocol 供 lueying-net 继承	Cargo.toml
-b70d760fb918c102a30eb721624927d564a96a0e	2026-10-27	other		修复:卸载冒烟接受宿主加载的 TSF DLL 重启删除	crates/install-e2e/src/main.rs
-b936033471da6e7fbcbf7e90c4b0b04d64e76427	2026-11-23	ui		fix(候选窗):水滴轮廓改切线锥+整圆头,离线光栅化调形	platforms/windows/server/src/ui/rune.rs
-b9ef356bd061a7a2078dd7d65af90b0ebeef4a41	2026-11-01	other		修复: 扩展提供者类型与重排 API 对齐	crates/e2e/src/rerank.rs,crates/e2e/src/shared.rs,crates/server/src/ext_host.rs
-badc50b70081d296c429de4ddaaf453684a88e68	2026-11-04	other		修复:lm 测试目标的可见性(lint 全目标编译)	crates/lm/src/forward.rs,crates/lm/src/lib.rs,crates/lm/src/model.rs
-bc9ff10cf41accd12ddcc809859c03b27b284f6a	2026-11-02	ui		修复:场景特效与精灵导出、D2D 移动借用及服务端警告	crates/scene/src/lib.rs,crates/scene/src/replay.rs,platforms/windows/server/src/services.rs
-bd47114433a7d6b444cde29bb52eb7a81ce0f979	2026-11-02	ui		修复:e2e 编译、extwasm 警告与 settings.slint 根引用	crates/e2e/src/extwasm.rs,crates/e2e/src/extwasm_harness.rs,crates/e2e/src/extwasm_services.rs
-bfa450b9331316456912ad9a7174e2f635f92c24	2026-11-04	other		fix(lm): 补齐其余文档里的协议片段行内代码	crates/lm/src/joint_scorer.rs,tools/build_collocation.py,tools/fetch_collocation.sh
-c2f61328d53cd14fe38e9455e1adf0a57028a90e	2026-10-31	other		修复: 快捷模块标点分支合并,加号不再被运算符条件截住	crates/features/src/quick.rs
-c330f93fbab149e106b71c7dfc150082e4e763ad	2026-10-31	other		修复: CI 首轮暴露的可见性与类型错误	crates/extmeta/src/sha256.rs,crates/server/src/config.rs,crates/server/src/settings_a11y.rs
-c34354d6f894cd0f1656e4436717d80b513e39f2	2026-10-30	other		修复:还原误提交的 AGENTS.md	AGENTS.md
-c344ae789506dc4f42fbe7171b72961d0b1f53b0	2026-10-30	other		修复:CreateFontW 实参类型与 WNDPROC unsafe 块	crates/win-e2e/src/verify.rs
-c3ff6df86acab70eba02132e54d44dc4c91c5f7b	2026-11-26	other		修复(安装器): 不再自动关闭用户应用	installer/lueying.iss
-c87055cb702fd46c77750fd2a48b2f3d598a50cd	2026-10-31	other		修复:OCR clippy 与参数分组	crates/ocr/src/bmp.rs,crates/ocr/src/db.rs,crates/ocr/src/det.rs
-c9d7ab929f5d3bd7e0358350289cba3cd85841e3	2026-11-25	ui		修复(光照): 集成机械层首验全通——prim 序、提取策略、格式与直通	Cargo.toml,platforms/windows/server/src/lighting.rs,platforms/windows/server/src/ui/rune.rs
-ca628e3215c2fb77b0f416254180196b082f5913	2026-11-02	ui		修复:windows 0.62 API 适配、类型与 clippy 问题	crates/extmeta/src/container.rs,crates/render/src/panel.rs,platforms/windows/tsf/src/client.rs
-cbc3777acab0bdb9205724d8a9ad56d8ae4c8920	2026-11-29	core		fix(decoder): 模糊多词整句不进精确全拼第一页	crates/core/src/decoder/build.rs,crates/core/src/decoder_finish_tests.rs
-ccc6936d3e4fe95d294b9648ad5cd10898ceed8c	2026-11-02	ui		修复:bypass 借用与模块路径、settings.slint 1.18 语法	crates/bypass/src/lib.rs,platforms/windows/server/ui/settings.slint
-cd1a60d042338744161feab0b0ec2734492450f0	2026-11-21	ui		修复(候选窗): 复显闪旧帧——隐藏时归还 GPU 表面,Rune 跟进 44920b1	Cargo.lock,Cargo.toml,platforms/windows/server/src/ui/rune.rs
-cd29f08638e61aac2d2d320bd0f7e31b38af5587	2026-11-21	other		修复(服务): 按需拉起改走 ShellExecuteEx,修掉 uiAccess 740 断链	crates/protocol/src/spawn.rs
-ce05828e1d85806e6045c80aedb7a5ebb132b0b3	2026-10-30	other		修复:命令面板 Windows 构建	crates/server/src/ui_panel.rs
-ce29eb2603edeb754dbb28cc745a73aebea45e6c	2026-11-26	ui		修复(CI): 将 GPU 光照限制在 Windows 并统一格式	platforms/windows/server/src/fallback.rs,platforms/windows/server/src/lib.rs,platforms/windows/server/src/lighting.rs
-d39e5bf67274c33143036dc7b4b4839846c83f07	2026-11-03	ui		修复:E2E 的云同步检查别把临时页当借用源	crates/e2e/src/settings.rs,platforms/windows/server/src/settings_slint.rs
-d3e913abeaaf5d0d72fe5e0b6be4ee6e36cb09ce	2026-11-02	other		修复:extwasm 可变借用与 scene clippy;push 门禁移除全量共享基准	.github/workflows/ci.yml,crates/extwasm/src/host.rs,crates/render/src/panel.rs
-d489ccd741b08d83a104db2006c8d8c11a089ca9	2026-11-03	other		修复:Linux 外壳的退格键映射	platforms/linux/ime/src/keymap.rs
-d8b286bd56d02189b77e600557c9141037a54f96	2026-11-03	other		修复:Limits 的公开文档别链到私有常量	crates/extwasm/src/host.rs
-db68375e6cca2889b7b152fcce25e41fb96a0cd5	2026-10-31	other		修复:质量任务补 Skia 链接依赖	.github/workflows/quality.yml
-df4511fb903050c91c53bb9f5349614ce31e948e	2026-10-31	other		修复: 运行时体积门禁按 strip 后产物计量	.github/workflows/ci.yml,docs/architecture.md
-e17cc5d51435ef7717201419ba6fde7496df4403	2026-10-31	other		修复: win-e2e 清单里重复的 dependencies 节合并为一节	crates/win-e2e/Cargo.toml
-e3af9fc78101a323c86f85fa36ed8df50fa28af7	2026-10-31	other		修复: 设置 schema 的 const 构造与配置读写借用	crates/server/src/settings_schema.rs,crates/server/src/settings_view.rs
-e6217d17c105c53dc2f3df004d60ace900f2b53b	2026-10-31	other		修复: win-e2e 管道门补 Storage 特性,句柄克隆改用已绑定变量	crates/win-e2e/Cargo.toml,crates/win-e2e/src/pipe_gate.rs
-e6665b51d49f3915f7889af0cf910acd00c9c80e	2026-10-27	other		修复:全拼串里的简拼整词不再算精确命中	crates/engine/src/query_builder.rs
-e6e5fb3f8c50f18dedd30c9dcd305411ad6ed0a0	2026-10-30	other		修复:被打断任务不结算的挂起泄漏	CHANGELOG.md,crates/e2e/src/extjs.rs,crates/extjs/src/host.rs
-e70eafb7a30b5f7a019f4ab56bf030654b3a7264	2026-10-31	other		修复: settings_pages 显式导入渲染类型,令牌 CSPRNG 换直连 rand_core,Job CPU 速率走独立信息类	Cargo.lock,crates/bypass/src/job.rs,crates/server/Cargo.toml
-e733d7c71671202de67ca2c932af645086540a00	2026-11-01	other		修复: 剪贴板 GlobalFree/GlobalLock 签名与 E2E 设置样例命名	crates/e2e/src/settings.rs,crates/server/src/services.rs
-e7a18d43b4f6a4109045ee248c9a768593e9618a	2026-11-02	other		修复:场景测试样例改用当前节点 schema	crates/cli/src/scenecmd_tests.rs
-e99383d88847497b1ceb525df7651fc748f3784e	2026-12-08	bench		fix(bench): pareto accuracy 的 both 对照臂改用生产模型	crates/bench/src/pareto.rs
-ec4240f950a21ec834d7d44a9f16681004a06035	2026-11-21	other		修复(构建): protocol 补 Win32_UI_Shell/WindowsAndMessaging 特性	crates/protocol/Cargo.toml
-ec5b62b777cd467f9b823bd3bdc024791054c346	2026-11-29	core		fix(rerank): 表外字不参与神经重排，UIA 只读编辑框上下文	crates/rerank/src/lib.rs,crates/rerank/src/lm/reranker.rs,crates/rerank/src/lm/tests/mod.rs
-ecdd4662c5642be118514a232159bfa06e5d9cf9	2026-11-30	bench		fix(bench): 接上句级摘要并暴露推迟代价	crates/bench/examples/ui-order-eval.rs,docs/benchmark-reevaluation.md
-ed1ffca3cfee7385fbbe0cd17756bfd18210aa63	2026-11-03	other		修复:丢弃 must_use 的返回值,能力包名取第一条	.github/workflows/ci.yml,crates/extwasm/src/host.rs
-ef682dd94391574836ec97b3e5be4927e9a9b30b	2026-11-29	ui		fix(ui): 翻页与换字同帧对齐，形变时胶囊盖住邻居字	docs/visual-audit/README.md,docs/visual-audit/check-candidate-selection.py,platforms/windows/server/src/candidate_panel.rs
-f0ce394651fb823a0ee48edaa32a4017df2772dd	2026-10-31	other		修复: 移除已迁走测试的模块声明,extwasm 单测 WAT 升到 wasmtime 50 语法	crates/bypass/src/job.rs,crates/extwasm/src/wasm_tests.rs
-f2445a454b8764bdabc245e448da380f8863ab58	2026-11-05	other		fix(cloud): 识别不存在的内核	cloud/pipeline.py
-f27af774e36a178959d31d765de7add26cfd39bf	2026-11-22	other		fix: 移除候选布局前的孤立文档注释	crates/render/src/panel.rs
-f3c52d8695fe6637ce6d46729c62c9e449aa1d74	2026-10-24	core		修复:隔音符切分break错误;候选排序改整句优先+词数升序(单字链压制问题);喜频次	.github/workflows/ci.yml,crates/dict/src/syllables.rs,crates/engine/src/query.rs
-f44fb9e1820b65c8c39c0071af5ccd79354149a7	2026-10-29	other		修复:item_width 去掉没用的 spec 参数	crates/render/src/panel.rs
-f4b053f2e6f9fd4ab2846fc5af9a9ff5c7cab518	2026-11-02	ui		修复:Windows 服务端扩展导入与主题注册表 API;bypass 平台条件导入	crates/bypass/src/process.rs,platforms/windows/server/src/settings_actions.rs,platforms/windows/server/src/theme.rs
-f55ca7b119dd221c4ad3da4ce008c6a9e1f0fd38	2026-11-05	core		fix(rerank): 没有上文时精确首位不让给模糊候选,短句要明显领先才换	.github/workflows/dict-bench.yml,crates/e2e/src/shared.rs,crates/rerank/src/lib.rs
-f754bbb2670487d1353623d7c1449c9de066814b	2026-11-04	core		修复:重排延迟直方图p95单测断言、win-e2e度量方法提升pub(crate)、删除install-e2e未用函数	crates/rerank/src/metrics_tests.rs,platforms/windows/install-e2e/src/imp.rs,platforms/windows/win-e2e/src/win_e2e_measure.rs
-f7eb38fcb42bd1ac933a6bd04124dced7ac6f102	2026-10-24	other		修复:零频词典词按频次1计分(现在爱压制现在),E2E节流伪影预热;win-e2e/server 编译错误	AGENTS.md,crates/e2e/src/main.rs,crates/engine/src/query.rs
-f7ec7982ef0df8d877db0b3d1af3ed589ade5648	2026-11-30	bench		fix(bench): KySS 改用候选条自适应页大小	crates/bench/examples/ui-order-eval.rs,crates/bench/src/shared.rs,docs/benchmark-design.md
-f9543efe2f536d495fb553b677728e1951acc8f9	2026-10-29	other		修复:Windows CI 的 Skia 自检崩掉服务端	crates/server/src/main.rs,crates/server/src/ui_place.rs,crates/server/src/ui_skia.rs
-f9720b47923db9162d173ee9a1e24eb27f920f42	2026-10-27	other		修复:Server 冷启动后 3 秒内继续等管道	crates/tsf/src/client.rs
-f99c6717ed071560114e25cd9a1a5c23e4d2c299	2026-11-02	other		修复 macOS Clippy 告警	platforms/macos/ime/src/controller.rs,platforms/macos/ime/src/session.rs
-f9b9326e8f5a89c0689576bd0c624e3bd81a4ea2	2026-10-29	other		修复:Windows 与 Linux 侧共九处编译报错	crates/e2e/src/render.rs,crates/server/src/settings_main.rs,crates/server/src/ui.rs
-fb887ba2e5e296d9fa29a9886149ff80073f774c	2026-10-29	other		修复:let-else 判定式的 unsafe 块需要括号	crates/server/src/imp.rs
-fc42a4d865f793e7c478987bc80961e44f0044dc	2026-11-03	ui		修复:extwasm 宿主单测接回模块声明,Windows 服务测试补 caller,Job 限额按 MSDN 顺序设	crates/bypass/src/job.rs,crates/extwasm/src/host.rs,platforms/windows/server/src/services_tests.rs
-fd0d3ab98e2ce3962e4c916808709291996dff11	2026-11-02	other		修复:燃料耗尽按剩余燃料计数	crates/extwasm/src/host.rs,crates/extwasm/src/host_tests.rs
-fe17b56d647d599c121e980fc298d6fe34535ede	2026-11-04	other		fix(xtask): 修复 collocation.rs 的 Clippy map_while 与 next_back 告警	xtask/src/collocation.rs
+# 提交	日期	模块	属性测试	标题	涉及文件(前3)	文件仍在
+010735d87638854073627d949d30ef14e51b3e5d	2026-10-27	other		修复:移除 TSF 候选元素未使用的导入	crates/tsf/src/ui_element.rs	否(路径已消失)
+03978d38afcc1fc7cd3c3970213605db3298dcf6	2026-11-21	other		修复(安装): 装完用原用户令牌直接拉起常驻服务	installer/lueying.iss	是
+03c196932d3d555357ad8dfe89014975661bc0a4	2026-11-01	other		修复: 全量编译暴露的借用冲突与类型错误	crates/cli/src/extcmd.rs,crates/extwasm/src/host.rs,crates/extwasm/src/manifest.rs	是
+043e7b3153e141ae645cc193138a629e5a8629dd	2026-10-27	other		修复:打通用户词全拼查询并收紧简拼切分	crates/e2e/src/rerank.rs,crates/e2e/src/scenarios.rs,crates/e2e/src/ui.rs	否(路径已消失)
+0682c08c2b84bcc469e462b0fef17fc6548a81c2	2026-10-29	other		修复:Skia 预编译命中 + Windows CRT 策略按产物分开 + Clippy 报错	.cargo/config.toml,.github/workflows/ci.yml,.github/workflows/quality.yml	是
+068af83491c9270c7a4f67f464b0845d36b235e4	2026-11-05	other		fix(build): 屏蔽表覆盖含淫与偷拍的组合	wordlists/blocked.txt	否(路径已消失)
+081ceaa974899f0e630059ca7985b4cb6921d827	2026-11-02	ui		修复:Windows 服务端场景依赖、D2D 类型与设置窗闭包借用	crates/cli/src/main.rs,platforms/windows/server/Cargo.toml,platforms/windows/server/src/imp.rs	是
+0b3007d42717174596f06f59dbcec328f592b00e	2026-11-30	bench		fix(bench): 修正神经重排“已在首位”的误判	crates/bench/src/rerank.rs	是
+0ccfe6e061249694f70aa5d82b9a8c7b72d352d6	2026-11-02	ui		修复:Service::ALL 长度、build.rs 平台门控与 Deserialize 导入	crates/extmeta/src/lib.rs,crates/protocol/src/lib.rs,platforms/windows/server/build.rs	是
+0ed2ffba50017b04182e8f6b58a8f3a4ffb31183	2026-10-29	other		修复:设置窗控件模块的路径声明,并让 fmt job 能补回失配的 Cargo.lock	.github/lock_in_sync.py,.github/workflows/ci.yml,crates/server/src/settings_main.rs	是
+0f32be841bf77a0a57eb0dffd9fa5f6b7c623f95	2026-11-03	other		修复:定时任务补编 broker,安装冒烟才有文件可打包	.github/workflows/quality.yml	是
+105b533ebf667e4255b3fc2f3923427f80c1c5f6	2026-11-07	other		fix(scan,build,annotate): 新词增量表喂给 jieba	scripts/annotate.py,scripts/build.py,scripts/jieba_tune.py	否(路径已消失)
+11f097da46d7efae21682f340c884ccb0677becd	2026-11-02	other		修复 macOS IMK 初始化方法与 BOOL 返回	platforms/macos/ime/src/app.rs,platforms/macos/ime/src/candidate.rs,platforms/macos/ime/src/controller.rs	否(路径已消失)
+15722e08a74454a54575e0956678211d156875ef	2026-10-28	other		修复:@ 直通断言与右键菜单捕获	crates/e2e/src/address.rs,crates/server/src/ui.rs	否(路径已消失)
+160bfb089f17dce045a0cb864c83ee3daaf08e27	2026-11-04	ui		修复:CI 首轮编译暴露的拆分缺漏	crates/lm/src/batched_tests.rs,crates/lm/src/embedding_tests.rs,crates/lm/src/feed_forward_scratch_tests.rs	否(路径已消失)
+16823388c9ca57272478c80ea44f540cbd6751fa	2026-11-05	other		fix: 流式读取后强制退出,门禁只查默认档并校准召回门限	cloud/stage.py,scripts/annotate.py,scripts/collocate.py	否(路径已消失)
+18c767c7501b6082df32d2bc96098d962a436779	2026-10-31	other		修复: append_builtins 收句柄引用	crates/e2e/src/extensions.rs,crates/e2e/src/modules.rs,crates/features/src/lib.rs	否(路径已消失)
+18c9619c4d51606150b22aea0725c34644370da2	2026-11-21	ui		fix: content() 补 scale 局部变量	platforms/windows/server/src/ui/rune.rs	是
+19870dead6c9aa958a4159ad1f7d6c739ec5644b	2026-10-31	other		修复:PP-OCR det 固定输入画布	crates/ocr/src/det.rs,crates/ocr/src/lib.rs,crates/ocr/src/model.rs	否(路径已消失)
+1bcdb79d62b41945a60ba35f025e55bb449dfaf7	2026-10-31	other		修复: 管道令牌导入归属,词库临时文件可变绑定,bypass 测试改为集成测试	crates/bypass/src/lib.rs,crates/bypass/tests/bypass.rs,crates/bypass/tests/job.rs	否(路径已消失)
+1d2823a1e63cdafb477a926bf3605a09e4af03de	2026-11-02	other		修复 macOS 控制器初始化中的可选返回	platforms/macos/ime/src/controller.rs	否(路径已消失)
+238fa60a29c8cc211dc7f7ddbebe0b584b0e7382	2026-11-03	other		修复:Base64 测试向量抄错了期望值	crates/net/src/base64.rs	否(路径已消失)
+24fdcf3eacdda42888c242d42a9b00cea6766772	2026-11-07	other		修复(engine): 旧跳过记录的键视为句首记录,导出格式与断言同步	crates/e2e/src/user_dict/reject.rs,crates/engine/src/user_io.rs,crates/engine/src/user_io_tests.rs	否(路径已消失)
+2512a0d437d5fbbe300376fcf0ba0e9311d8e5f6	2026-11-04	other		fix(lm): 把协议片段写成行内代码,修复 rustdoc 断链	crates/lm/src/joint_scorer.rs,crates/lm/src/model.rs,crates/lm/src/reranker.rs	否(路径已消失)
+252f3d821c34a1bdeabe5245cf63637cd524c2a1	2026-11-02	other		修复:旁路测试改用同步 Registry 接口	crates/bypass/tests/bypass.rs	否(路径已消失)
+26abd0a33183dbdf61305472c7450a641f41d3f7	2026-10-31	other		修复: 多行 EDIT 的 UIA 类型断言与配置测试初始化	crates/server/src/config_tests.rs,crates/win-e2e/src/settings_a11y.rs	否(路径已消失)
+26ff8ca5d3406a9841d4c5d81db93b5864dd9166	2026-11-02	ui		修复:scene 编译错误与设置页 Id 借用	crates/lm/src/sentence_model.rs,crates/scene/src/expr.rs,crates/scene/src/model.rs	否(路径已消失)
+29a62153d973e6e455c295e6b2e261b8ac8d8320	2026-10-30	other		修复:验证 harness 编译与异步测试时钟	crates/e2e/src/extjs.rs,crates/extjs/src/host.rs,crates/win-e2e/src/verify.rs	否(路径已消失)
+2abc364725023f1427b7c47a7813c58b23ea9cf1	2026-11-07	ui		修复(windows): 读图片时的访问权限参数改用 GENERIC_READ 常量	platforms/windows/server/src/ui_surface.rs	否(路径已消失)
+2eb598521e786a56fb3bb940a092fc87ae29800e	2026-11-05	other		fix(extwasm): 补上服务缝两个trait方法的文档(missing_docs)	crates/extwasm/src/services.rs	否(路径已消失)
+3286379037e47d977cb3ac875716c5739cf30b99	2026-11-01	other		修复: 更新下载补 Response 导入	crates/net/src/update.rs	否(路径已消失)
+336b987278a502a8b1566e5ae01778b8dc614ef4	2026-10-31	other		修复: 回放 CLI 参数错误类型与更新清单测试导入	crates/cli/src/extcmd.rs,crates/cli/src/lib.rs,crates/server/src/settings_ext_tests.rs	是
+36d40467cc4c19e6a48bababc59eba8c64f243a6	2026-11-21	ui		修复(安装): 装完拉起改经 lueying-user 中转,绕开 uiAccess 740	installer/lueying.iss,platforms/windows/installer/src/main.rs,platforms/windows/server/src/ui/rune.rs	是
+372a21e5327cf25a341f786261cb050fd4b64ad6	2026-11-02	ui		修复 windows 0.62 绑定的材质模块编译	platforms/windows/server/src/ui_d2d_material.rs	否(路径已消失)
+372dbaebed74c6a00c2d446849ffe3ebde82c2ca	2026-10-29	other		修复:Windows 侧三处编译/Clippy 报错	crates/server/src/theme.rs,crates/server/src/update.rs,crates/tsf/build.rs	否(路径已消失)
+39ab884da8118c7ce3b9bc35102e758c8ccef02c	2026-11-25	ui		修复(光照): 胶囊改纯 emission——k=1 白炸根治,光池跨 dpi 一致	platforms/windows/server/src/lighting.rs	否(路径已消失)
+39ae2c330fd6cda46d1d8cf9ae4bb90bb6e3e97a	2026-11-05	other		fix(annotate): 没有 CUDA 时直接失败,不再静默退回 CPU	requirements.txt,scripts/annotate.py	否(路径已消失)
+3ad98f9f66399732d9e02eeb30e2bd79ba6eb184	2026-11-02	ui		修复:字节串中的非 ASCII 字面量,rustfmt 无法解析	crates/extmeta/src/container_tests.rs,platforms/windows/server/src/settings_actions_tests.rs	否(路径已消失)
+3c11be9b8a73ddf9f7db8f4228d88bae17919d66	2026-11-02	other		修复:常驻扩展请求补行尾换行	crates/bypass/src/lib.rs	否(路径已消失)
+3d73a7124316c7ef8a1c865767a6f9f3d43c1201	2026-11-01	other		修复: BOOL 从 windows::core 导入	crates/server/src/settings_win.rs	否(路径已消失)
+3e0e4b2b7ca7c345381a05041c687820b8ebb44c	2026-11-21	ui		修复(构建): rune-text/rune-kit 两个 crate 级 pin 同步 44920b1	CHANGELOG.md,Cargo.lock,platforms/windows/server/Cargo.toml	是
+3e23e19beb051ceb3d9aedc8c8e2d698f1392e2e	2026-11-03	other		修复:服务失败不许被 guest 吞掉	crates/extwasm/src/host.rs,crates/extwasm/src/host_tests.rs,crates/extwasm/src/test_guest.rs	否(路径已消失)
+3f2099a76c4c93d7902e91f09f4bf7599b5a1f94	2026-11-03	other		修复:清单契约版本测试跟上 API 4	crates/extmeta/src/manifest_tests.rs	否(路径已消失)
+421151a4201fa207a8d6f739ad6b40cabf03d66a	2026-10-31	other		修复: 回放配置读取收拢条件与指标快照 JSON 链	crates/cli/src/replay.rs,crates/e2e/src/metrics.rs	是
+424cadd252744b1e846ed706b4ceb442e3a65b1c	2026-10-31	other		修复: e2e 多行调用的 checks 借用,extwasm 去 mut 与废弃 post_return,补 Debug 实现	crates/e2e/src/render_effects.rs,crates/e2e/src/render_panel.rs,crates/e2e/src/render_ui.rs	否(路径已消失)
+42c965285f2aab6ae0138125349deeac5645d0b8	2026-11-03	other		修复:Job 的 CPU 速率块要连同标志一起填进 extended limit	crates/bypass/src/job.rs	否(路径已消失)
+430ef7e4226fa8a042d36e4edef4b109ad768013	2026-11-01	other		修复: 设置 schema 测试覆盖三态开关并按实测基线收紧体积门禁	.github/workflows/ci.yml,Cargo.toml,crates/server/src/settings_pages.rs	是
+435134307021f72d468947e0cef89e77724c8c16	2026-11-02	other		修复:服务调用保留完成句柄直到超时	crates/extsvc/src/lib.rs	否(路径已消失)
+435d364d4cb080ea9b2cf406dae30c2709199e92	2026-11-01	other		修复: extcmd 测试字节串字面量含非 ASCII,rustfmt 无法解析	crates/cli/src/extcmd_tests.rs	是
+44edf6601a4e519ba17603509926c8c4498522d8	2026-11-02	other		修复:CLI 测试适配 pretty JSON 与场景素材目录	crates/cli/src/extcmd_tests.rs,crates/cli/src/scenecmd_tests.rs	是
+464f6aab6f77b8c0e293ddafc924864de27ad673	2026-11-23	ui		fix(候选窗):拉伸液块改单轮廓水滴,不再是胶囊套尾巴	platforms/windows/server/src/ui/rune.rs	是
+4805c7f468c69f5deaa7e24bd12f9cfcc621d78b	2026-11-01	other		修复: 模糊展开缓存复用类型别名，避免 clippy 报复杂类型	crates/engine/src/query.rs,crates/engine/src/query_querier.rs,crates/lm/src/rerank.rs	否(路径已消失)
+48d6894eb64c882646564d6b269f8de8ccfbd845	2026-10-27	other		修复:常驻服务不继承句柄,安装冒烟输出改文件捕获	.github/workflows/ci.yml,crates/install-e2e/src/main.rs,crates/installer/src/main.rs	是
+48e389fe227acd7d67ba8a578bedcfa795bdc0ff	2026-10-27	other		修复:Inno 脚本去掉非法 Run 参数,冒烟改用合成旧 DLL 验证 prune	crates/install-e2e/src/main.rs,installer/lueying.iss	是
+49abe1f9a5b770d8e9c83a119795b87608cef236	2026-10-31	other		修复: 基准重排样本类型化、指标包未用绑定与简繁切换重算	crates/e2e/src/features.rs,crates/e2e/src/metrics.rs,crates/e2e/src/shared.rs	否(路径已消失)
+4aabbec72cdbce0882124fb901598ca933026d80	2026-10-31	other		修复: 基准并行解构、发散返回与指标快照轮询	crates/cli/src/extcmd_tests.rs,crates/e2e/src/main.rs,crates/e2e/src/shared.rs	是
+4b539f720d8da6cffa30533930b4de9281243e04	2026-11-04	other		fix(clippy): 修复 needless_range_loop 与 collapsible_if 告警	crates/engine/src/input_recompute.rs,crates/engine/src/user_learn.rs,crates/lm/src/joint_scorer.rs	否(路径已消失)
+4c39c96509a74fe7617483842a804edc069cf144	2026-10-31	other		修复: 探针 lift 补显式类型use,备份句柄可变绑定,seam 文档死链	crates/extwasm/src/lib.rs,crates/server/src/seam.rs,crates/server/src/settings_backup.rs	否(路径已消失)
+4da8f40523f4543cd273d26c0b0f4342b4fef9f7	2026-11-03	other		修复:lueying-lm 通过 Clippy 的整除数检查	crates/lm/src/lib.rs	否(路径已消失)
+4daf84cca773a557771509011ac63f3d197a3767	2026-10-29	other		修复:翻页箭头悬停底色在无字体路径也画,并给候选窗补默认字型兜底	crates/render/src/panel.rs,crates/server/src/ui_skia.rs	是
+4e0c913e59290cbd028d198fa9d86556610f353d	2026-10-31	other		修复:OCR BMP 顶行与测试路径	.github/workflows/lock.yml,.github/workflows/quality.yml,crates/ocr/src/bmp.rs	是
+4e121161876a0219594669e257485dd251f522e5	2026-10-30	other		修复:触发词查重后按值收集	crates/extmeta/src/lib.rs	否(路径已消失)
+4e65ab7159030609ff845736bf1a722a2d05bd92	2026-11-01	other		修复: release 剥离符号表并修正设置 schema 测试	.github/workflows/ci.yml,Cargo.toml,crates/e2e/src/settings.rs	是
+4f95f1bd418a0fbb08832535a2f2f361937a5671	2026-10-31	other		修复: extcmd 骨架测试按引用参数转 PathBuf	crates/cli/src/extcmd_tests.rs	是
+4fe8f3a30c169373e5a755f4afb3008d69368a28	2026-10-31	other		修复: 探针组件 WAT 升到 wasmtime 50 语法,TSF 校验返回布尔,清死导入	crates/e2e/src/extjs.rs,crates/extwasm/src/lib.rs,crates/tsf/src/client.rs	否(路径已消失)
+51b5c2fe4595bf3ccb38a6277f647409a3be96c4	2026-11-21	ui		fix: 候选窗收起时主动归还 mimalloc 缓存页——压常驻内存水位	Cargo.lock,platforms/windows/server/Cargo.toml,platforms/windows/server/src/ui/rune.rs	是
+51c6266a67b4f853203242529cd9b6fc528d3393	2026-11-03	other		修复:extwasm 宿主单测按仓库惯例用 path 属性挂载	crates/extwasm/src/host.rs	否(路径已消失)
+524d3bcb8e99f1b4b2c7c8a187ebd965c89631b1	2026-10-30	other		修复:热键修饰键归一与提供者 trait 强转	crates/extjs/src/bindings.rs,crates/server/src/ui_skia_script.rs	否(路径已消失)
+54605dfcd211c5a3bfe4e55bde178cc66b735c83	2026-10-31	other		修复: features 编译三处(语法、重名导入与类型归一)	crates/features/src/english.rs,crates/features/src/lib.rs	否(路径已消失)
+580380285d2df3fd9d02e92f0aa4f4c1e0071b2b	2026-11-03	other		修复:Linux 外壳补齐 wayland-backend 并改用 memfd 创建接口	Cargo.lock,platforms/linux/ime/Cargo.toml,platforms/linux/ime/src/wayland/app.rs	是
+585f4955c4f922ae28cfac0729bbb677da68b652	2026-10-31	other		修复: e2e harness 统一后的签名对齐与 xtask 死导入清理	crates/e2e/src/consent.rs,crates/e2e/src/extjs_harness.rs,crates/e2e/src/metrics.rs	否(路径已消失)
+58f6e398190548b25d812d53cea6e4aeab283f84	2026-11-02	ui		修复:bypass 进程句柄封装与 installer 注册表 API;扩展独立发版	.github/workflows/ci.yml,.github/workflows/extensions.yml,crates/bypass/src/job.rs	是
+594ef0bc5e381785c7d4bce50ff415e9ef786aae	2026-11-02	ui		修复:D2D 离屏未使用的读回路径	platforms/windows/server/src/ui_d2d_pipe.rs	否(路径已消失)
+59dc90302978cafc09c78d25eca7ea1345e60bb1	2026-10-30	other		修复:面板自检宿主的错误类型	crates/server/src/ui_panel.rs	否(路径已消失)
+5a8722af9d750840c844fdfd0c128d384fff49a1	2026-11-04	ui		修复:纠错高置信判定与去重、lm未用导入、win-e2e拆分符号可见性	crates/engine/src/query.rs,crates/lm/src/lib.rs,platforms/windows/win-e2e/src/imp.rs	是
+5c0158a82ba1ef1cd036b181cbb85d1aed2b70f3	2026-11-07	ui		修复(render,windows): 工具栏与角色的编译和检查问题	crates/render/src/actor.rs,platforms/windows/server/src/ui/toolbar.rs	是
+5ceb182a25ca0278e4d80188c9d559d958b9d1e5	2026-11-02	other		修复:场景 tick 文档私有链接	crates/scene/src/runtime.rs	否(路径已消失)
+5e8ace0caf6028a5e5c4e54771cb689293e1b1b8	2026-10-27	other		修复:安装冒烟旧 DLL 检查的借用	crates/install-e2e/src/main.rs	否(路径已消失)
+622796065cf65ff5a81f040395702c9b0e7f76ff	2026-11-07	other		修复(render): 碰壁朝向的测试只检查真正碰到边界的情况	crates/render/src/actor.rs	否(路径已消失)
+626bbe39e6ffb675866a88fc3bf8d8150fa93b01	2026-11-02	ui		修复:迁移后 path 依赖少一层,workspace 无法加载	.cargo/config.toml,platforms/windows/installer/Cargo.toml,platforms/windows/server/Cargo.toml	是
+62a1cde7bcf137c0ca113bc43f8b22f373b80465	2026-11-05	other		fix: 流式脚本失败时也立即退出,worker 崩溃不再阻塞	scripts/annotate.py,scripts/collocate.py,scripts/scan.py	否(路径已消失)
+6345511dddb64ab0f39e1b734d7fdea50dabf750	2026-11-21	ui		修复(候选窗): 活背板改流式 Pixels,根除 pending 空帧闪烁	platforms/windows/server/src/ui/rune.rs	是
+63761087bc9bb7cf271fd443f2ea97bf8b5291fc	2026-10-27	other		修复:卸载冒烟从重启队列或卸载日志确认 TSF DLL 清理	crates/install-e2e/src/main.rs	否(路径已消失)
+63deeb214a8b8f2966c4065cff9197ae450c6a41	2026-11-03	other		修复:Job 的 CPU 速率走独立的信息类	crates/bypass/src/job.rs	否(路径已消失)
+64ebbd081907d3aa90c8d029678568b8ba83746a	2026-11-05	other		fix(build): FineWeb-2 超出其余来源的词频不计,屏蔽表只留赌博灰产	scripts/build.py,wordlists/blocked.txt	否(路径已消失)
+6632b7194103753e29d811b3ce45f8d43d3d0378	2026-10-28	other		修复 ui_hud 渲染链缺分号导致的语法错误	crates/server/src/ui_hud.rs	否(路径已消失)
+67e9811b53e685911db1db03dbfcf86a5f795d3e	2026-11-05	other		fix(build): 屏蔽垃圾站刷词,词表收录的词频封顶	cloud/stage.py,scripts/build.py,wordlists/blocked.txt	否(路径已消失)
+68426a3ffe92e82bc383be468708c3a7fdf2c2c8	2026-11-06	other		fix(e2e): 修正搬进 extwasm/ 后失效的 include_str! 相对路径	crates/e2e/src/extwasm/services.rs	否(路径已消失)
+6a5da323443a6e34bb19bc894898dc1c917ab34a	2026-10-30	other		修复:热键提供者按具体类型强转	crates/server/src/services_tests.rs,crates/server/src/ui_skia_script.rs	否(路径已消失)
+6abf8a2e450eaa032995009ec35460c17f96bab7	2026-10-26	other		修复全角状态随候选上屏回包丢失的问题	crates/server/src/main.rs	否(路径已消失)
+6c8039d87498b0f1fad4189b33be5494ef5d8036	2026-11-05	other		fix(ci): msime-bench 增减模型时带上对应的资源锁	.github/workflows/msime-bench.yml	是
+6d8633ff141e5ac5da0519bc3748abf51121737f	2026-11-30	bench		fix(bench): 基线构建兼容固定基线的 render API	crates/bench/src/render/panel.rs	是
+6e0e9a35c083af2747c533843df69911fd6d1879	2026-10-27	other		修复:修正安装器目录复制的自由函数调用	crates/installer/src/main.rs	否(路径已消失)
+6e90ce8f7e9d5fcedd321ad155389084dc44c639	2026-11-06	other		fix(engine): 特征测试文件放回 src/,修正模块路径	crates/engine/src/user_io.rs,crates/engine/src/user_io_tests.rs	否(路径已消失)
+6edf407a2f39d00f1dc79f75a4d551548166f329	2026-10-30	other		修复:extjs 绑定模块导出与测试路径	crates/e2e/src/extjs.rs,crates/extjs/src/bindings.rs,crates/extjs/src/lib.rs	否(路径已消失)
+6f0e36ccea6f990610e49f528c83ead0f6c47e3f	2026-11-02	other		修复:锁同步检查漏掉 platforms 与 extensions 成员	.github/lock_in_sync.py	否(路径已消失)
+700e18da630cd6ab7a1ff7469b07bc60a8a2a47f	2026-10-27	other		修复:修正 TSF 布局监听与焦点处理的编译错误	crates/engine/src/input.rs,crates/tsf/src/context_probe.rs,crates/tsf/src/langbar.rs	否(路径已消失)
+71900cdf9e522dfd0c9bd825158a9e363ec881c0	2026-10-31	other		修复: xtask pack 孤儿文档注释与 Cargo.lock 的 windows-core 残留边	Cargo.lock,xtask/src/pack.rs	是
+72e1e4b378cb87b503c6bd7ae130acc521f1478a	2026-11-01	other		修复: 设置 E2E 传入词库分组的引用	crates/win-e2e/src/settings_a11y.rs	否(路径已消失)
+7543c45db127e64862d32b55ef3b3201ea276359	2026-11-29	ui		修复 release 构建下调试快照的门控	platforms/windows/server/src/ui/rune.rs,platforms/windows/server/src/ui/toolbar.rs,platforms/windows/server/src/ui/toolbar/snap.rs	是
+76f687c105cd13a1900c41830d21bc7e4d4282c9	2026-12-03	other		fix(cloud): find 缺文件时明确报错，need 阶段退回旧统计	cloud/pipeline.py,cloud/stage.py	否(路径已消失)
+771fb7c89f97d6877996ff0f5520c33c527a9da3	2026-11-05	other		fix(cloud): 推送被并发名额拒绝时重试,不再等不存在的内核	cloud/pipeline.py	否(路径已消失)
+774c19ecccd1469cfe3f651125cb0ef37b70224f	2026-11-05	other		fix(annotate): 时间上限逐句检查,批次改小	scripts/annotate.py	否(路径已消失)
+783a89c1bedb6787e584d0ed1a7a58e956a4e36a	2026-11-05	ui		fix(windows): 去掉 server Cargo.toml 中重复的 lueying-extproto 依赖	platforms/windows/server/Cargo.toml	是
+7880299b2d1c89d99db82e18736b321ba77ddc76	2026-10-27	other		修复:整句候选按文本去重并稳定前缀词定位	crates/e2e/src/main.rs,crates/e2e/src/scenarios.rs,crates/engine/src/query_builder.rs	否(路径已消失)
+78a96d486e8e98709d091da028f82e1ebf78e4d8	2026-11-05	ui		fix(e2e): 搭配探针不再绑死具体词对;修复 Windows 服务测试访问私有字段	crates/e2e/src/main.rs,platforms/windows/server/src/services_capture.rs	否(路径已消失)
+79846660de30dfeecf9dab4b41834f3eac251397	2026-11-01	other		修复: CI 首轮编译与测试问题（clippy、E2E 命名、OCR 文案、Windows BOOL 导入）	crates/e2e/src/settings.rs,crates/server/src/settings_actions.rs,crates/server/src/settings_pages.rs	否(路径已消失)
+79a65bf12eae959462d26e94b4a2f625edde9a28	2026-11-05	other		fix: 远端流中途断开时换来源继续,不再崩溃	scripts/annotate.py,scripts/collocate.py,scripts/scan.py	否(路径已消失)
+79e99339680d53ae60eabdf823f47b7a80342d27	2026-10-29	other		修复:候选行返回 Stateful<Div>,GetBuffer 补 unsafe	crates/server/src/ui.rs,crates/server/src/ui_skia_gpu.rs	否(路径已消失)
+7b08dcc023cfc604a902c6b354e42902879bb1be	2026-11-05	other		fix(ci): 补上 kaggle 漏声明的 six	.github/workflows/pipeline.yml	否(路径已消失)
+7b4ec84e71862009c350f0e76896563118541f52	2026-11-01	other		修复: 更新下载改用流式响应接口	crates/net/src/http.rs,crates/net/src/update.rs	否(路径已消失)
+7b810ff7734cc371b6d34c56963094fc5177da12	2026-11-23	ui		fix(候选窗):钉住视口身份+翻页推入单拍,根治收起后元素右飞	platforms/windows/server/src/ui/rune.rs	是
+7bd2bd0ee65d053e8ca04ef60e8e03842ed55b75	2026-11-02	other		修复 macOS 属性名常量的 unsafe 访问	platforms/macos/ime/src/canvas.rs	否(路径已消失)
+7c508f8b142ed563eaab637c3d5a26031d02b580	2026-11-01	core		修复: clippy div_ceil 与网络端口校验的嵌套 if	crates/extmeta/src/lib.rs,crates/rerank/src/metrics.rs	是
+7c7d91cc5f0062fb216e8f9abf5666b581cf85d0	2026-10-31	other		修复: replay 触发词测试改为两次独立回放	crates/cli/src/replay_tests.rs	是
+7ebb1c87fd032355694b5fa8cb4d669a13036e9f	2026-11-05	ui		fix(windows): 修复候选窗事件与停顿换首选的编译错误	platforms/windows/server/src/candidate_events.rs,platforms/windows/server/src/main.rs,platforms/windows/server/src/ui_d2d.rs	是
+7f0c485e2d876814912a27dcb184cb9ecb6d6f3f	2026-10-27	other		修复:可点击元素补元素 id 以启用 GPUI 按下态	crates/server/src/settings_main.rs,crates/server/src/ui.rs	否(路径已消失)
+7f150af50a8163a7b8ef8e81c30bbdd240b9e288	2026-10-31	other		修复: extcmd 测试补 Path 导入	crates/cli/src/extcmd_tests.rs	是
+81dbb51221b77240f63b74e1706f70010cff337a	2026-11-25	ui		修复(光照): 灯强按 dpi 倍率平方补偿——跨显示器物理亮度一致	platforms/windows/server/src/lighting.rs,platforms/windows/server/src/ui/rune.rs	是
+84397494ba677b49eac0714a33a80b2ec5cddef9	2026-11-01	other		修复: 比较模糊变体键时避免对 &str 调用 as_str	crates/engine/src/query_querier.rs	否(路径已消失)
+86bea8fb77f188505a486a3095ff15eee31a0a39	2026-11-25	ui		修复(光照): 实机验证二轮——sRGB 双重编码根因、天体高远灯、功率守恒	platforms/windows/server/src/lighting.rs,platforms/windows/settings/src/settings_rune.rs	是
+88354fee2ba77946fa5609727c6b936e91f0be0a	2026-11-23	ui		fix(候选窗):形态变/翻页收掉在途液桥,越界帧不画,控制轨钉 key	platforms/windows/server/src/ui/rune.rs	是
+8846bc3593dcc519350daa04d74ce46407def020	2026-10-27	core		修复:消除词典 mmap 与标点分支的 clippy 报错	crates/dict/src/lib.rs,crates/engine/src/input.rs	是
+884df03bbdb4ee138b18919b9bb19d3f4b6529e5	2026-11-02	other		修复:e2e guest 构造无需多余借用	crates/e2e/src/extwasm.rs,crates/e2e/src/extwasm_services.rs,crates/e2e/src/metrics.rs	否(路径已消失)
+8987020566925907f9f9eb734ae17a704f258fc5	2026-10-29	other		修复:Skia 特性集命中预编译二进制,并修三处编译/Clippy 报错	.github/workflows/ci.yml,Cargo.toml,crates/engine/src/input.rs	是
+8a9758f7cf908f5e96202a30e5fba6d2abc2b05e	2026-11-27	bench		Fix noise test for inputs without fuzzy matches	crates/bench/src/noise.rs	是
+8b54351a0bcc61750282d0c8922a28051d81114a	2026-10-31	other		修复:32 位 E2E 补设置窗	.github/workflows/quality.yml	是
+8d08c731b3f89858e2e5c7b7d90ae0bdedc0a602	2026-11-01	core		修复: 25M 停顿重排在非可信首位时保留原有完整决策	crates/rerank/src/lib.rs	是
+8e1f0966ca7acfd542e8db9e802cfdb3673ff785	2026-11-26	core		修复(候选): 保留精确读音，按上下文和长度分层排序	crates/core/src/channel.rs,crates/core/src/commit_context.rs,crates/core/src/commit_context_tests.rs	是
+8e64d8b6557064637c5b9d4699e23ba93d745857	2026-11-02	other		修复:扩展包拒绝空容器并校正容器测试;质量任务留足全量基准时间	.github/workflows/quality.yml,crates/extmeta/src/container.rs,crates/extmeta/src/container_tests.rs	是
+8f85daeeffd4f97d2db71c4c47581db4d2c0ae8c	2026-10-31	other		修复:PP-OCR 忽略 ONNX 中间形状	crates/ocr/src/model.rs	否(路径已消失)
+8f8c02c4068a33a45ada5b1ae034752a5aeaeb7a	2026-11-07	other		修复(render): 角色正好停在边上时也要换向	crates/render/src/actor.rs	否(路径已消失)
+8fb1a73c62d987c81ce87778c9791f108ee6edcd	2026-11-03	other		修复:Linux 外壳通过 Clippy 门禁	platforms/linux/ime/src/model.rs,platforms/linux/ime/src/wayland/panel.rs	否(路径已消失)
+926be57f99aa5f9ab3fa1cb60ff709632277324e	2026-11-02	ui		修复:安装 E2E 未定义注册表变量并清 Win E2E 警告	platforms/windows/install-e2e/src/imp.rs,platforms/windows/win-e2e/src/settings_a11y.rs,platforms/windows/win-e2e/src/verify.rs	是
+94d77749d5d7cfd82fca2551c705758d630cc4d1	2026-10-30	other		修复:Func 导入路径与 extsvc 测试类型	crates/extjs/src/host.rs,crates/extjs/src/pack.rs,crates/extsvc/src/registry_tests.rs	否(路径已消失)
+95164c19983755ea4f0c2021dee1b18bcf895efa	2026-12-08	ui		fix(ui): 同步候选窗反向动画、滑块与命中区	docs/visual-audit/README.md,docs/visual-audit/check-candidate-morph.py,platforms/windows/server/src/fallback.rs	是
+96bf1e634a1763b16133585e72196081f5443138	2026-10-30	other		修复:服务端测试模块路径与 OCR 安全函数	crates/server/src/services.rs	否(路径已消失)
+97528c696aabb06fabed988638714f100248a21c	2026-10-31	other		修复: extwasm 实例类型加别名,过 clippy 类型复杂度门禁	crates/extwasm/src/lib.rs	否(路径已消失)
+97daf0cc34d54b099084aecc4ce6363f13ccf364	2026-10-27	other		修复:常驻服务不继承句柄,安装冒烟输出改文件捕获	crates/protocol/src/lib.rs,crates/protocol/src/spawn.rs	是
+9887902333f53bcb42a85b26d619cdf803f866f8	2026-11-01	other		修复: Registry::dispatch 透传 caller,搜索框补齐文本消息导入	crates/extsvc/src/lib.rs,crates/server/src/settings_search.rs	否(路径已消失)
+98b2df98ff8d4faaf6ec81e15c482670232e147d	2026-10-30	other		修复:OCR 引擎属性名与多余 unsafe 块	crates/server/src/services.rs	否(路径已消失)
+99eb9e055bb860fda3d88ab7c00a39b6a24ac19e	2026-11-21	ui		修复(候选窗): caret_rect 分支直接产 Placement,去掉元组解构	platforms/windows/server/src/ui/rune.rs	是
+9ac3c43dd11549a2342b39c28fd3143b1903dfd0	2026-10-31	other		修复: extmeta 清单测试去掉多余 mut	crates/engine/src/emoji.rs,crates/engine/src/english.rs,crates/engine/src/script.rs	否(路径已消失)
+9b42c9afb782a11c276443b1376312f2628e8a09	2026-10-31	other		修复: Wasm 实例 trap 后重建,连续失败阈值断言对齐语义	crates/extwasm/src/lib.rs,crates/extwasm/src/wasm_tests.rs	否(路径已消失)
+9c1640cf053b4cb8f450138ee9a536e1ee5e4807	2026-11-01	other		修复: 设置 E2E 先切到词库页再读分组	crates/win-e2e/src/settings_a11y.rs	否(路径已消失)
+9c773a9b31471cb425c5b75535fe09ec37fcf271	2026-10-31	other		修复: wasmtime 50 组件 API 适配,seam promote 切片化,server 测试可见性与 Path 导入,cli 多余 mut	crates/cli/src/lib.rs,crates/extwasm/src/lib.rs,crates/server/src/settings_pages.rs	是
+9cd058d798a67b73de4a27c61990b4b047f13eef	2026-11-03	other		修复:OCR 语言能力安装限时,别把整轮 E2E 拖死	.github/workflows/ci.yml	是
+9cfb03eb24e3492f9a7ff5a3c30d7a37d66b5a36	2026-10-27	other		修复:32 位 E2E 带上 Server 运行时 DLL 并报告提前退出	.github/workflows/ci.yml,.github/workflows/quality.yml,crates/win-e2e/src/imp.rs	是
+a00544310184ca8b606a485ec323c458ebe572c8	2026-11-05	other		fix(cloud): 还原被改名的 gz 输入,避开 Kaggle 自动解压	cloud/stage.py	否(路径已消失)
+a231360f2eab4b76f943c1eedbe5abaeb4c1de65	2026-11-21	ui		fix: 展开棋盘点选候选不上屏——PickIndex 的 Commit 没进 ui_reply	platforms/windows/server/src/server_request.rs	是
+a312dac48c3833ae8522dc12aa9c6556a5552c20	2026-10-31	other		修复: 恢复 implement 所需的 windows-core 直连依赖,bypass 与 features 编译错,xtask 参数结构体可见性	Cargo.lock,crates/bypass/src/lib.rs,crates/features/src/predict.rs	是
+a344f214ced57efd4b06bb62cfe7d39e94cdab3f	2026-11-25	ui		修复(光照): 天体渐隐时灯光跟暗——日出日落光与源不脱节	platforms/windows/server/src/lighting.rs	否(路径已消失)
+a524998ea6d73fcb975d83f60ce1a9c6a659c98a	2026-11-02	other		修复 macOS 主线程标记导入与 AppKit 几何特性	platforms/macos/ime/Cargo.toml,platforms/macos/ime/src/app.rs,platforms/macos/ime/src/candidate.rs	否(路径已消失)
+a5449a5b2469571713db398474fb69782a99db9c	2026-10-31	other		修复: 回放按键解析去掉未使用的 peekable	crates/cli/src/replay.rs	是
+a58eba2f6b215d335de2d319fa4af2101b87f75c	2026-11-05	core		fix(engine): 修复宽束下纠错失效、碎片词挡补全与序数被模糊候选覆盖	crates/e2e/src/main.rs,crates/e2e/src/rerank.rs,crates/e2e/src/scenarios.rs	否(路径已消失)
+a66a44ee75d42c9b43a5f7d4a6c0445c85b02978	2026-11-05	other		fix(scan): 来源限流时退避重试,读到太少直接失败	scripts/scan.py	否(路径已消失)
+a728d1843f7e01e5d15645c8942b5d9eb03ae9ce	2026-11-04	ui		修复:windows 构建暴露的管线不一致与拆分可见性	crates/extwasm/src/native/mod.rs,platforms/windows/server/src/services_capture.rs,platforms/windows/server/src/services_network.rs	否(路径已消失)
+ab849d5365e0dc419e9e0a4891c65b92e5330db9	2026-10-27	other		修复:安装冒烟增加英文回退并收集 Setup 日志	.github/workflows/ci.yml,.github/workflows/quality.yml,crates/install-e2e/src/main.rs	是
+ac2c6db7f39673f3ac0475e8d93c231ecaea4a44	2026-10-31	other		修复: replay 在按键处理后同步动作候选,触发词测试拆行	crates/cli/src/replay.rs,crates/cli/src/replay_tests.rs	是
+ac322d4e05d73c596846162e48c30647794e7935	2026-11-02	other		修复:extwasm Memory 无需克隆	crates/extwasm/src/host.rs	否(路径已消失)
+acf524aab57ed222d305f315996ac406ff747794	2026-11-01	core		修复: 重排指标测试补 Duration 导入，设置窗注释同步实际尺寸	crates/rerank/src/metrics_tests.rs,crates/server/src/host_panel_tests.rs,crates/server/src/settings_win.rs	是
+b06ad5ae5bda1aa78f2a073162f837d305c41e12	2026-11-25	ui		修复(设置): 日月元素平铺进 base,不套零尺寸容器	platforms/windows/settings/src/settings_rune.rs	是
+b08f1f039136a560688677cc007bc9f0d928819d	2026-11-28	core		修复: 组合中 Shift/大写字母/CapsLock 原样上屏拼音	crates/bench/src/scenarios.rs,crates/bench/src/ui.rs,crates/core/src/input.rs	是
+b24752da4824445b2bc654c61f9fa93459a9a28f	2026-10-30	other		修复:pump 闭包借用与卸载计数	crates/extjs/src/host.rs,crates/extjs/src/runtime.rs	否(路径已消失)
+b24cd8d7e4104135852c7123e35dd580d690d9c8	2026-10-31	other		修复: build_exact 解构补 quick_trigger 忽略项	crates/engine/src/query_builder.rs	否(路径已消失)
+b31e01b8a7a55284a019e52db8b9392e58fe1672	2026-11-05	other		fix(build): 读音收敛到普通话,词表读音保底占一半	scripts/annotate.py,scripts/build.py	否(路径已消失)
+b41ca0754982f8ac65f1f861027e81bc7f6095da	2026-11-25	ui		修复(光照): 低吸收宽光池——「灯泡泼瓷面」方向的第一步	platforms/windows/server/src/lighting.rs	否(路径已消失)
+b42a9b67e04e5dcf86b1827b52e07c73084c6583	2026-11-05	core		fix(rerank): 8M 恢复 decide,删掉未训练的联合选词头	.github/workflows/msime-bench.yml,crates/e2e/src/shared.rs,crates/lm/src/joint_scorer.rs	是
+b4f57b5682e5ba62755ffe24d39fdc3a8c6a3ce9	2026-11-25	ui		修复(光照): 暖月改纯 emission——工具栏暖池收敛、月亮自发亮	platforms/windows/server/src/lighting.rs,platforms/windows/server/src/ui/rune.rs,platforms/windows/server/src/ui/toolbar.rs	是
+b52e303262ecb3793650fbb70bc690ffaf23d20c	2026-11-01	other		修复: workspace 暴露 lueying-protocol 供 lueying-net 继承	Cargo.toml	是
+b70d760fb918c102a30eb721624927d564a96a0e	2026-10-27	other		修复:卸载冒烟接受宿主加载的 TSF DLL 重启删除	crates/install-e2e/src/main.rs	否(路径已消失)
+b936033471da6e7fbcbf7e90c4b0b04d64e76427	2026-11-23	ui		fix(候选窗):水滴轮廓改切线锥+整圆头,离线光栅化调形	platforms/windows/server/src/ui/rune.rs	是
+b9ef356bd061a7a2078dd7d65af90b0ebeef4a41	2026-11-01	other		修复: 扩展提供者类型与重排 API 对齐	crates/e2e/src/rerank.rs,crates/e2e/src/shared.rs,crates/server/src/ext_host.rs	否(路径已消失)
+badc50b70081d296c429de4ddaaf453684a88e68	2026-11-04	other		修复:lm 测试目标的可见性(lint 全目标编译)	crates/lm/src/forward.rs,crates/lm/src/lib.rs,crates/lm/src/model.rs	否(路径已消失)
+bc9ff10cf41accd12ddcc809859c03b27b284f6a	2026-11-02	ui		修复:场景特效与精灵导出、D2D 移动借用及服务端警告	crates/scene/src/lib.rs,crates/scene/src/replay.rs,platforms/windows/server/src/services.rs	是
+bd47114433a7d6b444cde29bb52eb7a81ce0f979	2026-11-02	ui		修复:e2e 编译、extwasm 警告与 settings.slint 根引用	crates/e2e/src/extwasm.rs,crates/e2e/src/extwasm_harness.rs,crates/e2e/src/extwasm_services.rs	否(路径已消失)
+bfa450b9331316456912ad9a7174e2f635f92c24	2026-11-04	other		fix(lm): 补齐其余文档里的协议片段行内代码	crates/lm/src/joint_scorer.rs,tools/build_collocation.py,tools/fetch_collocation.sh	否(路径已消失)
+c2f61328d53cd14fe38e9455e1adf0a57028a90e	2026-10-31	other		修复: 快捷模块标点分支合并,加号不再被运算符条件截住	crates/features/src/quick.rs	否(路径已消失)
+c330f93fbab149e106b71c7dfc150082e4e763ad	2026-10-31	other		修复: CI 首轮暴露的可见性与类型错误	crates/extmeta/src/sha256.rs,crates/server/src/config.rs,crates/server/src/settings_a11y.rs	否(路径已消失)
+c34354d6f894cd0f1656e4436717d80b513e39f2	2026-10-30	other		修复:还原误提交的 AGENTS.md	AGENTS.md	否(路径已消失)
+c344ae789506dc4f42fbe7171b72961d0b1f53b0	2026-10-30	other		修复:CreateFontW 实参类型与 WNDPROC unsafe 块	crates/win-e2e/src/verify.rs	否(路径已消失)
+c3ff6df86acab70eba02132e54d44dc4c91c5f7b	2026-11-26	other		修复(安装器): 不再自动关闭用户应用	installer/lueying.iss	是
+c87055cb702fd46c77750fd2a48b2f3d598a50cd	2026-10-31	other		修复:OCR clippy 与参数分组	crates/ocr/src/bmp.rs,crates/ocr/src/db.rs,crates/ocr/src/det.rs	否(路径已消失)
+c9d7ab929f5d3bd7e0358350289cba3cd85841e3	2026-11-25	ui		修复(光照): 集成机械层首验全通——prim 序、提取策略、格式与直通	Cargo.toml,platforms/windows/server/src/lighting.rs,platforms/windows/server/src/ui/rune.rs	是
+ca628e3215c2fb77b0f416254180196b082f5913	2026-11-02	ui		修复:windows 0.62 API 适配、类型与 clippy 问题	crates/extmeta/src/container.rs,crates/render/src/panel.rs,platforms/windows/tsf/src/client.rs	是
+cbc3777acab0bdb9205724d8a9ad56d8ae4c8920	2026-11-29	core		fix(decoder): 模糊多词整句不进精确全拼第一页	crates/core/src/decoder/build.rs,crates/core/src/decoder_finish_tests.rs	是
+ccc6936d3e4fe95d294b9648ad5cd10898ceed8c	2026-11-02	ui		修复:bypass 借用与模块路径、settings.slint 1.18 语法	crates/bypass/src/lib.rs,platforms/windows/server/ui/settings.slint	否(路径已消失)
+cd1a60d042338744161feab0b0ec2734492450f0	2026-11-21	ui		修复(候选窗): 复显闪旧帧——隐藏时归还 GPU 表面,Rune 跟进 44920b1	Cargo.lock,Cargo.toml,platforms/windows/server/src/ui/rune.rs	是
+cd29f08638e61aac2d2d320bd0f7e31b38af5587	2026-11-21	other		修复(服务): 按需拉起改走 ShellExecuteEx,修掉 uiAccess 740 断链	crates/protocol/src/spawn.rs	是
+ce05828e1d85806e6045c80aedb7a5ebb132b0b3	2026-10-30	other		修复:命令面板 Windows 构建	crates/server/src/ui_panel.rs	否(路径已消失)
+ce29eb2603edeb754dbb28cc745a73aebea45e6c	2026-11-26	ui		修复(CI): 将 GPU 光照限制在 Windows 并统一格式	platforms/windows/server/src/fallback.rs,platforms/windows/server/src/lib.rs,platforms/windows/server/src/lighting.rs	是
+d39e5bf67274c33143036dc7b4b4839846c83f07	2026-11-03	ui		修复:E2E 的云同步检查别把临时页当借用源	crates/e2e/src/settings.rs,platforms/windows/server/src/settings_slint.rs	否(路径已消失)
+d3e913abeaaf5d0d72fe5e0b6be4ee6e36cb09ce	2026-11-02	other		修复:extwasm 可变借用与 scene clippy;push 门禁移除全量共享基准	.github/workflows/ci.yml,crates/extwasm/src/host.rs,crates/render/src/panel.rs	是
+d489ccd741b08d83a104db2006c8d8c11a089ca9	2026-11-03	other		修复:Linux 外壳的退格键映射	platforms/linux/ime/src/keymap.rs	否(路径已消失)
+d8b286bd56d02189b77e600557c9141037a54f96	2026-11-03	other		修复:Limits 的公开文档别链到私有常量	crates/extwasm/src/host.rs	否(路径已消失)
+db68375e6cca2889b7b152fcce25e41fb96a0cd5	2026-10-31	other		修复:质量任务补 Skia 链接依赖	.github/workflows/quality.yml	是
+df4511fb903050c91c53bb9f5349614ce31e948e	2026-10-31	other		修复: 运行时体积门禁按 strip 后产物计量	.github/workflows/ci.yml,docs/architecture.md	是
+e17cc5d51435ef7717201419ba6fde7496df4403	2026-10-31	other		修复: win-e2e 清单里重复的 dependencies 节合并为一节	crates/win-e2e/Cargo.toml	否(路径已消失)
+e3af9fc78101a323c86f85fa36ed8df50fa28af7	2026-10-31	other		修复: 设置 schema 的 const 构造与配置读写借用	crates/server/src/settings_schema.rs,crates/server/src/settings_view.rs	否(路径已消失)
+e6217d17c105c53dc2f3df004d60ace900f2b53b	2026-10-31	other		修复: win-e2e 管道门补 Storage 特性,句柄克隆改用已绑定变量	crates/win-e2e/Cargo.toml,crates/win-e2e/src/pipe_gate.rs	否(路径已消失)
+e6665b51d49f3915f7889af0cf910acd00c9c80e	2026-10-27	other		修复:全拼串里的简拼整词不再算精确命中	crates/engine/src/query_builder.rs	否(路径已消失)
+e6e5fb3f8c50f18dedd30c9dcd305411ad6ed0a0	2026-10-30	other		修复:被打断任务不结算的挂起泄漏	CHANGELOG.md,crates/e2e/src/extjs.rs,crates/extjs/src/host.rs	否(路径已消失)
+e70eafb7a30b5f7a019f4ab56bf030654b3a7264	2026-10-31	other		修复: settings_pages 显式导入渲染类型,令牌 CSPRNG 换直连 rand_core,Job CPU 速率走独立信息类	Cargo.lock,crates/bypass/src/job.rs,crates/server/Cargo.toml	是
+e733d7c71671202de67ca2c932af645086540a00	2026-11-01	other		修复: 剪贴板 GlobalFree/GlobalLock 签名与 E2E 设置样例命名	crates/e2e/src/settings.rs,crates/server/src/services.rs	否(路径已消失)
+e7a18d43b4f6a4109045ee248c9a768593e9618a	2026-11-02	other		修复:场景测试样例改用当前节点 schema	crates/cli/src/scenecmd_tests.rs	否(路径已消失)
+e99383d88847497b1ceb525df7651fc748f3784e	2026-12-08	bench		fix(bench): pareto accuracy 的 both 对照臂改用生产模型	crates/bench/src/pareto.rs	是
+ec4240f950a21ec834d7d44a9f16681004a06035	2026-11-21	other		修复(构建): protocol 补 Win32_UI_Shell/WindowsAndMessaging 特性	crates/protocol/Cargo.toml	是
+ec5b62b777cd467f9b823bd3bdc024791054c346	2026-11-29	core		fix(rerank): 表外字不参与神经重排，UIA 只读编辑框上下文	crates/rerank/src/lib.rs,crates/rerank/src/lm/reranker.rs,crates/rerank/src/lm/tests/mod.rs	是
+ecdd4662c5642be118514a232159bfa06e5d9cf9	2026-11-30	bench		fix(bench): 接上句级摘要并暴露推迟代价	crates/bench/examples/ui-order-eval.rs,docs/benchmark-reevaluation.md	是
+ed1ffca3cfee7385fbbe0cd17756bfd18210aa63	2026-11-03	other		修复:丢弃 must_use 的返回值,能力包名取第一条	.github/workflows/ci.yml,crates/extwasm/src/host.rs	是
+ef682dd94391574836ec97b3e5be4927e9a9b30b	2026-11-29	ui		fix(ui): 翻页与换字同帧对齐，形变时胶囊盖住邻居字	docs/visual-audit/README.md,docs/visual-audit/check-candidate-selection.py,platforms/windows/server/src/candidate_panel.rs	是
+f0ce394651fb823a0ee48edaa32a4017df2772dd	2026-10-31	other		修复: 移除已迁走测试的模块声明,extwasm 单测 WAT 升到 wasmtime 50 语法	crates/bypass/src/job.rs,crates/extwasm/src/wasm_tests.rs	否(路径已消失)
+f2445a454b8764bdabc245e448da380f8863ab58	2026-11-05	other		fix(cloud): 识别不存在的内核	cloud/pipeline.py	否(路径已消失)
+f27af774e36a178959d31d765de7add26cfd39bf	2026-11-22	other		fix: 移除候选布局前的孤立文档注释	crates/render/src/panel.rs	是
+f3c52d8695fe6637ce6d46729c62c9e449aa1d74	2026-10-24	core		修复:隔音符切分break错误;候选排序改整句优先+词数升序(单字链压制问题);喜频次	.github/workflows/ci.yml,crates/dict/src/syllables.rs,crates/engine/src/query.rs	是
+f44fb9e1820b65c8c39c0071af5ccd79354149a7	2026-10-29	other		修复:item_width 去掉没用的 spec 参数	crates/render/src/panel.rs	是
+f4b053f2e6f9fd4ab2846fc5af9a9ff5c7cab518	2026-11-02	ui		修复:Windows 服务端扩展导入与主题注册表 API;bypass 平台条件导入	crates/bypass/src/process.rs,platforms/windows/server/src/settings_actions.rs,platforms/windows/server/src/theme.rs	是
+f55ca7b119dd221c4ad3da4ce008c6a9e1f0fd38	2026-11-05	core		fix(rerank): 没有上文时精确首位不让给模糊候选,短句要明显领先才换	.github/workflows/dict-bench.yml,crates/e2e/src/shared.rs,crates/rerank/src/lib.rs	是
+f754bbb2670487d1353623d7c1449c9de066814b	2026-11-04	core		修复:重排延迟直方图p95单测断言、win-e2e度量方法提升pub(crate)、删除install-e2e未用函数	crates/rerank/src/metrics_tests.rs,platforms/windows/install-e2e/src/imp.rs,platforms/windows/win-e2e/src/win_e2e_measure.rs	是
+f7eb38fcb42bd1ac933a6bd04124dced7ac6f102	2026-10-24	other		修复:零频词典词按频次1计分(现在爱压制现在),E2E节流伪影预热;win-e2e/server 编译错误	AGENTS.md,crates/e2e/src/main.rs,crates/engine/src/query.rs	否(路径已消失)
+f7ec7982ef0df8d877db0b3d1af3ed589ade5648	2026-11-30	bench		fix(bench): KySS 改用候选条自适应页大小	crates/bench/examples/ui-order-eval.rs,crates/bench/src/shared.rs,docs/benchmark-design.md	是
+f9543efe2f536d495fb553b677728e1951acc8f9	2026-10-29	other		修复:Windows CI 的 Skia 自检崩掉服务端	crates/server/src/main.rs,crates/server/src/ui_place.rs,crates/server/src/ui_skia.rs	否(路径已消失)
+f9720b47923db9162d173ee9a1e24eb27f920f42	2026-10-27	other		修复:Server 冷启动后 3 秒内继续等管道	crates/tsf/src/client.rs	否(路径已消失)
+f99c6717ed071560114e25cd9a1a5c23e4d2c299	2026-11-02	other		修复 macOS Clippy 告警	platforms/macos/ime/src/controller.rs,platforms/macos/ime/src/session.rs	否(路径已消失)
+f9b9326e8f5a89c0689576bd0c624e3bd81a4ea2	2026-10-29	other		修复:Windows 与 Linux 侧共九处编译报错	crates/e2e/src/render.rs,crates/server/src/settings_main.rs,crates/server/src/ui.rs	否(路径已消失)
+fb887ba2e5e296d9fa29a9886149ff80073f774c	2026-10-29	other		修复:let-else 判定式的 unsafe 块需要括号	crates/server/src/imp.rs	否(路径已消失)
+fc42a4d865f793e7c478987bc80961e44f0044dc	2026-11-03	ui		修复:extwasm 宿主单测接回模块声明,Windows 服务测试补 caller,Job 限额按 MSDN 顺序设	crates/bypass/src/job.rs,crates/extwasm/src/host.rs,platforms/windows/server/src/services_tests.rs	否(路径已消失)
+fd0d3ab98e2ce3962e4c916808709291996dff11	2026-11-02	other		修复:燃料耗尽按剩余燃料计数	crates/extwasm/src/host.rs,crates/extwasm/src/host_tests.rs	否(路径已消失)
+fe17b56d647d599c121e980fc298d6fe34535ede	2026-11-04	other		fix(xtask): 修复 collocation.rs 的 Clippy map_while 与 next_back 告警	xtask/src/collocation.rs	否(路径已消失)
