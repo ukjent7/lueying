@@ -41,7 +41,7 @@ mimalloc = "0.1.52"
 libmimalloc-sys = { version = "0.1.49", features = ["extended"] }
 # 运行期 Wasm 扩展:组件沙箱与每扩展 worker,只改候选窗外观或执行命令。
 lueying-ext = { workspace = true, default-features = false, features = ["host"] }
-windows = { version = "0.62.2", features = [
+windows = { version = "0.101.0", features = [
     "Foundation",
     "System",
     "Globalization",
