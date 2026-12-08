@@ -4,11 +4,14 @@
 
 | 自动化 | ID | 触发 | 作用 |
 | --- | --- | --- | --- |
-| 掠影夜巡 Night Patrol | `44f3ff75-0589-46e4-9ffc-c51115f25253` | 计划任务 `37 2 * * *`（每晚 02:37） | 克隆本仓库做一次巡检，产出中文 Markdown 报告 |
-| 夜巡读报 Night Bell | `7c1e4691-aa1b-4f32-8286-3c9410e6a63f` | 上一个自动化跑完后自动接续 | 把巡检报告读成「好孩子 / 淘气孩子」播报与值班便条 |
+| 掠影夜巡 Night Patrol | `dcf327d8-a729-4df0-a2c8-477830e5ec10` | 计划任务 `37 2 * * *`（UTC，每晚 02:37） | 克隆本仓库做一次巡检，产出中文 Markdown 报告 |
+| 夜巡读报 Night Bell | `f1510ae8-5f73-4e0e-bd4e-d61cee06a2bc` | 上一个自动化跑完后自动接续 | 把巡检报告读成「好孩子 / 淘气孩子」播报与值班便条 |
 
 两个自动化都跑在 Factory Environment `droid-environment` 上，每次运行起一台干净的机器，
-仓库是公开的，`git clone` 不需要凭据。
+仓库是公开的，`git clone` 不需要凭据。两者都是组织内共享（Shared），运行 session 对团队可见。
+
+在 Factory App 的 Automations 页面可以打开这两个自动化，看到每次运行的结果与 session 链接：
+<https://app.factory.ai/automations>
 
 ## 夜巡做什么
 
@@ -26,12 +29,14 @@
 
 ## 手工触发
 
-```bash
-# 在 Factory 终端里对自动化执行一次
-droid automations run "掠影夜巡 Night Patrol"
-```
+在 Factory App 的 Automations 页面打开「掠影夜巡 Night Patrol」，点 **Run now**；
+链式的「夜巡读报 Night Bell」会在它结束后自动接上。
 
-也可以在 Factory App 的 Automations 页面点 Run。
+终端里也可以直接对 ID 点火：
+
+```
+# 在 Droid 会话里说：run the automation dcf327d8-a729-4df0-a2c8-477830e5ec10
+```
 
 ## 本地复现报告
 
