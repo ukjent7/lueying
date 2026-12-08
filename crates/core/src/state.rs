@@ -396,24 +396,89 @@ impl Engine {
         true
     }
 
-    /// Benchmark-only removal of candidates by current display position.
-    /// Stage 2 offline replays use this to measure pruning without changing production policy.
-    #[doc(hidden)]
-    pub fn remove_candidates_benchmark(&mut self, indices: &[usize]) -> bool {
-        let mut indices = indices.to_vec();
-        indices.sort_unstable_by(|a, b| b.cmp(a));
-        if indices.iter().any(|&index| index >= self.cands.len())
-            || indices.windows(2).any(|pair| pair[0] == pair[1])
-        {
-            return false;
+    /// 单阶段接线的删除半边:按**当前显示位置**移除模型判为不可能的候选。
+    ///
+    /// 位置必须是**这一版候选**上的位置:异步决策落地前先比对 [`Self::revision`],
+    /// 否则位置会指向别的词 —— 引擎只校验形状与保护项,看不出集合已经换过。
+    ///
+    /// 只有「普通整串候选」可删,其余逐条留下:
+    ///
+    ///   * 首位永不删,空格与回车永远有东西可上屏;
+    ///   * 前缀词与补全是分段上屏的入口,删了就切不回去;
+    ///   * `quick`/`no_learn`(日期、金额、表情、动作)是模块生成的固定项,模型看不见;
+    ///   * `trusted` 与 `personal > 0` 分别是词典精确命中与用户学过的词;
+    ///   * `pinned`/`attested_context`/`learned_enough` 是用户或上文定下的。
+    ///
+    /// 输入形状不对(空集、越界、重复、含首位、正在翻页)时一条都不动,返回 0:
+    /// 这时整批决策都不可信,按位摘除只会删错人。形状合法但碰上保护项时
+    /// **逐条跳过**,不连累同批其它位置 —— 模型最没把握的往往正是快捷项,
+    /// 让它一个人拖垮整批,等于在最该剪的地方永远剪不动。
+    ///
+    /// 返回实际摘除的条数;成功时版本号恰好加一,调用方的「异步结果过期」检查
+    /// 才有依据。
+    pub fn remove_candidates(&mut self, indices: &[usize]) -> usize {
+        if indices.is_empty() || self.page != 0 || self.hl != 0 {
+            return 0;
         }
-        for index in indices {
+        let mut slots = indices.to_vec();
+        slots.sort_unstable();
+        if slots[0] == 0
+            || slots.last().is_some_and(|&last| last >= self.cands.len())
+            || slots.windows(2).any(|pair| pair[0] == pair[1])
+        {
+            return 0;
+        }
+        slots.retain(|&index| self.prunable(index));
+        if slots.is_empty() {
+            return 0;
+        }
+        self.remove_positions(&mut slots);
+        slots.len()
+    }
+
+    /// 引擎自己允许剪掉的位置:普通整串候选,且没有任何一方已经为它背书。
+    pub(crate) fn prunable(&self, index: usize) -> bool {
+        let Some(cand) = self.cands.get(index) else {
+            return false;
+        };
+        index != 0
+            && cand.full
+            && !cand.quick
+            && !cand.no_learn
+            && !cand.trusted
+            && cand.personal <= 0.0
+            && !cand.pinned
+            && !cand.attested_context
+            && !cand.learned_enough()
+    }
+
+    /// 已校验过的位置集合:降序摘除,再把版本号推一格。
+    ///
+    /// 首位不在集合里,内联切分本该原样有效;仍然重钉一遍,护栏将来放宽时
+    /// 这里才是真正的修复点。
+    fn remove_positions(&mut self, slots: &mut [usize]) {
+        slots.sort_unstable_by(|a, b| b.cmp(a));
+        for &index in slots.iter() {
             self.cands.remove(index);
         }
         self.hl = 0;
         self.page = 0;
         self.sync_spans();
         self.rev = self.rev.wrapping_add(1);
+    }
+
+    /// Benchmark-only removal of candidates by current display position.
+    /// Stage 2 offline replays use this to measure pruning without changing production policy.
+    #[doc(hidden)]
+    pub fn remove_candidates_benchmark(&mut self, indices: &[usize]) -> bool {
+        let mut indices = indices.to_vec();
+        indices.sort_unstable();
+        if indices.iter().any(|&index| index >= self.cands.len())
+            || indices.windows(2).any(|pair| pair[0] == pair[1])
+        {
+            return false;
+        }
+        self.remove_positions(&mut indices);
         true
     }
 
