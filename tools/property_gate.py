@@ -33,6 +33,25 @@ ROOT = Path(__file__).resolve().parents[1]
 PARENT_TARGET = os.environ.get("PROPERTY_GATE_TARGET", "/home/kk/lueying-ime/target-gate")
 
 
+def declare_module(tree: Path, rel: str) -> None:
+    """把 <crate>/src/<name>.rs 注册进父提交的 lib.rs。
+
+    修复提交常常连带新增测试模块,父提交那时既没有文件也没有 mod 声明;只拷文件不注册,
+    测试根本不会被编译,门禁会得到假的「修复前也过」。
+    """
+    path = Path(rel)
+    if path.parent.name != "src" or path.name in ("lib.rs", "main.rs"):
+        return
+    lib = tree / path.parent / "lib.rs"
+    if not lib.exists():
+        return
+    name = path.stem
+    text = lib.read_text(encoding="utf-8")
+    if f"mod {name};" in text:
+        return
+    lib.write_text(text + f"\n#[cfg(test)]\nmod {name};\n", encoding="utf-8")
+
+
 def run_test(cwd: Path, pkg: str, filt: str, target: str | None) -> tuple[int, str]:
     env = dict(os.environ, CARGO_TERM_COLOR="never")
     if target:
@@ -81,6 +100,7 @@ def main() -> int:
                     continue
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(src, dst)
+                declare_module(tmp, rel)
             before_code, before_tail = run_test(tmp, pkg, filt, PARENT_TARGET)
             after_code, after_tail = run_test(ROOT, pkg, filt, None)
             if before_code != 0 and after_code == 0:
