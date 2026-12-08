@@ -518,7 +518,7 @@ impl Buckets {
     }
 }
 
-/// 桶名能替 [`Dictionary3::legal_from`] 担保多少个字。
+/// 桶名能替 `match_record`(私有) 担保多少个字。
 ///
 /// 桶名叫「词长 + 第一个读音 + 0x01 + 第二个读音」,是建桶时从词的实际读音算出来的;
 /// 扫描只取「词长等于单元数、且两个读音满足单元约束」的桶。于是桶内每条记录都必然:
@@ -1038,7 +1038,7 @@ impl Dictionary3 {
     /// 所以一次桶扫描就能覆盖全部词条,不需要逐字展开的第二条路径。
     ///
     /// 逐字读音只在桶内做**复核**:同一个桶里的词未必都读得出这串单元,
-    /// 少数还会经多个桶命中(多音字的词),靠 [`Self::legal_from`] 收口。
+    /// 少数还会经多个桶命中(多音字的词),靠 `match_record`(私有) 收口。
     pub fn lookup(&self, units: &[Unit<'_>]) -> Vec<Match<'_>> {
         if units.is_empty() || units.len() > MAX_SYL {
             return Vec::new();
