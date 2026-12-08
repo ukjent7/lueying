@@ -45,7 +45,7 @@
 
 | 文件 | MiB | 状态 |
 |---|---:|---|
-| `data/main.pyd3` | 13.46 | 当前线上词典 |
+| `data/main.pyd3` | 13.46 | 回滚档（pyd4 已上线，见下） |
 | `data/main.pyd4` | **6.62** | **已发布并接线**：`v0.3.0-beta.1` 资产，sha256 `9b5e0ba2…`；`fetch_dict.sh` 已钉；服务端/设置/打包/安装器四处优先它。尺子 `--dict` 与 assets 校验收口已切到 pyd4（2026-12-08） |
 | `data/collocation.bin` | 4.77 | 决策模型 23 维特征依赖它，**训练期间不许动** |
 | `pareto-v2-w4e8-qat.safetensors` | 5.87 | 主口径模型 |
@@ -75,6 +75,20 @@ lexicon/pack.py,shortlist/prepare.py,junction_gain/replay.py,shape_shortlist/rep
 continuations/evidence.py}`、`tools/bench_shard.sh`。它们直接解析 PYD2 记录，切过去需要 PYD4 的
 Python 读取器；这是数据准备管线，不影响尺子与产品。
 
+### 5.2 决策模型有 175 MB 变体：报数必须带文件名
+
+`target/pareto/stage1_v2/results/` 里同名不同义，这是「一会一个数」的另一个来源：
+
+| 文件 | 字节 | 是什么 |
+|---|---:|---|
+| `pareto-v2-w4e8-qat.safetensors` | 6,154,592 = **5.87 MiB** | 4 位权重 8 组，**当前主口径** |
+| `pareto-v2-w4e4-qat.safetensors` | 4,879,088 = 4.65 MiB | 4 位权重 4 组 |
+| `pareto-v2-distill-int8.safetensors` | 8,421,328 = 8.03 MiB | int8 蒸馏 |
+| `*-deq-f32.safetensors` | 31,907,728 = 30.43 MiB | 反量化对照，**不是可发布档** |
+
+另有一个易混口径：文档里「39.25 → 30.93 MB」说的是**单份 25M 兼任预筛与裁决**的旧方案，
+和上表的 5.87 MiB 不是一回事。光说「模型多大」没有意义，必须带文件名。
+
 ## 6. 归档顺序（每步都能编过；未执行，等安静窗口）
 
 | 步 | 动作 | 为什么零破坏 |
@@ -94,7 +108,7 @@ Python 读取器；这是数据准备管线，不影响尺子与产品。
 |---|---|
 | tokenizer / vocab | 动了所有历史回放作废 |
 | `collocation.bin` | 决策模型特征依赖 |
-| 词典格式（PYD4） | 已实现未接线，等决策模型收口 |
+| 词典格式 / 发布资产 | PYD4 已发布（`v0.3.0-beta.1`，sha 钉在 `fetch_dict.sh`）；再改必须同步 Release + pin + re-baseline |
 | 比选窗口常量 | 属于旧架构，随级联一起走 |
 
 **唯一可动**：`tools/phrase_fit/`、`crates/bench/src/pareto.rs`、`crates/rerank/src/decision.rs`。
@@ -108,3 +122,22 @@ Python 读取器；这是数据准备管线，不影响尺子与产品。
 3. **什么口径**——语料文件、条数、是否带上文。
 
 反例：曾用级联入口 `decide_settled_prefiltered` 的数字去回答决策模型的问题，入口错、全段错。
+
+## 9. 速查
+
+| 我要问 | 看哪里 |
+|---|---|
+| 现在产品怎么选候选 | `platforms/windows/server/src/sync_rerank.rs`（每键）、`crates/core/src/session.rs` |
+| 决策模型怎么接、怎么训 | `crates/rerank/src/decision.rs`、`crates/bench/src/pareto.rs`、`docs/decision-model-experiments.md` |
+| 决策模型的历史实验 | `tools/phrase_fit/`、`docs/decision-model-experiments.md` |
+| 词典体积 / 格式 | `PARETO_PYD4.md` §1–§3、§12（在 lueying-dict 仓） |
+| 词典质量（可达率 / 生存率） | `PARETO_PYD4.md` §4–§6、`scripts/allread_headroom.py` |
+| 基准与尺子 | `docs/benchmark-design.md`、`docs/benchmark-data.md`、`tools/bench_accuracy.py` |
+| 哪些实验别重跑 | `docs/benchmark-reevaluation.md` |
+
+## 10. 工作区现状（会变，别当永久事实）
+
+2026-12-08：`target/` **70 GB / 70 个实验目录**，其中约 37 GB 是可再生的
+（`windows-gnu` 15G、`debug` 12G、`dependency-check-windows` 10G、`badge-commit-check` 1G）。
+`data/` 三份词典（pyd4 线上、pyd3/pyd 回滚）+ 搭配表 + 38 MB 级联权重。
+清 `target` 只删上面四类，别碰 `release`、`pareto*`。
