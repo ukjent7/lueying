@@ -117,6 +117,11 @@ jobs:
         uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-nextest
+      # 缺陷清单里的路径会随重构漂移;清单与代码对不上时这里红。
+      - name: 缺陷清单自检
+        run: |
+          python3 -m unittest discover -s tools -p "test_bug_inventory.py"
+          python3 tools/bug_inventory.py --check
       # 组件缝验证桩:lueying-ext 宿主的测试要在运行时把 guest 包成组件。
       - name: 安装 wasm-tools
         uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
@@ -127,6 +132,8 @@ jobs:
           cargo nextest run --locked \
             -p lueying-core -p lueying-protocol -p lueying-render \
             -p lueying-rerank -p lueying-server -p lueying-settings
+      # 定量属性测试默认只跑够覆盖的样本;深跑由 property-deep.yml 的定时作业负责,
+      # 别让提速把覆盖一起丢掉。
       # 文档断链、裸 HTML 只有 rustdoc 会报;坏文档不会红编译,只能靠这条门禁
       - name: Rustdoc
         env:

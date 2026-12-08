@@ -37,10 +37,37 @@ WORKFLOWS = {
     # 真跑核心测试。
     "test-core": (["cargo", "test", "-q", "-p", "lueying-core", "--lib"], ".", None),
     # 词典侧 Python 测试。scan2 依赖 pyahocorasick,系统 Python 若无该包可用 PY=... 指定解释器。
-    "test-dict-py": ([os.environ.get("PY", sys.executable), "-m", "unittest", "test_dict_build"], "dict/scripts", None),
+    "test-dict-py": (["{py}", "-m", "unittest", "test_dict_build"], "dict/scripts", None),
     # 发版级重编译:改 core 后重建基准器。
     "build-bench-release": (["cargo", "build", "-q", "--release", "-p", "lueying-bench"], ".", "crates/core/src/lib.rs"),
 }
+
+
+def dict_python() -> str | None:
+    """找一个装了 pyahocorasick 的解释器;找不到就让该项跳过,而不是记成失败。
+
+    候选有三处:环境变量 PY 指定的解释器、仓库自己的 .venv/,以及当前解释器。
+    机器专属的绝对路径不留在这里 —— 换台机器这个脚本就该找不到,而不是
+    悄悄量到别人的环境。
+    """
+    candidates = [os.environ.get("PY"), str(ROOT / ".venv" / "bin" / "python"), sys.executable]
+    for candidate in candidates:
+        if candidate and Path(candidate).exists():
+            probe = subprocess.run([candidate, "-c", "import ahocorasick"], capture_output=True)
+            if probe.returncode == 0:
+                return candidate
+    return None
+
+
+def toolchain_channel() -> str:
+    """rust-toolchain.toml 里钉的通道;读不到就空着。"""
+    path = ROOT / "rust-toolchain.toml"
+    if not path.is_file():
+        return ""
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip().startswith("channel"):
+            return line.split("=", 1)[1].strip().strip('"')
+    return ""
 
 
 def measure(cmd: list[str], cwd: str, dirty: str | None, runs: int) -> dict:
@@ -74,8 +101,20 @@ def main() -> int:
     names = [n for n in WORKFLOWS if not args.only or n in args.only]
     result = {}
     print(f"{'工作流':<22} {'中位数 ms':>10} {'首轮 ms':>10} {'最好 ms':>10}  状态")
+    py = dict_python()
     for name in names:
         cmd, cwd, dirty = WORKFLOWS[name]
+        if "{py}" in cmd:
+            if py is None:
+                print(f"{name:<22} {'-':>10} {'-':>10} {'-':>10}  skipped(没有装 pyahocorasick 的解释器,可用 PY=... 指定)")
+                # 跳过不是成功:ok 记 None,汇总时单独数,别让它冒充通过。
+                result[name] = {
+                    "cmd": " ".join(cmd).replace("{py}", "<python>"),
+                    "ok": None,
+                    "skipped": "pyahocorasick",
+                }
+                continue
+            cmd = [py if c == "{py}" else c for c in cmd]
         row = measure(cmd, cwd, dirty, args.runs)
         result[name] = row
         if row["ok"]:
@@ -85,9 +124,25 @@ def main() -> int:
 
     out = ROOT / args.json
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps({"runs": args.runs, "workflows": result}, ensure_ascii=False, indent=2))
+    meta = {
+        "runs": args.runs,
+        "commit": subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip(),
+        # 版本要连工具链一起记:PATH 里的 cargo 未必是项目 pin 的那一个。
+        "cargo": subprocess.run(["cargo", "--version"], cwd=ROOT, capture_output=True, text=True).stdout.strip(),
+        "rustc": subprocess.run(["rustc", "--version"], cwd=ROOT, capture_output=True, text=True).stdout.strip(),
+        "toolchain": toolchain_channel(),
+        "workflows": result,
+    }
+    out.write_text(json.dumps(meta, ensure_ascii=False, indent=2))
+    failed = [name for name, row in result.items() if row["ok"] is False]
+    skipped = [name for name, row in result.items() if row["ok"] is None]
     print(f"\n基线写入 {out}")
-    return 0 if all(v["ok"] for v in result.values()) else 1
+    if skipped:
+        print(f"跳过 {len(skipped)} 项: {', '.join(skipped)}")
+    if failed:
+        print(f"失败 {len(failed)} 项: {', '.join(failed)}")
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

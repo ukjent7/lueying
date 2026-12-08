@@ -80,6 +80,17 @@ impl Lcg {
     }
 }
 
+/// 随机编辑的轮数:每次都从头重放整串建参照引擎,代价是 O(轮数 x 长度)。
+/// 默认只跑够覆盖全部按键种类与长度档的样本;深跑用 LY_FULL=1 触发,由定时作业负责。
+/// 属性本身与轮数无关。
+fn edit_rounds() -> (usize, usize) {
+    if std::env::var("LY_FULL").is_ok_and(|v| v == "1") {
+        (1500, 500)
+    } else {
+        (120, 40)
+    }
+}
+
 #[test]
 fn incremental_candidates_equal_fresh_ones_under_edits() {
     const KEYS: &str = "nihaoshijierenminzhongguoqtyp";
@@ -87,7 +98,8 @@ fn incremental_candidates_equal_fresh_ones_under_edits() {
     let mut typing = engine(&dict);
     let mut rng = Lcg(0x5eed);
     let mut checked = 0;
-    for _ in 0..1500 {
+    let (rounds, floor) = edit_rounds();
+    for _ in 0..rounds {
         let key = match rng.next(10) {
             0 => Key::Backspace,
             1 => Key::Left,
@@ -105,7 +117,7 @@ fn incremental_candidates_equal_fresh_ones_under_edits() {
         assert_eq!(digest(&typing), digest(&fresh(&dict, &raw)), "组合 {raw}");
         checked += 1;
     }
-    assert!(checked > 500);
+    assert!(checked > floor);
 }
 
 #[test]
