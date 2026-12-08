@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """词典门禁：只用与构建无关的金标准，同时检查词形和读音。
 
-词形覆盖看不出注音错误（女生 → nu'sheng 仍算「覆盖」），所以门禁以「词形和拼音
+词形覆盖看不出读音错误（女生 → nu'sheng 仍算「覆盖」），所以门禁以「词形和拼音
 都对」为准。任何一项不达标退出码非零。
 
 指标分两个口径：微平均（每个出现等权）与宏平均（每个词 / 每个多音字等权）。宏平均
-对齐 g2pW 的 macro-by-character：整体准确率被高频词稀释，长尾多音字的错误只有逐字
-平均看得见。每项指标都给 95% bootstrap 置信区间；给了 --baseline 时再做配对 bootstrap，
+按字平均能看清长尾多音字的错误，避免被高频词的结果掩盖。每项指标都给 95% bootstrap 置信区间；给了 --baseline 时再做配对 bootstrap，
 判据从「是否过线」升级成「是否显著优于上一个 Release」。
 
 用法：python3 evaluate.py output/main-400k.tsv --eval-dir ../../dicts \
@@ -40,7 +39,7 @@ REGISTER = {
 }
 # 同键排名的上限：放宽一半，避免把「同键候选多」误判成退步。
 REGISTER_SLACK = 2.0
-# 高频词读音探针：任何一条错了都说明注音阶段出了系统性问题。
+# 高频词读音探针。
 PROBES = {
     "女生": "nv'sheng", "考虑": "kao'lv", "效率": "xiao'lv", "旅游": "lv'you", "法律": "fa'lv",
     "绿色": "lv'se", "都是": "dou'shi", "首都": "shou'du", "给你": "gei'ni", "供给": "gong'ji",
@@ -99,7 +98,7 @@ def reachable(words: dict, text: str, pinyin: str) -> int | None:
 
 
 def poly_chars(words: dict) -> set[str]:
-    """词典里出现过不止一种读音的字。宏平均只在这些字上取，对齐 g2pW 的逐字口径。"""
+    """词典里出现过不止一种读音的字。宏平均只在这些字上取。"""
     opts: dict[str, set[str]] = defaultdict(set)
     for word, keys in words.items():
         for key in keys:

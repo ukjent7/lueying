@@ -3,3 +3,4 @@ jieba>=0.42
 zhconv>=1.4
 zstandard>=0.23
 numpy
+pyahocorasick==2.3.1

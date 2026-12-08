@@ -29,6 +29,7 @@ import collections
 import gzip
 import heapq
 import io
+import itertools
 import json
 import math
 import multiprocessing as mp
@@ -135,17 +136,16 @@ class Segmenter:
 
     def __init__(self, words: set[str]):
         self.words = words
-        # 前缀集合用来在 DP 里提前剪枝：`物联网` 的 `物联` 是前缀，`物联X` 不是就停。
-        self.prefixes = {w[:i] for w in words for i in range(2, len(w) + 1)}
         self.lengths = sorted({len(w) for w in words}, reverse=True)
         self.costs: tuple[dict, dict, float] | None = None
+        self.matcher = None
 
     def set_counts(self, word_counts: collections.Counter, char_counts: collections.Counter) -> None:
         total = sum(word_counts.values()) + sum(char_counts.values()) + 1
         log_total = math.log(total)
         self.costs = (
-            {w: math.log(word_counts.get(w, 0) + SMOOTHING) - log_total - WORD_COST
-             for w in self.words},
+            {word: math.log(count + SMOOTHING) - log_total - WORD_COST
+             for word, count in word_counts.items() if word in self.words},
             {c: math.log(n + SMOOTHING) - log_total - WORD_COST for c, n in char_counts.items()},
             math.log(SMOOTHING) - log_total - WORD_COST,
         )
@@ -167,32 +167,39 @@ class Segmenter:
                 char_counts[run[i]] += 1
                 i += 1
 
-    def cut(self, run: str, word_counts, char_counts) -> None:
+    def backlinks(self, run: str) -> list[int]:
         word_cost, char_cost, unknown_cost = self.costs
-        n = len(run)
-        best = [-math.inf] * (n + 1)
-        back = [0] * (n + 1)
-        best[0] = 0.0
-        for start in range(n):
-            base = best[start]
-            if base == -math.inf:
-                continue
-            value = base + char_cost.get(run[start], unknown_cost)
-            if value > best[start + 1]:
-                best[start + 1] = value
-                back[start + 1] = start
-            for length in self.lengths:
-                end = start + length
-                if end > n:
-                    continue
-                piece = run[start:end]
-                if piece not in self.prefixes and piece not in word_cost:
-                    continue
-                cost = word_cost.get(piece)
-                if cost is not None and base + cost > best[end]:
-                    best[end] = base + cost
-                    back[end] = start
-        end = n
+        if self.matcher is None and self.words:
+            import ahocorasick
+
+            self.matcher = ahocorasick.Automaton()
+            for word in self.words:
+                self.matcher.add_word(word, (len(word), word))
+            self.matcher.make_automaton()
+
+        # Aho–Corasick yields all matches ending at each character. In the old
+        # forward DP, equal scores kept the candidate with the earliest start.
+        matches = iter(self.matcher.iter(run)) if self.matcher is not None else iter(())
+        match = next(matches, None)
+        best = [0.0] * (len(run) + 1)
+        back = [0] * (len(run) + 1)
+        for at, ch in enumerate(run):
+            end = at + 1
+            start = at
+            score = best[at] + char_cost.get(ch, unknown_cost)
+            while match is not None and match[0] == at:
+                length, word = match[1]
+                prev = end - length
+                candidate = best[prev] + word_cost.get(word, unknown_cost)
+                if candidate > score or (candidate == score and prev < start):
+                    score, start = candidate, prev
+                match = next(matches, None)
+            best[end], back[end] = score, start
+        return back
+
+    def cut(self, run: str, word_counts, char_counts) -> None:
+        back = self.backlinks(run)
+        end = len(run)
         while end > 0:
             start = back[end]
             if end - start == 1:
@@ -247,11 +254,11 @@ def worker(queue, path: str, dict_paths: list[str], agree: bool = False,
     seg = Segmenter(words)
     char_vocab = {w[i:i + n] for w in words for n in (2, 3)
                   for i in range(len(w) - n + 1)}
-    print(f"[worker] 词表 {len(words)} 权威 {len(authority)} 前缀 {len(seg.prefixes)} "
+    print(f"[worker] 词表 {len(words)} 权威 {len(authority)} "
           f"字符片段 {len(char_vocab):,}", flush=True)
 
     # 每个 worker 各自跑满 PASSES 轮：语料是流式的，不能像 Cassotis 那样先落盘再遍历六遍。
-    # 代价是内存里要留一批文本；按 MAX_DOC 截断后 64 条一批，约 250KB。
+    # worker 积攒多批后跑多轮切分；BATCH 只控制进程间传输的块。
     pending: list[tuple[str, str | None]] = []
     word_counts: collections.Counter = collections.Counter()
     char_counts: collections.Counter = collections.Counter()
@@ -325,6 +332,18 @@ def worker(queue, path: str, dict_paths: list[str], agree: bool = False,
                             cseen[n].add(gram)
                             table[gram] = table.get(gram, 0) + ONE + 1
 
+    def count_batch(batch: list[tuple[str, str | None]]) -> None:
+        for i in range(PASSES - 1):
+            started = time.perf_counter()
+            run_pass(batch, i == 0)
+            seg.set_counts(word_counts, char_counts)
+            print(f"[pass {i + 1}/{PASSES}] docs={docs} 词次={sum(word_counts.values()):,} "
+                  f"单字={sum(char_counts.values()):,} {time.perf_counter() - started:.1f}s", flush=True)
+        started = time.perf_counter()
+        final_count(batch)
+        print(f"[pass {PASSES}/{PASSES}] docs={docs} 已汇总词次和边界 "
+              f"{time.perf_counter() - started:.1f}s", flush=True)
+
     mark = 0
     while (batch := queue.get()) is not None:
         texts: list[tuple[str, str | None]] = []
@@ -344,15 +363,7 @@ def worker(queue, path: str, dict_paths: list[str], agree: bool = False,
         # 攒够一个 pass 的量就跑一轮；不够就继续攒。
         if chars - mark >= 20_000_000:
             mark = chars
-            for p in range(PASSES):
-                t = time.time()
-                run_pass(pending, p == 0)
-                if p + 1 < PASSES:
-                    seg.set_counts(word_counts, char_counts)
-                print(f"[pass {p+1}/{PASSES}] docs={docs} 词次={sum(word_counts.values()):,} "
-                      f"单字={sum(char_counts.values()):,} {time.time()-t:.1f}s", flush=True)
-            # 最终词次落进 1 元表；2/3 元表用最后一轮的切分重新统计相邻对。
-            final_count(pending)
+            count_batch(pending)
             pending.clear()
             for n in (1, 2):
                 tables[n], floors[n] = lossy(tables[n], floors[n])
@@ -362,43 +373,16 @@ def worker(queue, path: str, dict_paths: list[str], agree: bool = False,
                  tag_tables if split else None)
     # 收尾：剩下的不足一轮也跑一遍，不浪费。
     if pending:
-        for p in range(PASSES):
-            run_pass(pending, p == 0)
-            if p + 1 < PASSES:
-                seg.set_counts(word_counts, char_counts)
-        final_count(pending)
+        count_batch(pending)
     dump(path, tables, chargrams, docs, chars, tokens,
          tag_tables if split else None)
 
 
 def split_with(seg: Segmenter, run: str) -> list[str]:
     """返回切分序列（与 cut 的 DP 同一套代价）。"""
-    word_cost, char_cost, unknown_cost = seg.costs
-    n = len(run)
-    best = [-math.inf] * (n + 1)
-    back = [0] * (n + 1)
-    best[0] = 0.0
-    for start in range(n):
-        base = best[start]
-        if base == -math.inf:
-            continue
-        value = base + char_cost.get(run[start], unknown_cost)
-        if value > best[start + 1]:
-            best[start + 1] = value
-            back[start + 1] = start
-        for length in seg.lengths:
-            end = start + length
-            if end > n:
-                continue
-            piece = run[start:end]
-            if piece not in seg.prefixes and piece not in word_cost:
-                continue
-            cost = word_cost.get(piece)
-            if cost is not None and base + cost > best[end]:
-                best[end] = base + cost
-                back[end] = start
+    back = seg.backlinks(run)
     out = []
-    end = n
+    end = len(run)
     while end > 0:
         start = back[end]
         out.append(run[start:end])
@@ -702,7 +686,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--source", choices=("ultra", "fineweb2", "lccc", "commoncrawl", "zhihu", "local"),
                         required=True)
-    parser.add_argument("--file", default="")
+    parser.add_argument("--file", nargs="+", help="本地语料分片，按参数顺序读")
     parser.add_argument("--lccc-json", action="store_true")
     parser.add_argument("--dict", nargs="+", required=True,
                         help="候选词形来源：Rime 词典 + cedict.gz。分词词表就是这张表。")
@@ -738,7 +722,9 @@ def main() -> None:
         elif args.source == "local":
             if not args.file:
                 raise SystemExit("--source local 需要 --file")
-            stream = local_corpus(args.file, args.lccc_json, tagged=args.split_tags)
+            stream = itertools.chain.from_iterable(
+                local_corpus(path, args.lccc_json, tagged=args.split_tags) for path in args.file
+            )
         else:
             stream = SOURCES[args.source]()
         if args.split_tags and args.source != "local":
@@ -769,6 +755,8 @@ def main() -> None:
     except queues.Full:
         raise
     except Exception as exc:  # noqa: BLE001
+        if args.source == "local":
+            raise
         print(f"[warn] stream stopped: {exc}", flush=True)
     if batch:
         send(queue, batch, procs)
