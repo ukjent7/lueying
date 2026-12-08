@@ -283,6 +283,9 @@ pub struct AppOverride {
 }
 
 /// 常驻服务启动时选择加载哪些重排模型。
+///
+/// **这是旧架构的选择器**：产品已无停顿重排，默认的 `Dual`（8M 同步 + 25M 停顿）
+/// 是待拆的遗留，不是当前产品行为。单阶段决策模型的接线见 `ARCHITECTURE.md`。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RerankModels {
     #[default]
