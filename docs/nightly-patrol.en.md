@@ -15,6 +15,17 @@ visible to the team.
 
 Open them from the Factory App: <https://app.factory.ai/automations>
 
+Latest runs (English output, both succeeded):
+
+| Run | Session |
+| --- | --- |
+| Night Patrol, manual run 2026-12-08 20:02 UTC | `f0f9c21d-184f-44c7-98e5-53008be42e4a` |
+| Night Bell, chained run 2026-12-08 20:04 UTC | `e90b3793-9404-4cab-b9ea-0d5f03045835` |
+
+Session links: <https://app.factory.ai/sessions/f0f9c21d-184f-44c7-98e5-53008be42e4a>
+and <https://app.factory.ai/sessions/e90b3793-9404-4cab-b9ea-0d5f03045835>
+(visible to organization members).
+
 ## What the patrol checks
 
 `lueying` is a Chinese pinyin input method for Windows, written in Rust
