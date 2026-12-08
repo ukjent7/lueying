@@ -178,7 +178,7 @@ def assets(root: Path) -> dict[str, str]:
         text = (ROOT / "tools" / script).read_text(encoding="utf-8")
         pins = dict((name, checksum) for checksum, name in
                     re.findall(r"^fetch ([0-9a-f]{64}) (\S+)$", text, re.MULTILINE))
-        required = ("main.pyd", "collocation.bin") if not subdir else tuple(
+        required = ("main.pyd4", "collocation.bin") if not subdir else tuple(
             f"rerank-{tier}.{ext}" for tier in ("8m", "25m") for ext in ("ort", "model.json", "vocab.json")
         )
         for name in required:
@@ -262,7 +262,7 @@ def run_arm(binary: Path, data: Path, inputs: str, cases: list[tuple[Case, bool]
         work = Path(tmp)
         (work / "accuracy.tsv").write_text(inputs, encoding="utf-8")
         command = [
-            str(binary), "--dict", str(data / "main.pyd"), "--gram", str(data / "collocation.bin"),
+            str(binary), "--dict", str(data / "main.pyd4"), "--gram", str(data / "collocation.bin"),
             "--rerank-dir", str(data / "rerank"), "--only-shared", "--accuracy", "--corpus", "accuracy.tsv",
         ]
         subprocess.run(command, check=True, cwd=work)
