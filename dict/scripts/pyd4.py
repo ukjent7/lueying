@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "exp
 
 import pyd4_encode  # noqa: E402
 
-# 逐条等价自校验要跑满全部读音对，实测 >4.5 分钟。发版必须开；
+# 逐条等价自校验要跑满全部读音对：main 档（611,529 个读音对）实测 4.8 秒，发版必须开；
 # 本地反复调构建时置 `LY_PYD4_NOCHECK=1` 跳过。
 NOCHECK = os.environ.get("LY_PYD4_NOCHECK") == "1"
 
