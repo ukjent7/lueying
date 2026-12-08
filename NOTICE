@@ -10,7 +10,6 @@
 - 《通用规范汉字表》：国务院公布的官方文件
 - pinyin-data、phrase-pinyin-data: MIT, https://github.com/mozillazg
 - CC-CEDICT: CC BY-SA 4.0, https://cc-cedict.org/wiki/
-- g2pW 模型: Apache-2.0, https://github.com/GitYCC/g2pW
 
 工具：jieba 分词 (MIT)。
 
