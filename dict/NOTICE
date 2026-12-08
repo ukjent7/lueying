@@ -1,0 +1,20 @@
+# 词典数据来源与许可
+
+语料（仅用于统计词频，不再分发原文）：
+- Ultra-FineWeb: Apache-2.0, https://huggingface.co/datasets/openbmb/Ultra-FineWeb
+- FineWeb-2: ODC-By, https://huggingface.co/datasets/HuggingFaceFW/fineweb-2
+- LCCC: MIT, https://github.com/thu-coai/CDial-GPT
+- Common Crawl 2025–2026 快照: https://commoncrawl.org/terms-of-use
+
+读音：
+- 《通用规范汉字表》：国务院公布的官方文件
+- pinyin-data、phrase-pinyin-data: MIT, https://github.com/mozillazg
+- CC-CEDICT: CC BY-SA 4.0, https://cc-cedict.org/wiki/
+
+工具：jieba 分词 (MIT)。
+
+新词：项目依据公开年度榜单整理，随本仓库以 GPL-3.0-or-later 分发。
+
+新词候选（只取词形，不取词频与读音）：
+- 万象词库: CC BY 4.0, 作者 amzxyz, https://github.com/amzxyz/rime-wanxiang
+- 白霜词库: GPL-3.0, https://github.com/gaboolic/rime-frost
