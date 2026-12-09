@@ -58,16 +58,11 @@ impl From<Vec<i8>> for Int8 {
 impl Deref for Int8 {
     type Target = [i8];
 
-    #[allow(unsafe_code)]
     fn deref(&self) -> &[i8] {
         match self {
             Self::Owned(values) => values,
             #[cfg(windows)]
-            Self::Mapped(map, range) => {
-                let bytes = &map.bytes[range.clone()];
-                // i8 and u8 have identical alignment and admit every byte pattern.
-                unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast(), bytes.len()) }
-            }
+            Self::Mapped(map, range) => bytemuck::cast_slice(&map.bytes[range.clone()]),
         }
     }
 }

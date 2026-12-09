@@ -41,7 +41,7 @@ use lueying_server::ext_link::{ExtLink, Handler, Replier, Request as ExtRequest}
 use lueying_server::services::{OutputProvider, PanelProvider};
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, SetEvent};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -157,32 +157,6 @@ pub(super) struct ModeHud {
     pub(super) caret: Option<(i32, i32, i32, i32)>,
 }
 
-/// 界面线程的唤醒事件:请求线程改了候选、徽标或选择面板的数据后触发它,
-/// 界面线程的消息循环据此醒来逐个窗口检查。
-///
-/// `HANDLE` 里的裸指针不自动 Send/Sync;而 SetEvent 是线程安全的内核调用,
-/// 句柄值本身跨线程传递没有共享可变状态。
-#[derive(Clone, Copy)]
-pub(super) struct Wake(HANDLE);
-
-// SAFETY: 只按值传递句柄用于线程安全的内核调用,句柄在进程内不关闭。
-unsafe impl Send for Wake {}
-unsafe impl Sync for Wake {}
-
-impl Wake {
-    /// 建一个自动复位事件;建不出来时退化成空句柄,循环改走定时。
-    pub(super) fn create() -> Self {
-        Self(unsafe { CreateEventW(None, false, false, None) }.unwrap_or_default())
-    }
-
-    /// 触发一次,叫醒界面线程。
-    pub(super) fn set(self) {
-        unsafe {
-            let _ = SetEvent(self.0);
-        }
-    }
-}
-
 pub(super) struct State {
     pub(super) dict: Arc<Dictionary>,
     pub(super) gram: Option<Arc<Gram>>,
@@ -193,8 +167,6 @@ pub(super) struct State {
     pub(super) version: AtomicU64,
     /// 每次中英切换自增,模式徽标据此决定是否重新显示。
     pub(super) hud_serial: AtomicU64,
-    /// 界面线程的唤醒事件;候选、徽标、工具栏与选择面板的数据变了都触发它。
-    pub(super) wake_ui: Wake,
     pub(super) mode_hud: Mutex<Option<ModeHud>>,
     /// 候选窗当前贴光标的上方还是下方;模式徽标据此躲到另一侧。
     pub(super) candidate_above: AtomicBool,
@@ -270,7 +242,6 @@ pub(crate) fn visual_state() -> Arc<State> {
         conns: Mutex::new(HashMap::new()),
         version: AtomicU64::new(0),
         hud_serial: AtomicU64::new(0),
-        wake_ui: Wake(HANDLE::default()),
         mode_hud: Mutex::new(None),
         candidate_above: AtomicBool::new(false),
         candidate_rect: Mutex::new(None),
@@ -379,10 +350,9 @@ impl State {
     }
 }
 
-/// 候选窗的数据变了:版本号自增并叫醒界面线程与候选窗。
+/// 候选窗的数据变了:版本号自增并叫醒候选窗。
 pub(super) fn touch_view(state: &State) {
     state.version.fetch_add(1, Ordering::Release);
-    state.wake_ui.set();
     crate::ui::kick_candidate();
     // 输入上下文跟着视图走:隐私门禁与热键的 when 判断在宿主侧用它。
     let active = state.active_published();
@@ -396,7 +366,6 @@ pub(super) fn touch_view(state: &State) {
 /// 模式徽标该刷新了。
 pub(super) fn touch_hud(state: &State) {
     state.hud_serial.fetch_add(1, Ordering::Release);
-    state.wake_ui.set();
     // 候选窗与徽标是独立 overlay,各自要叫醒。
     crate::ui::kick_hud();
 }
@@ -637,8 +606,6 @@ pub(super) fn real_main() {
     let sync_tx = sync_model.as_ref().map(|_| sync_tx);
     let (uia_tx, uia_rx) = mpsc::sync_channel::<crate::uia::Work>(4);
     let (anchor_tx, anchor_rx) = mpsc::channel();
-    // 界面线程与所有窗口共用一个唤醒事件;建不出事件时循环退化成定时轮询。
-    let wake_ui = Wake::create();
     let panel_service = Arc::new(lueying_server::services::PanelProvider::new());
     let ext = Arc::new(spawn_ext_host(
         Arc::clone(&panel_service),
@@ -658,7 +625,6 @@ pub(super) fn real_main() {
         conns: Mutex::new(HashMap::new()),
         version: AtomicU64::new(0),
         hud_serial: AtomicU64::new(0),
-        wake_ui,
         mode_hud: Mutex::new(None),
         candidate_above: AtomicBool::new(false),
         candidate_rect: Mutex::new(None),
@@ -699,8 +665,7 @@ pub(super) fn real_main() {
         // 外观补丁到达:叫醒候选窗重绘。状态对象只弱引用,不随宿主连接成环。
         let weak = Arc::downgrade(&state);
         state.ext.on_patch(move || {
-            if let Some(state) = weak.upgrade() {
-                state.wake_ui.set();
+            if let Some(_state) = weak.upgrade() {
                 crate::ui::kick_candidate();
             }
         });
