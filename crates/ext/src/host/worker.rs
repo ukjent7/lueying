@@ -14,16 +14,18 @@
 //!
 //! # 边界
 //!
-//! - 不设燃料、内存或时间预算:扩展跑多久、占多少内存由扩展自己决定。
+//! - 回调到期时用 Wasmtime epoch 中断执行。
 //! - 隐私场景([`SceneIn::private`])只派发给服务端列出的收件人,名单外的扩展收不到。
 //! - 清单没有任何命令且不提供外观的包,加载期就拒绝。
 //!
 //! 打包与作者侧 SDK 见 `crates/ext` 的 `guest` 模块;完整记录见 `docs/extensions/wasm.md`。
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use wasmtime::Engine;
 
 use crate::proto::{SceneIn, ScenePatch};
 
@@ -34,6 +36,10 @@ use crate::manifest::Service;
 /// worker 线程栈:wasmtime 的 wasm 值栈(默认 512 KiB)与宿主函数的 serde
 /// 解析都装在它里面。
 const WORKER_STACK: usize = 2 << 20;
+
+pub(super) const DEFAULT_SERVICE_TIMEOUT: Duration = Duration::from_secs(10);
+// 普通命令可以打开面板等待用户操作，沿用面板调用的最长时限。
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// 一个 worker 的运行指标快照。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -76,13 +82,32 @@ enum Job {
         seq: u64,
         id: String,
         args: String,
+        deadline: Instant,
         reply: Option<mpsc::Sender<Result<String, String>>>,
     },
     Appearance {
         scene: SceneIn,
+        deadline: Instant,
         reply: mpsc::Sender<Result<Option<ScenePatch>, String>>,
     },
     Shutdown,
+}
+
+#[derive(Default)]
+pub(super) struct Cancellation {
+    pub(super) stopped: AtomicBool,
+    pub(super) wake: tokio::sync::Notify,
+}
+
+impl Cancellation {
+    pub(super) fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    pub(super) fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.wake.notify_one();
+    }
 }
 
 /// 一个扩展的 worker 句柄。
@@ -90,9 +115,11 @@ pub struct Worker {
     jobs: mpsc::Sender<Job>,
     results: mpsc::Receiver<Finished>,
     handle: Option<JoinHandle<()>>,
-    cancelled: Arc<AtomicBool>,
+    watchdog: Option<JoinHandle<()>>,
+    engine: Engine,
+    cancelled: Arc<Cancellation>,
     metrics: Arc<Metrics>,
-    busy: Arc<AtomicBool>,
+    pending: Arc<AtomicUsize>,
     has_appearance: bool,
     seq: AtomicU64,
 }
@@ -119,25 +146,33 @@ impl Worker {
         let (jobs_tx, jobs_rx) = mpsc::channel();
         let (results_tx, results) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let busy = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(Cancellation::default());
+        let pending = Arc::new(AtomicUsize::new(0));
         let metrics = Arc::new(Metrics::default());
         let worker_cancelled = Arc::clone(&cancelled);
-        let worker_busy = Arc::clone(&busy);
+        let worker_pending = Arc::clone(&pending);
         let worker_metrics = Arc::clone(&metrics);
         let caller = manifest.id.clone();
         let has_appearance = manifest.is_appearance();
+        let (deadlines, schedule) = mpsc::channel();
+        let watchdog_engine = engine.clone();
+        let watchdog = std::thread::Builder::new()
+            .name(format!("ext-deadline-{caller}"))
+            .spawn(move || watch_deadlines(watchdog_engine, schedule))
+            .map_err(|error| format!("扩展 {caller} 计时线程启动失败: {error}"))?;
+        let worker_engine = engine.clone();
         let handle = std::thread::Builder::new()
             .name(format!("ext-wasm-{caller}"))
             .stack_size(WORKER_STACK)
             .spawn(move || {
                 let mut guest = match crate::host::component::ComponentGuest::new(
-                    engine,
+                    worker_engine,
                     component,
                     manifest,
                     services,
                     Arc::clone(&worker_cancelled),
                     worker_metrics,
+                    deadlines,
                 ) {
                     Ok(guest) => {
                         let _ = ready_tx.send(Ok(()));
@@ -148,16 +183,17 @@ impl Worker {
                         return;
                     }
                 };
-                loop {
+                while !worker_cancelled.is_stopped() {
                     match jobs_rx.recv() {
                         Ok(Job::Command {
                             seq,
                             id,
                             args,
+                            deadline,
                             reply,
                         }) => {
-                            let result = guest.command(&id, &args);
-                            worker_busy.store(false, Ordering::Relaxed);
+                            let result = guest.command(&id, &args, deadline);
+                            worker_pending.fetch_sub(1, Ordering::Relaxed);
                             match reply {
                                 Some(reply) => {
                                     let _ = reply.send(result);
@@ -171,8 +207,12 @@ impl Worker {
                                 }
                             }
                         }
-                        Ok(Job::Appearance { scene, reply }) => {
-                            let result = guest.appearance(&scene);
+                        Ok(Job::Appearance {
+                            scene,
+                            deadline,
+                            reply,
+                        }) => {
+                            let result = guest.appearance(&scene, deadline);
                             let _ = reply.send(result);
                         }
                         Ok(Job::Shutdown) | Err(_) => break,
@@ -185,19 +225,23 @@ impl Worker {
                 jobs: jobs_tx,
                 results,
                 handle: Some(handle),
+                watchdog: Some(watchdog),
+                engine,
                 cancelled,
                 metrics,
-                busy,
+                pending,
                 has_appearance,
                 seq: AtomicU64::new(0),
             }),
             Ok(Err(error)) => {
                 let _ = handle.join();
+                let _ = watchdog.join();
                 Err(error)
             }
             // 线程在就绪前退出只可能是 panic:发送端随之丢弃。
             Err(_) => {
                 let _ = handle.join();
+                let _ = watchdog.join();
                 Err(format!("扩展 {caller} worker 没有就绪"))
             }
         }
@@ -207,14 +251,15 @@ impl Worker {
     pub(crate) fn command(&self, id: &str, args: &str) -> Result<u64, String> {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         // 提交即标记忙:排队中的命令也要让外观派发跳过,避免白等一次超时。
-        self.busy.store(true, Ordering::Relaxed);
+        self.pending.fetch_add(1, Ordering::Relaxed);
         if let Err(error) = self.jobs.send(Job::Command {
             seq,
             id: id.to_string(),
             args: args.to_string(),
+            deadline: Instant::now() + COMMAND_TIMEOUT,
             reply: None,
         }) {
-            self.busy.store(false, Ordering::Relaxed);
+            self.pending.fetch_sub(1, Ordering::Relaxed);
             return Err(format!("扩展 worker 已退出: {error}"));
         }
         Ok(seq)
@@ -227,25 +272,31 @@ impl Worker {
         args: &str,
         timeout: Duration,
     ) -> Result<String, String> {
+        let deadline = Instant::now() + timeout.min(COMMAND_TIMEOUT);
         let (reply, answer) = mpsc::channel();
-        self.busy.store(true, Ordering::Relaxed);
+        self.pending.fetch_add(1, Ordering::Relaxed);
         if let Err(error) = self.jobs.send(Job::Command {
             seq: 0,
             id: id.to_string(),
             args: args.to_string(),
+            deadline,
             reply: Some(reply),
         }) {
-            self.busy.store(false, Ordering::Relaxed);
+            self.pending.fetch_sub(1, Ordering::Relaxed);
             return Err(format!("扩展 worker 已退出: {error}"));
         }
         answer
-            .recv_timeout(timeout)
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(|_| format!("命令 {id} 等待超时"))?
     }
 
     /// 派发一次外观;worker 忙时返回 `None`,不把长命令算成外观超时。
-    pub(crate) fn appearance(&self, scene: &SceneIn) -> Option<Result<Option<ScenePatch>, String>> {
-        if self.busy.load(Ordering::Relaxed) {
+    pub(crate) fn appearance(
+        &self,
+        scene: &SceneIn,
+        deadline: Instant,
+    ) -> Option<Result<Option<ScenePatch>, String>> {
+        if self.busy() || Instant::now() >= deadline {
             return None;
         }
         let (reply, answer) = mpsc::channel();
@@ -253,6 +304,7 @@ impl Worker {
             .jobs
             .send(Job::Appearance {
                 scene: scene.clone(),
+                deadline,
                 reply,
             })
             .is_err()
@@ -261,8 +313,8 @@ impl Worker {
         }
         Some(
             answer
-                .recv()
-                .unwrap_or_else(|_| Err("扩展 worker 已退出".into())),
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| Err(format!("扩展外观等待失败: {error}"))),
         )
     }
 
@@ -277,7 +329,7 @@ impl Worker {
 
     /// 是否有命令正在执行。
     pub(crate) fn busy(&self) -> bool {
-        self.busy.load(Ordering::Relaxed)
+        self.pending.load(Ordering::Relaxed) != 0
     }
 
     /// 是否声明并导出了外观。
@@ -293,10 +345,34 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Relaxed);
+        self.cancelled.stop();
+        self.engine.increment_epoch();
         let _ = self.jobs.send(Job::Shutdown);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
+        }
+        if let Some(watchdog) = self.watchdog.take() {
+            let _ = watchdog.join();
+        }
+    }
+}
+
+fn watch_deadlines(engine: Engine, schedule: mpsc::Receiver<Option<Instant>>) {
+    let mut deadline: Option<Instant> = None;
+    loop {
+        match deadline {
+            Some(at) => match schedule.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                Ok(next) => deadline = next,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    engine.increment_epoch();
+                    deadline = None;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+            None => match schedule.recv() {
+                Ok(next) => deadline = next,
+                Err(_) => break,
+            },
         }
     }
 }
@@ -304,13 +380,13 @@ impl Drop for Worker {
 /// 服务的宿主等待时限。面板要等用户操作,识别要跑满传输时限,单独放宽。
 pub(crate) fn timeout_for(service: Service, method: &str) -> Duration {
     match (service, method) {
-        (Service::Panel, "show") => Duration::from_secs(600),
+        (Service::Panel, "show") => COMMAND_TIMEOUT,
         (Service::Ocr, "recognize") => Duration::from_secs(120),
         (Service::Capture, "shot") => Duration::from_secs(30),
         (Service::Network, "fetch") => Duration::from_secs(140),
         (Service::Audio, "record") => Duration::from_secs(40),
         (Service::Asr, "recognize") => Duration::from_secs(120),
-        _ => Duration::from_secs(10),
+        _ => DEFAULT_SERVICE_TIMEOUT,
     }
 }
 

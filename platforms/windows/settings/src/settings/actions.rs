@@ -57,13 +57,6 @@ pub fn reload() {
     let _ = send(&Request::ReloadConfig);
 }
 
-/// 让常驻 Server 退出,好让它下次启动时带上新数据(模型只在启动时装载)。
-/// 不在这里重新拉起:本进程可能随安装器提权运行,拉起来的服务会带管理员令牌,
-/// 普通应用反而连不上它。TSF 在下一次按键时按宿主自己的权限拉起服务。
-pub fn restart_server() {
-    let _ = call(&Request::Shutdown);
-}
-
 mod backup;
 
 pub use backup::{backup_export, backup_import};
@@ -587,13 +580,13 @@ pub fn install_update(release: &update::Release) -> bool {
     }
 }
 
-/// 后台下载安装包到临时目录,校验后直接运行安装程序;由设置窗线程调。
-pub fn download_and_run_installer(release: &update::Release) -> Result<(), String> {
+/// 后台下载并验证安装包，在资源管理器打开下载目录。
+pub fn download_installer(release: &update::Release) -> Result<PathBuf, String> {
     let path = update::download_installer(release)?;
-    Command::new(&path)
-        .spawn()
-        .map_err(|e| format!("启动安装程序: {e}"))?;
-    Ok(())
+    if let Some(dir) = path.parent() {
+        let _ = Command::new("explorer.exe").arg(dir).spawn();
+    }
+    Ok(path)
 }
 
 /// 系统文件对话框;取消或失败时返回 None。

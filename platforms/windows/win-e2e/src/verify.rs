@@ -47,7 +47,7 @@ enum Verdict {
 type Row = (&'static str, &'static str, Verdict, String);
 
 /// 跑全部验证,返回报告小节并落盘独立 artifact。
-pub(super) fn section() -> String {
+pub(super) fn section() -> Result<String, String> {
     let mut rows: Vec<Row> = Vec::new();
     v3_sizes(&mut rows);
     v8_hotkey(&mut rows);
@@ -58,6 +58,9 @@ pub(super) fn section() -> String {
     let mut text = String::from(
         "## 扩展平台验证(任务书 V1–V8)\n\n| 项 | 检查 | 结果 | 说明 |\n|---|---|---|---|\n",
     );
+    let failed = rows
+        .iter()
+        .any(|(_, _, verdict, _)| matches!(verdict, Verdict::Fail));
     for (id, name, verdict, note) in &rows {
         let flag = match verdict {
             Verdict::Pass => "PASS",
@@ -67,12 +70,13 @@ pub(super) fn section() -> String {
         let note = note.replace('|', "\\|").replace('\n', " ");
         text.push_str(&format!("| {id} | {name} | {flag} | {note} |\n"));
     }
-    let _ = std::fs::create_dir_all("target");
-    let _ = std::fs::write("target/ext-verify-report.md", &text);
-    text
+    std::fs::create_dir_all("target")
+        .and_then(|()| std::fs::write("target/ext-verify-report.md", &text))
+        .map_err(|error| format!("保存扩展验证报告失败: {error}"))?;
+    if failed { Err(text) } else { Ok(text) }
 }
 
-/// V3(部分):二进制体积;候选窗已换 D2D,帧级基准随旧管线一起退场。
+/// V3(部分):记录二进制体积。
 fn v3_sizes(rows: &mut Vec<Row>) {
     let mut parts = Vec::new();
     for name in [
@@ -347,10 +351,10 @@ fn ocr_inner() -> Result<(Verdict, String), String> {
         .iter()
         .filter(|needle| compact.contains(*needle))
         .count();
-    let verdict = if zh_supported && matched >= 3 {
-        Verdict::Pass
-    } else {
-        Verdict::Note
+    let verdict = match (zh_supported, matched >= 3) {
+        (false, _) => Verdict::Note,
+        (true, false) => Verdict::Fail,
+        (true, true) => Verdict::Pass,
     };
     let note = if zh_supported {
         format!(
@@ -430,18 +434,20 @@ fn write_sample_bitmap() -> Result<PathBuf, String> {
             std::mem::size_of::<BITMAPFILEHEADER>(),
         )
     };
+    let info = BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: WIDTH,
+        biHeight: HEIGHT,
+        biPlanes: 1,
+        biBitCount: 24,
+        biCompression: BI_RGB.0,
+        ..Default::default()
+    };
+    // BITMAPINFOHEADER 的字段恰好占满 C 布局，info 在写出字节前保持存活。
     let info_bytes = unsafe {
         std::slice::from_raw_parts(
-            (&BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: WIDTH,
-                biHeight: HEIGHT,
-                biPlanes: 1,
-                biBitCount: 24,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            } as *const BITMAPINFOHEADER) as *const u8,
-            std::mem::size_of::<BITMAPINFOHEADER>(),
+            std::ptr::from_ref(&info).cast::<u8>(),
+            std::mem::size_of_val(&info),
         )
     };
     let mut bytes = Vec::with_capacity(pixels.len() + 54);

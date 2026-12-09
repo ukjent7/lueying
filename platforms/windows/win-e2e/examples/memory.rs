@@ -154,7 +154,7 @@ mod probe {
             if let Ok(f) = OpenOptions::new()
                 .read(true)
                 .write(true)
-                .open(format!(r"\\.\pipe\lueying-v2.t{suffix}"))
+                .open(format!("{}.t{suffix}", lueying_protocol::PIPE_NAME))
             {
                 break f;
             }
@@ -166,7 +166,7 @@ mod probe {
         };
         let status = send(&mut pipe, Request::Status).status.unwrap();
         assert!(
-            status.dict_words > 100000 && status.gram && status.rerank8m && status.rerank25m,
+            status.dict_words > 100000 && status.gram && status.rerank_loaded,
             "missing production assets"
         );
         pause(1200);
@@ -274,10 +274,7 @@ mod probe {
             cycle_commit.push(sample(&p, &format!("round-{}", round + 1)).2);
         }
         let status = send(&mut pipe, Request::Status).status.unwrap();
-        assert!(
-            status.rerank_sync.count > 0 && status.rerank_settle.count > 0,
-            "rerank did not execute"
-        );
+        assert!(status.rerank_latency.count > 0, "rerank did not execute");
         // Keep a real connected idle session, as when the host keeps focus between phrases.
         pause(8000);
         let (ws, _, _) = sample(&p, "idle");

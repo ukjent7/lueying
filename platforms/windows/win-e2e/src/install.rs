@@ -1,6 +1,4 @@
-//! 安装/卸载冒烟:`lueying-win-e2e install` 跑真实安装包、真实更新器与真实卸载器的全链路。
-//!
-//! 原为独立的 install-e2e 包,并入 win-e2e 后只换了入口,检查项不变。
+//! 在 Windows 上验证安装、拒绝覆盖安装及卸载。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -22,14 +20,18 @@ const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const INNO_UNINSTALL_KEY: &str = r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\{5F0C8C3E-9B7A-4E2D-9A6B-2C1D8E4F7A10}_is1";
 
 pub fn run() {
-    let _ = std::fs::create_dir_all("target");
-    let report = real_run().map_or_else(
-        |e| format!("# 安装/卸载 E2E\n\nFAIL\n\n{e}\n"),
-        |body| format!("# 安装/卸载 E2E\n\nPASS\n\n{body}\n"),
-    );
+    let (passed, report) = match real_run() {
+        Ok(body) => (true, format!("# 安装/卸载 E2E\n\nPASS\n\n{body}\n")),
+        Err(error) => (false, format!("# 安装/卸载 E2E\n\nFAIL\n\n{error}\n")),
+    };
     println!("{report}");
-    let _ = std::fs::write("target/install-e2e-report.md", &report);
-    if !report.contains("PASS") {
+    let saved = std::fs::create_dir_all("target")
+        .and_then(|()| std::fs::write("target/install-e2e-report.md", &report));
+    if let Err(error) = saved {
+        eprintln!("无法保存 E2E 报告: {error}");
+        std::process::exit(1);
+    }
+    if !passed {
         std::process::exit(1);
     }
 }
@@ -40,7 +42,7 @@ fn phase(text: &str) {
     let _ = std::io::stdout().flush();
 }
 
-/// 安装包、辅助程序与更新器共用的阶段跟踪文件;随 artifact 上传。
+/// 安装包和辅助程序共用的阶段跟踪文件;随 artifact 上传。
 fn trace_path() -> PathBuf {
     std::env::current_dir()
         .unwrap_or_else(|_| PathBuf::from("."))
@@ -90,7 +92,7 @@ fn run_command(name: &str, command: &mut Command, limit: Duration) -> Result<Out
     })
 }
 
-/// 安装包、更新器与卸载器共用的隔离环境。
+/// 安装包与卸载器共用的隔离环境。
 fn apply_env(command: &mut Command, local: &Path, appdata: &Path, target: &Path, trace: &Path) {
     command
         .env("LOCALAPPDATA", local)
@@ -108,7 +110,7 @@ fn apply_env(command: &mut Command, local: &Path, appdata: &Path, target: &Path,
 
 fn real_run() -> Result<String, String> {
     if !unsafe { IsUserAnAdmin() }.as_bool() {
-        return Ok("SKIP: 当前进程不是管理员,无法注册 TSF;CI 应使用管理员 runner。".into());
+        return Err("当前进程不是管理员，无法验证安装和 TSF 注册".into());
     }
     let trace = trace_path();
     let _ = std::fs::remove_file(&trace);
@@ -202,9 +204,18 @@ fn real_run() -> Result<String, String> {
         }
         checks.push("已加入当前用户输入法列表".into());
 
-        phase("更新器升级");
-        update_installed(&payload, &target, &root, &dist, &local, &appdata, &trace)?;
-        checks.push("更新器升级到 9.9.9".into());
+        let mut command = Command::new(&setup);
+        command.args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-"]);
+        command.arg(format!("/DIR={}", target.display()));
+        apply_env(&mut command, &local, &appdata, &target, &trace);
+        let output = run_command("拒绝覆盖安装", &mut command, Duration::from_secs(150))?;
+        if output.status.code() != Some(7) {
+            return Err(format!(
+                "覆盖安装应在准备阶段被拒绝，实际退出码 {:?}",
+                output.status.code()
+            ));
+        }
+        checks.push("禁止覆盖安装".into());
 
         phase("卸载");
         uninstall(&target, &root, &local, &appdata, &trace)?;
@@ -341,7 +352,7 @@ fn compile_setup(payload: &Path, version: &str, out: &Path) -> Result<PathBuf, S
     Ok(setup)
 }
 
-/// CI 通过 `LUEYING_ISCC` 指定;本地默认 Inno Setup 7 的安装位置,旧版 6 兜底。
+/// CI 通过 `LUEYING_ISCC` 指定;本地默认 Inno Setup 7 的安装位置。
 fn iscc_path() -> Result<PathBuf, String> {
     if let Some(path) = std::env::var_os("LUEYING_ISCC").map(PathBuf::from) {
         if path.is_file() {
@@ -352,8 +363,6 @@ fn iscc_path() -> Result<PathBuf, String> {
     [
         PathBuf::from(r"C:\Program Files\Inno Setup 7\ISCC.exe"),
         PathBuf::from(r"C:\Program Files (x86)\Inno Setup 7\ISCC.exe"),
-        PathBuf::from(r"C:\Program Files\Inno Setup 6\ISCC.exe"),
-        PathBuf::from(r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe"),
     ]
     .into_iter()
     .find(|path| path.is_file())
@@ -379,157 +388,29 @@ fn run_setup(
     appdata: &Path,
     trace: &Path,
 ) -> Result<(), String> {
-    // 中文语言文件在部分 runner 上初始化失败会让 Setup 直接以 1 退出,
-    // 且不写 /LOG。英文是 Inno 自带语言,拿它再试一次;两次都失败才报错。
-    let mut failures = Vec::new();
-    for lang in ["chinesesimplified", "english"] {
-        let label = format!("{name}({lang})");
-        let mut command = Command::new(setup);
-        command
-            .arg("/VERYSILENT")
-            .arg("/SUPPRESSMSGBOXES")
-            .arg("/NORESTART")
-            // 与 winget 的静默开关一致:静默升级不打扰运行中的应用,
-            // 被宿主锁住的 TSF 组件由 BeforeInstall 的改名让路处理,
-            // 不靠 Restart Manager 强杀进程。
-            .arg("/NOCLOSEAPPLICATIONS")
-            .arg(format!("/LANG={lang}"))
-            .arg(format!("/DIR={}", target.display()))
-            .arg(format!("/LOG={}", log.display()));
-        apply_env(&mut command, local, appdata, target, trace);
-        let output = run_command(&label, &mut command, Duration::from_secs(150))?;
-        if output.status.success() {
-            return Ok(());
-        }
-        let detail = std::fs::read(log)
-            .map(|bytes| tail(&bytes))
-            .unwrap_or_default();
-        failures.push(format!(
-            "{label} 退出码 {:?}: {detail}",
-            output.status.code()
-        ));
+    let mut command = Command::new(setup);
+    command
+        .args([
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            "/NOCLOSEAPPLICATIONS",
+            "/LANG=chinesesimplified",
+        ])
+        .arg(format!("/DIR={}", target.display()))
+        .arg(format!("/LOG={}", log.display()));
+    apply_env(&mut command, local, appdata, target, trace);
+    let output = run_command(name, &mut command, Duration::from_secs(150))?;
+    if output.status.success() {
+        return Ok(());
     }
-    Err(failures.join("\n"))
-}
-
-/// 用本地 9.9.9 安装包跑一遍真实升级:静默运行 Inno 安装包替换版本。
-/// 设置窗的更新流程就是「下载到临时目录后运行安装包」,这里验安装器
-/// 侧的升级覆盖与 --prune。
-#[allow(clippy::too_many_arguments)]
-fn update_installed(
-    payload: &Path,
-    target: &Path,
-    root: &Path,
-    dist: &Path,
-    local: &Path,
-    appdata: &Path,
-    trace: &Path,
-) -> Result<(), String> {
-    let package = root.join("update-payload");
-    std::fs::create_dir_all(&package).map_err(|e| format!("创建更新包: {e}"))?;
-    for name in [
-        "lueying-user.exe",
-        "lueying-server.exe",
-        "lueying-ext-host.exe",
-        "lueying-settings.exe",
-        "lueying_tsf.dll",
-        "LICENSE",
-    ] {
-        std::fs::copy(payload.join(name), package.join(name))
-            .map_err(|e| format!("复制更新包 {name}: {e}"))?;
-    }
-    let licenses = package.join("licenses");
-    std::fs::create_dir_all(&licenses).map_err(|e| format!("创建更新包 licenses: {e}"))?;
-    std::fs::copy(
-        payload.join("licenses/README.md"),
-        licenses.join("README.md"),
-    )
-    .map_err(|e| format!("复制更新包许可证: {e}"))?;
-    std::fs::write(package.join("version.txt"), "9.9.9\n")
-        .map_err(|e| format!("写更新包 version.txt: {e}"))?;
-
-    // 被宿主加载的旧 DLL 允许留到下次,所以用未注册的合成文件验证 --prune。
-    let stale = ["lueying_tsf-0.0.1.dll"];
-    for name in stale {
-        std::fs::write(target.join(name), b"stale").map_err(|e| format!("写旧 DLL {name}: {e}"))?;
-    }
-
-    phase("编译 9.9.9 安装包");
-    let setup = compile_setup(&package, "9.9.9", dist)?;
-
-    // 模拟宿主:像 Chrome 一样加载着旧 TSF 组件。静默安装带
-    // /NOCLOSEAPPLICATIONS(与 winget 一致),Restart Manager 不强杀
-    // 占用进程,升级靠改名让路完成:宿主进程与其加载的模块照常运行,
-    // 新进程从原名拿到新文件。LoadLibrary 的结果写进状态文件:加载失败
-    // 会让升级退化成普通覆盖,场景失真,必须当场报错,不能让断言空转。
-    let holder_script = root.join("tsf-holder.ps1");
-    let holder_status = root.join("tsf-holder-loaded.txt");
-    std::fs::write(
-        &holder_script,
-        "Add-Type -Namespace W -Name K -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern IntPtr LoadLibrary(string path);'\n$h = [W.K]::LoadLibrary($args[0])\nSet-Content -Path $args[1] -Value $h -Encoding ascii\nStart-Sleep -Seconds 600\n",
-    )
-    .map_err(|e| format!("写 holder 脚本: {e}"))?;
-    let mut holder = Command::new("powershell")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-        .arg(&holder_script)
-        .arg(target.join("lueying_tsf.dll"))
-        .arg(&holder_status)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("启动 DLL 宿主: {e}"))?;
-
-    // 等 holder 加载完再跑升级,不然安装可能赶在加载完成之前复制文件。
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let loaded = loop {
-        match std::fs::read_to_string(&holder_status) {
-            Ok(text) => {
-                let handle = text.trim();
-                break !handle.is_empty() && handle != "0";
-            }
-            Err(_) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(_) => break false,
-        }
-    };
-    if !loaded {
-        let _ = holder.kill();
-        return Err("模拟宿主的进程没有加载到旧 TSF 组件".into());
-    }
-
-    run_setup(
-        "升级安装",
-        &setup,
-        &target,
-        &root.join("update.log"),
-        local,
-        appdata,
-        trace,
-    )?;
-
-    let installed = std::fs::read_to_string(target.join("version.txt")).unwrap_or_default();
-    if installed.trim() != "9.9.9" {
-        return Err(format!("更新后版本是 {},期望 9.9.9", installed.trim()));
-    }
-    if !target.join("lueying_tsf.dll").is_file() {
-        return Err("更新后缺少 lueying_tsf.dll".into());
-    }
-    for name in stale {
-        if target.join(name).exists() {
-            return Err(format!("更新后仍留着旧 DLL {name}"));
-        }
-    }
-    // 改名让路生效的证据:宿主进程还在跑,新组件已从原名就位——若仍走
-    // 覆盖旧文件的路线,Setup 会因文件被宿主占用而失败。.previous 的去留
-    // 取决于系统对被加载模块的删除语义:允许删除就当场消失,不允许则留给
-    // 下次安装的 [InstallDelete];两种结果都算升级成功,不作断言。
-    if holder.try_wait().map_or(false, |state| state.is_some()) {
-        let _ = holder.kill();
-        return Err("升级时持有旧 TSF 组件的进程被意外终止".into());
-    }
-    let _ = holder.kill();
-    Ok(())
+    let detail = std::fs::read(log)
+        .map(|bytes| tail(&bytes))
+        .unwrap_or_default();
+    Err(format!(
+        "{name} 退出码 {:?}: {detail}",
+        output.status.code()
+    ))
 }
 
 fn uninstall(
@@ -619,13 +500,8 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 }
 
 /// 卸载时允许因宿主仍加载而留到重启的 TSF 组件:稳定名本体、升级时
-/// 改名让路的 .previous,以及旧版本安装留下的版本化文件。
 fn is_tsf_dll_leftover(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    // 与安装辅助程序的 prune 同一套前缀后缀:稳定名、版本化遗留,
-    // 以及带时间戳的改名让路文件 lueying_tsf-<时间戳>.dll.previous。
-    lower.starts_with("lueying_tsf")
-        && (lower.ends_with(".dll") || lower.ends_with(".dll.previous"))
+    name.eq_ignore_ascii_case("lueying_tsf.dll")
 }
 
 /// 文件是否已排进 Windows 的重启删除队列。Inno 对 `uninsrestartdelete`

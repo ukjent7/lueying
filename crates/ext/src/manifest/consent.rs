@@ -12,7 +12,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::sha256::{Sha256, hex};
+use crate::manifest::sha256::{Digest, Sha256, hex};
 use crate::manifest::{Manifest, Permission, Service};
 
 /// 同意记录的格式版本。
@@ -212,7 +212,7 @@ pub fn package_hash(dir: &Path, manifest: &Manifest) -> Result<String, String> {
         hasher.update(&(bytes.len() as u64).to_be_bytes());
         hasher.update(&bytes);
     }
-    Ok(hex(&hasher.finish()))
+    Ok(hex(&hasher.finalize()))
 }
 
 /// 授权页上的人话能力表。能力和服务重复时只留能力那一行。

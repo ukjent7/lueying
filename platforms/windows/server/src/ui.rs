@@ -51,7 +51,9 @@ pub(crate) fn run_candidate(state: Arc<State>) {
 pub(super) fn run(state: Arc<State>) {
     // A live overlay benchmark owns its test pipe, not the user's keyboard or TSF bridge.
     if std::env::var_os("LUEYING_ISOLATED_UI").is_some()
-        && lueying_protocol::pipe_name().starts_with(r"\\.\pipe\lueying-v2.t")
+        && lueying_protocol::pipe_name()
+            .strip_prefix(lueying_protocol::PIPE_NAME)
+            .is_some_and(|suffix| suffix.starts_with(".t"))
     {
         return;
     }

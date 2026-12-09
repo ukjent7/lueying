@@ -125,7 +125,7 @@ jobs:
           files=$(git diff --name-only FETCH_HEAD HEAD)
           echo "$files"
           case "$files" in
-            *crates/render/*|*platforms/windows/server/src/ui/*|*platforms/windows/server/src/candidate_panel*|*crates/bench/examples/ui-order-eval.rs|*crates/bench/src/render/*|*dicts/eval-shared-v1.tsv|*tools/bench_ui_*)
+            *crates/render/*|*crates/core/*|*crates/dict/*|*tools/fetch_dict.sh|*platforms/windows/server/src/ui/*|*platforms/windows/server/src/candidate_panel*|*crates/bench/examples/ui-order-eval.rs|*crates/bench/src/render/*|*dicts/eval-shared-v1.tsv|*tools/bench_ui_*)
               echo "run=true" >> "$GITHUB_OUTPUT" ;;
             *)
               echo "run=false" >> "$GITHUB_OUTPUT" ;;
@@ -147,7 +147,7 @@ jobs:
         if: steps.scope.outputs.run == 'true'
         run: |
           ./target/release/examples/ui-order-eval \
-            --dict data/main.pyd \
+            --dict data/main.pyd4 \
             --gram data/collocation.bin \
             --corpus dicts/eval-shared-v1.tsv \
             --adaptive-strip > target/ui-cost.json

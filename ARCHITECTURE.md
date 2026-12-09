@@ -7,10 +7,9 @@
 
 主路径 = **单阶段决策模型**：一次前向 + Set-Transformer 残差头，无停顿、无极联、无预筛。
 
-旧架构 = **8M 每键同步 + 25M 停顿裁决 + 8M 预筛**。产品侧已下线；代码还在树里，
-唯一合法用途是当决策模型的**对照臂**（`crates/bench/src/pareto.rs` 里那两条 `rank_context_prefiltered`）。
+Windows 常驻服务加载一体化重排模型。8M、25M 和预筛路径只由基准与历史实验使用。
 
-## 2. 「逻辑不统一」的量化（2026-12-08 实测引用面）
+## 2. 2026-12-08 清理前的引用统计
 
 | 路径 | 引用它的文件数 | 代表符号 |
 |---|---:|---|
@@ -35,8 +34,6 @@
 | 文件 | 行数 | 是什么 | 何时走 |
 |---|---:|---|---|
 | `crates/rerank/src/lib.rs`（级联部分） | ~600/1532 | `decide_settled*`、`rank_with_local_context*`、`prefiltered_order`、`settle_budget()`、`prefilter_pool()` | 第 1 步 |
-| `platforms/windows/server/src/settle.rs` | 316 | 25M 停顿线程、模型装载与 TTL 卸载 | 第 2 步 |
-| `platforms/windows/server/src/sync_rerank.rs` | 163 | 每键 8M 重排线程（走 `rank_context_with_gap` → 96/384 窗口） | 第 2 步 |
 | `crates/core/src/session.rs` | ~120/399 | `rank_context*`、`decide_settled`、`can_skip_25m` | 第 3 步 |
 | `crates/bench/src/{settle,attribution,noise,learn_sim,shared,conversion,prod_order,pool_dump,prod_order_route}.rs` | — | 级联时代的评测器 | 第 4 步 |
 | `data/rerank/rerank-8m.ort`、`rerank-25m.ort` | 37.27 MiB | 级联权重 | 第 5 步 |
@@ -46,10 +43,10 @@
 | 文件 | MiB | 状态 |
 |---|---:|---|
 | `data/main.pyd3` | 13.46 | **已退役**：Rust 读写路径都已删除；要回滚得先用 `dict/scripts/pyd4.py` 转成 pyd4 |
-| `data/main.pyd4` | **6.62** | **已发布并接线**：`v0.3.0-beta.1` 资产，sha256 `9b5e0ba2…`；`fetch_dict.sh` 已钉；服务端/设置/打包/安装器四处优先它。尺子 `--dict` 与 assets 校验收口已切到 pyd4（2026-12-08） |
+| `data/main.pyd4` | **6.62** | **已发布并接线**：`v0.3.0-beta.1` 资产，sha256 `9b5e0ba2…`；`fetch_dict.sh` 已钉；服务端/设置/打包/安装器四处都使用它。尺子 `--dict` 与 assets 校验收口已切到 pyd4（2026-12-08） |
 | `data/collocation.bin` | 4.77 | 决策模型 23 维特征依赖它，**训练期间不许动** |
 | `pareto-v2-w4e8-qat.safetensors` | 5.87 | 主口径模型 |
-| `data/main.pyd` | 21.50 | 旧格式，只作回滚 |
+| `data/main.pyd` | 21.50 | 历史实验的固定输入 |
 | `data/rerank/*` | 37.27 | 旧架构，只作对照臂 |
 
 内存账：改造前基线 55.50 MiB（pyd3+搭配表+8M+25M）→ 目标 17.26 MiB（pyd4+搭配表+决策模型），
@@ -59,7 +56,7 @@
 | 谁 | 用哪份 | 证据 |
 |---|---|---|
 | **CI 准确率尺子** | `data/main.pyd4`（6.62 MiB） | `tools/bench_accuracy.py:181`（assets）与 `:265`（`--dict`），sha256 钉在 `tools/fetch_dict.sh` |
-| **运行时** | 优先 `main.pyd4`，回滚 `main.pyd`（pyd3 已退役） | `platforms/windows/server/src/imp.rs` 优先加载列表 |
+| **运行时** | `main.pyd4` | `platforms/windows/server/src/imp.rs` |
 | **本轮所有实验** | `data/main.pyd4` | 命令里的 `--dict data/main.pyd4` |
 | **发布** | `data/main.pyd4`（6.62 MiB） | Release `v0.3.0-beta.1` 资产，`fetch_dict.sh` 钉 `9b5e0ba2…`，实跑下载校验通过 |
 
@@ -72,7 +69,7 @@
 
 仍然读 PYD2 的地方（内容口径与 pyd4 差那 16 个词）：`tools/phrase_fit/{train.py,lexicon/terms.py,
 lexicon/pack.py,shortlist/prepare.py,junction_gain/replay.py,shape_shortlist/replay.py,
-continuations/evidence.py}`、`tools/bench_shard.sh`。它们直接解析 PYD2 记录，切过去需要 PYD4 的
+continuations/evidence.py}`。它们直接解析 PYD2 记录，切过去需要 PYD4 的
 Python 读取器；这是数据准备管线，不影响尺子与产品。
 
 ### 5.2 决策模型有 175 MB 变体：报数必须带文件名
@@ -89,18 +86,11 @@ Python 读取器；这是数据准备管线，不影响尺子与产品。
 另有一个易混口径：文档里「39.25 → 30.93 MB」说的是**单份 25M 兼任预筛与裁决**的旧方案，
 和上表的 5.87 MiB 不是一回事。光说「模型多大」没有意义，必须带文件名。
 
-## 6. 归档顺序（每步都能编过；未执行，等安静窗口）
+## 6. Windows 安装和实验资产
 
-| 步 | 动作 | 为什么零破坏 |
-|---|---|---|
-| 1 | 把级联的 `impl Rerank` 块整体挪到 `crates/rerank/src/cascade.rs`，`lib.rs` 里 `mod cascade; pub use cascade::*;` | Rust 允许 impl 分文件；`pub use` 让 20 个调用点**一行不改** |
-| 2 | `settle.rs` / `sync_rerank.rs` → `platforms/windows/server/src/cascade/`；`RerankModels` 只剩单模型 | 只影响默认配置，bench 仍可显式选对照臂 |
-| 3 | `crates/core/src/session.rs` 的级联函数改 `#[deprecated(note = "旧架构，随级联拆除")]` | 只出警告，不改语义 |
-| 4 | 9 个级联评测器移进 `crates/bench/src/archive/`（保留 `pareto.rs` 的对照臂） | 对照臂不拆，验收才有参照 |
-| 5 | 删 `data/rerank/*`、`data/main.pyd`；文档 `benchmark-reevaluation.md` 进 `docs/archive/` | 数据与文档，最后动 |
-
-**第 1 步是分水岭**：做完之后，`crates/rerank/src/lib.rs` 只剩主路径 + 共享打分原语，
-「按符号找代码」不会再先撞到旧架构。
+- 发布包自带 PYD4、搭配表、一体化重排权重和决策头。
+- 设置页下载通过验签的安装包。卸载当前版本后再运行安装包。
+- `tools/phrase_fit/` 中使用 PYD2 的历史实验需要单独准备对应的固定资产。
 
 ## 7. 冻结线（决策模型调优期间）
 
@@ -139,5 +129,5 @@ Python 读取器；这是数据准备管线，不影响尺子与产品。
 
 2026-12-08：`target/` **70 GB / 70 个实验目录**，其中约 37 GB 是可再生的
 （`windows-gnu` 15G、`debug` 12G、`dependency-check-windows` 10G、`badge-commit-check` 1G）。
-`data/` 两份活词典（pyd4 线上、pyd 回滚；pyd3 已退役）+ 搭配表 + 38 MB 级联权重。
+当时的 `data/` 包含 PYD4、搭配表，以及历史对照所用的 PYD2 和级联权重。
 清 `target` 只删上面四类，别碰 `release`、`pareto*`。

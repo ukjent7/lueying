@@ -114,12 +114,7 @@ impl Settings {
                     colors,
                 ),
                 self.settings_group("排版", page, &["page_size", "ui_layout", "ui_font"], colors),
-                self.settings_group(
-                    "候选行为",
-                    page,
-                    &["effects", "settled_promote", "predict"],
-                    colors,
-                ),
+                self.settings_group("候选行为", page, &["effects", "predict"], colors),
             ],
             PageId::Extensions => {
                 let mut groups = self.extension_cards();

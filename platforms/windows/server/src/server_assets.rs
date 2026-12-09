@@ -19,7 +19,7 @@ pub(super) fn single_instance() -> Option<HANDLE> {
     Some(handle)
 }
 
-/// exe 同目录的数据文件(main.pyd / collocation.bin / rerank-*.*)。
+/// exe 同目录的数据文件(main.pyd4 / collocation.bin / rerank-*.*)。
 pub(super) fn dict_path(name: &str) -> Option<std::path::PathBuf> {
     let mut path = std::env::current_exe().ok()?;
     path.set_file_name(name);
@@ -28,8 +28,8 @@ pub(super) fn dict_path(name: &str) -> Option<std::path::PathBuf> {
 
 fn model_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(dir) = config::models_dir() {
-        dirs.push(dir);
+    if let Some(dir) = std::env::var_os("LUEYING_MODEL_DIR") {
+        dirs.push(PathBuf::from(dir));
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -88,49 +88,14 @@ pub(crate) fn load_decision_head() -> Option<std::sync::Arc<lueying_rerank::deci
     None
 }
 
-pub(crate) fn model_exists(stem: &str) -> bool {
-    model_dirs().iter().any(|dir| {
-        dir.join(format!("{stem}.packed.safetensors")).is_file()
-            || [".ort", ".model.json", ".vocab.json"]
-                .iter()
-                .all(|suffix| dir.join(format!("{stem}{suffix}")).is_file())
-    })
-}
-
-pub(crate) fn load_model(stem: &str) -> Option<Model> {
-    for dir in model_dirs() {
-        let packed = dir.join(format!("{stem}.packed.safetensors"));
-        if packed.is_file() {
-            match Model::load_packed_file(&packed) {
-                Ok(model) => {
-                    println!("重排模型 {stem} mmap ← {}", packed.display());
-                    return Some(model);
-                }
-                Err(error) => println!("重排模型 {stem} 预打包文件不可用: {error}"),
-            }
-        }
-        if !dir.join(format!("{stem}.ort")).is_file() {
-            continue;
-        }
-        match Model::load_keystroke_dir(&dir, stem) {
-            Ok(model) => {
-                println!("重排模型 {stem} ← {}", dir.display());
-                return Some(model);
-            }
-            Err(e) => println!("重排模型 {stem} 不可用: {e}"),
-        }
-    }
-    None
-}
-
 pub(super) fn load_dict(path: std::path::PathBuf) -> Option<Dictionary> {
-    match Dictionary::from_path(&path) {
-        Ok((d, 0)) if !d.is_empty() => {
+    match Dictionary::from_pyd4_file(&path) {
+        Ok(d) if !d.is_empty() => {
             println!("词典 {} 条 ← {}", d.len(), path.display());
             Some(d)
         }
-        Ok((_, bad)) => {
-            println!("{} 有 {bad} 处问题,跳过", path.display());
+        Ok(_) => {
+            println!("{} 没有词条", path.display());
             None
         }
         Err(e) => {

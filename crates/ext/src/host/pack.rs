@@ -6,7 +6,9 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use crate::proto::link::PATCH_TIMEOUT;
 
 use crate::manifest::metrics::{ExtStat, ExtState};
 
@@ -197,13 +199,21 @@ impl Pack {
     /// 私密场景由服务端按收件人过滤后才送到这里(见 [`super::runtime::private_recipients`]),
     /// 本函数不再二次判断。worker 忙时跳过这一帧,不把长命令算成外观超时。
     pub fn dispatch(&mut self, state: &SceneIn) -> Option<ScenePatch> {
+        self.dispatch_until(state, Instant::now() + PATCH_TIMEOUT)
+    }
+
+    pub(super) fn dispatch_until(
+        &mut self,
+        state: &SceneIn,
+        deadline: Instant,
+    ) -> Option<ScenePatch> {
         if self.removed {
             return None;
         }
         if !self.worker.has_appearance() {
             return None;
         }
-        match self.worker.appearance(state) {
+        match self.worker.appearance(state, deadline) {
             None => None,
             Some(Ok(None)) => {
                 self.succeed();

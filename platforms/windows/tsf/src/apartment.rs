@@ -34,7 +34,12 @@ mod tests {
             assert_eq!(foreign.unwrap_err().code(), RPC_E_WRONG_THREAD);
         });
         state
-            .call(|_| state.call(|value| Ok(value.set(true))))
+            .call(|_| {
+                state.call(|value| {
+                    value.set(true);
+                    Ok(())
+                })
+            })
             .unwrap();
         assert!(value.get());
         drop(state);

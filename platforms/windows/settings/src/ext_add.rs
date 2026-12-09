@@ -400,9 +400,9 @@ pub fn summary(manifest: &Manifest) -> String {
 
 /// 包内容的 SHA-256。
 fn hash(bytes: &[u8]) -> [u8; 32] {
-    let mut hasher = lueying_ext::manifest::sha256::Sha256::new();
-    hasher.update(bytes);
-    hasher.finish()
+    use lueying_ext::manifest::sha256::{Digest, Sha256};
+
+    Sha256::digest(bytes).into()
 }
 
 /// 进程内唯一的临时目录;用完即删。

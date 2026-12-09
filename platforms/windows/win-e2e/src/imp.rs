@@ -94,23 +94,31 @@ impl ITfUIElementSink_Impl for UiSink_Impl {
 }
 
 pub(super) fn run() {
-    let report = match real_run() {
-        Ok((text, extra)) => {
-            format!("# Windows E2E\n\nPASS\n\nEDIT 文本:`{text}`\n\n{extra}\n")
-        }
+    let (passed, report) = match real_run() {
+        Ok((text, extra)) => (
+            true,
+            format!("# Windows E2E\n\nPASS\n\nEDIT 文本:`{text}`\n\n{extra}\n"),
+        ),
         Err(e) => {
             let tsf = tail_of(std::env::var_os("LUEYING_TSF_LOG").map(std::path::PathBuf::from));
             let server = tail_of(Some(server_log()));
             let ext = tail_of(Some(ext_host_log()));
-            format!(
-                "# Windows E2E\n\nFAIL\n\n{e}\n\n## TSF 日志(末尾)\n\n```\n{tsf}\n```\n\n## Server 日志(末尾)\n\n```\n{server}\n```\n\n## 扩展宿主日志(末尾)\n\n```\n{ext}\n```\n"
+            (
+                false,
+                format!(
+                    "# Windows E2E\n\nFAIL\n\n{e}\n\n## TSF 日志(末尾)\n\n```\n{tsf}\n```\n\n## Server 日志(末尾)\n\n```\n{server}\n```\n\n## 扩展宿主日志(末尾)\n\n```\n{ext}\n```\n"
+                ),
             )
         }
     };
     println!("{report}");
-    let _ = std::fs::create_dir_all("target");
-    let _ = std::fs::write("target/win-e2e-report.md", &report);
-    if !report.contains("PASS") {
+    let saved = std::fs::create_dir_all("target")
+        .and_then(|()| std::fs::write("target/win-e2e-report.md", &report));
+    if let Err(error) = saved {
+        eprintln!("无法保存 E2E 报告: {error}");
+        std::process::exit(1);
+    }
+    if !passed {
         std::process::exit(1);
     }
 }
@@ -149,7 +157,7 @@ fn install_shot_ocr(data: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 设置窗自检:Slint 组件实例化、页面模型灌入与关键控件在位。
+/// 设置窗自检:Rune 组件实例化、页面模型灌入与关键控件在位。
 ///
 /// 设置窗是独立进程,自检铺模型、建组件、回读属性;报告写进文件,
 /// 这里原样带进 E2E 报告。
@@ -162,7 +170,6 @@ fn settings_selftest(dir: &std::path::Path) -> Result<String, String> {
         .unwrap_or_default()
         .join("target")
         .join("lueying-settings-selftest.txt");
-    let _ = std::fs::create_dir_all("target");
     let _ = std::fs::remove_file(&report);
     let output = std::process::Command::new(&exe)
         .arg("--selftest")
@@ -203,7 +210,6 @@ fn panel_selftest(dir: &std::path::Path) -> Result<String, String> {
         .unwrap_or_default()
         .join("target")
         .join("lueying-panel-selftest.txt");
-    let _ = std::fs::create_dir_all("target");
     let _ = std::fs::remove_file(&report);
     let output = std::process::Command::new(&exe)
         .arg("--panel-selftest")
@@ -278,7 +284,6 @@ fn real_run() -> Result<(String, String), String> {
         .unwrap_or_default()
         .join("target")
         .join("win-e2e-tsf.log");
-    let _ = std::fs::create_dir_all("target");
     let _ = std::fs::remove_file(&log);
     unsafe {
         // 尚未启动任何线程,设置环境变量不会与并发读取竞争。
@@ -585,7 +590,7 @@ fn real_run() -> Result<(String, String), String> {
         let fullwidth_note = check_fullwidth(edit)?;
         // 运行期扩展自检:Wasm guest 在 Windows 上加载、派发、隐私拦截。
         let ext_note = check_ext_selftest(&dir)?;
-        // 设置窗自检:Slint 组件实例化,页面模型吃得进、关键控件在位。
+        // 设置窗自检:Rune 组件实例化,页面模型吃得进、关键控件在位。
         let settings_note = settings_selftest(&dir)?;
         // 选择面板自检:独立进程建可获焦窗口、拼音搜索、执行与焦点归还。
         let panel_note = panel_selftest(&dir)?;
@@ -609,6 +614,7 @@ fn real_run() -> Result<(String, String), String> {
         // 扩展平台验证放最后:它会抢焦点建自己的窗口,后面的检查都已完成。
         let verify = crate::verify::section();
         let _ = unsafe { ui_source.UnadviseSink(ui_cookie) };
+        let verify = verify?;
         Ok((
             text,
             format!(
