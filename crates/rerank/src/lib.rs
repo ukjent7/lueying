@@ -14,14 +14,37 @@ pub mod metrics;
 #[path = "metrics_tests.rs"]
 mod metrics_tests;
 
+#[cfg(test)]
+#[path = "gate_tests.rs"]
+mod gate_tests;
+
 use std::sync::Arc;
 use std::time::Instant;
 
-use decision::{DecisionCandidate, DecisionHead, feature_matrix};
+use decision::{ChannelMeta, DecisionCandidate, DecisionHead, MondrianThresholds, diversify_tail};
 pub use lm::ModelError;
 use lm::{CandidateFacts, Reranker, SentenceModel};
 
 pub use metrics::{LatencyMetrics, LatencySnapshot};
+
+/// Production unified zero-settle admission budget `(max_candidates, max_nodes)`.
+///
+/// Verified on the Wave 3 frozen matrix (`holdout-387`, `v30-test-320`, `user-v4-50`):
+/// `trie-512` with the Mondrian thresholds below beats the 39.25 MB `both`
+/// baseline KySS on all three sets (0.2987 / 0.3557 / 0.2672) with zero gold pruned.
+pub const UNIFIED_BUDGET: (usize, usize) = (384, 512);
+
+/// Production Mondrian CRC prune thresholds (`alpha = 0.01`) calibrated in Wave 3.
+///
+/// Frozen-set audit of `deepup9l + SetDecisionHeadV2` at [`UNIFIED_BUDGET`]: 0/757 gold
+/// candidates pruned against 3,159 junk pruned; `empty_short` sits above 1.0 so empty
+/// context short input is never pruned.
+pub const UNIFIED_MONDRIAN_DEFAULT: MondrianThresholds = MondrianThresholds {
+    ctx_short: 0.470,
+    ctx_long: 0.627,
+    empty_short: 1.000001,
+    empty_long: 0.418,
+};
 
 /// 加载后的模型。权重只读,克隆只增加引用计数,多个会话共享一份。
 #[derive(Clone)]
@@ -67,6 +90,21 @@ impl Model {
         }
         let model = SentenceModel::load_weights(weights).map_err(|error| error.to_string())?;
         Mapping::warm(&map);
+        Ok(Self {
+            inner: Arc::new(model),
+        })
+    }
+
+    /// Reads the same prepacked keystroke model into memory where no memory mapping exists.
+    #[cfg(not(windows))]
+    pub fn load_packed_file(path: &std::path::Path) -> Result<Self, String> {
+        use lm::weights::{PACKED_FORMAT, Weights};
+        let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+        let weights = Weights::parse(&bytes).map_err(|error| error.to_string())?;
+        if weights.metadata("format").ok() != Some(PACKED_FORMAT) {
+            return Err("not a Lueying prepacked keystroke model".into());
+        }
+        let model = SentenceModel::load_weights(weights).map_err(|error| error.to_string())?;
         Ok(Self {
             inner: Arc::new(model),
         })
@@ -163,12 +201,43 @@ const COMPARED_CHARS: usize = 144;
 /// 几十名开外的正确文本(深度救援在 32 条窗口里物理上不可达)。
 const SETTLE_COMPARED_MAX: usize = 96;
 const SETTLE_COMPARED_CHARS: usize = 384;
-const SETTLE_BUDGET: (usize, usize) = (SETTLE_COMPARED_MAX, SETTLE_COMPARED_CHARS);
+
+/// 停顿比选窗口的 (条数, 总字数)。
+///
+/// 默认 96 条 / 384 字。`LY_SETTLE_MAX` 与 `LY_SETTLE_CHARS` 可在不改代码的
+/// 前提下放大，用来量「把窗口放大到预筛池深度」的模型侧代价；两个都要给，
+/// 否则字数上限会先截断、条数上限形同虚设。
+fn settle_budget() -> (usize, usize) {
+    static BUDGET: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let knob = |name: &str, default: usize| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(default)
+        };
+        (
+            knob("LY_SETTLE_MAX", SETTLE_COMPARED_MAX),
+            knob("LY_SETTLE_CHARS", SETTLE_COMPARED_CHARS),
+        )
+    })
+}
 /// 预筛检索池深度:停顿决策先用小模型给引擎序前这么多条整键候选打分,
 /// 比选窗口只装它认为最有希望的前 [`SETTLE_COMPARED_MAX`] 名。便宜模型
 /// 做检索、贵模型做裁决——引擎序 96~384 名的正确文本由此够得着,
 /// 而大模型的比选工作量不变。
 const PREFILTER_POOL: usize = 384;
+
+/// 预筛检索池深度。`LY_PREFILTER_POOL` 可覆盖，用来量「深池」自己的代价。
+fn prefilter_pool() -> usize {
+    static POOL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *POOL.get_or_init(|| {
+        std::env::var("LY_PREFILTER_POOL")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(PREFILTER_POOL)
+    })
+}
 
 /// 词典真词保证金旋钮(exp/lexicon-margin 推荐档落地,环境变量仍可覆盖):
 /// `LY_LEX_MARGIN`:固定保证金(nat)。首位是可信整键词典命中时,
@@ -184,6 +253,12 @@ fn env_knob(name: &str, default: f32) -> f32 {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(default)
+}
+
+/// 实验开关:关掉 promote 的手工否决层,用来量它的净代价(LY_NO_VETO=1)。
+fn no_veto() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("LY_NO_VETO").is_ok_and(|value| value == "1"))
 }
 
 fn lexicon_margin() -> f32 {
@@ -245,6 +320,22 @@ struct ContextScore {
     conditioned: f32,
 }
 
+#[doc(hidden)]
+pub struct ContextReplayCandidate {
+    pub index: usize,
+    pub fused: f32,
+    pub protected_head: usize,
+}
+
+#[doc(hidden)]
+#[derive(Default)]
+pub struct AdmissionReplay {
+    pub scored: Vec<(usize, f32)>,
+    pub order: Vec<usize>,
+    pub promote: Option<usize>,
+    pub swaps: Vec<(usize, usize)>,
+}
+
 fn needs_context_evidence(anchor: &Fact, challenger: &Fact) -> bool {
     // A fuzzy anchor can protect one correction from another guess, but does not
     // take precedence over the literally typed reading.
@@ -286,6 +377,16 @@ pub struct RealtimeDetailed {
     pub order: Vec<usize>,
     pub promote: Option<usize>,
     pub scores: Vec<RealtimeScore>,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TriePruneConfig {
+    pub prefix_depth: usize,
+    pub keep_top_k: usize,
+    pub eps_per_char: f32,
+    pub resume_cap: Option<usize>,
+    pub diversity_lambda: f32,
 }
 
 /// Experimental unified zero-settle output: scored ordering, optional empty-context
@@ -376,7 +477,14 @@ impl Rerank {
                 None,
             );
         }
-        self.decide_inner_with_margin(context, texts, &same_reading(facts), SYNC_PROMOTE_MARGIN)
+        let margin = edited_margin();
+        let allow = edited_allow().unwrap_or(if margin.is_some() {
+            EditedAllow::All
+        } else {
+            EditedAllow::None
+        });
+        let sync = same_reading_with(facts, allow);
+        self.decide_inner_with_margin(context, texts, &sync, margin.unwrap_or(SYNC_PROMOTE_MARGIN))
     }
 
     /// 有上文时的决策,见 [`CHANNEL_WEIGHT`]。`budget` 是比选窗口的
@@ -393,23 +501,52 @@ impl Rerank {
         prefilter: Option<&mut Rerank>,
     ) -> Option<usize> {
         let scores = self.context_scores(context, texts, facts, false, budget, prefilter)?;
-        self.pick_scored(texts, facts, left, &scores)
+        self.pick_scored(context, texts, facts, left, &scores)
     }
 
     fn pick_scored(
         &self,
+        context: &str,
         texts: &[&str],
         facts: &[Fact],
         left: Option<&str>,
         scores: &[ContextScore],
     ) -> Option<usize> {
         let mut winner = scores.iter().max_by(|a, b| a.fused.total_cmp(&b.fused))?;
-        if self.local_disagrees(left, texts, facts, winner.index) {
+        if !no_veto() && self.local_disagrees(left, texts, facts, winner.index) {
             winner = scores.iter().find(|score| score.index == 0)?;
         }
-        let index = self
-            .restore_evidence_anchor(texts, facts, scores, winner)
-            .unwrap_or(winner.index);
+        let index = if no_veto() {
+            winner.index
+        } else {
+            self.restore_evidence_anchor(texts, facts, scores, winner)
+                .unwrap_or(winner.index)
+        };
+        let leader = &facts[0];
+        let challenger = &facts[index];
+        // After the existing vetoes, a literal but unattested join still needs
+        // left context to dislodge an established whole-word correction.
+        let index = if !no_veto()
+            && context.is_empty()
+            && index != 0
+            && leader.evidence_anchor
+            && leader.lexical_evidence
+            && leader.edited
+            && !leader.composed
+            && challenger.composed
+            && !challenger.lexical_evidence
+        {
+            scores
+                .iter()
+                .filter(|score| {
+                    let fact = &facts[score.index];
+                    !fact.composed || fact.lexical_evidence
+                })
+                .max_by(|a, b| a.fused.total_cmp(&b.fused))?
+                .index
+        } else {
+            index
+        };
         (index != 0).then_some(index)
     }
 
@@ -418,7 +555,7 @@ impl Rerank {
     /// With left context this is `rank_with_local_context` with `budget` replacing the
     /// settled window. Without context it uses the same fusion inputs as
     /// `decide_settled`: the evidence-anchor fast path, trusted-head guard,
-    /// same-reading masking, and the unchanged fused score; unlike the settled
+    /// `EditedAllow::None` masking, and the unchanged fused score; unlike the settled
     /// production path it also exposes the full scored ordering for candidate reordering.
     /// This entry point is benchmark-only and does not change production defaults.
     #[doc(hidden)]
@@ -498,11 +635,11 @@ impl Rerank {
         if leader.trusted_dictionary_hit || !leader.answers_key {
             return RealtimeDetailed::default();
         }
-        let masked = same_reading(facts);
+        let masked = same_reading_with(facts, EditedAllow::None);
         let Some(scores) = self.context_scores(context, texts, &masked, false, budget, None) else {
             return RealtimeDetailed::default();
         };
-        let promote = self.pick_scored(texts, &masked, left, &scores);
+        let promote = self.pick_scored(context, texts, &masked, left, &scores);
         let order = self.rank_scored(texts, &masked, left, scores.clone()).order;
         RealtimeDetailed {
             order,
@@ -556,7 +693,7 @@ impl Rerank {
         }
         let started = Instant::now();
         let result = self
-            .context_scores(context, texts, facts, true, SETTLE_BUDGET, prefilter)
+            .context_scores(context, texts, facts, true, settle_budget(), prefilter)
             .map_or_else(ContextRank::default, |order| {
                 self.rank_scored(texts, facts, left, order)
             });
@@ -696,8 +833,29 @@ impl Rerank {
         facts: &[Fact],
         compared: Vec<usize>,
     ) -> Option<Vec<ContextScore>> {
+        self.score_indices_with_options(context, texts, facts, compared, None)
+    }
+
+    fn score_indices_with_options(
+        &mut self,
+        context: &str,
+        texts: &[&str],
+        facts: &[Fact],
+        compared: Vec<usize>,
+        prune: Option<TriePruneConfig>,
+    ) -> Option<Vec<ContextScore>> {
+        let resume_cap = prune.and_then(|cfg| cfg.resume_cap);
+        if let Some(cfg) = prune
+            && cfg.prefix_depth > 0
+            && cfg.keep_top_k > 0
+            && compared.len() > cfg.keep_top_k
+        {
+            return self.score_indices_two_pass(context, texts, facts, compared, cfg);
+        }
         let batch: Vec<&str> = compared.iter().map(|&index| texts[index]).collect();
-        let scores = self.inner.log_probabilities(context, &batch);
+        let scores = self
+            .inner
+            .log_probabilities_with_options(context, &batch, None, resume_cap);
         if scores.len() != compared.len() {
             return None;
         }
@@ -723,6 +881,150 @@ impl Rerank {
                 })
                 .collect(),
         )
+    }
+
+    fn score_indices_two_pass(
+        &mut self,
+        context: &str,
+        texts: &[&str],
+        facts: &[Fact],
+        compared: Vec<usize>,
+        cfg: TriePruneConfig,
+    ) -> Option<Vec<ContextScore>> {
+        use std::collections::HashMap;
+        let full_longest = compared
+            .iter()
+            .map(|&index| texts[index].chars().count())
+            .max()
+            .unwrap_or(0);
+        let mut unique_prefixes: Vec<&str> = Vec::new();
+        let mut prefix_lens: Vec<usize> = Vec::new();
+        let mut prefix_map: HashMap<&str, usize> = HashMap::new();
+        let mut cand_prefix: Vec<(usize, usize, usize)> = Vec::with_capacity(compared.len());
+        for &index in &compared {
+            let text = texts[index];
+            let mut chars = 0usize;
+            let mut cut_byte = text.len();
+            for (byte_pos, _) in text.char_indices() {
+                if chars == cfg.prefix_depth {
+                    cut_byte = byte_pos;
+                }
+                chars += 1;
+            }
+            let d = chars.min(cfg.prefix_depth);
+            let slice = if chars <= cfg.prefix_depth {
+                text
+            } else {
+                &text[..cut_byte]
+            };
+            let pidx = if let Some(&existing) = prefix_map.get(slice) {
+                existing
+            } else {
+                let next = unique_prefixes.len();
+                unique_prefixes.push(slice);
+                prefix_lens.push(d);
+                prefix_map.insert(slice, next);
+                next
+            };
+            cand_prefix.push((pidx, d, chars));
+        }
+
+        let p1_scores = self.inner.log_probabilities_with_options(
+            context,
+            &unique_prefixes,
+            Some(full_longest),
+            None,
+        );
+        if p1_scores.len() != unique_prefixes.len() {
+            return None;
+        }
+
+        let mut upper_bounds: Vec<(usize, f32)> = Vec::with_capacity(compared.len());
+        let mut eng_terms: Vec<f32> = Vec::with_capacity(compared.len());
+        for (at, (&index, &(pidx, d, chars))) in compared.iter().zip(&cand_prefix).enumerate() {
+            let fact = &facts[index];
+            let leading = if at == 0 { LEADER_BONUS } else { 0.0 };
+            let eng = ENGINE_WEIGHT * (fact.score + fact.channel - fact.personal)
+                - CHANNEL_WEIGHT * fact.channel
+                + PERSONAL_WEIGHT * fact.personal
+                + leading
+                + lexicon_adjust(facts, index);
+            eng_terms.push(eng);
+            let rem = chars.saturating_sub(d);
+            let prefix_total = p1_scores[pidx] * d as f32;
+            let ub = prefix_total + (rem as f32) * cfg.eps_per_char + eng;
+            upper_bounds.push((at, ub));
+        }
+
+        let mut pass2_positions: Vec<usize> = Vec::with_capacity(cfg.keep_top_k + 2);
+        let mut selected = vec![false; compared.len()];
+        let force_pos = |pos: usize, sel: &mut [bool], out: &mut Vec<usize>| {
+            let (_, d, chars) = cand_prefix[pos];
+            if chars > d && !sel[pos] {
+                sel[pos] = true;
+                out.push(pos);
+            }
+        };
+        if !compared.is_empty() {
+            force_pos(0, &mut selected, &mut pass2_positions);
+        }
+        if let Some(anchor_pos) = compared.iter().position(|&idx| facts[idx].evidence_anchor) {
+            force_pos(anchor_pos, &mut selected, &mut pass2_positions);
+        }
+        let mut ranked_ub = upper_bounds.clone();
+        ranked_ub.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (pos, _) in ranked_ub {
+            if pass2_positions.len() >= cfg.keep_top_k {
+                break;
+            }
+            let (_, d, chars) = cand_prefix[pos];
+            if chars > d && !selected[pos] {
+                selected[pos] = true;
+                pass2_positions.push(pos);
+            }
+        }
+
+        let mut pass2_lp: Vec<Option<f32>> = vec![None; compared.len()];
+        if !pass2_positions.is_empty() {
+            let pass2_texts: Vec<&str> = pass2_positions
+                .iter()
+                .map(|&pos| texts[compared[pos]])
+                .collect();
+            let p2_scores = self.inner.log_probabilities_with_options(
+                context,
+                &pass2_texts,
+                Some(full_longest),
+                cfg.resume_cap,
+            );
+            if p2_scores.len() != pass2_positions.len() {
+                return None;
+            }
+            for (&pos, lp) in pass2_positions.iter().zip(p2_scores) {
+                pass2_lp[pos] = Some(lp);
+            }
+        }
+
+        let mut out = Vec::with_capacity(compared.len());
+        for (at, &index) in compared.iter().enumerate() {
+            let (pidx, d, chars) = cand_prefix[at];
+            if chars <= d {
+                let conditioned = p1_scores[pidx];
+                let total = conditioned * chars as f32;
+                out.push(ContextScore {
+                    index,
+                    fused: total + eng_terms[at],
+                    conditioned,
+                });
+            } else if let Some(conditioned) = pass2_lp[at] {
+                let total = conditioned * chars as f32;
+                out.push(ContextScore {
+                    index,
+                    fused: total + eng_terms[at],
+                    conditioned,
+                });
+            }
+        }
+        Some(out)
     }
 
     fn restore_evidence_anchor(
@@ -813,8 +1115,7 @@ impl Rerank {
         head: Option<&DecisionHead>,
         prune_threshold: f32,
     ) -> UnifiedDecision {
-        let started = Instant::now();
-        let result = self.decide_unified_inner(
+        self.decide_unified_realtime_with_config(
             context,
             texts,
             facts,
@@ -823,6 +1124,55 @@ impl Rerank {
             full,
             head,
             prune_threshold,
+            None,
+        )
+    }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_unified_realtime_with_config(
+        &mut self,
+        context: &str,
+        texts: &[&str],
+        facts: &[Fact],
+        left: Option<&str>,
+        budget: (usize, usize),
+        full: &[bool],
+        head: Option<&DecisionHead>,
+        prune_threshold: f32,
+        trie_prune: Option<TriePruneConfig>,
+    ) -> UnifiedDecision {
+        self.decide_unified_realtime_v2(
+            context,
+            texts,
+            facts,
+            None,
+            left,
+            budget,
+            full,
+            head,
+            MondrianThresholds::uniform(prune_threshold),
+            trie_prune,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_unified_realtime_v2(
+        &mut self,
+        context: &str,
+        texts: &[&str],
+        facts: &[Fact],
+        meta: Option<&[ChannelMeta]>,
+        left: Option<&str>,
+        budget: (usize, usize),
+        full: &[bool],
+        head: Option<&DecisionHead>,
+        thresholds: MondrianThresholds,
+        trie_prune: Option<TriePruneConfig>,
+    ) -> UnifiedDecision {
+        let started = Instant::now();
+        let result = self.decide_unified_inner(
+            context, texts, facts, meta, left, budget, full, head, thresholds, trie_prune,
         );
         self.metrics.record(started.elapsed());
         result
@@ -834,11 +1184,13 @@ impl Rerank {
         context: &str,
         texts: &[&str],
         facts: &[Fact],
+        meta: Option<&[ChannelMeta]>,
         left: Option<&str>,
         budget: (usize, usize),
         full: &[bool],
         head: Option<&DecisionHead>,
-        prune_threshold: f32,
+        thresholds: MondrianThresholds,
+        trie_prune: Option<TriePruneConfig>,
     ) -> UnifiedDecision {
         if texts.len() != facts.len() || full.len() != texts.len() {
             return UnifiedDecision::default();
@@ -847,7 +1199,7 @@ impl Rerank {
         let original_facts = facts;
         let masked;
         let facts = if blank {
-            masked = same_reading(facts);
+            masked = same_reading_with(facts, EditedAllow::None);
             if let Some(leader) = masked.first() {
                 if leader.answers_key
                     && !leader.locked
@@ -890,7 +1242,9 @@ impl Rerank {
             return UnifiedDecision::default();
         };
         let admitted = compared.len();
-        let Some(scores) = self.score_indices(context, texts, facts, compared) else {
+        let Some(scores) =
+            self.score_indices_with_options(context, texts, facts, compared, trie_prune)
+        else {
             return UnifiedDecision::default();
         };
         let lm_ms = lm_start.elapsed().as_secs_f64() * 1000.0;
@@ -945,12 +1299,14 @@ impl Rerank {
                         trusted: fact.trusted_dictionary_hit,
                         lexical_evidence: fact.lexical_evidence,
                         len: texts[score.index].chars().count(),
+                        meta: meta
+                            .and_then(|m| m.get(score.index).copied())
+                            .unwrap_or_default(),
                     }
                 })
                 .collect();
-            let features = feature_matrix(&input, context);
             let head_start = Instant::now();
-            let (delta, remove) = head.score(&features);
+            let (delta, remove) = head.score_candidates(&input, context);
             head_ms = head_start.elapsed().as_secs_f64() * 1000.0;
             for ((score, delta), prob) in selected.iter().zip(delta).zip(remove) {
                 if let Some(slot) = effective.iter_mut().find(|item| item.index == score.index) {
@@ -982,8 +1338,14 @@ impl Rerank {
                 .collect();
             order.append(&mut rest);
         }
+        let div_lambda = trie_prune.map_or(0.0, |cfg| cfg.diversity_lambda);
+        if div_lambda > 0.0 && order.len() > 4 {
+            let score_map: std::collections::HashMap<usize, f32> =
+                effective.iter().map(|s| (s.index, s.fused)).collect();
+            diversify_tail(&mut order, &score_map, texts, div_lambda);
+        }
         let promote = if blank {
-            self.pick_scored(texts, facts, left, &effective)
+            self.pick_scored(context, texts, facts, left, &effective)
         } else {
             None
         };
@@ -1006,7 +1368,8 @@ impl Rerank {
                     continue;
                 }
                 probs_out.push((index, remove_probs[pos]));
-                if remove_probs[pos] >= prune_threshold {
+                let thr = thresholds.for_candidate(!blank, texts[index].chars().count());
+                if remove_probs[pos] >= thr {
                     pruned.push(index);
                 }
             }
@@ -1023,6 +1386,186 @@ impl Rerank {
         }
     }
 
+    /// Offline only: change the compared candidates while reusing settled scoring and display decisions.
+    #[doc(hidden)]
+    pub fn admission_replay(
+        &mut self,
+        context: &str,
+        texts: &[&str],
+        facts: &[Fact],
+        left: Option<&str>,
+        prefilter: &mut Rerank,
+        families: Option<&[Option<&str>]>,
+    ) -> AdmissionReplay {
+        let Some(leader) = facts.first() else {
+            return AdmissionReplay::default();
+        };
+        let blank = context.is_empty();
+        if blank {
+            if leader.answers_key
+                && !leader.locked
+                && let Some(index) = facts
+                    .iter()
+                    .position(|f| f.evidence_anchor && f.answers_key && !f.locked)
+                && index != 0
+                && needs_context_evidence(&facts[index], leader)
+            {
+                return AdmissionReplay {
+                    promote: Some(index),
+                    ..AdmissionReplay::default()
+                };
+            }
+            if leader.trusted_dictionary_hit || !leader.answers_key {
+                return AdmissionReplay::default();
+            }
+        }
+        let masked;
+        let facts = if blank {
+            masked = same_reading(facts);
+            &masked
+        } else {
+            facts
+        };
+        if texts.len() != facts.len()
+            || facts[0].locked
+            || !facts[0].answers_key
+            || !self.known_text(texts[0])
+            || facts
+                .iter()
+                .find(|f| f.evidence_anchor)
+                .is_some_and(|f| f.locked || !f.answers_key)
+            || facts
+                .iter()
+                .position(|f| f.evidence_anchor)
+                .is_some_and(|i| !self.known_text(texts[i]))
+        {
+            return AdmissionReplay::default();
+        }
+        let priority = if blank {
+            (0..texts.len()).collect()
+        } else {
+            prefiltered_order(context, texts, facts, prefilter)
+        };
+        let budget = if blank {
+            EMPTY_SETTLE_BUDGET
+        } else {
+            settle_budget()
+        };
+        let Some(mut compared) =
+            self.window_indices(texts, facts, !blank, budget, priority.iter().copied())
+        else {
+            return AdmissionReplay::default();
+        };
+        let mut swaps = Vec::new();
+        if let Some(families) = families {
+            use std::collections::{HashMap, HashSet, VecDeque};
+            assert_eq!(families.len(), texts.len());
+            let mut groups: HashSet<_> = compared.iter().filter_map(|&i| families[i]).collect();
+            let mut seen_groups = HashSet::new();
+            let mut seen_texts: HashSet<_> = compared.iter().map(|&i| texts[i]).collect();
+            let admitted: HashSet<_> = compared.iter().copied().collect();
+            let class = |i: usize| (texts[i].chars().count(), facts[i].edited);
+            let mut choices: HashMap<_, VecDeque<usize>> = HashMap::new();
+            for i in priority.into_iter().filter(|i| !admitted.contains(i)) {
+                let f = &facts[i];
+                if families[i].is_some()
+                    && f.answers_key
+                    && !f.locked
+                    && !f.evidence_anchor
+                    && !f.trusted_dictionary_hit
+                    && self.known_text(texts[i])
+                {
+                    choices.entry(class(i)).or_default().push_back(i);
+                }
+            }
+            for i in &mut compared {
+                let Some(group) = families[*i] else { continue };
+                if seen_groups.insert(group)
+                    || *i == 0
+                    || facts[*i].evidence_anchor
+                    || facts[*i].locked
+                    || facts[*i].trusted_dictionary_hit
+                {
+                    continue;
+                }
+                let Some(queue) = choices.get_mut(&class(*i)) else {
+                    continue;
+                };
+                while let Some(j) = queue.pop_front() {
+                    if groups.contains(families[j].unwrap()) || !seen_texts.insert(texts[j]) {
+                        continue;
+                    }
+                    groups.insert(families[j].unwrap());
+                    swaps.push((*i, j));
+                    *i = j;
+                    break;
+                }
+            }
+        }
+        let Some(scores) = self.score_indices(context, texts, facts, compared) else {
+            return AdmissionReplay::default();
+        };
+        let scored = scores.iter().map(|s| (s.index, s.fused)).collect();
+        let (order, promote) = if blank {
+            (
+                Vec::new(),
+                self.pick_scored(context, texts, facts, left, &scores),
+            )
+        } else {
+            (self.rank_scored(texts, facts, left, scores).order, None)
+        };
+        AdmissionReplay {
+            scored,
+            order,
+            promote,
+            swaps,
+        }
+    }
+
+    /// Export each possible fused-score winner and the head after production vetoes.
+    #[doc(hidden)]
+    pub fn context_replay(
+        &mut self,
+        context: &str,
+        texts: &[&str],
+        facts: &[Fact],
+        left: Option<&str>,
+        prefilter: &mut Rerank,
+    ) -> Vec<ContextReplayCandidate> {
+        if context.is_empty() {
+            return Vec::new();
+        }
+        let Some(scores) = self.context_scores(
+            context,
+            texts,
+            facts,
+            true,
+            settle_budget(),
+            Some(prefilter),
+        ) else {
+            return Vec::new();
+        };
+        let leader = &scores[0];
+        scores
+            .iter()
+            .map(|score| {
+                let winner = if self.local_disagrees(left, texts, facts, score.index) {
+                    leader
+                } else {
+                    score
+                };
+                let protected_head = self
+                    .restore_evidence_anchor(texts, facts, &scores, winner)
+                    .unwrap_or(winner.index);
+                ContextReplayCandidate {
+                    index: score.index,
+                    fused: score.fused,
+                    protected_head,
+                }
+            })
+            .collect()
+    }
+
     /// 比选窗口内各候选的混合目标得分,按降序返回 `(候选下标, 得分)`。
     /// 诊断用;不改变 `decide` 的门控语义(local_disagrees 等在调用方之外)。
     #[doc(hidden)]
@@ -1032,7 +1575,7 @@ impl Rerank {
         texts: &[&str],
         facts: &[Fact],
     ) -> Vec<(usize, f32)> {
-        let Some(scores) = self.context_scores(context, texts, facts, false, SETTLE_BUDGET, None)
+        let Some(scores) = self.context_scores(context, texts, facts, false, settle_budget(), None)
         else {
             return Vec::new();
         };
@@ -1113,7 +1656,7 @@ impl Rerank {
         prefilter: Option<&mut Rerank>,
     ) -> Option<usize> {
         if !context.is_empty() {
-            return self.decide_in_context(context, texts, facts, left, SETTLE_BUDGET, prefilter);
+            return self.decide_in_context(context, texts, facts, left, settle_budget(), prefilter);
         }
         let leader = facts.first()?;
         if texts.len() != facts.len() {
@@ -1135,14 +1678,9 @@ impl Rerank {
         // 空上文用与有上文完全相同的融合裁决:模型整段对数概率 + 引擎分 − 读法
         // 代价,首位照常拿 LEADER_BONUS。same_reading 仍然把「未改动首位换成
         // 改动读法」(开发呢→开发了)挡在比选集合之外;可信整键命中依然不动。
-        self.decide_in_context(
-            context,
-            texts,
-            &same_reading(facts),
-            left,
-            EMPTY_SETTLE_BUDGET,
-            None,
-        )
+        // `LY_EDITED_ALLOW` 是实验开关:默认 `None` 与旧行为逐位相同。
+        let masked = same_reading_with(facts, edited_allow().unwrap_or(EditedAllow::None));
+        self.decide_in_context(context, texts, &masked, left, EMPTY_SETTLE_BUDGET, None)
     }
 
     /// 每条候选的每字符平均对数概率,按输入顺序返回。评测与诊断用。
@@ -1177,7 +1715,7 @@ fn prefiltered_order(
 ) -> Vec<usize> {
     let indices: Vec<usize> = (0..texts.len())
         .filter(|&index| facts[index].answers_key && filter.known_text(texts[index]))
-        .take(PREFILTER_POOL)
+        .take(prefilter_pool())
         .collect();
     if indices.len() <= 1 {
         return indices;
@@ -1207,13 +1745,70 @@ fn prefiltered_order(
 }
 
 /// 没有上文时模型只能比字频,不凭它把没改动过的首位换成改动过的读法。
+/// `LY_EDITED_MARGIN` 设成非负值后放开这条限制,并要求修正读法多领先这么多才换。
+fn edited_margin() -> Option<f32> {
+    static M: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *M.get_or_init(|| {
+        std::env::var("LY_EDITED_MARGIN")
+            .ok()
+            .and_then(|value| value.parse().ok())
+    })
+}
+
 fn same_reading(facts: &[Fact]) -> Vec<Fact> {
+    same_reading_with(facts, EditedAllow::None)
+}
+
+/// 空上文时「放开改动读法」的实验条件,默认 [`EditedAllow::None`]。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum EditedAllow {
+    /// 改动过的读法不能被顶上(旧默认)。
+    None,
+    /// 无条件放开(= 旧 `LY_EDITED_MARGIN` 的行为)。
+    All,
+    /// 只有整池没有「未改动且词典可证」的读法时才放开:字面读不通 ⇒ 当作手误。
+    Scope,
+    /// 只放开本身有词典证据的改动读法。
+    Evidenced,
+    /// 只放开代价高于「一次廉价修正」的改动读法:单价读法有歧义时让引擎首位站着。
+    Costly,
+}
+
+/// 一次模糊音/手误修正的代价(`core` 的 `FUZZY_COST`,同为 ln 2)。
+/// 改动代价严格高于它,说明这个读法不是「换一个近邻键」级别的歧义。
+const ONE_EDIT_COST: f32 = std::f32::consts::LN_2;
+
+fn edited_allow() -> Option<EditedAllow> {
+    static A: std::sync::OnceLock<Option<EditedAllow>> = std::sync::OnceLock::new();
+    *A.get_or_init(|| match std::env::var("LY_EDITED_ALLOW").ok().as_deref() {
+        Some("all") => Some(EditedAllow::All),
+        Some("scope") => Some(EditedAllow::Scope),
+        Some("evidenced") => Some(EditedAllow::Evidenced),
+        Some("costly") => Some(EditedAllow::Costly),
+        _ => None,
+    })
+}
+
+/// 决定哪些候选可以和首位一起比选。
+fn same_reading_with(facts: &[Fact], allow: EditedAllow) -> Vec<Fact> {
     let edited = facts.first().is_some_and(|fact| fact.edited);
+    let scope = !facts
+        .iter()
+        .any(|fact| !fact.edited && fact.lexical_evidence);
     facts
         .iter()
-        .map(|fact| Fact {
-            answers_key: fact.answers_key && (edited || !fact.edited),
-            ..*fact
+        .map(|fact| {
+            let editable = match allow {
+                EditedAllow::None => !fact.edited,
+                EditedAllow::All => true,
+                EditedAllow::Scope => !fact.edited || scope,
+                EditedAllow::Evidenced => !fact.edited || fact.lexical_evidence,
+                EditedAllow::Costly => !fact.edited || fact.channel > ONE_EDIT_COST,
+            };
+            Fact {
+                answers_key: fact.answers_key && (edited || editable),
+                ..*fact
+            }
         })
         .collect()
 }

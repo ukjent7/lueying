@@ -216,6 +216,10 @@ pub(super) struct State {
     /// 25M 停顿重排的延迟分布;所有会话共享一份。
     pub(super) rerank_settle_metrics: Arc<LatencyMetrics>,
     pub(super) settle_queue: Option<crate::settle::Queue>,
+    /// 一体化零停顿引擎的 34 维决策头;`unified_rerank` 为真时才有意义。
+    pub(super) decision_head: Option<Arc<lueying_rerank::decision::DecisionHead>>,
+    /// 一体化零停顿模式:同步档一次决策完成重排与剪枝,无 25M、无停顿槽。
+    pub(super) unified_rerank: bool,
     /// TSF 读不到左邻文本时交给 UIA 线程补读;队列满时丢新任务。
     pub(super) uia_tx: Option<mpsc::SyncSender<crate::uia::Work>>,
     /// 回落宿主的候选窗锚点查询;独立线程,不排在上下文读取后面。
@@ -279,6 +283,8 @@ pub(crate) fn visual_state() -> Arc<State> {
         rerank_sync_metrics: Arc::new(LatencyMetrics::default()),
         rerank_settle_metrics: Arc::new(LatencyMetrics::default()),
         settle_queue: None,
+        decision_head: None,
+        unified_rerank: false,
         uia_tx: None,
         anchor_tx: None,
         fallback_active: Mutex::new(HashMap::new()),
@@ -562,18 +568,45 @@ pub(super) fn real_main() {
         println!("配置 ← {}", path.display());
     }
     // 单模型档不读取另一组文件;缺失或损坏时保留词频候选。
-    use config::RerankModels::{Only8M, Only25M};
-    let sync_model = (app_config.rerank_models != Only25M)
-        .then(|| load_model("rerank-8m"))
-        .flatten();
-    let settled_model = (app_config.rerank_models != Only8M)
-        .then(|| crate::settle::ModelSource::open(app_config.rerank_25m_idle_secs))
-        .flatten();
+    use config::RerankModels::{Only8M, Only25M, Unified};
+    let mut unified_rerank = false;
+    let mut decision_head = None;
+    let (sync_model, settled_model) = if app_config.rerank_models == Unified {
+        match assets::load_unified_model() {
+            Some(model) => {
+                unified_rerank = true;
+                decision_head = assets::load_decision_head();
+                println!(
+                    "重排模式: 一体化零停顿 (决策头={})",
+                    decision_head.is_some()
+                );
+                (Some(model), None)
+            }
+            None => {
+                // 一体化模型未安装(如开发机只有旧档):退回双模型旧架构。
+                println!("一体化重排模型缺失,退回 8M+25M 旧架构");
+                (
+                    load_model("rerank-8m"),
+                    crate::settle::ModelSource::open(app_config.rerank_25m_idle_secs),
+                )
+            }
+        }
+    } else {
+        (
+            (app_config.rerank_models != Only25M)
+                .then(|| load_model("rerank-8m"))
+                .flatten(),
+            (app_config.rerank_models != Only8M)
+                .then(|| crate::settle::ModelSource::open(app_config.rerank_25m_idle_secs))
+                .flatten(),
+        )
+    };
     let settled_resident = AtomicBool::new(matches!(
         settled_model,
         Some(crate::settle::ModelSource::Preloaded(_))
     ));
-    let settle_available = settled_model.is_some() || sync_model.is_some();
+    // 一体化模式没有停顿槽:即使同步档在场也不建 25M 的 settle 队列。
+    let settle_available = !unified_rerank && (settled_model.is_some() || sync_model.is_some());
     // 用户词库是可选数据:读不到就从空开始,坏行跳过。
     let user_path = crate::user_store::path();
     let user = Arc::new(RwLock::new(match &user_path {
@@ -634,6 +667,8 @@ pub(super) fn real_main() {
         sync_model,
         settled_model,
         settled_resident,
+        decision_head,
+        unified_rerank,
         rerank_sync_metrics: Arc::new(LatencyMetrics::default()),
         rerank_settle_metrics: Arc::new(LatencyMetrics::default()),
         sync_tx,

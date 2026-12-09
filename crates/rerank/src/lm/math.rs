@@ -91,11 +91,194 @@ fn dequant4_asym_kernel(
     }
 }
 
-dispatched! {
-    fn dequant4_sym = dequant4_sym_kernel(packed: &[u8], scales: &[f32], scale_base: usize, group_size: usize, out: &mut [f32]);
+/// Explicit AVX2 nibble decode: 16 packed bytes -> 32 interleaved signed int8 values,
+/// position-ordered (lo of byte i at 2i, hi at 2i+1), using a single pshufb LUT.
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn decode16_nibbles_sym(
+    input: std::arch::x86_64::__m128i,
+) -> (std::arch::x86_64::__m128i, std::arch::x86_64::__m128i) {
+    use std::arch::x86_64::*;
+    let lo = _mm_and_si128(input, _mm_set1_epi8(0x0f));
+    let hi = _mm_and_si128(_mm_srli_epi16(input, 4), _mm_set1_epi8(0x0f));
+    // Two's-complement nibble lookup: index n holds signed value of nibble n.
+    let lut = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, -8, -7, -6, -5, -4, -3, -2, -1);
+    let lo_s = _mm_shuffle_epi8(lut, lo);
+    let hi_s = _mm_shuffle_epi8(lut, hi);
+    // Interleave: positions 2i <- lo_i, 2i+1 <- hi_i. unpacklo covers bytes 0..7, unpackhi 8..15.
+    (_mm_unpacklo_epi8(lo_s, hi_s), _mm_unpackhi_epi8(lo_s, hi_s))
 }
-dispatched! {
-    fn dequant4_asym = dequant4_asym_kernel(packed: &[u8], scales: &[f32], zeros: &[f32], meta_base: usize, group_size: usize, out: &mut [f32]);
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn decode16_nibbles_asym(
+    input: std::arch::x86_64::__m128i,
+) -> (std::arch::x86_64::__m128i, std::arch::x86_64::__m128i) {
+    use std::arch::x86_64::*;
+    let lo = _mm_and_si128(input, _mm_set1_epi8(0x0f));
+    let hi = _mm_and_si128(_mm_srli_epi16(input, 4), _mm_set1_epi8(0x0f));
+    (_mm_unpacklo_epi8(lo, hi), _mm_unpackhi_epi8(lo, hi))
+}
+
+/// Widen 8 int8 lanes (low half of an xmm) to f32x8, exactly `f32::from` per lane.
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn widen8_i8_f32(x: std::arch::x86_64::__m128i) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(x))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn dequant4_sym_avx2(
+    packed: &[u8],
+    scales: &[f32],
+    scale_base: usize,
+    group_size: usize,
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let groups = out.len() / group_size;
+    let bytes_per_group = group_size / 2;
+    for g in 0..groups {
+        let scale = scales[scale_base + g];
+        let vscale = _mm256_set1_ps(scale);
+        let input = &packed[g * bytes_per_group..(g + 1) * bytes_per_group];
+        let target = &mut out[g * group_size..(g + 1) * group_size];
+        let mut byte_at = 0usize;
+        // 16 bytes -> 32 weights per step.
+        while byte_at + 16 <= bytes_per_group {
+            let raw = _mm_loadu_si128(input.as_ptr().add(byte_at) as *const __m128i);
+            let (first, second) = decode16_nibbles_sym(raw);
+            let out_base = byte_at * 2;
+            for (half, lane_off) in [(first, 0usize), (second, 16usize)] {
+                let lo8 = widen8_i8_f32(half);
+                let hi8 = widen8_i8_f32(_mm_srli_si128(half, 8));
+                _mm256_storeu_ps(
+                    target.as_mut_ptr().add(out_base + lane_off),
+                    _mm256_mul_ps(lo8, vscale),
+                );
+                _mm256_storeu_ps(
+                    target.as_mut_ptr().add(out_base + lane_off + 8),
+                    _mm256_mul_ps(hi8, vscale),
+                );
+            }
+            byte_at += 16;
+        }
+        for (i, &byte) in input[byte_at..].iter().enumerate() {
+            let i = byte_at + i;
+            let lo = ((byte & 0x0f) as i8).wrapping_shl(4) >> 4;
+            let hi = ((byte >> 4) as i8).wrapping_shl(4) >> 4;
+            target[i * 2] = f32::from(lo) * scale;
+            target[i * 2 + 1] = f32::from(hi) * scale;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn dequant4_asym_avx2(
+    packed: &[u8],
+    scales: &[f32],
+    zeros: &[f32],
+    meta_base: usize,
+    group_size: usize,
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let groups = out.len() / group_size;
+    let bytes_per_group = group_size / 2;
+    for g in 0..groups {
+        let scale = scales[meta_base + g];
+        let zero = zeros[meta_base + g];
+        let vscale = _mm256_set1_ps(scale);
+        let vzero = _mm256_set1_ps(zero);
+        let input = &packed[g * bytes_per_group..(g + 1) * bytes_per_group];
+        let target = &mut out[g * group_size..(g + 1) * group_size];
+        let mut byte_at = 0usize;
+        while byte_at + 16 <= bytes_per_group {
+            let raw = _mm_loadu_si128(input.as_ptr().add(byte_at) as *const __m128i);
+            let (first, second) = decode16_nibbles_asym(raw);
+            let out_base = byte_at * 2;
+            for (half, lane_off) in [(first, 0usize), (second, 16usize)] {
+                let lo8 = widen8_i8_f32(half);
+                let hi8 = widen8_i8_f32(_mm_srli_si128(half, 8));
+                _mm256_storeu_ps(
+                    target.as_mut_ptr().add(out_base + lane_off),
+                    _mm256_mul_ps(_mm256_sub_ps(lo8, vzero), vscale),
+                );
+                _mm256_storeu_ps(
+                    target.as_mut_ptr().add(out_base + lane_off + 8),
+                    _mm256_mul_ps(_mm256_sub_ps(hi8, vzero), vscale),
+                );
+            }
+            byte_at += 16;
+        }
+        for (i, &byte) in input[byte_at..].iter().enumerate() {
+            let i = byte_at + i;
+            target[i * 2] = (f32::from(byte & 0x0f) - zero) * scale;
+            target[i * 2 + 1] = (f32::from(byte >> 4) - zero) * scale;
+        }
+    }
+}
+
+/// Benchmark-only escape hatch: `LUEYING_FORCE_SCALAR=1` disables the explicit AVX2
+/// kernels so a single binary can measure scalar-vs-SIMD honestly. Cached once.
+fn avx2_enabled() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *CACHE.get_or_init(|| {
+            std::env::var_os("LUEYING_FORCE_SCALAR").is_none()
+                && std::arch::is_x86_feature_detected!("avx2")
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+#[allow(unsafe_code)]
+fn dequant4_sym(
+    packed: &[u8],
+    scales: &[f32],
+    scale_base: usize,
+    group_size: usize,
+    out: &mut [f32],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_enabled() {
+        // SAFETY: AVX2 confirmed; each output element is an independent exact computation,
+        // bit-identical to the scalar reference.
+        return unsafe { dequant4_sym_avx2(packed, scales, scale_base, group_size, out) };
+    }
+    dequant4_sym_kernel(packed, scales, scale_base, group_size, out)
+}
+
+#[allow(unsafe_code)]
+fn dequant4_asym(
+    packed: &[u8],
+    scales: &[f32],
+    zeros: &[f32],
+    meta_base: usize,
+    group_size: usize,
+    out: &mut [f32],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_enabled() {
+        // SAFETY: AVX2 confirmed.
+        return unsafe { dequant4_asym_avx2(packed, scales, zeros, meta_base, group_size, out) };
+    }
+    dequant4_asym_kernel(packed, scales, zeros, meta_base, group_size, out)
 }
 
 pub(crate) fn dequant4_row_slice(
@@ -182,11 +365,139 @@ fn dot4_asym_kernel(
     partial.iter().sum()
 }
 
-dispatched! {
-    fn dot4_sym = dot4_sym_kernel(packed: &[u8], scales: &[f32], scale_base: usize, group_size: usize, x: &[f32]) -> f32;
+/// Horizontal sum of 8 lanes in strict index order, matching `partial.iter().sum()`.
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn hsum8_ordered(v: std::arch::x86_64::__m256) -> f32 {
+    let mut lanes = [0.0f32; 8];
+    std::arch::x86_64::_mm256_storeu_ps(lanes.as_mut_ptr(), v);
+    lanes.iter().sum()
 }
-dispatched! {
-    fn dot4_asym = dot4_asym_kernel(packed: &[u8], scales: &[f32], zeros: &[f32], meta_base: usize, group_size: usize, x: &[f32]) -> f32;
+
+/// Bit-exact AVX2 dot over group-64 symmetric int4. Lane `l` of the accumulator receives the
+/// products at positions `l, l+8, l+16, …` in ascending order, exactly as the scalar reference;
+/// per element the arithmetic is `x * (f32(nibble) * scale)` with no fused multiply-add.
+/// Rows whose group byte count is not a multiple of 16 fall back to the scalar kernel wholesale,
+/// so within one row the evaluation order never mixes.
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn dot4_sym_avx2(
+    packed: &[u8],
+    scales: &[f32],
+    scale_base: usize,
+    group_size: usize,
+    x: &[f32],
+) -> f32 {
+    use std::arch::x86_64::*;
+    let bytes_per_group = group_size / 2;
+    if !bytes_per_group.is_multiple_of(16) {
+        return dot4_sym_kernel(packed, scales, scale_base, group_size, x);
+    }
+    let groups = x.len() / group_size;
+    let mut acc = _mm256_setzero_ps();
+    for g in 0..groups {
+        let scale = scales[scale_base + g];
+        let vscale = _mm256_set1_ps(scale);
+        let input = &packed[g * bytes_per_group..(g + 1) * bytes_per_group];
+        let base = g * group_size;
+        for chunk in 0..bytes_per_group / 16 {
+            let raw = _mm_loadu_si128(input.as_ptr().add(chunk * 16) as *const __m128i);
+            let (first, second) = decode16_nibbles_sym(raw);
+            let pos_base = base + chunk * 32;
+            for (half, lane_off) in [(first, 0usize), (second, 16usize)] {
+                for (shift, sub) in [(0usize, 0usize), (8usize, 8usize)] {
+                    let part = if shift == 0 {
+                        half
+                    } else {
+                        _mm_srli_si128(half, 8)
+                    };
+                    let nib = _mm256_mul_ps(widen8_i8_f32(part), vscale);
+                    let xv = _mm256_loadu_ps(x.as_ptr().add(pos_base + lane_off + sub));
+                    acc = _mm256_add_ps(acc, _mm256_mul_ps(xv, nib));
+                }
+            }
+        }
+    }
+    hsum8_ordered(acc)
+}
+
+/// Same exact-ordering discipline as `dot4_sym_avx2`, asymmetric affine variant.
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn dot4_asym_avx2(
+    packed: &[u8],
+    scales: &[f32],
+    zeros: &[f32],
+    meta_base: usize,
+    group_size: usize,
+    x: &[f32],
+) -> f32 {
+    use std::arch::x86_64::*;
+    let bytes_per_group = group_size / 2;
+    if !bytes_per_group.is_multiple_of(16) {
+        return dot4_asym_kernel(packed, scales, zeros, meta_base, group_size, x);
+    }
+    let groups = x.len() / group_size;
+    let mut acc = _mm256_setzero_ps();
+    for g in 0..groups {
+        let scale = scales[meta_base + g];
+        let zero = zeros[meta_base + g];
+        let vscale = _mm256_set1_ps(scale);
+        let vzero = _mm256_set1_ps(zero);
+        let input = &packed[g * bytes_per_group..(g + 1) * bytes_per_group];
+        let base = g * group_size;
+        for chunk in 0..bytes_per_group / 16 {
+            let raw = _mm_loadu_si128(input.as_ptr().add(chunk * 16) as *const __m128i);
+            let (first, second) = decode16_nibbles_asym(raw);
+            let pos_base = base + chunk * 32;
+            for (half, lane_off) in [(first, 0usize), (second, 16usize)] {
+                for (shift, sub) in [(0usize, 0usize), (8usize, 8usize)] {
+                    let part = if shift == 0 {
+                        half
+                    } else {
+                        _mm_srli_si128(half, 8)
+                    };
+                    let nib = _mm256_mul_ps(_mm256_sub_ps(widen8_i8_f32(part), vzero), vscale);
+                    let xv = _mm256_loadu_ps(x.as_ptr().add(pos_base + lane_off + sub));
+                    acc = _mm256_add_ps(acc, _mm256_mul_ps(xv, nib));
+                }
+            }
+        }
+    }
+    hsum8_ordered(acc)
+}
+
+#[allow(unsafe_code)]
+fn dot4_sym(packed: &[u8], scales: &[f32], scale_base: usize, group_size: usize, x: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_enabled() {
+        // SAFETY: AVX2 confirmed.
+        return unsafe { dot4_sym_avx2(packed, scales, scale_base, group_size, x) };
+    }
+    dot4_sym_kernel(packed, scales, scale_base, group_size, x)
+}
+
+#[allow(unsafe_code)]
+fn dot4_asym(
+    packed: &[u8],
+    scales: &[f32],
+    zeros: &[f32],
+    meta_base: usize,
+    group_size: usize,
+    x: &[f32],
+) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_enabled() {
+        // SAFETY: AVX2 confirmed.
+        return unsafe { dot4_asym_avx2(packed, scales, zeros, meta_base, group_size, x) };
+    }
+    dot4_asym_kernel(packed, scales, zeros, meta_base, group_size, x)
 }
 
 pub(crate) fn dot4_row(
@@ -662,6 +973,97 @@ pub(crate) fn erf(x: f32) -> f32 {
 #[cfg(test)]
 mod dispatch_tests {
     use super::*;
+
+    fn nibble_data(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i * 37 + 11) as u8).collect()
+    }
+
+    #[test]
+    fn avx2_dequant4_matches_scalar_bit_for_bit() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        for width in [64usize, 256, 1024] {
+            let packed = nibble_data(width / 2);
+            let scales: Vec<f32> = (0..width / 64).map(|g| 0.01 + g as f32 * 0.003).collect();
+            let zeros: Vec<f32> = (0..width / 64).map(|g| 7.0 + (g % 3) as f32).collect();
+            for row in [0usize, 1] {
+                let base = row * width / 64;
+                let (mut got, mut want) = (vec![0.0; width], vec![0.0; width]);
+                #[allow(unsafe_code)]
+                unsafe {
+                    dequant4_sym_avx2(&packed, &scales, 0, 64, &mut got);
+                }
+                dequant4_sym_kernel(&packed, &scales, 0, 64, &mut want);
+                assert_eq!(
+                    got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "sym width {width}"
+                );
+                #[allow(unsafe_code)]
+                unsafe {
+                    dequant4_asym_avx2(&packed, &scales, &zeros, 0, 64, &mut got);
+                }
+                dequant4_asym_kernel(&packed, &scales, &zeros, 0, 64, &mut want);
+                assert_eq!(
+                    got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "asym width {width}"
+                );
+                let _ = base;
+            }
+        }
+    }
+
+    #[test]
+    fn avx2_dot4_matches_scalar_bit_for_bit() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        for width in [64usize, 256, 1024] {
+            let packed = nibble_data(width / 2);
+            let scales: Vec<f32> = (0..width / 64).map(|g| 0.01 + g as f32 * 0.003).collect();
+            let zeros: Vec<f32> = (0..width / 64).map(|g| 7.0 + (g % 3) as f32).collect();
+            let x: Vec<f32> = (0..width)
+                .map(|i| ((i * 53 % 101) as f32 - 50.0) / 11.0)
+                .collect();
+            #[allow(unsafe_code)]
+            let got_sym = unsafe { dot4_sym_avx2(&packed, &scales, 0, 64, &x) };
+            let want_sym = dot4_sym_kernel(&packed, &scales, 0, 64, &x);
+            assert_eq!(
+                got_sym.to_bits(),
+                want_sym.to_bits(),
+                "dot sym width {width}: {got_sym} vs {want_sym}"
+            );
+            #[allow(unsafe_code)]
+            let got_asym = unsafe { dot4_asym_avx2(&packed, &scales, &zeros, 0, 64, &x) };
+            let want_asym = dot4_asym_kernel(&packed, &scales, &zeros, 0, 64, &x);
+            assert_eq!(
+                got_asym.to_bits(),
+                want_asym.to_bits(),
+                "dot asym width {width}: {got_asym} vs {want_asym}"
+            );
+        }
+    }
+
+    #[test]
+    fn dot4_dispatch_uses_avx2_and_matches() {
+        for width in [64usize, 256, 1024] {
+            let packed = nibble_data(width / 2);
+            let scales: Vec<f32> = (0..width / 64).map(|g| 0.02 + g as f32 * 0.001).collect();
+            let x: Vec<f32> = (0..width)
+                .map(|i| ((i * 29 % 89) as f32 - 44.0) / 13.0)
+                .collect();
+            assert_eq!(
+                dot4_sym(&packed, &scales, 0, 64, &x).to_bits(),
+                dot4_sym_kernel(&packed, &scales, 0, 64, &x).to_bits()
+            );
+            let (mut got, mut want) = (vec![0.0; width], vec![0.0; width]);
+            dequant4_sym(&packed, &scales, 0, 64, &mut got);
+            dequant4_sym_kernel(&packed, &scales, 0, 64, &mut want);
+            assert_eq!(got, want);
+        }
+    }
 
     #[test]
     fn dispatched_kernels_match_the_baseline_bit_for_bit() {

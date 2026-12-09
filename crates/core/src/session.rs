@@ -10,7 +10,7 @@
 
 use crate::{Engine, Mode};
 use lueying_protocol::SessionView;
-use lueying_rerank::{ContextRank, Fact, Rerank};
+use lueying_rerank::{ContextRank, Fact, Rerank, UnifiedDecision};
 
 /// 光标附近保留的字符数;更长的拼音串只留这一段。
 const WINDOW: usize = 12;
@@ -30,6 +30,10 @@ pub struct Snapshot {
     pub texts: Vec<String>,
     /// 与候选一一对应的事实。
     pub facts: Vec<Fact>,
+    /// 候选是否覆盖整个组合输入;逐条与 `texts` 对齐。
+    pub full: Vec<bool>,
+    /// 逐候选的信道元数据,供 V2 决策头构造 34 维特征。
+    pub meta: Vec<lueying_rerank::decision::ChannelMeta>,
 }
 
 /// 把引擎状态同步成候选视图。
@@ -107,6 +111,20 @@ pub fn snapshot(engine: &Engine) -> Option<Snapshot> {
         raw: comp.raw.clone(),
         revision: engine.revision(),
         texts: candidates.iter().map(|c| c.text.clone()).collect(),
+        full: candidates.iter().map(|c| c.full).collect(),
+        meta: candidates
+            .iter()
+            .map(|c| lueying_rerank::decision::ChannelMeta {
+                wlen: c.words.len(),
+                exact: c.exact,
+                sentence: c.sentence,
+                edits: c.edits,
+                freq: c.freq,
+                correction: c.correction,
+                completion: c.completion,
+                key_len: comp.raw.len(),
+            })
+            .collect(),
         facts: candidates
             .iter()
             .map(|c| Fact {
@@ -161,6 +179,31 @@ pub fn rank_context_with_gap(rerank: &mut Rerank, snapshot: &Snapshot) -> Contex
         &texts,
         &snapshot.facts,
         snapshot.adjacent_word.as_deref(),
+    )
+}
+
+/// 一体化零停顿决策:同步档模型一次完成重排、剪枝与首位提升裁决。
+///
+/// 快照的信道元数据喂给 34 维 V2 决策头;没有决策头时退化为纯 LM 重排。
+/// 剪枝阈值由调用方给定,生产默认 [`lueying_rerank::UNIFIED_MONDRIAN_DEFAULT`]。
+pub fn decide_unified(
+    rerank: &mut Rerank,
+    head: Option<&lueying_rerank::decision::DecisionHead>,
+    snapshot: &Snapshot,
+    thresholds: lueying_rerank::decision::MondrianThresholds,
+) -> UnifiedDecision {
+    let texts: Vec<&str> = snapshot.texts.iter().map(String::as_str).collect();
+    rerank.decide_unified_realtime_v2(
+        &snapshot.context,
+        &texts,
+        &snapshot.facts,
+        Some(&snapshot.meta),
+        snapshot.adjacent_word.as_deref(),
+        lueying_rerank::UNIFIED_BUDGET,
+        &snapshot.full,
+        head,
+        thresholds,
+        None,
     )
 }
 

@@ -91,8 +91,12 @@ pub(super) fn schedule(state: &State, session: u64, s: &Session) {
     let Some(tx) = state.sync_tx.as_ref() else {
         return;
     };
-    // 快捷候选固定在本轮插入的位置,8M 模型不能把它们换走;置顶词同理。
-    if s.engine.context().is_empty() || lueying_core::session::pinned_candidates(&s.engine) {
+    // 快捷候选固定在本轮插入的位置,模型不能把它们换走;置顶词同理。
+    // 一体化引擎自带 Mondrian 空上文组阈值,空串上下文也参与决策。
+    if lueying_core::session::pinned_candidates(&s.engine) {
+        return;
+    }
+    if !state.unified_rerank && s.engine.context().is_empty() {
         return;
     }
     let Some(snap) = lueying_core::session::snapshot(&s.engine) else {
@@ -136,6 +140,9 @@ fn run(state: &State, job: &Job, worker: &mut Worker<'_>) {
     if !job.is_current(state) {
         return;
     }
+    if state.unified_rerank {
+        return run_unified(state, job, worker);
+    }
     let ranking =
         lueying_core::session::rank_context_with_gap(worker.rerank(job.session), &job.snap);
     if ranking.order.is_empty() {
@@ -154,6 +161,34 @@ fn run(state: &State, job: &Job, worker: &mut Worker<'_>) {
     s.skip_25m_at = skip_25m.then_some((s.engine.revision(), s.context_seq));
     if changed {
         crate::settle::refresh_after_sync(state, job.session, &s);
+        crate::imp::refresh_view(&mut s);
+        crate::imp::sync_pending(&mut s);
+        if handle.publish(&s) {
+            crate::imp::touch_view(state);
+        }
+    }
+}
+
+/// 一体化零停顿决策:一次同步推理同时完成重排、剪枝与首位裁决,
+/// 结果直接落地,没有 25M 停顿槽需要刷新。
+fn run_unified(state: &State, job: &Job, worker: &mut Worker<'_>) {
+    let decision = lueying_core::session::decide_unified(
+        worker.rerank(job.session),
+        state.decision_head.as_deref(),
+        &job.snap,
+        lueying_rerank::UNIFIED_MONDRIAN_DEFAULT,
+    );
+    let Some(handle) = state.session(job.session) else {
+        return;
+    };
+    let mut s = handle.lock();
+    if !job.matches(&s) {
+        return;
+    }
+    let changed =
+        s.engine
+            .apply_unified_decision(&decision.order, &decision.pruned, decision.promote);
+    if changed {
         crate::imp::refresh_view(&mut s);
         crate::imp::sync_pending(&mut s);
         if handle.publish(&s) {

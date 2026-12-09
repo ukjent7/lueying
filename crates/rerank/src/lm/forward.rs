@@ -906,8 +906,8 @@ pub(crate) struct BatchStates {
 #[derive(Default)]
 pub(crate) struct BatchScratch {
     pub(crate) feed_forward: FeedForwardScratch,
-    x: Vec<f32>,
-    attended: Vec<f32>,
-    scores: Vec<f32>,
-    states: BatchStates,
+    pub(crate) x: Vec<f32>,
+    pub(crate) attended: Vec<f32>,
+    pub(crate) scores: Vec<f32>,
+    pub(crate) states: BatchStates,
 }

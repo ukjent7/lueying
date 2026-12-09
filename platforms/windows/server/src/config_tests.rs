@@ -59,9 +59,17 @@ fn rerank_models_survives_a_config_save_and_unknown_values_keep_the_default() {
         "invalid-model-profile",
         "rerank_models = \"wrong\"\nrerank_25m_idle_secs = -1\npage_size = 7",
     );
-    assert_eq!(cfg.rerank_models, RerankModels::Dual);
+    assert_eq!(cfg.rerank_models, RerankModels::Unified);
     assert_eq!(cfg.rerank_25m_idle_secs, 0);
     assert_eq!(cfg.page_size, 7);
+
+    let cfg = load_text("model-profile-unified", "rerank_models = \"unified\"\n");
+    assert_eq!(cfg.rerank_models, RerankModels::Unified);
+    let path = temp("model-profile-unified.toml");
+    save(&path, &AppConfig::default(), &cfg).expect("write configuration");
+    let saved = load(&path);
+    assert_eq!(saved.rerank_models, RerankModels::Unified);
+    std::fs::remove_file(path).expect("remove test configuration");
 }
 
 #[test]

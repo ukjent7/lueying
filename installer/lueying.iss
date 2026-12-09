@@ -89,9 +89,11 @@ Source: "{#PayloadDir}\licenses\*"; DestDir: "{app}\licenses"; \
 Source: "{#PayloadDir}\main.pyd4"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#PayloadDir}\main.pyd"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#PayloadDir}\collocation.bin"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-; 两档神经重排模型与 PP-OCR 模型都不随包:体积大且很少变动,由设置窗按需
-; 下载到用户数据目录(%LOCALAPPDATA%\lueying\models),升级与卸载都不动它。
-; 模型缺失时引擎只保留词频候选,装完离线即可打字。
+Source: "{#PayloadDir}\rerank-unified.safetensors"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#PayloadDir}\rerank-head.safetensors"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+; 一体化零停顿重排模型(约 7.5 MB)随包离线捆绑,装完即可打字即重排。
+; PP-OCR 模型体积大且很少变动,仍由设置窗按需下载到用户数据目录
+; (%LOCALAPPDATA%\lueying\models),升级与卸载都不动它。
 
 [InstallDelete]
 ; 旧的自建安装器已被 lueying-user.exe 取代,不再随包分发。
