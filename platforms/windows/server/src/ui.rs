@@ -16,12 +16,12 @@ pub(crate) mod toolbar;
 use std::sync::Arc;
 
 use windows::Win32::Foundation::{HANDLE, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::Threading::INFINITE;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
     PeekMessageW, QS_ALLINPUT, TranslateMessage,
 };
+use windows::core::init_sta;
 
 use crate::imp::State;
 
@@ -55,9 +55,7 @@ pub(super) fn run(state: Arc<State>) {
     {
         return;
     }
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
+    let _apartment = init_sta().ok();
     // 回落通道自带专用消息线程:低层钩子的回调靠取消息派发,
     // 不能挂在界面线程的等待上。
     crate::imp::fallback::install(&state);

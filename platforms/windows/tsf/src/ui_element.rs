@@ -19,6 +19,7 @@ use windows::Win32::UI::TextServices::{
 };
 use windows::core::{BOOL, BSTR, Error, GUID, Interface, Result, implement};
 
+use crate::apartment::ApartmentState;
 use crate::log;
 use crate::service::{Shared, SharedClient, apply_reply, request_with};
 
@@ -88,8 +89,10 @@ fn begin(shared: &Rc<Shared>, client: &SharedClient) {
         return;
     };
     let element: ITfCandidateListUIElementBehavior = CandidateElement {
-        shared: Rc::clone(shared),
-        client: Rc::clone(client),
+        state: ApartmentState::new(CandidateElementState {
+            shared: Rc::clone(shared),
+            client: Rc::clone(client),
+        }),
     }
     .into();
     let Ok(ui) = element.cast::<ITfUIElement>() else {
@@ -125,9 +128,14 @@ fn set_host_draws(shared: &Rc<Shared>, client: &SharedClient, host_draws: bool) 
     ITfUIElement,
     ITfCandidateListUIElement,
     ITfCandidateListUIElementBehavior,
-    ITfIntegratableCandidateListUIElement
+    ITfIntegratableCandidateListUIElement,
+    Agile = false
 )]
 struct CandidateElement {
+    state: ApartmentState<CandidateElementState>,
+}
+
+struct CandidateElementState {
     shared: Rc<Shared>,
     client: SharedClient,
 }
@@ -142,15 +150,18 @@ impl ITfUIElement_Impl for CandidateElement_Impl {
     }
 
     fn Show(&self, bshow: BOOL) -> Result<()> {
-        let show = bshow.as_bool();
-        self.shared.ui_snapshot.borrow_mut().visible = show;
-        // 与 BeginUIElement 的返回值同义:宿主隐藏元素即接管绘制。
-        set_host_draws(&self.shared, &self.client, !show);
-        Ok(())
+        self.state.call(|state| {
+            let show = bshow.as_bool();
+            state.shared.ui_snapshot.borrow_mut().visible = show;
+            // 与 BeginUIElement 的返回值同义:宿主隐藏元素即接管绘制。
+            set_host_draws(&state.shared, &state.client, !show);
+            Ok(())
+        })
     }
 
     fn IsShown(&self) -> Result<BOOL> {
-        Ok(BOOL::from(self.shared.ui_snapshot.borrow().visible))
+        self.state
+            .call(|state| Ok(BOOL::from(state.shared.ui_snapshot.borrow().visible)))
     }
 }
 
@@ -165,54 +176,63 @@ impl ITfCandidateListUIElement_Impl for CandidateElement_Impl {
     }
 
     fn GetDocumentMgr(&self) -> Result<ITfDocumentMgr> {
-        let thread_mgr = self
-            .shared
-            .thread_mgr
-            .borrow()
-            .clone()
-            .ok_or_else(|| Error::from(E_FAIL))?;
-        unsafe { thread_mgr.GetFocus() }
+        self.state.call(|state| {
+            let thread_mgr = state
+                .shared
+                .thread_mgr
+                .borrow()
+                .clone()
+                .ok_or_else(|| Error::from(E_FAIL))?;
+            unsafe { thread_mgr.GetFocus() }
+        })
     }
 
     fn GetCount(&self) -> Result<u32> {
-        Ok(self.shared.ui_snapshot.borrow().candidates.len() as u32)
+        self.state
+            .call(|state| Ok(state.shared.ui_snapshot.borrow().candidates.len() as u32))
     }
 
     fn GetSelection(&self) -> Result<u32> {
-        let snapshot = self.shared.ui_snapshot.borrow();
-        Ok(snapshot
-            .highlight
-            .min(snapshot.candidates.len().saturating_sub(1)) as u32)
+        self.state.call(|state| {
+            let snapshot = state.shared.ui_snapshot.borrow();
+            Ok(snapshot
+                .highlight
+                .min(snapshot.candidates.len().saturating_sub(1)) as u32)
+        })
     }
 
     fn GetString(&self, uindex: u32) -> Result<BSTR> {
-        let snapshot = self.shared.ui_snapshot.borrow();
-        let text = snapshot
-            .candidates
-            .get(uindex as usize)
-            .cloned()
-            .ok_or_else(|| Error::from(E_FAIL))?;
-        Ok(BSTR::from(text))
+        self.state.call(|state| {
+            let snapshot = state.shared.ui_snapshot.borrow();
+            let text = snapshot
+                .candidates
+                .get(uindex as usize)
+                .cloned()
+                .ok_or_else(|| Error::from(E_FAIL))?;
+            Ok(BSTR::from(text))
+        })
     }
 
     fn GetPageIndex(&self, pindex: *mut u32, size: u32, pupagecnt: *mut u32) -> Result<()> {
-        unsafe {
-            if pupagecnt.is_null() {
-                return Err(Error::from(E_FAIL));
-            }
-            let snapshot = self.shared.ui_snapshot.borrow();
-            let page_size = snapshot.page_size.max(1);
-            let count = snapshot.candidates.len();
-            let pages = count.div_ceil(page_size);
-            *pupagecnt = pages as u32;
-            if !pindex.is_null() {
-                // 每一页的起始候选序号;宿主按这个数组分页显示。
-                for index in 0..(size as usize).min(pages) {
-                    *pindex.add(index) = (index * page_size) as u32;
+        self.state.call(|state| {
+            unsafe {
+                if pupagecnt.is_null() {
+                    return Err(Error::from(E_FAIL));
+                }
+                let snapshot = state.shared.ui_snapshot.borrow();
+                let page_size = snapshot.page_size.max(1);
+                let count = snapshot.candidates.len();
+                let pages = count.div_ceil(page_size);
+                *pupagecnt = pages as u32;
+                if !pindex.is_null() {
+                    // 每一页的起始候选序号;宿主按这个数组分页显示。
+                    for index in 0..(size as usize).min(pages) {
+                        *pindex.add(index) = (index * page_size) as u32;
+                    }
                 }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn SetPageIndex(&self, _pindex: *const u32, _upagecnt: u32) -> Result<()> {
@@ -221,64 +241,72 @@ impl ITfCandidateListUIElement_Impl for CandidateElement_Impl {
     }
 
     fn GetCurrentPage(&self) -> Result<u32> {
-        let snapshot = self.shared.ui_snapshot.borrow();
-        let page_size = snapshot.page_size.max(1);
-        Ok((snapshot.highlight / page_size) as u32)
+        self.state.call(|state| {
+            let snapshot = state.shared.ui_snapshot.borrow();
+            let page_size = snapshot.page_size.max(1);
+            Ok((snapshot.highlight / page_size) as u32)
+        })
     }
 }
 
 impl ITfCandidateListUIElementBehavior_Impl for CandidateElement_Impl {
     fn SetSelection(&self, nindex: u32) -> Result<()> {
-        let index = nindex as usize;
-        if index >= self.shared.ui_snapshot.borrow().candidates.len() {
-            return Err(Error::from(E_FAIL));
-        }
-        self.shared.ui_snapshot.borrow_mut().highlight = index;
-        // 把高亮同步给服务端:候选窗(若可见)与随后的 Finalize 用同一项。
-        if let Some(reply) = request_with(
-            &self.client,
-            &self.shared,
-            Request::SelectIndex {
-                session: self.shared.session,
-                index,
-            },
-        ) {
-            // 把当前内联拼音原文写回文档,随后的原样落定与编辑框所见一致。
-            apply_reply(&self.shared, &self.client, &reply);
-        }
-        Ok(())
+        self.state.call(|state| {
+            let index = nindex as usize;
+            if index >= state.shared.ui_snapshot.borrow().candidates.len() {
+                return Err(Error::from(E_FAIL));
+            }
+            state.shared.ui_snapshot.borrow_mut().highlight = index;
+            // 把高亮同步给服务端:候选窗(若可见)与随后的 Finalize 用同一项。
+            if let Some(reply) = request_with(
+                &state.client,
+                &state.shared,
+                Request::SelectIndex {
+                    session: state.shared.session,
+                    index,
+                },
+            ) {
+                // 把当前内联拼音原文写回文档,随后的原样落定与编辑框所见一致。
+                apply_reply(&state.shared, &state.client, &reply);
+            }
+            Ok(())
+        })
     }
 
     fn Finalize(&self) -> Result<()> {
-        let index = self.shared.ui_snapshot.borrow().highlight;
-        if let Some(reply) = request_with(
-            &self.client,
-            &self.shared,
-            Request::PickIndex {
-                session: self.shared.session,
-                index,
-            },
-        ) {
-            // 宿主自绘时上屏文本由 TSF 自己写进文档;光选中不够。
-            apply_reply(&self.shared, &self.client, &reply);
-        }
-        self.shared.ui_snapshot.borrow_mut().visible = false;
-        Ok(())
+        self.state.call(|state| {
+            let index = state.shared.ui_snapshot.borrow().highlight;
+            if let Some(reply) = request_with(
+                &state.client,
+                &state.shared,
+                Request::PickIndex {
+                    session: state.shared.session,
+                    index,
+                },
+            ) {
+                // 宿主自绘时上屏文本由 TSF 自己写进文档;光选中不够。
+                apply_reply(&state.shared, &state.client, &reply);
+            }
+            state.shared.ui_snapshot.borrow_mut().visible = false;
+            Ok(())
+        })
     }
 
     fn Abort(&self) -> Result<()> {
-        if let Some(reply) = request_with(
-            &self.client,
-            &self.shared,
-            Request::Key {
-                session: self.shared.session,
-                key: lueying_protocol::KeyMsg::Esc,
-            },
-        ) {
-            apply_reply(&self.shared, &self.client, &reply);
-        }
-        self.shared.ui_snapshot.borrow_mut().visible = false;
-        Ok(())
+        self.state.call(|state| {
+            if let Some(reply) = request_with(
+                &state.client,
+                &state.shared,
+                Request::Key {
+                    session: state.shared.session,
+                    key: lueying_protocol::KeyMsg::Esc,
+                },
+            ) {
+                apply_reply(&state.shared, &state.client, &reply);
+            }
+            state.shared.ui_snapshot.borrow_mut().visible = false;
+            Ok(())
+        })
     }
 }
 
@@ -303,16 +331,18 @@ impl ITfIntegratableCandidateListUIElement_Impl for CandidateElement_Impl {
     }
 
     fn FinalizeExactCompositionString(&self) -> Result<()> {
-        // 搜索框要求按当前显示文本原样落定,不补全剩余拼音,也不改选候选。
-        if let Some(reply) = request_with(
-            &self.client,
-            &self.shared,
-            Request::Finalize {
-                session: self.shared.session,
-            },
-        ) {
-            apply_reply(&self.shared, &self.client, &reply);
-        }
-        Ok(())
+        self.state.call(|state| {
+            // 搜索框要求按当前显示文本原样落定,不补全剩余拼音,也不改选候选。
+            if let Some(reply) = request_with(
+                &state.client,
+                &state.shared,
+                Request::Finalize {
+                    session: state.shared.session,
+                },
+            ) {
+                apply_reply(&state.shared, &state.client, &reply);
+            }
+            Ok(())
+        })
     }
 }

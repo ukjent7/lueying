@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use lueying_protocol::Request;
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::System::Variant::{VT_UNKNOWN, VariantClear};
+use windows::Win32::System::Variant::VT_UNKNOWN;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::TextServices::{
     GUID_PROP_INPUTSCOPE, IS_ALPHANUMERIC_PIN, IS_NUMERIC_PASSWORD, IS_NUMERIC_PIN, IS_PASSWORD,
@@ -18,8 +18,9 @@ use windows::Win32::UI::TextServices::{
     InputScope, TF_ANCHOR_START, TF_DEFAULT_SELECTION, TF_ES_READ, TF_SELECTION,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-use windows::core::{Interface, Result, implement};
+use windows::core::{IUnknown, Interface, Result, implement};
 
+use crate::apartment::ApartmentState;
 use crate::log;
 use crate::service::{Shared, SharedClient};
 
@@ -39,11 +40,13 @@ pub(crate) fn request(
     }
     let epoch = shared.context_epoch.get();
     let edit: ITfEditSession = ContextProbe {
-        context: context.clone(),
-        shared: shared.clone(),
-        client,
-        session,
-        epoch,
+        state: ApartmentState::new(ContextProbeState {
+            context: context.clone(),
+            shared: shared.clone(),
+            client,
+            session,
+            epoch,
+        }),
     }
     .into();
     let requested =
@@ -53,8 +56,12 @@ pub(crate) fn request(
     }
 }
 
-#[implement(ITfEditSession)]
+#[implement(ITfEditSession, Agile = false)]
 struct ContextProbe {
+    state: ApartmentState<ContextProbeState>,
+}
+
+struct ContextProbeState {
     context: ITfContext,
     shared: Rc<Shared>,
     client: SharedClient,
@@ -64,50 +71,52 @@ struct ContextProbe {
 
 impl ITfEditSession_Impl for ContextProbe_Impl {
     fn DoEditSession(&self, ec: u32) -> Result<()> {
-        self.shared.probing.set(false);
-        if self.shared.context_epoch.get() != self.epoch {
-            return Ok(());
-        }
-        let private = match catch_unwind(AssertUnwindSafe(|| self.private(ec))) {
-            Ok(private) => private,
-            Err(_) => {
-                log("输入范围读取 panic(已兜住)");
-                false
+        self.state.call(|state| {
+            state.shared.probing.set(false);
+            if state.shared.context_epoch.get() != state.epoch {
+                return Ok(());
             }
-        };
-        // 私密字段不读左邻文本,也不让它进入重排上下文;只上报私密标记。
-        let text = if private {
-            String::new()
-        } else {
-            match catch_unwind(AssertUnwindSafe(|| self.read(ec))) {
-                Ok(Some(text)) => text,
-                Ok(None) => String::new(),
+            let private = match catch_unwind(AssertUnwindSafe(|| state.private(ec))) {
+                Ok(private) => private,
                 Err(_) => {
-                    log("左邻文本读取 panic(已兜住)");
-                    String::new()
+                    log("输入范围读取 panic(已兜住)");
+                    false
                 }
+            };
+            // 私密字段不读左邻文本,也不让它进入重排上下文;只上报私密标记。
+            let text = if private {
+                String::new()
+            } else {
+                match catch_unwind(AssertUnwindSafe(|| state.read(ec))) {
+                    Ok(Some(text)) => text,
+                    Ok(None) => String::new(),
+                    Err(_) => {
+                        log("左邻文本读取 panic(已兜住)");
+                        String::new()
+                    }
+                }
+            };
+            // TSF 读不到文本时交给 Server 的 UIA 线程再试一次。空文本也走这条路:
+            // Office/自绘宿主常返回空串而不是报错,先应用空上下文,结果回来再补。
+            let fallback = !private && text.is_empty();
+            let hwnd = if fallback { state.focus_hwnd() } else { 0 };
+            let mut guard = state.client.borrow_mut();
+            if let Some(client) = guard.as_mut() {
+                let _ = client.round_trip(&Request::Context {
+                    session: state.session,
+                    text,
+                    private,
+                    fallback,
+                    hwnd,
+                    epoch: state.epoch,
+                });
             }
-        };
-        // TSF 读不到文本时交给 Server 的 UIA 线程再试一次。空文本也走这条路:
-        // Office/自绘宿主常返回空串而不是报错,先应用空上下文,结果回来再补。
-        let fallback = !private && text.is_empty();
-        let hwnd = if fallback { self.focus_hwnd() } else { 0 };
-        let mut guard = self.client.borrow_mut();
-        if let Some(client) = guard.as_mut() {
-            let _ = client.round_trip(&Request::Context {
-                session: self.session,
-                text,
-                private,
-                fallback,
-                hwnd,
-                epoch: self.epoch,
-            });
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
-impl ContextProbe {
+impl ContextProbeState {
     /// 当前选区/组句所在的 range;输入范围属性挂在这段文本上。
     fn range(&self, ec: u32) -> Option<ITfRange> {
         match self.shared.composition.borrow().clone() {
@@ -191,31 +200,22 @@ fn input_scope_private(context: &ITfContext, ec: u32, range: &ITfRange) -> Optio
     ];
     // 输入范围是应用设置的属性;Chromium 用 IS_PRIVATE 标记密码框与无痕窗口。
     let property = unsafe { context.GetAppProperty(&GUID_PROP_INPUTSCOPE) }.ok()?;
-    let mut value = unsafe { property.GetValue(ec, range) }.ok()?;
-    let result = (|| {
-        let variant = unsafe { &value.Anonymous.Anonymous };
-        if variant.vt != VT_UNKNOWN {
-            return Some(false);
-        }
-        let unknown = unsafe { &*variant.Anonymous.punkVal };
-        let scope: ITfInputScope = unknown.as_ref()?.cast().ok()?;
-        let mut scopes: *mut InputScope = std::ptr::null_mut();
-        let mut count = 0u32;
-        unsafe { scope.GetInputScopes(&mut scopes, &mut count) }.ok()?;
-        let private = if scopes.is_null() || count == 0 {
-            false
-        } else {
-            let list = unsafe { std::slice::from_raw_parts(scopes, count as usize) };
-            list.iter().any(|scope| SECRET_SCOPES.contains(scope))
-        };
-        if !scopes.is_null() {
-            unsafe { CoTaskMemFree(Some(scopes as *const core::ffi::c_void)) };
-        }
-        Some(private)
-    })();
-    // VARIANT 里的 IUnknown 由 VariantClear 释放;上面 cast 已 AddRef。
-    unsafe {
-        let _ = VariantClear(&mut value);
+    let value = unsafe { property.GetValue(ec, range) }.ok()?;
+    if value.vt() != VT_UNKNOWN {
+        return Some(false);
     }
-    result
+    let scope: ITfInputScope = IUnknown::try_from(&value).ok()?.cast().ok()?;
+    let mut scopes: *mut InputScope = std::ptr::null_mut();
+    let mut count = 0u32;
+    unsafe { scope.GetInputScopes(&mut scopes, &mut count) }.ok()?;
+    let private = if scopes.is_null() || count == 0 {
+        false
+    } else {
+        let list = unsafe { std::slice::from_raw_parts(scopes, count as usize) };
+        list.iter().any(|scope| SECRET_SCOPES.contains(scope))
+    };
+    if !scopes.is_null() {
+        unsafe { CoTaskMemFree(Some(scopes as *const core::ffi::c_void)) };
+    }
+    Some(private)
 }

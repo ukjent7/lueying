@@ -19,9 +19,7 @@ use windows::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, DeleteDC, DeleteObject, FF_DONTCARE, FW_NORMAL, GetDC, OUT_DEFAULT_PRECIS,
     PatBlt, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW, WHITENESS,
 };
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
-};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation, UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID,
     UIA_EditControlTypeId,
@@ -34,7 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW,
     WS_TABSTOP, WS_VISIBLE,
 };
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR, create_instance, w};
 
 /// 一条验证结果。
 enum Verdict {
@@ -237,8 +235,7 @@ fn uia_focus_probe() -> Result<(UIA_CONTROLTYPE_ID, UIA_CONTROLTYPE_ID, UIA_CONT
     unsafe {
         let _ = ShowWindow(parent, SW_SHOWNORMAL);
         let automation: IUIAutomation =
-            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
-                .map_err(|e| format!("CoCreateInstance(UIAutomation): {e}"))?;
+            create_instance(&CUIAutomation8).map_err(|e| format!("COM UIAutomation: {e}"))?;
         let kind_of = |target| -> Result<UIA_CONTROLTYPE_ID, String> {
             let _ = SetFocus(Some(target));
             let focused = automation
@@ -300,7 +297,7 @@ fn ocr_inner() -> Result<(Verdict, String), String> {
             .GetAt(index)
             .and_then(|language| language.LanguageTag())
             .map_err(|e| format!("识别语言 {index}: {e}"))?;
-        tags.push(tag.to_string());
+        tags.push(tag.to_string_lossy());
     }
     let zh_language = Language::CreateLanguage(&HSTRING::from("zh-Hans-CN"))
         .map_err(|e| format!("建 zh-Hans-CN 语言对象失败: {e}"))?;
@@ -322,7 +319,7 @@ fn ocr_inner() -> Result<(Verdict, String), String> {
         ));
     };
     let sample = write_sample_bitmap()?;
-    let path = HSTRING::from(sample.to_str().unwrap_or_default());
+    let path = HSTRING::from(sample.as_os_str());
     let file = StorageFile::GetFileFromPathAsync(&path)
         .and_then(|operation| operation.join())
         .map_err(|e| format!("GetFileFromPathAsync: {e}"))?;
@@ -344,7 +341,7 @@ fn ocr_inner() -> Result<(Verdict, String), String> {
     let text = recognized
         .Text()
         .map_err(|e| format!("OcrResult.Text: {e}"))?
-        .to_string();
+        .to_string_lossy();
     let compact = text.split_whitespace().collect::<Vec<_>>().join("");
     let matched = ["掠影", "输入法", "扩展", "验证", "2026"]
         .iter()

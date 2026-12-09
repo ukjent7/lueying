@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::TextServices::{
     CLSID_TF_InputProcessorProfiles, GUID_TFCAT_TIP_KEYBOARD, ITfInputProcessorProfileMgr,
@@ -19,7 +18,7 @@ use windows::Win32::UI::TextServices::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, FindWindowW, PostMessageW, SetWindowsHookExW, WH_GETMESSAGE,
 };
-use windows::core::{Interface, w};
+use windows::core::{Interface, create_instance, w};
 
 use crate::{CLSID_IME, DLL_MODULE, GUID_PROFILE, log};
 
@@ -141,15 +140,9 @@ pub(crate) fn active_now() -> Option<bool> {
 }
 
 fn create_manager() -> Option<ITfInputProcessorProfileMgr> {
-    unsafe {
-        let profiles: ITfInputProcessorProfiles = CoCreateInstance(
-            &CLSID_TF_InputProcessorProfiles,
-            None::<&windows::core::IUnknown>,
-            CLSCTX_INPROC_SERVER,
-        )
-        .ok()?;
-        profiles.cast().ok()
-    }
+    let profiles: ITfInputProcessorProfiles =
+        create_instance(&CLSID_TF_InputProcessorProfiles).ok()?;
+    profiles.cast().ok()
 }
 
 /// 状态变化和每秒心跳时投递给服务端的候选窗;AppContainer 的管道被拦,
