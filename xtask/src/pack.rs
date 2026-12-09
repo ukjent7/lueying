@@ -64,16 +64,7 @@ pub(crate) fn pack(args: PackArgs) -> Result<(), String> {
     let parent = out.parent().ok_or("发布目录没有父目录")?;
     let setup = parent.join(format!("lueying-{version}-setup.exe"));
     for path in [&out, &setup] {
-        match path.symlink_metadata() {
-            Ok(_) => {
-                return Err(format!(
-                    "{} 已存在，请指定新的发布目录或版本",
-                    path.display()
-                ));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("检查 {}: {e}", path.display())),
-        }
+        require_absent(path).map_err(|error| format!("检查 {}: {error}", path.display()))?;
     }
 
     std::fs::create_dir_all(parent).map_err(|e| format!("创建 {}: {e}", parent.display()))?;
@@ -217,14 +208,34 @@ b8f84f0b80c529de40b4fbb3544b84fa7233a513);\
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn publish_payload(from: &Path, to: &Path) -> std::io::Result<()> {
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
-    Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?)
+fn require_absent(path: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+
+    match path.symlink_metadata() {
+        Ok(_) => Err(Error::new(
+            ErrorKind::AlreadyExists,
+            "已存在，请指定新的发布目录或版本",
+        )),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
-#[cfg(not(target_os = "linux"))]
 fn publish_payload(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        use rustix::io::Errno;
+
+        match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            // Some mounts, including Windows drives mounted from WSL, lack RENAME_NOREPLACE.
+            Err(Errno::INVAL | Errno::OPNOTSUPP | Errno::NOSYS) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    require_absent(to)?;
     std::fs::rename(from, to)
 }
 
