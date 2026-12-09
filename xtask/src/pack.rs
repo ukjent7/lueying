@@ -48,12 +48,18 @@ const PACK_DLLS: &[&str] = &["lueying_tsf.dll", "lueying-tsf.dll"];
 /// 默认包带精确词典与原生紧凑搭配表——装完离线即可打字。发布格式是 `.pyd4`
 /// (定长词池 + 音节位图,体积约为 PYD2 的三成);服务端按
 /// `main.pyd4` → `main.pyd` → `main.tsv` 的顺序找。PYD3 已退役:新二进制的
-/// 读路径删除,包里不再带 `main.pyd3`。两档神经重排模型(约 38 MiB)不随包:
-/// 设置窗按需下载到用户数据目录,升级不重下(见
+/// 读路径删除,包里不再带 `main.pyd3`。一体化零停顿重排模型(约 7.5 MiB,
+/// DeepUp-9L W4E8 + SetDecisionHeadV2,Apache-2.0)随包离线捆绑;旧两档
+/// 38 MiB 模型不再分发,只有显式回退时才按需下载(见
 /// `platforms/windows/settings/src/models.rs`)。`collocation.bin` 缺失时
 /// 引擎退回纯词频;词典与搭配表由 `tools/fetch_dict.sh` 钉版本。
 /// PP-OCR 模型体积大,同样不随包分发。
-const PACK_DATA: &[&str] = &["main.pyd4", "collocation.bin"];
+const PACK_DATA: &[&str] = &[
+    "main.pyd4",
+    "collocation.bin",
+    "rerank-unified.safetensors",
+    "rerank-head.safetensors",
+];
 /// 回滚档:没有 `.pyd4` 就用老格式 `.pyd`,别让缺文件把打包卡死。
 const PACK_DATA_FALLBACK: &[&str] = &["main.pyd"];
 /// 发布体积门禁:只带词典后发布目录约 80 MiB、安装包约 25 MB。
@@ -89,7 +95,11 @@ pub(crate) fn pack(args: PackArgs) -> Result<(), String> {
     // 发布目录保持构建产物的原名,便于 E2E 直接复用。
     copy_file(&dll, &args.out, "lueying_tsf.dll", &mut files)?;
     for name in PACK_DATA {
-        let source = args.data.join(name);
+        // 词典与搭配表平铺在 `data/`;重排模型在仓库里按 `data/rerank/` 归置。
+        let source = [args.data.join(name), args.data.join("rerank").join(name)]
+            .into_iter()
+            .find(|path| path.exists())
+            .unwrap_or_else(|| args.data.join(name));
         if source.exists() {
             copy_file(&source, &args.out, name, &mut files)?;
             continue;
@@ -169,6 +179,9 @@ pub(crate) fn pack(args: PackArgs) -> Result<(), String> {
 与词典同词表、同语料来源构建。
 - chinese-ime-lm:Apache-2.0,https://github.com/metasequoiaime/chinese-ime-lm,\
 commit 1c90f5ee1b76ecf18d5171ef78a4dc076a0bb0d8 (release rerank-v2);全文见 Apache-2.0.txt。
+- 随包一体化零停顿重排模型(约 7.5 MB):DeepUp-9L W4E8 骨干 + SetDecisionHeadV2,Apache-2.0,\
+在 chinese-ime-lm 上游权重上蒸馏微调;冻结集验收零误剪(0/757),\
+与上游 8M/25M 两档同为 Apache-2.0 再分发。
 - pinyin-ime-keystroke-reranker-8M:Apache-2.0,\
 https://huggingface.co/msime/pinyin-ime-keystroke-reranker-8M,\
 revision ea91fcbc94ab8d801faab250ee02d78ed0de5b77。

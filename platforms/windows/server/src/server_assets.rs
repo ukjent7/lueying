@@ -39,6 +39,55 @@ fn model_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// 一体化零停顿引擎的同步档模型文件名(发行包与 exe 同目录捆绑)。
+pub(crate) const UNIFIED_MODEL: &str = "rerank-unified.safetensors";
+/// 一体化零停顿引擎的 34 维决策头文件名。
+pub(crate) const UNIFIED_HEAD: &str = "rerank-head.safetensors";
+
+/// 在模型目录(`models_dir` 与 exe 同目录)里找一体化模型并加载。
+pub(crate) fn load_unified_model() -> Option<Model> {
+    for dir in model_dirs() {
+        let path = dir.join(UNIFIED_MODEL);
+        if !path.is_file() {
+            continue;
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                println!("一体化重排模型不可读: {error}");
+                continue;
+            }
+        };
+        match Model::load(&bytes) {
+            Ok(model) => {
+                println!("一体化重排模型 ← {}", path.display());
+                return Some(model);
+            }
+            Err(error) => println!("一体化重排模型不可用: {error}"),
+        }
+    }
+    None
+}
+
+/// 在模型目录里找一体化决策头;缺失时引擎退化为纯 LM 重排,仍可运行。
+pub(crate) fn load_decision_head() -> Option<std::sync::Arc<lueying_rerank::decision::DecisionHead>>
+{
+    for dir in model_dirs() {
+        let path = dir.join(UNIFIED_HEAD);
+        if !path.is_file() {
+            continue;
+        }
+        match lueying_rerank::decision::DecisionHead::load_file(&path) {
+            Ok(head) => {
+                println!("一体化决策头 ← {}", path.display());
+                return Some(std::sync::Arc::new(head));
+            }
+            Err(error) => println!("一体化决策头不可用: {error}"),
+        }
+    }
+    None
+}
+
 pub(crate) fn model_exists(stem: &str) -> bool {
     model_dirs().iter().any(|dir| {
         dir.join(format!("{stem}.packed.safetensors")).is_file()

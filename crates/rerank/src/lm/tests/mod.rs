@@ -802,6 +802,47 @@ fn evidence_anchor_is_restored_below_the_visible_head() {
 }
 
 #[test]
+fn empty_context_prefers_backed_readings_over_unattested_joins() {
+    let mut rerank = crate::Rerank::for_test(super::Reranker::new(cache_test_model()));
+    let texts = ["我好", "你好", "很好"];
+    let mut facts = [
+        crate::Fact {
+            answers_key: true,
+            edited: true,
+            lexical_evidence: true,
+            evidence_anchor: true,
+            ..Default::default()
+        },
+        crate::Fact {
+            answers_key: true,
+            score: 1000.0,
+            composed: true,
+            ..Default::default()
+        },
+        crate::Fact {
+            answers_key: true,
+            score: 100.0,
+            edited: true,
+            lexical_evidence: true,
+            ..Default::default()
+        },
+    ];
+    assert_eq!(rerank.decide_settled("", &texts, &facts), Some(2));
+    assert_eq!(rerank.decide_settled("我", &texts, &facts), Some(1));
+
+    facts[1].edited = true;
+    assert_eq!(rerank.decide_settled("", &texts, &facts), None);
+    facts[1].edited = false;
+
+    facts[1].lexical_evidence = true;
+    assert_eq!(rerank.decide_settled("", &texts, &facts), Some(1));
+
+    facts[1].lexical_evidence = false;
+    facts[0].composed = true;
+    assert_eq!(rerank.decide_settled("", &texts, &facts), Some(1));
+}
+
+#[test]
 fn packed_int4_models_match_dequantized_scores_when_present() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/pareto/stage1_v2/results");

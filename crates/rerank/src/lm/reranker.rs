@@ -284,6 +284,25 @@ impl Reranker {
         self.score(context, candidates)
     }
 
+    pub fn log_probabilities_with_options(
+        &mut self,
+        context: &str,
+        candidates: &[&str],
+        longest_override: Option<usize>,
+        resume_cap: Option<usize>,
+    ) -> Vec<f32> {
+        let mut scores = Vec::new();
+        self.score_indices_with_options(
+            context,
+            candidates,
+            0..candidates.len(),
+            &mut scores,
+            longest_override,
+            resume_cap,
+        );
+        scores
+    }
+
     pub(crate) fn prefilter_scores(&self, context: &str, words: &[&str]) -> Vec<f32> {
         const BLOCK: usize = 16;
         let longest = words.iter().map(|s| s.chars().count()).max().unwrap_or(0);
@@ -406,11 +425,25 @@ impl Reranker {
         indices: impl Iterator<Item = usize> + Clone,
         scores: &mut Vec<f32>,
     ) {
-        let longest = indices
-            .clone()
-            .map(|index| candidates[index].chars().count())
-            .max()
-            .unwrap_or(0);
+        self.score_indices_with_options(context, candidates, indices, scores, None, None);
+    }
+
+    fn score_indices_with_options(
+        &mut self,
+        context: &str,
+        candidates: &[&str],
+        indices: impl Iterator<Item = usize> + Clone,
+        scores: &mut Vec<f32>,
+        longest_override: Option<usize>,
+        resume_cap: Option<usize>,
+    ) {
+        let longest = longest_override.unwrap_or_else(|| {
+            indices
+                .clone()
+                .map(|index| candidates[index].chars().count())
+                .max()
+                .unwrap_or(0)
+        });
         // Keyed on the tokens rather than the context string, because two different contexts that
         // truncate to the same window are the same prefix and must not invalidate each other.
         let tokens = self.model.prefix_tokens(context, longest);
@@ -557,22 +590,23 @@ impl Reranker {
         }
         let states =
             model.run_batch_reusing(prefix, &batch.contexts, &batch.rows, &mut self.scratch);
-        let n_embd = model.config.n_embd;
+        let kv_w = model.config.n_embd;
+        let hid_w = kv_w;
         let hidden: Vec<Arc<HiddenState>> = states
             .hidden
-            .chunks_exact(n_embd)
+            .chunks_exact(hid_w)
             .map(|row| Arc::new(HiddenState::new(row.to_vec())))
             .collect();
         let terminal_of = |row: usize| TerminalState {
             keys: states
                 .keys
                 .iter()
-                .map(|layer| layer[row * n_embd..(row + 1) * n_embd].to_vec())
+                .map(|layer| layer[row * kv_w..(row + 1) * kv_w].to_vec())
                 .collect(),
             values: states
                 .values
                 .iter()
-                .map(|layer| layer[row * n_embd..(row + 1) * n_embd].to_vec())
+                .map(|layer| layer[row * kv_w..(row + 1) * kv_w].to_vec())
                 .collect(),
             hidden: Arc::clone(&hidden[row]),
         };
@@ -596,8 +630,8 @@ impl Reranker {
                 pending.push(state);
             }
         }
-        if !pending.is_empty() {
-            let mut gathered = Vec::with_capacity(pending.len() * n_embd);
+        if !pending.is_empty() && !model.variant.self_normalized {
+            let mut gathered = Vec::with_capacity(pending.len() * hid_w);
             for state in &pending {
                 gathered.extend_from_slice(&state.values);
             }
@@ -614,8 +648,118 @@ impl Reranker {
                 let _ = previous[index].1.terminal.set(terminal_of(row));
             }
         }
-        let mut built: Vec<Arc<TailRun>> = Vec::with_capacity(batch.runs.len());
+        let mut run_cumulatives: Vec<Vec<f32>> = Vec::with_capacity(batch.runs.len());
         for (run, start) in batch.runs.iter().zip(&starts) {
+            let (tail, _) = &planned[run.entry];
+            let own = run.rows.iter().map(|&row| &hidden[row]);
+            let (agreed, carried) = match run.from {
+                Some((Known::Previous(index), agreed)) => {
+                    (agreed, Some(previous[index].1.cumulative[agreed - 1]))
+                }
+                Some((Known::Computed(earlier), agreed)) => {
+                    (agreed, Some(run_cumulatives[earlier][agreed - 1]))
+                }
+                None => (0, None),
+            };
+            let mut running = model.log_probability(start, tail[agreed]);
+            let mut rest = Vec::with_capacity(tail.len() - agreed);
+            rest.push(running);
+            for (state, &next) in own.zip(&tail[agreed + 1..]) {
+                running += model.log_probability(state, next);
+                rest.push(running);
+            }
+            let cumulative = match (run.from, carried) {
+                (Some((Known::Previous(index), agreed)), Some(carried)) => {
+                    previous[index].1.cumulative[..agreed]
+                        .iter()
+                        .copied()
+                        .chain(rest.iter().map(|value| carried + value))
+                        .collect()
+                }
+                (Some((Known::Computed(earlier), agreed)), Some(carried)) => run_cumulatives
+                    [earlier][..agreed]
+                    .iter()
+                    .copied()
+                    .chain(rest.iter().map(|value| carried + value))
+                    .collect(),
+                _ => rest,
+            };
+            run_cumulatives.push(cumulative);
+        }
+
+        let mut planned_scores: Vec<f32> = Vec::with_capacity(planned.len());
+        {
+            let mut entries = planned.iter();
+            for &scored in &candidates_planned {
+                if !scored {
+                    scores.push(f32::NEG_INFINITY);
+                    continue;
+                }
+                let (tail, known) = entries.next().expect("one entry per scored candidate");
+                let total = match *known {
+                    Known::Previous(index) => previous[index].1.cumulative[tail.len() - 1],
+                    Known::Computed(index) => run_cumulatives[index][tail.len() - 1],
+                };
+                let avg = total / tail.len() as f32;
+                scores.push(avg);
+                planned_scores.push(avg);
+            }
+        }
+
+        let keep_planned: Vec<bool> = match resume_cap {
+            Some(cap) if planned.len() > cap => {
+                let mut order: Vec<usize> = (0..planned.len()).collect();
+                order.sort_unstable_by(|&a, &b| {
+                    planned_scores[b]
+                        .total_cmp(&planned_scores[a])
+                        .then_with(|| a.cmp(&b))
+                });
+                let mut mask = vec![false; planned.len()];
+                if !mask.is_empty() {
+                    mask[0] = true;
+                }
+                let mut kept = usize::from(!mask.is_empty());
+                for idx in order {
+                    if kept >= cap {
+                        break;
+                    }
+                    if !mask[idx] {
+                        mask[idx] = true;
+                        kept += 1;
+                    }
+                }
+                mask
+            }
+            _ => vec![true; planned.len()],
+        };
+        let mut keep_run = vec![false; batch.runs.len()];
+        for (pidx, (_, known)) in planned.iter().enumerate() {
+            if keep_planned[pidx]
+                && let Known::Computed(ridx) = *known
+            {
+                keep_run[ridx] = true;
+            }
+        }
+        for ridx in (0..batch.runs.len()).rev() {
+            if keep_run[ridx]
+                && let Some((Known::Computed(earlier), _)) = batch.runs[ridx].from
+            {
+                keep_run[earlier] = true;
+            }
+        }
+
+        let mut built: Vec<Option<Arc<TailRun>>> = Vec::with_capacity(batch.runs.len());
+        for (ridx, ((run, _start), cumulative)) in batch
+            .runs
+            .iter()
+            .zip(&starts)
+            .zip(run_cumulatives)
+            .enumerate()
+        {
+            if !keep_run[ridx] {
+                built.push(None);
+                continue;
+            }
             let (tail, _) = &planned[run.entry];
             let (context, parent, _) = run.anchor;
             let context = batch.contexts[context];
@@ -623,7 +767,7 @@ impl Reranker {
                 (Some(&last), _) | (None, Some(last)) => states.chains[last].as_slice(),
                 (None, None) => &[],
             };
-            let width = (context.length() + chain.len()) * n_embd;
+            let width = (context.length() + chain.len()) * kv_w;
             let copy = |stored: &[Vec<f32>], computed: &[Vec<f32>], last: Option<&[Vec<f32>]>| {
                 computed
                     .iter()
@@ -631,13 +775,13 @@ impl Reranker {
                     .map(|(layer, computed)| {
                         let mut out = Vec::with_capacity(width);
                         if context.stored != 0 {
-                            out.extend_from_slice(&stored[layer][..context.stored * n_embd]);
+                            out.extend_from_slice(&stored[layer][..context.stored * kv_w]);
                         }
                         if let Some(last) = last {
                             out.extend_from_slice(&last[layer]);
                         }
                         for &row in chain {
-                            out.extend_from_slice(&computed[row * n_embd..(row + 1) * n_embd]);
+                            out.extend_from_slice(&computed[row * kv_w..(row + 1) * kv_w]);
                         }
                         out
                     })
@@ -659,20 +803,13 @@ impl Reranker {
                     agreed,
                     Some(match known {
                         Known::Previous(index) => Arc::clone(&previous[index].1),
-                        Known::Computed(earlier) => Arc::clone(&built[earlier]),
+                        Known::Computed(earlier) => {
+                            Arc::clone(built[earlier].as_ref().expect("kept parent run was built"))
+                        }
                     }),
                 ),
                 None => (0, None),
             };
-            // The same sums `run_tail` and `TailRun::joined` produced: a fresh running total over
-            // this run's own tokens, each added to the total it continues.
-            let mut running = model.log_probability(start, tail[agreed]);
-            let mut rest = Vec::with_capacity(tail.len() - agreed);
-            rest.push(running);
-            for (state, &next) in own.clone().zip(&tail[agreed + 1..]) {
-                running += model.log_probability(state, next);
-                rest.push(running);
-            }
             let tail_run = match source {
                 None => TailRun {
                     #[cfg(test)]
@@ -680,12 +817,11 @@ impl Reranker {
                     keys,
                     values,
                     hidden: own.cloned().collect(),
-                    cumulative: rest,
+                    cumulative,
                     pending: tail[tail.len() - 1],
                     terminal: OnceLock::new(),
                 },
                 Some(source) => {
-                    let carried = source.cumulative[agreed - 1];
                     let terminal = (agreed > source.hidden.len()).then(|| {
                         Arc::clone(
                             &source
@@ -708,11 +844,7 @@ impl Reranker {
                             .chain(terminal)
                             .chain(own.cloned())
                             .collect(),
-                        cumulative: source.cumulative[..agreed]
-                            .iter()
-                            .copied()
-                            .chain(rest.iter().map(|value| carried + value))
-                            .collect(),
+                        cumulative,
                         pending: tail[tail.len() - 1],
                         terminal: OnceLock::new(),
                     }
@@ -721,22 +853,19 @@ impl Reranker {
             if let Some(row) = run.terminal {
                 let _ = tail_run.terminal.set(terminal_of(row));
             }
-            built.push(Arc::new(tail_run));
+            built.push(Some(Arc::new(tail_run)));
         }
 
-        let mut entries = planned.into_iter();
-        for scored in candidates_planned {
-            if !scored {
-                scores.push(f32::NEG_INFINITY);
+        for (pidx, (tail, known)) in planned.into_iter().enumerate() {
+            if !keep_planned[pidx] {
                 continue;
             }
-            let (tail, known) = entries.next().expect("one entry per scored candidate");
             let run = match known {
                 Known::Previous(index) => Arc::clone(&previous[index].1),
-                Known::Computed(index) => Arc::clone(&built[index]),
+                Known::Computed(index) => {
+                    Arc::clone(built[index].as_ref().expect("kept computed run was built"))
+                }
             };
-            let total = run.cumulative[tail.len() - 1];
-            scores.push(total / tail.len() as f32);
             self.resume.push((tail, run));
         }
         previous.clear();

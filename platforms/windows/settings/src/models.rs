@@ -81,8 +81,51 @@ pub fn dir() -> Option<PathBuf> {
     config::models_dir()
 }
 
+/// 一体化零停顿模型权重(expected sha256;与 `target/pareto_v2/wave3` 验证副本一致)。
+const UNIFIED_MODEL_SHA256: &str =
+    "9da991a9019e09423e78323c844791ec90893935fe5ae7492378fb30069eee6c";
+
+/// 安装包捆绑的一体化模型是否就位:exe 同目录(`{app}`)或用户模型目录里有
+/// 哈希正确或非空的 `rerank-unified.safetensors` 即视为可用。
+pub fn unified_present() -> bool {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        dirs.push(dir.to_path_buf());
+    }
+    if let Some(dir) = dir() {
+        dirs.push(dir);
+    }
+    dirs.iter().any(|dir| {
+        let path = dir.join("rerank-unified.safetensors");
+        path.is_file()
+            && (matches(&path, UNIFIED_MODEL_SHA256)
+                || path.metadata().is_ok_and(|meta| meta.len() > 0))
+    })
+}
+
+/// 一体化决策头是否就位;缺失时引擎退化为纯 LM 重排,不阻塞发布。
+fn unified_head_present() -> bool {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        dirs.push(dir.to_path_buf());
+    }
+    if let Some(dir) = dir() {
+        dirs.push(dir);
+    }
+    dirs.iter()
+        .any(|dir| dir.join("rerank-head.safetensors").is_file())
+}
+
 /// 已就绪(存在且哈希对)的文件数与总数。
 pub fn ready() -> (usize, usize) {
+    // 一体化模型随包装进 `{app}`:无需下载旧两档,权重+决策头两件即全集。
+    if unified_present() {
+        return (1 + usize::from(unified_head_present()), 2);
+    }
     let Some(dir) = dir() else {
         return (0, ASSETS.len());
     };
@@ -96,6 +139,10 @@ pub fn ready() -> (usize, usize) {
 /// 补齐缺失或哈希不符的文件;全部就绪时一个请求都不发。返回本次补齐的文件数。
 /// 旧版本把模型装在程序目录,那里有有效副本就本地搬一份,不重新下载。
 pub fn ensure() -> Result<usize, String> {
+    // 一体化模型已随包安装:不下载旧两档约 38 MiB 的权重。
+    if unified_present() {
+        return Ok(0);
+    }
     let dir = dir().ok_or("定位不到模型目录")?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建 {}: {e}", dir.display()))?;
     let beside = std::env::current_exe()

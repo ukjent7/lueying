@@ -6,15 +6,26 @@ use lueying_protocol::{EngineStatus, RerankLatency};
 pub fn status_detail(status: &Option<EngineStatus>) -> String {
     match status {
         Some(s) => {
+            // 一体化零停顿模式:服务端只装同步档,没有 25M;不按缺件渲染。
+            let unified = s.rerank8m && !s.rerank25m;
+            let rerank_line = if unified {
+                format!("重排 一体化{}", mark(s.rerank8m))
+            } else {
+                format!("重排 8M{} / 25M{}", mark(s.rerank8m), mark(s.rerank25m))
+            };
             let mut detail = format!(
-                "词典 {}({}) · 语法模型{} · 重排 8M{} / 25M{}",
+                "词典 {}({}) · 语法模型{} · {}",
                 word_count(s.dict_words),
                 s.dict_source,
                 mark(s.gram),
-                mark(s.rerank8m),
-                mark(s.rerank25m),
+                rerank_line,
             );
-            for (label, latency) in [("8M", &s.rerank_sync), ("25M", &s.rerank_settle)] {
+            let latencies: &[(&str, &RerankLatency)] = if unified {
+                &[("重排", &s.rerank_sync)]
+            } else {
+                &[("8M", &s.rerank_sync), ("25M", &s.rerank_settle)]
+            };
+            for (label, latency) in latencies {
                 let line = latency_detail(label, latency);
                 if !line.is_empty() {
                     detail.push_str(" · ");

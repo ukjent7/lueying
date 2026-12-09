@@ -10,17 +10,22 @@ mkdir -p "$OUT"
 
 TAG="${RERANK_TAG:-rerank-v2}"
 BASE_URL="https://github.com/ukjent7/chinese-ime-lm/releases/download/${TAG}"
+# 一体化决策模型随安装包捆绑。不走 v* 标签,避免触发输入法发版流水线。
+UNIFIED_URL="https://github.com/ukjent7/lueying/releases/download/rerank-unified-v1"
 
-fetch() {
-  local sha="$1" name="$2"
+fetch_from() {
+  local base="$1" sha="$2" name="$3"
   local target="${OUT}/${name}"
   if [ -f "$target" ] && echo "${sha}  ${target}" | sha256sum -c --quiet 2>/dev/null; then
     return
   fi
-  local url="${BASE_URL}/${name}"
-  curl -fsSL --retry 5 --retry-delay 15 -o "${target}.part" "$url"
+  curl -fsSL --retry 5 --retry-delay 15 -o "${target}.part" "${base}/${name}"
   echo "${sha}  ${target}.part" | sha256sum -c --quiet
   mv "${target}.part" "$target"
+}
+
+fetch() {
+  fetch_from "$BASE_URL" "$1" "$2"
 }
 
 fetch 19c04188e2ee102bd264925e3ba0a329960de9b70eefcfc87ad95161a665e96c rerank-8m.ort
@@ -33,3 +38,6 @@ fetch d7fb2e70de9f0c2c65b822a8fbf604655bfef6d0dcd8f1975d73f1cd5ea7f038 rerank-25
 
 fetch cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30 LICENSE
 fetch e120d424d4d7d8cc006c7adcd02a748e83a07cdae8f35f31fefd431e56168d1e NOTICE
+
+fetch_from "$UNIFIED_URL" 9da991a9019e09423e78323c844791ec90893935fe5ae7492378fb30069eee6c rerank-unified.safetensors
+fetch_from "$UNIFIED_URL" 0f307ac919fdc137a1a40c9b25e775ed7cd6d91756f4566a4d4bcda0d1950033 rerank-head.safetensors

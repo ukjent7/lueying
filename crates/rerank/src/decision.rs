@@ -6,6 +6,47 @@ use std::collections::HashMap;
 use crate::lm::ModelError;
 
 pub const INPUT_DIM: usize = 23;
+pub const INPUT_DIM_V2: usize = 34;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ChannelMeta {
+    pub wlen: usize,
+    pub exact: bool,
+    pub sentence: bool,
+    pub edits: usize,
+    pub freq: u64,
+    pub correction: bool,
+    pub completion: bool,
+    pub key_len: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MondrianThresholds {
+    pub ctx_short: f32,
+    pub ctx_long: f32,
+    pub empty_short: f32,
+    pub empty_long: f32,
+}
+
+impl MondrianThresholds {
+    pub fn uniform(threshold: f32) -> Self {
+        Self {
+            ctx_short: threshold,
+            ctx_long: threshold,
+            empty_short: threshold,
+            empty_long: threshold,
+        }
+    }
+
+    pub fn for_candidate(&self, has_ctx: bool, char_len: usize) -> f32 {
+        match (has_ctx, char_len <= 3) {
+            (true, true) => self.ctx_short,
+            (true, false) => self.ctx_long,
+            (false, true) => self.empty_short,
+            (false, false) => self.empty_long,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DecisionCandidate {
@@ -20,6 +61,7 @@ pub struct DecisionCandidate {
     pub trusted: bool,
     pub lexical_evidence: bool,
     pub len: usize,
+    pub meta: ChannelMeta,
 }
 
 fn engine_term(c: &DecisionCandidate) -> f32 {
@@ -91,6 +133,102 @@ pub fn feature_matrix(candidates: &[DecisionCandidate], context: &str) -> Vec<[f
             ]
         })
         .collect()
+}
+
+pub fn feature_matrix_v2(
+    candidates: &[DecisionCandidate],
+    context: &str,
+) -> Vec<[f32; INPUT_DIM_V2]> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let base = feature_matrix(candidates, context);
+    let n = candidates.len().max(1) as f32;
+    let log_freqs: Vec<f32> = candidates
+        .iter()
+        .map(|c| (c.meta.freq as f32 + 1.0).ln())
+        .collect();
+    let max_lf = log_freqs.iter().copied().fold(0.0f32, f32::max);
+    candidates
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let mut row = [0.0f32; INPUT_DIM_V2];
+            row[..INPUT_DIM].copy_from_slice(&base[i]);
+            let len_f = c.len.max(1) as f32;
+            let wlen_f = c.meta.wlen.max(1) as f32;
+            row[23] = (c.meta.wlen.min(10) as f32) / 5.0;
+            row[24] = (len_f / wlen_f).min(6.0) / 4.0;
+            row[25] = c.meta.exact as u8 as f32;
+            row[26] = c.meta.sentence as u8 as f32;
+            row[27] = (c.meta.edits.min(4) as f32) / 2.0;
+            row[28] = log_freqs[i] / 15.0;
+            row[29] = c.meta.correction as u8 as f32;
+            row[30] = c.meta.completion as u8 as f32;
+            row[31] = ((c.meta.key_len as f32) / len_f).clamp(0.0, 6.0) / 4.0;
+            row[32] = (log_freqs[i] - max_lf) / 10.0;
+            row[33] = i as f32 / n;
+            row
+        })
+        .collect()
+}
+
+/// Lightweight discrete MMR/DPP diversity on ranks 3..9 (strictly preserves top-3!).
+pub fn diversify_tail(
+    order: &mut [usize],
+    score_of: &HashMap<usize, f32>,
+    texts: &[&str],
+    lambda: f32,
+) {
+    if lambda <= 0.0 || order.len() <= 4 {
+        return;
+    }
+    let protect = 3usize.min(order.len());
+    let target_end = 9usize.min(order.len());
+    let pool_end = 24usize.min(order.len());
+    let sim = |a: &str, b: &str| -> f32 {
+        let mut ac = a.chars();
+        let mut bc = b.chars();
+        let mut shared = 0usize;
+        let mut first_eq = 0.0f32;
+        let mut idx = 0usize;
+        loop {
+            match (ac.next(), bc.next()) {
+                (Some(x), Some(y)) if x == y => {
+                    if idx == 0 {
+                        first_eq = 1.0;
+                    }
+                    shared += 1;
+                    idx += 1;
+                }
+                _ => break,
+            }
+        }
+        let max_len = a.chars().count().max(b.chars().count()).max(1) as f32;
+        0.6 * (shared as f32 / max_len) + 0.4 * first_eq
+    };
+    for slot in protect..target_end {
+        let mut best_pos = slot;
+        let mut best_obj = f32::NEG_INFINITY;
+        for cand_pos in slot..pool_end {
+            let idx = order[cand_pos];
+            let base = score_of.get(&idx).copied().unwrap_or(0.0);
+            let max_sim = order[..slot]
+                .iter()
+                .map(|&prev| sim(texts[idx], texts[prev]))
+                .fold(0.0f32, f32::max);
+            let obj = base - lambda * max_sim;
+            if obj > best_obj {
+                best_obj = obj;
+                best_pos = cand_pos;
+            }
+        }
+        if best_pos != slot {
+            let chosen = order[best_pos];
+            order[slot..=best_pos].rotate_right(1);
+            order[slot] = chosen;
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -332,7 +470,63 @@ fn gelu(x: f32) -> f32 {
     0.5 * x * (1.0 + erf(x / std::f32::consts::SQRT_2))
 }
 
+#[inline(always)]
+fn attn_head_loop(qkv: &[f32], k: usize, attn_out: &mut [f32]) {
+    let d = 64usize;
+    let heads = 4usize;
+    let hd = 16usize;
+    let scale = 0.25f32;
+    let mut weights = [0.0f32; 96];
+    for head in 0..heads {
+        let q_off = head * hd;
+        let k_off = 64 + q_off;
+        let v_off = 128 + q_off;
+        for i in 0..k {
+            let qi = &qkv[i * 192 + q_off..i * 192 + q_off + hd];
+            for j in 0..k {
+                let kj = &qkv[j * 192 + k_off..j * 192 + k_off + hd];
+                let mut sum = 0.0f32;
+                for e in 0..hd {
+                    sum += qi[e] * kj[e];
+                }
+                weights[j] = sum * scale;
+            }
+            softmax(&mut weights[..k]);
+            let dst = &mut attn_out[i * d + q_off..i * d + q_off + hd];
+            for j in 0..k {
+                let w = weights[j];
+                let vj = &qkv[j * 192 + v_off..j * 192 + v_off + hd];
+                for e in 0..hd {
+                    dst[e] += w * vj[e];
+                }
+            }
+        }
+    }
+}
+
+#[allow(unsafe_code)]
+fn attn_heads(qkv: &[f32], k: usize, attn_out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2")]
+        fn avx2(qkv: &[f32], k: usize, attn_out: &mut [f32]) {
+            attn_head_loop(qkv, k, attn_out);
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support checked above.
+            return unsafe { avx2(qkv, k, attn_out) };
+        }
+    }
+    attn_head_loop(qkv, k, attn_out);
+}
+
 impl DecisionHead {
+    /// Reads `path` and parses the decision head safetensors in one call.
+    pub fn load_file(path: &std::path::Path) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        Self::load(&bytes).map_err(|error| format!("{}: {error}", path.display()))
+    }
+
     pub fn load(bytes: &[u8]) -> Result<Self, ModelError> {
         if bytes.len() < 8 {
             return Err(ModelError::Header("short safetensors".into()));
@@ -399,7 +593,31 @@ impl DecisionHead {
         })
     }
 
+    pub fn input_dim(&self) -> usize {
+        self.in_proj.cols
+    }
+
+    pub fn score_candidates(
+        &self,
+        candidates: &[DecisionCandidate],
+        context: &str,
+    ) -> (Vec<f32>, Vec<f32>) {
+        if self.in_proj.cols == INPUT_DIM_V2 {
+            let feats = feature_matrix_v2(candidates, context);
+            let rows: Vec<&[f32]> = feats.iter().map(|r| r.as_slice()).collect();
+            self.score_rows(&rows)
+        } else {
+            let feats = feature_matrix(candidates, context);
+            self.score(&feats)
+        }
+    }
+
     pub fn score(&self, features: &[[f32; INPUT_DIM]]) -> (Vec<f32>, Vec<f32>) {
+        let rows: Vec<&[f32]> = features.iter().map(|r| r.as_slice()).collect();
+        self.score_rows(&rows)
+    }
+
+    fn score_rows(&self, features: &[&[f32]]) -> (Vec<f32>, Vec<f32>) {
         let k = features.len();
         if k == 0 {
             return (Vec::new(), Vec::new());
@@ -409,7 +627,7 @@ impl DecisionHead {
         let mut projected = [0.0f32; 64];
         let mut normed = [0.0f32; 64];
         for row in 0..k {
-            self.in_proj.apply(&features[row], &mut projected);
+            self.in_proj.apply(features[row], &mut projected);
             self.in_norm.apply(&projected, &mut normed);
             h[row * d..(row + 1) * d].copy_from_slice(&normed);
         }
@@ -426,29 +644,8 @@ impl DecisionHead {
             layer
                 .in_proj
                 .apply_batch(&xn, k, &mut qkv, &mut dense_scratch);
-            let heads = 4;
-            let hd = 16;
-            let scale = 1.0 / (hd as f32).sqrt();
             let mut attn_out = vec![0.0; k * d];
-            for head in 0..heads {
-                for i in 0..k {
-                    let mut weights = [0.0f32; 96];
-                    for j in 0..k {
-                        weights[j] = dot(
-                            &qkv[i * 192 + head * hd..i * 192 + (head + 1) * hd],
-                            &qkv[j * 192 + 64 + head * hd..j * 192 + 64 + (head + 1) * hd],
-                        ) * scale;
-                    }
-                    softmax(&mut weights[..k]);
-                    for j in 0..k {
-                        let weight = weights[j];
-                        for e in 0..hd {
-                            attn_out[i * d + head * hd + e] +=
-                                weight * qkv[j * 192 + 128 + head * hd + e];
-                        }
-                    }
-                }
-            }
+            attn_heads(&qkv, k, &mut attn_out);
             let mut projected_attn = vec![0.0; k * d];
             layer
                 .out_proj

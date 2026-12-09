@@ -21,6 +21,7 @@ pub(crate) struct Config {
     pub(crate) vocab: usize,
     pub(crate) n_layer: usize,
     pub(crate) n_head: usize,
+    #[serde(alias = "d_model")]
     pub(crate) n_embd: usize,
     pub(crate) context: usize,
 }

@@ -364,6 +364,97 @@ impl Engine {
         true
     }
 
+    /// Applies the unified zero-settle decision: reorder plus prune plus optional promote.
+    ///
+    /// The permutation must satisfy the same eligibility predicate as
+    /// [`Self::reorder_candidates`]; removals additionally pass a hard engine guardrail
+    /// (`full`, not trusted/quick/pinned/learned/attested, non-positive personal score)
+    /// and never touch slot 0, so a corrupted scorer state degrades to a no-op instead
+    /// of eating candidates the user can see. Returns `true` when anything changed.
+    pub fn apply_unified_decision(
+        &mut self,
+        order: &[usize],
+        pruned: &[usize],
+        promote: Option<usize>,
+    ) -> bool {
+        if self.page != 0 || self.hl != 0 {
+            return false;
+        }
+        if order.len() >= 2 {
+            if !order.iter().all(|&index| {
+                self.cands.get(index).is_some_and(|c| {
+                    c.full
+                        && !c.rejected
+                        && !c.quick
+                        && !c.no_learn
+                        && !c.pinned
+                        && !c.learned_enough()
+                        && !c.attested_context
+                        && !c.weaker_reading
+                        && !c.needs_clause_prefix
+                })
+            }) {
+                return false;
+            }
+            let mut slots = order.to_vec();
+            slots.sort_unstable();
+            if slots.windows(2).any(|pair| pair[0] == pair[1]) {
+                return false;
+            }
+            let reordered = !order.is_sorted();
+            if reordered {
+                let mut current = slots.clone();
+                for (dest, &original) in order.iter().enumerate() {
+                    let source =
+                        current[dest..].iter().position(|&i| i == original).unwrap() + dest;
+                    self.cands.swap(slots[dest], slots[source]);
+                    current.swap(dest, source);
+                }
+            }
+            // `order` reads "post-reorder slot <- pre-reorder index", so the post-reorder
+            // position of an original candidate is its rank inside `order`.
+            let mut removals: Vec<usize> = Vec::with_capacity(pruned.len());
+            for &index in pruned {
+                let pos = order
+                    .iter()
+                    .position(|&original| original == index)
+                    .map(|rank| slots[rank])
+                    .unwrap_or(index);
+                if pos == 0 || pos >= self.cands.len() || removals.contains(&pos) {
+                    continue;
+                }
+                let c = &self.cands[pos];
+                if c.full
+                    && !c.trusted
+                    && !c.quick
+                    && !c.pinned
+                    && !c.learned_enough()
+                    && !c.attested_context
+                    && c.personal <= 0.0
+                {
+                    removals.push(pos);
+                }
+            }
+            if !reordered && removals.is_empty() {
+                return false;
+            }
+            removals.sort_unstable_by(|a, b| b.cmp(a));
+            removals.dedup();
+            for pos in removals {
+                self.cands.remove(pos);
+            }
+            let summary_window = self.sentence_summary_window.min(self.cfg.page_size.max(1));
+            crate::sentence_summary::arrange(&mut self.cands, summary_window);
+            self.sync_spans();
+            self.rev = self.rev.wrapping_add(1);
+            return true;
+        }
+        if let Some(index) = promote {
+            return self.promote(index);
+        }
+        false
+    }
+
     /// Benchmark-only replay of a scorer-supplied candidate permutation.
     /// Unlike production reordering, the exported permutation has already passed the
     /// scorer's own eligibility rules, so this replay only validates vector bounds.

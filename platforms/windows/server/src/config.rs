@@ -284,11 +284,13 @@ pub struct AppOverride {
 
 /// 常驻服务启动时选择加载哪些重排模型。
 ///
-/// **这是旧架构的选择器**：产品已无停顿重排，默认的 `Dual`（8M 同步 + 25M 停顿）
-/// 是待拆的遗留，不是当前产品行为。单阶段决策模型的接线见 `ARCHITECTURE.md`。
+/// 默认 `Unified` 是一体化零停顿引擎(同步档 + 决策头,无 25M 停顿槽);
+/// `dual`/`8m`/`25m` 是一体化模型文件缺失或显式回退时的旧架构。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RerankModels {
+    /// 一体化零停顿引擎:DeepUp-9L 同步档 + SetDecisionHeadV2,无 25M、无停顿槽。
     #[default]
+    Unified,
     Dual,
     Only8M,
     Only25M,
@@ -297,6 +299,7 @@ pub enum RerankModels {
 impl RerankModels {
     pub(crate) fn parse(value: &str) -> Option<Self> {
         match value {
+            "unified" => Some(Self::Unified),
             "dual" => Some(Self::Dual),
             "8m" => Some(Self::Only8M),
             "25m" => Some(Self::Only25M),
@@ -306,6 +309,7 @@ impl RerankModels {
 
     pub(crate) fn as_str(self) -> &'static str {
         match self {
+            Self::Unified => "unified",
             Self::Dual => "dual",
             Self::Only8M => "8m",
             Self::Only25M => "25m",
