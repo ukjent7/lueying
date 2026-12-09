@@ -199,19 +199,19 @@ fn verify_candidate(candidate: Candidate) -> Result<Release, String> {
     })
 }
 
-/// 校验后保留下载目录，便于卸载当前版本后运行安装包。
-pub fn download_installer(release: &Release) -> Result<PathBuf, String> {
+/// 在临时目录下载并验证安装包。调用方在成功启动后保留目录。
+pub fn download_installer(release: &Release) -> Result<(tempfile::TempDir, PathBuf), String> {
     let dir = tempfile::Builder::new()
         .prefix("lueying-update-")
         .tempdir()
         .map_err(|e| format!("创建下载目录: {e}"))?;
     let name = format!("lueying-{}-setup.exe", release.version);
-    let dest = dir.path().join(&name);
+    let dest = dir.path().join(name);
     download(&release.installer_url, &dest, release.size)?;
     if sha256_file(&dest)? != release.sha256 {
         return Err("安装包 SHA-256 校验失败".into());
     }
-    Ok(dir.keep().join(name))
+    Ok((dir, dest))
 }
 
 pub fn download(url: &str, dest: &Path, expected: u64) -> Result<(), String> {

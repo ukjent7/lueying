@@ -37,7 +37,6 @@ AppSupportURL=https://github.com/ukjent7/lueying
 AppUpdatesURL=https://github.com/ukjent7/lueying/releases
 DefaultDirName={autopf}\lueying
 DefaultGroupName={#AppName}
-UsePreviousAppDir=no
 DisableProgramGroupPage=yes
 OutputDir={#OutDir}
 OutputBaseFilename=lueying-{#Version}-setup
@@ -55,9 +54,10 @@ VersionInfoVersion={#VersionInfo}
 VersionInfoDescription={#AppName} 安装程序
 VersionInfoProductName={#AppName}
 SetupLogging=yes
-; Never register files with Restart Manager, even with /CLOSEAPPLICATIONS.
-CloseApplications=no
-CloseApplicationsFilterExcludes=*
+; 让 Restart Manager 处理本程序自己的进程。TSF 由其他应用持有，
+; 被占用时安排重启替换，避免要求用户关掉正在输入的应用。
+CloseApplications=yes
+CloseApplicationsFilter=lueying-server.exe,lueying-ext-host.exe,lueying-settings.exe
 RestartApplications=no
 
 [Languages]
@@ -69,8 +69,6 @@ chinesesimplified.WelcomeLabel2=即将在您的计算机上安装 [name/ver]。
 english.WelcomeLabel2=This will install [name/ver] on your computer.
 
 [CustomMessages]
-chinesesimplified.UninstallFirst=请先在 Windows 设置中卸载掠影，再运行此安装包。
-english.UninstallFirst=Uninstall Lueying in Windows Settings before running this installer again.
 chinesesimplified.HelperFailed=掠影安装失败：%1
 english.HelperFailed=Lueying setup failed: %1
 
@@ -79,8 +77,9 @@ Source: "{#PayloadDir}\lueying-server.exe"; DestDir: "{app}"; Flags: ignoreversi
 Source: "{#PayloadDir}\lueying-ext-host.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\lueying-settings.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\lueying-user.exe"; DestDir: "{app}"; Flags: ignoreversion; AfterInstall: SignServer
+Source: "{#PayloadDir}\lueying-user.exe"; Flags: dontcopy noencryption
 Source: "{#PayloadDir}\lueying_tsf.dll"; DestDir: "{app}"; \
-    Flags: ignoreversion regserver 64bit uninsrestartdelete
+    Flags: ignoreversion regserver 64bit restartreplace uninsrestartdelete
 Source: "{#PayloadDir}\version.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\manifest.json"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#PayloadDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
@@ -107,14 +106,30 @@ Filename: "{app}\lueying-user.exe"; Parameters: "--uninstall"; \
 [Code]
 var
   SetupFailure: String;
+  Updating: Boolean;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Target: String;
+  ResultCode: Integer;
 begin
   Result := '';
-  if RegKeyExists(HKLM64,
-      ExpandConstant('Software\Microsoft\Windows\CurrentVersion\Uninstall\{#AppId}_is1')) or
-      FileExists(ExpandConstant('{app}\lueying-server.exe')) then
-    Result := CustomMessage('UninstallFirst');
+  Updating := RegKeyExists(HKLM64,
+    ExpandConstant('Software\Microsoft\Windows\CurrentVersion\Uninstall\{#AppId}_is1'));
+  Target := ExpandConstant('{app}\lueying-server.exe');
+  if not FileExists(Target) then
+    exit;
+  ExtractTemporaryFile('lueying-user.exe');
+  { 请求该安装目录的服务退出并保存学习记录。仍占用文件时交给 Restart Manager。 }
+  try
+    if not ExecAsOriginalUser(ExpandConstant('{tmp}\lueying-user.exe'),
+        '--prepare-update ' + AddQuotes(Target), '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+      Log('Could not start the update helper: ' + SysErrorMessage(ResultCode))
+    else if ResultCode <> 0 then
+      Log('Update helper could not stop the service: ' + IntToStr(ResultCode));
+  except
+    Log(GetExceptionMessage);
+  end;
 end;
 
 procedure RunHelper(const Args: String; AsOriginalUser: Boolean);
@@ -151,7 +166,8 @@ begin
   if CurStep = ssPostInstall then
   begin
     try
-      RunHelper('--install', True);
+      if not Updating then
+        RunHelper('--install', True);
       RunHelper('--start-server', True);
     except
       SetupFailure := FmtMessage(CustomMessage('HelperFailed'), [GetExceptionMessage]);
