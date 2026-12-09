@@ -7,15 +7,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-    CoUninitialize,
-};
 use windows::Win32::UI::Shell::IsUserAnAdmin;
 use windows::Win32::UI::TextServices::{
     CLSID_TF_InputProcessorProfiles, ITfInputProcessorProfiles,
 };
-use windows::core::GUID;
+use windows::core::{GUID, create_instance, init_sta};
 
 const CLSID: &str = "{8FFECD5B-DBA4-480C-9749-FECDCAA8FA17}";
 const CLSID_IME: GUID = GUID::from_u128(0x8ffecd5b_dba4_480c_9749_fecdcaa8fa17);
@@ -118,7 +114,7 @@ fn real_run() -> Result<String, String> {
     let _ = std::fs::remove_file(&trace);
     phase(&format!("trace={}", trace.display()));
     // 输入法列表查询走 TSF profile 管理器;已是别的套间模式时也能继续查。
-    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let _apartment = init_sta().ok();
     let bin = std::env::current_exe()
         .map_err(|e| e.to_string())?
         .parent()
@@ -726,21 +722,13 @@ fn profile_enabled() -> Result<bool, String> {
 }
 
 fn profile_enabled_blocking() -> Result<bool, String> {
-    let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-    let result = (|| -> Result<bool, String> {
-        let profiles: ITfInputProcessorProfiles = unsafe {
-            CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)
-        }
+    let _apartment = init_sta().map_err(|e| format!("初始化 TSF 查询线程的 COM: {e}"))?;
+    let profiles: ITfInputProcessorProfiles = create_instance(&CLSID_TF_InputProcessorProfiles)
         .map_err(|e| format!("打开 TSF profile 管理器: {e}"))?;
-        let enabled =
-            unsafe { profiles.IsEnabledLanguageProfile(&CLSID_IME, LANGID_ZH_CN, &GUID_PROFILE) }
-                .map_err(|e| format!("查询当前用户输入法列表: {e}"))?;
-        Ok(enabled.as_bool())
-    })();
-    if initialized {
-        unsafe { CoUninitialize() };
-    }
-    result
+    let enabled =
+        unsafe { profiles.IsEnabledLanguageProfile(&CLSID_IME, LANGID_ZH_CN, &GUID_PROFILE) }
+            .map_err(|e| format!("查询当前用户输入法列表: {e}"))?;
+    Ok(enabled.as_bool())
 }
 
 /// `reg query` 是否成功;空值名用 `/ve` 查默认值。

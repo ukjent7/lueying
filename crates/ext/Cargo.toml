@@ -21,4 +21,4 @@ wasmtime-wasi = { version = "51.0.1", optional = true }
 
 # 系统代理(注册表 Internet Settings)只在 Windows 上读。
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Registry"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_Registry"] }

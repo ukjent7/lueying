@@ -13,10 +13,10 @@ use super::*;
 /// TSF 的候选 UI 元素必须能回答宿主/读屏软件:至少有一条候选。
 pub(super) fn check_candidate_ui(
     thread_mgr: &ITfThreadMgr,
-    events: &Rc<RefCell<UiEvents>>,
+    events: &Mutex<UiEvents>,
 ) -> Result<String, String> {
     let (began, id, updates) = {
-        let events = events.borrow();
+        let events = events.lock().unwrap_or_else(PoisonError::into_inner);
         (events.began, events.id, events.updates)
     };
     if !began {
@@ -41,9 +41,8 @@ pub(super) fn check_candidate_ui(
     if count == 0 {
         return Err("候选 UI 元素返回 0 条候选".into());
     }
-    let first = unsafe { list.GetString(0) }
-        .map_err(|e| format!("GetString(0): {e}"))?
-        .to_string();
+    let first = unsafe { list.GetString(0) }.map_err(|e| format!("GetString(0): {e}"))?;
+    let first = String::from_utf16_lossy(&first);
     if first.is_empty() {
         return Err("候选 UI 元素首条候选为空".into());
     }
@@ -120,13 +119,13 @@ pub(super) fn check_touch_layout(thread_mgr: &ITfThreadMgr) -> Result<String, St
 pub(super) fn check_finalize(
     edit: HWND,
     thread_mgr: &ITfThreadMgr,
-    events: &Rc<RefCell<UiEvents>>,
+    events: &Mutex<UiEvents>,
 ) -> Result<String, String> {
-    *events.borrow_mut() = UiEvents::default();
+    *events.lock().unwrap_or_else(PoisonError::into_inner) = UiEvents::default();
     type_text("nihao")?;
     pump_for(Duration::from_millis(300));
     let (began, id) = {
-        let events = events.borrow();
+        let events = events.lock().unwrap_or_else(PoisonError::into_inner);
         (events.began, events.id)
     };
     if !began {
@@ -154,7 +153,7 @@ pub(super) fn check_finalize(
     if !text.ends_with("你好nihao") {
         return Err(format!("原样落定后文本 `{text}` 不以 你好nihao 结尾"));
     }
-    if !events.borrow().ended {
+    if !events.lock().unwrap_or_else(PoisonError::into_inner).ended {
         return Err("原样落定后候选 UI 元素没有结束".into());
     }
     Ok(format!("## 宿主原样落定\n\nPASS,文本 `{text}`"))

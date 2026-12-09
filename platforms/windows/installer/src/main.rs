@@ -28,10 +28,6 @@ mod imp {
     use lueying_protocol::{Request, pipe_name};
     use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, FreeLibrary, HANDLE};
     use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
-    use windows::Win32::System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-        CoUninitialize,
-    };
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows::Win32::System::Pipes::{GetNamedPipeServerProcessId, WaitNamedPipeW};
     use windows::Win32::System::Registry::{
@@ -44,7 +40,7 @@ mod imp {
         CLSID_TF_InputProcessorProfiles, ITfInputProcessorProfileMgr, ITfInputProcessorProfiles,
         TF_IPPMF_DISABLEPROFILE, TF_IPPMF_FORSESSION, TF_PROFILETYPE_INPUTPROCESSOR,
     };
-    use windows::core::{GUID, HSTRING, Interface, PCSTR, PCWSTR, w};
+    use windows::core::{GUID, HSTRING, Interface, PCSTR, PCWSTR, create_instance, init_sta, w};
 
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const RUN_VALUE: &str = "Lueying";
@@ -254,11 +250,10 @@ mod imp {
     }
 
     fn set_profile_enabled_blocking(enabled: bool) -> Result<(), String> {
-        let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+        let _apartment = init_sta().ok();
         let result = (|| -> windows::core::Result<()> {
-            let profiles: ITfInputProcessorProfiles = unsafe {
-                CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)?
-            };
+            let profiles: ITfInputProcessorProfiles =
+                create_instance(&CLSID_TF_InputProcessorProfiles)?;
             if enabled {
                 unsafe {
                     profiles.EnableLanguageProfile(
@@ -300,9 +295,6 @@ mod imp {
                 }
             }
         })();
-        if initialized {
-            unsafe { CoUninitialize() };
-        }
         result.map_err(|e| {
             format!(
                 "{}输入法列表失败: {e}",

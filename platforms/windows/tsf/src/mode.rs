@@ -14,6 +14,7 @@ use windows::Win32::UI::TextServices::{
 };
 use windows::core::{GUID, Interface, Result, implement};
 
+use crate::apartment::ApartmentState;
 use crate::log;
 use crate::service::{Shared, SharedClient, apply_reply, request_with};
 
@@ -30,9 +31,11 @@ pub(crate) fn advise(
     client: SharedClient,
 ) -> Advice {
     let sink: ITfCompartmentEventSink = ModeSink {
-        thread_mgr: thread_mgr.clone(),
-        shared,
-        client,
+        state: ApartmentState::new(ModeSinkState {
+            thread_mgr: thread_mgr.clone(),
+            shared,
+            client,
+        }),
     }
     .into();
     let mut advice = Vec::new();
@@ -137,8 +140,12 @@ fn read_i32(compartment: &ITfCompartment) -> Option<i32> {
         .and_then(|variant| i32::try_from(&variant).ok())
 }
 
-#[implement(ITfCompartmentEventSink)]
+#[implement(ITfCompartmentEventSink, Agile = false)]
 struct ModeSink {
+    state: ApartmentState<ModeSinkState>,
+}
+
+struct ModeSinkState {
     thread_mgr: ITfThreadMgr,
     shared: Rc<Shared>,
     client: SharedClient,
@@ -146,17 +153,19 @@ struct ModeSink {
 
 impl ITfCompartmentEventSink_Impl for ModeSink_Impl {
     fn OnChange(&self, rguid: *const GUID) -> Result<()> {
-        if rguid.is_null() {
-            return Ok(());
-        }
-        let guid = unsafe { *rguid };
-        // COM 回调不能把 panic 带回 msctf。
-        let _ = catch_unwind(AssertUnwindSafe(|| self.sync(guid)));
-        Ok(())
+        self.state.call(|state| {
+            if rguid.is_null() {
+                return Ok(());
+            }
+            let guid = unsafe { *rguid };
+            // COM 回调不能把 panic 带回 msctf。
+            let _ = catch_unwind(AssertUnwindSafe(|| state.sync(guid)));
+            Ok(())
+        })
     }
 }
 
-impl ModeSink_Impl {
+impl ModeSinkState {
     fn sync(&self, guid: GUID) {
         // compartment 是全系统共用的:微信输入法们切中英也会写进来。
         // 掠影不是当前线程的激活输入法时,那个变化是别人的模式,不采纳,

@@ -1,11 +1,7 @@
 //! 自注册:COM InprocServer32(HKCR,regsvr32 要管理员)+ TSF profile 与能力类别。
 //! 缺少沉浸式等能力声明时,Win10/11 的输入切换器会把这个输入法过滤掉(装上又消失)。
 
-use windows::Win32::Foundation::{ERROR_SUCCESS, WIN32_ERROR};
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-    CoUninitialize,
-};
+use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CLASSES_ROOT, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
     RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW,
@@ -20,7 +16,7 @@ use windows::Win32::UI::TextServices::{
     ITfInputProcessorProfileMgr, ITfInputProcessorProfiles, TF_INPUTPROCESSORPROFILE,
     TF_PROFILETYPE_INPUTPROCESSOR,
 };
-use windows::core::{GUID, HSTRING, Interface, PCWSTR, Result};
+use windows::core::{GUID, HSTRING, Interface, PCWSTR, Result, create_instance, init_sta};
 
 use crate::{CLSID_IME, CLSID_STR, GUID_PROFILE, LANGID_ZH_CN, NAME};
 
@@ -77,7 +73,7 @@ fn create_key(parent: HKEY, subkey: &str) -> Result<HKEY> {
     let err = unsafe {
         RegCreateKeyExW(
             parent,
-            PCWSTR(subkey.as_ptr()),
+            &subkey,
             Some(0),
             PCWSTR::null(),
             REG_OPTION_NON_VOLATILE,
@@ -90,7 +86,7 @@ fn create_key(parent: HKEY, subkey: &str) -> Result<HKEY> {
     if err == ERROR_SUCCESS {
         Ok(key)
     } else {
-        Err(win32(err))
+        Err(err.into())
     }
 }
 
@@ -100,7 +96,7 @@ fn set_string(key: HKEY, name: &str, value: &str) -> Result<()> {
     let err = unsafe {
         RegSetValueExW(
             key,
-            PCWSTR(name.as_ptr()),
+            &name,
             Some(0),
             REG_SZ,
             Some(std::slice::from_raw_parts(
@@ -112,27 +108,21 @@ fn set_string(key: HKEY, name: &str, value: &str) -> Result<()> {
     if err == ERROR_SUCCESS {
         Ok(())
     } else {
-        Err(win32(err))
+        Err(err.into())
     }
-}
-
-/// 注册表调用返回 WIN32_ERROR;转成 crate 统一的 windows Result。
-fn win32(err: WIN32_ERROR) -> windows::core::Error {
-    windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(err.0))
 }
 
 pub(crate) fn unregister() -> Result<()> {
     let _ = unregister_profile();
     let clsid = HSTRING::from(clsid_key());
-    let _ = unsafe { RegDeleteTreeW(HKEY_CLASSES_ROOT, PCWSTR(clsid.as_ptr())) };
+    let _ = unsafe { RegDeleteTreeW(HKEY_CLASSES_ROOT, &clsid) };
     Ok(())
 }
 
 fn register_profile() -> Result<()> {
     com_scope(|| {
-        let profiles: ITfInputProcessorProfiles = unsafe {
-            CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)?
-        };
+        let profiles: ITfInputProcessorProfiles =
+            create_instance(&CLSID_TF_InputProcessorProfiles)?;
         let manager: ITfInputProcessorProfileMgr = profiles.cast()?;
         let mut existing = TF_INPUTPROCESSORPROFILE::default();
         let exists = unsafe {
@@ -183,8 +173,7 @@ fn register_profile() -> Result<()> {
                 }
             }
         }
-        let category: ITfCategoryMgr =
-            unsafe { CoCreateInstance(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)? };
+        let category: ITfCategoryMgr = create_instance(&CLSID_TF_CategoryMgr)?;
         for catid in CATEGORIES {
             unsafe { category.RegisterCategory(&CLSID_IME, catid, &CLSID_IME)? };
         }
@@ -197,20 +186,14 @@ fn register_profile() -> Result<()> {
 
 fn unregister_profile() -> Result<()> {
     com_scope(|| {
-        if let Ok(category) = unsafe {
-            CoCreateInstance::<_, ITfCategoryMgr>(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)
-        } {
+        if let Ok(category) = create_instance::<ITfCategoryMgr>(&CLSID_TF_CategoryMgr) {
             for catid in CATEGORIES.iter().chain(REVOKED_CATEGORIES) {
                 let _ = unsafe { category.UnregisterCategory(&CLSID_IME, catid, &CLSID_IME) };
             }
         }
-        if let Ok(profiles) = unsafe {
-            CoCreateInstance::<_, ITfInputProcessorProfiles>(
-                &CLSID_TF_InputProcessorProfiles,
-                None,
-                CLSCTX_INPROC_SERVER,
-            )
-        } {
+        if let Ok(profiles) =
+            create_instance::<ITfInputProcessorProfiles>(&CLSID_TF_InputProcessorProfiles)
+        {
             unsafe {
                 if let Ok(manager) = profiles.cast::<ITfInputProcessorProfileMgr>() {
                     let _ = manager.UnregisterProfile(&CLSID_IME, LANGID_ZH_CN, &GUID_PROFILE, 0);
@@ -225,12 +208,8 @@ fn unregister_profile() -> Result<()> {
 
 /// regsvr32 一般已初始化过 COM;已是别的套间模式(RPC_E_CHANGED_MODE)就不配对反初始化。
 fn com_scope<T>(body: impl FnOnce() -> Result<T>) -> Result<T> {
-    let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-    let result = body();
-    if initialized {
-        unsafe { CoUninitialize() };
-    }
-    result
+    let _apartment = init_sta().ok();
+    body()
 }
 
 fn wide_z(s: &str) -> Vec<u16> {

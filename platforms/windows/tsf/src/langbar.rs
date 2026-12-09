@@ -25,6 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, BSTR, GUID, HSTRING, Interface, PCWSTR, Ref, Result, implement};
 
+use crate::apartment::ApartmentState;
 use crate::keys;
 use crate::log;
 use crate::service::{Shared, SharedClient, request_with};
@@ -40,7 +41,10 @@ pub(crate) fn add(
     client: SharedClient,
     thread_mgr: &ITfThreadMgr,
 ) -> Option<ITfLangBarItemButton> {
-    let button: ITfLangBarItemButton = ModeButton { shared, client }.into();
+    let button: ITfLangBarItemButton = ModeButton {
+        state: ApartmentState::new(ModeButtonState { shared, client }),
+    }
+    .into();
     let manager: ITfLangBarItemMgr = thread_mgr.cast().ok()?;
     if let Err(error) = unsafe { manager.AddItem(&button) } {
         log(&format!("登记中英指示器失败: {error}"));
@@ -58,13 +62,17 @@ pub(crate) fn remove(button: &ITfLangBarItemButton, thread_mgr: Option<&ITfThrea
     }
 }
 
-#[implement(ITfLangBarItemButton, ITfSource)]
+#[implement(ITfLangBarItemButton, ITfSource, Agile = false)]
 struct ModeButton {
+    state: ApartmentState<ModeButtonState>,
+}
+
+struct ModeButtonState {
     shared: Rc<Shared>,
     client: SharedClient,
 }
 
-impl ModeButton_Impl {
+impl ModeButtonState {
     fn label(&self) -> &'static str {
         if keys::caps_on() {
             "A"
@@ -204,12 +212,14 @@ impl ITfLangBarItem_Impl for ModeButton_Impl {
 
 impl ITfLangBarItemButton_Impl for ModeButton_Impl {
     fn OnClick(&self, click: TfLBIClick, pt: &POINT, _prcarea: *const RECT) -> Result<()> {
-        if click == TF_LBI_CLK_RIGHT {
-            self.popup(*pt);
-        } else {
-            self.toggle();
-        }
-        Ok(())
+        self.state.call(|state| {
+            if click == TF_LBI_CLK_RIGHT {
+                state.popup(*pt);
+            } else {
+                state.toggle();
+            }
+            Ok(())
+        })
     }
 
     fn InitMenu(&self, _pmenu: Ref<ITfMenu>) -> Result<()> {
@@ -221,30 +231,35 @@ impl ITfLangBarItemButton_Impl for ModeButton_Impl {
     }
 
     fn GetIcon(&self) -> Result<HICON> {
-        icon(self.label()).ok_or_else(|| windows::core::Error::from(E_FAIL))
+        self.state
+            .call(|state| icon(state.label()).ok_or_else(|| windows::core::Error::from(E_FAIL)))
     }
 
     fn GetText(&self) -> Result<BSTR> {
-        Ok(BSTR::from(self.label()))
+        self.state.call(|state| Ok(BSTR::from(state.label())))
     }
 }
 
 impl ITfSource_Impl for ModeButton_Impl {
     fn AdviseSink(&self, riid: *const GUID, punk: Ref<windows::core::IUnknown>) -> Result<u32> {
-        if riid.is_null() {
-            return Err(E_INVALIDARG.into());
-        }
-        if unsafe { *riid } != ITfLangBarItemSink::IID {
-            return Err(E_NOINTERFACE.into());
-        }
-        let sink: ITfLangBarItemSink = punk.ok()?.cast()?;
-        *self.shared.langbar_sink.borrow_mut() = Some(sink);
-        Ok(1)
+        self.state.call(|state| {
+            if riid.is_null() {
+                return Err(E_INVALIDARG.into());
+            }
+            if unsafe { *riid } != ITfLangBarItemSink::IID {
+                return Err(E_NOINTERFACE.into());
+            }
+            let sink: ITfLangBarItemSink = punk.ok()?.cast()?;
+            *state.shared.langbar_sink.borrow_mut() = Some(sink);
+            Ok(1)
+        })
     }
 
     fn UnadviseSink(&self, _cookie: u32) -> Result<()> {
-        self.shared.langbar_sink.borrow_mut().take();
-        Ok(())
+        self.state.call(|state| {
+            state.shared.langbar_sink.borrow_mut().take();
+            Ok(())
+        })
     }
 }
 

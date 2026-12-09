@@ -47,6 +47,9 @@ lueying-rerank = { path = "crates/rerank" }
 lueying-win-keys = { path = "crates/win-keys" }
 lueying-server = { path = "platforms/windows/server" }
 lueying-settings = { path = "platforms/windows/settings" }
+# TSF 的 #[implement] 与 Windows 接口必须用同一代 windows-core。
+windows = "0.101.0"
+windows-core = "0.101.0"
 flate2 = "1.1.11"
 # 设置窗和扩展宿主使用系统证书库，并显式配置 ring 作为 TLS 后端。
 ureq = { version = "3.6.0", default-features = false, features = [

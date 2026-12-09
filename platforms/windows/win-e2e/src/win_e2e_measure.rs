@@ -7,8 +7,7 @@ use super::*;
 /// 看测试宿主线程有没有 TSF 文档管理器;没有说明 EDIT 不是 TSF 上下文,组句无法落地。
 fn tsf_focus_state() -> Result<(), String> {
     let mgr: ITfThreadMgr =
-        unsafe { CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER) }
-            .map_err(|e| format!("线程管理器创建失败: {e}"))?;
+        create_instance(&CLSID_TF_ThreadMgr).map_err(|e| format!("线程管理器创建失败: {e}"))?;
     let dm = unsafe { mgr.GetFocus() }.map_err(|e| format!("无文档管理器: {e}"))?;
     unsafe { dm.GetTop() }
         .map(|_| ())
