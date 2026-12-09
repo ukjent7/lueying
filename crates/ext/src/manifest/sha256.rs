@@ -23,7 +23,7 @@ mod tests {
     use super::{Digest, Sha256, hex};
 
     fn hex_digest(bytes: &[u8]) -> String {
-        hex(&Sha256::digest(bytes))
+        hex(Sha256::digest(bytes))
     }
 
     #[test]
@@ -50,6 +50,6 @@ mod tests {
         for chunk in data.chunks(37) {
             hasher.update(chunk);
         }
-        assert_eq!(hex(&hasher.finalize()), once);
+        assert_eq!(hex(hasher.finalize()), once);
     }
 }

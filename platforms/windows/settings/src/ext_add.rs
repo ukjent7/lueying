@@ -71,7 +71,7 @@ pub fn add(source: &str) -> Result<String, String> {
             ("仓库源码包", bytes, files)
         }
     };
-    let fingerprint = lueying_ext::manifest::sha256::hex(&hash(&packed));
+    let fingerprint = lueying_ext::manifest::sha256::hex(hash(&packed));
 
     let root = config::extensions_dir().ok_or("找不到扩展目录(APPDATA 或 LUEYING_CONFIG)")?;
     let (manifest, target) = install_files(&files, &root)?;
