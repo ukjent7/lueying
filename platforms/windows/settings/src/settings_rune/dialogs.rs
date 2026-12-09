@@ -126,7 +126,7 @@ pub(super) fn overlay_actions(kit: &Kit, overlay: &Overlay) -> El {
         Overlay::Picker { .. } | Overlay::Extension(_) | Overlay::None => el(),
         Overlay::Confirm { action, .. } => {
             let label = match action {
-                ConfirmAction::Install => "下载",
+                ConfirmAction::Install => "安装更新",
                 ConfirmAction::Consent { .. } => "同意",
             };
             KitButton::new(label)

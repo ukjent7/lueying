@@ -5,7 +5,6 @@
 
 use std::io::{BufReader, Write};
 use std::path::PathBuf;
-use std::process::Command;
 
 use crate::dict_import;
 use crate::ext_install::{MAX_PACKAGE_BYTES, install_luext_bytes};
@@ -25,10 +24,9 @@ use windows::Win32::UI::Controls::Dialogs::{
     OPENFILENAMEW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IDOK,
-    IsWindowVisible, MB_DEFBUTTON2, MB_ICONQUESTION, MB_OKCANCEL, MessageBoxW,
+    EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
 };
-use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR};
+use windows::core::{BOOL, PCWSTR, PWSTR};
 
 /// 一次导入的分块大小(字节);管道单帧上限 1 MiB,留一半给协议开销。
 const IMPORT_CHUNK: usize = 512 * 1024;
@@ -564,29 +562,28 @@ pub fn export_diagnostics(settings: &mut Settings) {
     }
 }
 
-/// 更新确认框;确认后由设置窗后台下载并运行安装程序。
-pub fn install_update(release: &update::Release) -> bool {
-    let text = format!(
-        "安装掠影 {}？\n\n安装包会下载到临时目录,校验后直接运行安装程序。",
-        release.version
-    );
-    unsafe {
-        MessageBoxW(
-            None,
-            &HSTRING::from(text),
-            &HSTRING::from("检查更新"),
-            MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2,
-        ) == IDOK
-    }
-}
+/// 后台下载并验证安装包，再以 Windows 安装程序的权限启动。
+pub fn download_and_run_installer(release: &update::Release) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{init_sta, w};
 
-/// 后台下载并验证安装包，在资源管理器打开下载目录。
-pub fn download_installer(release: &update::Release) -> Result<PathBuf, String> {
-    let path = update::download_installer(release)?;
-    if let Some(dir) = path.parent() {
-        let _ = Command::new("explorer.exe").arg(dir).spawn();
-    }
-    Ok(path)
+    let (dir, path) = update::download_installer(release)?;
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let _apartment = init_sta().map_err(|error| format!("连接 Windows Shell: {error}"))?;
+    let mut start = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(path.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut start) }.map_err(|error| format!("启动安装程序: {error}"))?;
+    // 安装程序还会读取安装包，启动成功后交给 Windows 临时文件清理。
+    let _ = dir.keep();
+    Ok(())
 }
 
 /// 系统文件对话框;取消或失败时返回 None。

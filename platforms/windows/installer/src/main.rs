@@ -18,7 +18,8 @@ fn main() {
 #[cfg(windows)]
 mod imp {
     use std::io::Write;
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
@@ -32,12 +33,18 @@ mod imp {
         RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
     };
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+    use windows::Win32::System::Threading::{
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        QueryFullProcessImageNameW, WaitForSingleObject,
+    };
     use windows::Win32::UI::Input::KeyboardAndMouse::HKL;
     use windows::Win32::UI::TextServices::{
         CLSID_TF_InputProcessorProfiles, ITfInputProcessorProfileMgr, ITfInputProcessorProfiles,
         TF_IPPMF_DISABLEPROFILE, TF_IPPMF_FORSESSION, TF_PROFILETYPE_INPUTPROCESSOR,
     };
-    use windows::core::{GUID, HSTRING, Interface, PCSTR, PCWSTR, create_instance, init_sta, w};
+    use windows::core::{
+        GUID, HSTRING, Interface, PCSTR, PCWSTR, PWSTR, create_instance, init_sta, w,
+    };
 
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const RUN_VALUE: &str = "Lueying";
@@ -84,6 +91,16 @@ mod imp {
                 trace("sign_server: done");
             }
             Some("--uninstall") => uninstall(),
+            Some("--prepare-update") => {
+                let result = args
+                    .get(1)
+                    .ok_or("缺少待更新的服务路径".to_string())
+                    .and_then(|target| request_update_shutdown(Path::new(target)));
+                if let Err(error) = result {
+                    trace(&format!("prepare_update: {error}"));
+                    std::process::exit(1);
+                }
+            }
             Some("--start-server") => {
                 // 让桌面 shell 用当前用户令牌拉起 uiAccess 服务。
                 let result = app_dir().and_then(|dir| {
@@ -308,6 +325,54 @@ Write-Output (Get-AuthenticodeSignature -FilePath $target).Status
 Get-ChildItem Cert:\LocalMachine\My, Cert:\LocalMachine\Root, Cert:\LocalMachine\TrustedPublisher |
   Where-Object { $_.Subject -eq $cn } | Remove-Item
 "#;
+
+    /// 只向将被替换的服务请求退出。Windows 安装器处理剩余的文件占用。
+    fn request_update_shutdown(target: &Path) -> Result<(), String> {
+        let Ok(mut pipe) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(pipe_name())
+        else {
+            return Ok(());
+        };
+        let mut pid = 0;
+        unsafe { GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle()), &mut pid) }
+            .map_err(|error| format!("获取服务 PID: {error}"))?;
+        let process = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                false,
+                pid,
+            )
+        }
+        .map_err(|error| format!("打开服务进程: {error}"))?;
+        let owned = unsafe { OwnedHandle::from_raw_handle(process.0) };
+
+        let mut image = [0u16; 1024];
+        let mut length = image.len() as u32;
+        unsafe {
+            QueryFullProcessImageNameW(
+                process,
+                PROCESS_NAME_WIN32,
+                PWSTR(image.as_mut_ptr()),
+                &mut length,
+            )
+        }
+        .map_err(|error| format!("查询服务程序路径: {error}"))?;
+        let image = PathBuf::from(std::ffi::OsString::from_wide(&image[..length as usize]));
+        let expected = target.canonicalize().map_err(|error| error.to_string())?;
+        let running = image.canonicalize().map_err(|error| error.to_string())?;
+        if running != expected {
+            return Ok(());
+        }
+
+        let frame =
+            lueying_protocol::encode(&Request::Shutdown).map_err(|error| error.to_string())?;
+        pipe.write_all(&frame).map_err(|error| error.to_string())?;
+        trace("prepare_update: requested server shutdown");
+        let _ = unsafe { WaitForSingleObject(HANDLE(owned.as_raw_handle()), 800) };
+        Ok(())
+    }
 
     /// 先按当前用户的管道名请服务退出,再按进程名兜底。
     /// 管理员代装时,提权进程的管道名与被安装用户不同,连不上原用户的服务;

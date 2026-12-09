@@ -12,7 +12,7 @@ use windows::Win32::UI::TextServices::{
     GUID_TFCAT_TIP_KEYBOARD, GUID_TFCAT_TIPCAP_COMLESS, GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
     GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT, GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
     GUID_TFCAT_TIPCAP_UIELEMENTENABLED, ITfCategoryMgr, ITfInputProcessorProfileMgr,
-    ITfInputProcessorProfiles,
+    ITfInputProcessorProfiles, TF_INPUTPROCESSORPROFILE, TF_PROFILETYPE_INPUTPROCESSOR,
 };
 use windows::core::{GUID, HSTRING, Interface, PCWSTR, Result, create_instance, init_sta};
 
@@ -41,16 +41,55 @@ fn clsid_key() -> String {
 }
 
 pub(crate) fn register() -> Result<()> {
-    let Some(module) = crate::module_path_file() else {
-        return Err(windows::core::Error::from(
-            windows::Win32::Foundation::E_FAIL,
-        ));
-    };
-    if let Err(error) = write_registry(&module).and_then(|()| register_profile()) {
-        let _ = unregister();
-        return Err(error);
-    }
-    Ok(())
+    let module = crate::module_path_file()
+        .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+    com_scope(|| {
+        let profiles: ITfInputProcessorProfiles =
+            create_instance(&CLSID_TF_InputProcessorProfiles)?;
+        let manager: ITfInputProcessorProfileMgr = profiles.cast()?;
+        // 同一个 profile 可以跨更新继续使用，保留用户的启用状态。
+        let exists = unsafe {
+            manager.GetProfile(
+                TF_PROFILETYPE_INPUTPROCESSOR,
+                LANGID_ZH_CN,
+                &CLSID_IME,
+                &GUID_PROFILE,
+                HKL::default(),
+                &mut TF_INPUTPROCESSORPROFILE::default(),
+            )
+        }
+        .is_ok();
+        let result = (|| {
+            write_registry(&module)?;
+            if !exists {
+                let description = wide_z(NAME);
+                let icon = wide_z(&module.to_string_lossy());
+                unsafe {
+                    manager.RegisterProfile(
+                        &CLSID_IME,
+                        LANGID_ZH_CN,
+                        &GUID_PROFILE,
+                        &description,
+                        &icon,
+                        0,
+                        HKL::default(),
+                        0,
+                        true,
+                        0,
+                    )?;
+                }
+            }
+            let category: ITfCategoryMgr = create_instance(&CLSID_TF_CategoryMgr)?;
+            for catid in CATEGORIES {
+                unsafe { category.RegisterCategory(&CLSID_IME, catid, &CLSID_IME)? };
+            }
+            Ok(())
+        })();
+        if result.is_err() && !exists {
+            let _ = unregister();
+        }
+        result
+    })
 }
 
 fn write_registry(module: &std::path::Path) -> Result<()> {
@@ -112,37 +151,6 @@ pub(crate) fn unregister() -> Result<()> {
     let clsid = HSTRING::from(clsid_key());
     let _ = unsafe { RegDeleteTreeW(HKEY_CLASSES_ROOT, &clsid) };
     Ok(())
-}
-
-fn register_profile() -> Result<()> {
-    com_scope(|| {
-        let profiles: ITfInputProcessorProfiles =
-            create_instance(&CLSID_TF_InputProcessorProfiles)?;
-        let manager: ITfInputProcessorProfileMgr = profiles.cast()?;
-        let description = wide_z(NAME);
-        let module = crate::module_path_file()
-            .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
-        let icon = wide_z(&module.to_string_lossy());
-        unsafe {
-            manager.RegisterProfile(
-                &CLSID_IME,
-                LANGID_ZH_CN,
-                &GUID_PROFILE,
-                &description,
-                &icon,
-                0,
-                HKL::default(),
-                0,
-                true,
-                0,
-            )?;
-        }
-        let category: ITfCategoryMgr = create_instance(&CLSID_TF_CategoryMgr)?;
-        for catid in CATEGORIES {
-            unsafe { category.RegisterCategory(&CLSID_IME, catid, &CLSID_IME)? };
-        }
-        Ok(())
-    })
 }
 
 fn unregister_profile() -> Result<()> {

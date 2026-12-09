@@ -1,4 +1,4 @@
-//! 在 Windows 上验证安装、拒绝覆盖安装及卸载。
+//! 在 Windows 上验证安装、覆盖更新及卸载。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -204,18 +204,42 @@ fn real_run() -> Result<String, String> {
         }
         checks.push("已加入当前用户输入法列表".into());
 
-        let mut command = Command::new(&setup);
-        command.args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-"]);
-        command.arg(format!("/DIR={}", target.display()));
-        apply_env(&mut command, &local, &appdata, &target, &trace);
-        let output = run_command("拒绝覆盖安装", &mut command, Duration::from_secs(150))?;
-        if output.status.code() != Some(7) {
+        let config = appdata.join("lueying/config.toml");
+        let config_contents = "chinese_punct = false\n";
+        std::fs::create_dir_all(config.parent().ok_or("配置路径缺少父目录")?)
+            .and_then(|()| std::fs::write(&config, config_contents))
+            .map_err(|e| format!("写更新测试配置: {e}"))?;
+        // 用第二个安装包验证版本文件更新和用户配置保留。
+        let upgrade = "9.9.9";
+        std::fs::write(payload.join("version.txt"), format!("{upgrade}\n"))
+            .map_err(|e| format!("写更新包版本: {e}"))?;
+        let upgrade_setup = compile_setup(&payload, upgrade, &dist)?;
+        run_setup(
+            "覆盖更新",
+            &upgrade_setup,
+            &target,
+            &root.join("upgrade.log"),
+            &local,
+            &appdata,
+            &trace,
+        )?;
+        let installed = std::fs::read_to_string(target.join("version.txt"))
+            .map_err(|e| format!("读安装版本: {e}"))?;
+        if installed.trim() != upgrade {
             return Err(format!(
-                "覆盖安装应在准备阶段被拒绝，实际退出码 {:?}",
-                output.status.code()
+                "更新后版本应为 {upgrade}，实际是 {}",
+                installed.trim()
             ));
         }
-        checks.push("禁止覆盖安装".into());
+        let retained =
+            std::fs::read_to_string(&config).map_err(|e| format!("读更新后的配置: {e}"))?;
+        if retained != config_contents {
+            return Err("覆盖更新改动了用户配置".into());
+        }
+        if !profile_enabled()? {
+            return Err("覆盖更新后输入法不可用".into());
+        }
+        checks.push("已覆盖更新并保留用户配置和输入法配置".into());
 
         phase("卸载");
         uninstall(&target, &root, &local, &appdata, &trace)?;
@@ -394,7 +418,6 @@ fn run_setup(
             "/VERYSILENT",
             "/SUPPRESSMSGBOXES",
             "/NORESTART",
-            "/NOCLOSEAPPLICATIONS",
             "/LANG=chinesesimplified",
         ])
         .arg(format!("/DIR={}", target.display()))

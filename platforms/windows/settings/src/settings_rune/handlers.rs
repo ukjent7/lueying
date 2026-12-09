@@ -156,20 +156,15 @@ pub(super) fn confirm(s: &mut State, action: ConfirmAction) {
             s.core.settings.say(Notice::Info, "正在下载安装包");
             if let Some(handle) = ui_handle() {
                 let spawned = rune::task::spawn("settings-update", move || {
-                    let result = actions::download_installer(&release);
-                    handle.update(move |s: &mut State, _| match result {
-                        Ok(path) => s.core.settings.say(
-                            Notice::Success,
-                            format!(
-                                "已下载到 {}。请先卸载当前版本，再运行安装包。",
-                                path.display()
-                            ),
-                        ),
-                        Err(error) => s
-                            .core
-                            .settings
-                            .say(Notice::Error, format!("更新失败: {error}")),
-                    });
+                    if let Err(error) = actions::download_and_run_installer(&release) {
+                        handle.update(move |s: &mut State, _| {
+                            s.core
+                                .settings
+                                .say(Notice::Error, format!("更新失败: {error}"));
+                        });
+                    } else {
+                        handle.close();
+                    }
                 });
                 if let Err(error) = spawned {
                     s.core
@@ -369,12 +364,16 @@ pub(super) fn confirm_install(s: &mut State) {
     let Some(release) = s.core.release.clone() else {
         return;
     };
+    let mut message = format!(
+        "安装掠影 {}？\n\n设置会验证安装包并启动更新，随后关闭此窗口。",
+        release.version
+    );
+    if s.core.settings.cfg != s.core.settings.saved {
+        message.push_str("\n\n你有未保存的设置。可以取消并保存后再更新。");
+    }
     s.overlay = Overlay::Confirm {
-        title: "检查更新".into(),
-        message: format!(
-            "下载掠影 {}？\n\n校验后会打开下载目录。请先卸载当前版本，再运行安装包。",
-            release.version
-        ),
+        title: "安装更新".into(),
+        message,
         action: ConfirmAction::Install,
     };
 }
