@@ -145,7 +145,7 @@ pub fn normalize(cfg: &mut AppConfig, scripts: &[ScriptEntry]) -> usize {
             continue;
         };
         for setting in &script.settings {
-            // 密钥只进私密存储;配置里旧版本留下的值在保存时清掉。
+            // 密钥只写入私密存储。
             if setting.is_secret() {
                 if table.remove(setting.key()).is_some() {
                     removed += 1;

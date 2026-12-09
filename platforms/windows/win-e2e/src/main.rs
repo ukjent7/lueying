@@ -3,6 +3,11 @@
 //! 再切英文打 ASCII、切回中文验证全局模式。产物 target/win-e2e-report.md。
 
 fn main() {
+    #[cfg(not(windows))]
+    {
+        eprintln!("此 E2E 需要 Windows");
+        std::process::exit(1);
+    }
     #[cfg(windows)]
     {
         // `install` 子命令跑安装/卸载冒烟,无参数跑 TSF 全链路。

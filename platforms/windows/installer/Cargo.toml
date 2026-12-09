@@ -16,7 +16,6 @@ path = "src/main.rs"
 lueying-protocol = { path = "../../../crates/protocol" }
 windows = { workspace = true, features = [
     "Win32_Foundation",
-    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_System_Pipes",

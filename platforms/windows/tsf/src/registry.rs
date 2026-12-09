@@ -1,20 +1,18 @@
 //! 自注册:COM InprocServer32(HKCR,regsvr32 要管理员)+ TSF profile 与能力类别。
 //! 缺少沉浸式等能力声明时,Win10/11 的输入切换器会把这个输入法过滤掉(装上又消失)。
 
-use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::Foundation::{ERROR_SUCCESS, RPC_E_CHANGED_MODE};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CLASSES_ROOT, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
     RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::HKL;
 use windows::Win32::UI::TextServices::{
-    CLSID_TF_CategoryMgr, CLSID_TF_InputProcessorProfiles, GUID_TFCAT_CATEGORY_OF_TIP,
-    GUID_TFCAT_DISPLAYATTRIBUTEPROPERTY, GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
+    CLSID_TF_CategoryMgr, CLSID_TF_InputProcessorProfiles, GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
     GUID_TFCAT_TIP_KEYBOARD, GUID_TFCAT_TIPCAP_COMLESS, GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
-    GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT, GUID_TFCAT_TIPCAP_SECUREMODE,
-    GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT, GUID_TFCAT_TIPCAP_UIELEMENTENABLED, ITfCategoryMgr,
-    ITfInputProcessorProfileMgr, ITfInputProcessorProfiles, TF_INPUTPROCESSORPROFILE,
-    TF_PROFILETYPE_INPUTPROCESSOR,
+    GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT, GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
+    GUID_TFCAT_TIPCAP_UIELEMENTENABLED, ITfCategoryMgr, ITfInputProcessorProfileMgr,
+    ITfInputProcessorProfiles,
 };
 use windows::core::{GUID, HSTRING, Interface, PCWSTR, Result, create_instance, init_sta};
 
@@ -30,17 +28,13 @@ const CATEGORIES: &[GUID] = &[
     GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
 ];
 
-/// 声明过又撤销的能力,注册时一并清掉,升级不会留下旧声明。
-///
-/// - 安全桌面:本 DLL 会自拉常驻服务,从用户可写目录执行进程会变成 SYSTEM
-///   提权面;未做安全模式隔离前不声明。
-/// - `CATEGORY_OF_TIP` / `DISPLAYATTRIBUTEPROPERTY`:微软拼音、微信输入法、
-///   青简都不声明这两项,本服务也用不到,声明只会留下多余的类别项。
-const REVOKED_CATEGORIES: &[GUID] = &[
-    GUID_TFCAT_TIPCAP_SECUREMODE,
-    GUID_TFCAT_CATEGORY_OF_TIP,
-    GUID_TFCAT_DISPLAYATTRIBUTEPROPERTY,
-];
+struct RegistryKey(HKEY);
+
+impl Drop for RegistryKey {
+    fn drop(&mut self) {
+        let _ = unsafe { RegCloseKey(self.0) };
+    }
+}
 
 fn clsid_key() -> String {
     format!("CLSID\\{CLSID_STR}")
@@ -52,22 +46,23 @@ pub(crate) fn register() -> Result<()> {
             windows::Win32::Foundation::E_FAIL,
         ));
     };
-    write_registry(&module)?;
-    register_profile()
+    if let Err(error) = write_registry(&module).and_then(|()| register_profile()) {
+        let _ = unregister();
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn write_registry(module: &std::path::Path) -> Result<()> {
     let base = create_key(HKEY_CLASSES_ROOT, &clsid_key())?;
-    set_string(base, "", NAME)?;
-    let inproc = create_key(base, "InprocServer32")?;
-    set_string(inproc, "", &module.to_string_lossy())?;
-    set_string(inproc, "ThreadingModel", "Apartment")?;
-    let _ = unsafe { RegCloseKey(inproc) };
-    let _ = unsafe { RegCloseKey(base) };
+    set_string(base.0, "", NAME)?;
+    let inproc = create_key(base.0, "InprocServer32")?;
+    set_string(inproc.0, "", &module.to_string_lossy())?;
+    set_string(inproc.0, "ThreadingModel", "Apartment")?;
     Ok(())
 }
 
-fn create_key(parent: HKEY, subkey: &str) -> Result<HKEY> {
+fn create_key(parent: HKEY, subkey: &str) -> Result<RegistryKey> {
     let subkey = HSTRING::from(subkey);
     let mut key = HKEY::default();
     let err = unsafe {
@@ -84,7 +79,7 @@ fn create_key(parent: HKEY, subkey: &str) -> Result<HKEY> {
         )
     };
     if err == ERROR_SUCCESS {
-        Ok(key)
+        Ok(RegistryKey(key))
     } else {
         Err(err.into())
     }
@@ -124,61 +119,27 @@ fn register_profile() -> Result<()> {
         let profiles: ITfInputProcessorProfiles =
             create_instance(&CLSID_TF_InputProcessorProfiles)?;
         let manager: ITfInputProcessorProfileMgr = profiles.cast()?;
-        let mut existing = TF_INPUTPROCESSORPROFILE::default();
-        let exists = unsafe {
-            manager.GetProfile(
-                TF_PROFILETYPE_INPUTPROCESSOR,
-                LANGID_ZH_CN,
+        let description = wide_z(NAME);
+        let module = crate::module_path_file()
+            .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+        let icon = wide_z(&module.to_string_lossy());
+        unsafe {
+            manager.RegisterProfile(
                 &CLSID_IME,
+                LANGID_ZH_CN,
                 &GUID_PROFILE,
+                &description,
+                &icon,
+                0,
                 HKL::default(),
-                &mut existing,
-            )
-        }
-        .is_ok();
-        // Register/RegisterProfile 在 profile 已存在时返回失败;升级重跑
-        // DllRegisterServer 不能因此整体报错,否则类别更新也会被跳过。
-        let _ = unsafe { profiles.Register(&CLSID_IME) };
-        if !exists {
-            let description = wide_z(NAME);
-            let icon_file = crate::module_path_file()
-                .map(|path| wide_z(&path.to_string_lossy()))
-                .unwrap_or_else(|| vec![0u16]);
-            let registered = unsafe {
-                manager.RegisterProfile(
-                    &CLSID_IME,
-                    LANGID_ZH_CN,
-                    &GUID_PROFILE,
-                    &description,
-                    &icon_file,
-                    0,
-                    HKL::default(),
-                    0,
-                    true,
-                    0,
-                )
-            };
-            if registered.is_err() {
-                // AddLanguageProfile 按 null 扫描读字符串,不补 0 会多读相邻内存。
-                let icon = vec![0u16];
-                unsafe {
-                    profiles.AddLanguageProfile(
-                        &CLSID_IME,
-                        LANGID_ZH_CN,
-                        &GUID_PROFILE,
-                        &description,
-                        &icon,
-                        0,
-                    )?;
-                }
-            }
+                0,
+                true,
+                0,
+            )?;
         }
         let category: ITfCategoryMgr = create_instance(&CLSID_TF_CategoryMgr)?;
         for catid in CATEGORIES {
             unsafe { category.RegisterCategory(&CLSID_IME, catid, &CLSID_IME)? };
-        }
-        for catid in REVOKED_CATEGORIES {
-            let _ = unsafe { category.UnregisterCategory(&CLSID_IME, catid, &CLSID_IME) };
         }
         Ok(())
     })
@@ -187,7 +148,7 @@ fn register_profile() -> Result<()> {
 fn unregister_profile() -> Result<()> {
     com_scope(|| {
         if let Ok(category) = create_instance::<ITfCategoryMgr>(&CLSID_TF_CategoryMgr) {
-            for catid in CATEGORIES.iter().chain(REVOKED_CATEGORIES) {
+            for catid in CATEGORIES {
                 let _ = unsafe { category.UnregisterCategory(&CLSID_IME, catid, &CLSID_IME) };
             }
         }
@@ -198,7 +159,6 @@ fn unregister_profile() -> Result<()> {
                 if let Ok(manager) = profiles.cast::<ITfInputProcessorProfileMgr>() {
                     let _ = manager.UnregisterProfile(&CLSID_IME, LANGID_ZH_CN, &GUID_PROFILE, 0);
                 }
-                let _ = profiles.RemoveLanguageProfile(&CLSID_IME, LANGID_ZH_CN, &GUID_PROFILE);
                 let _ = profiles.Unregister(&CLSID_IME);
             }
         }
@@ -208,7 +168,11 @@ fn unregister_profile() -> Result<()> {
 
 /// regsvr32 一般已初始化过 COM;已是别的套间模式(RPC_E_CHANGED_MODE)就不配对反初始化。
 fn com_scope<T>(body: impl FnOnce() -> Result<T>) -> Result<T> {
-    let _apartment = init_sta().ok();
+    let _apartment = match init_sta() {
+        Ok(apartment) => Some(apartment),
+        Err(error) if error.code() == RPC_E_CHANGED_MODE => None,
+        Err(error) => return Err(error),
+    };
     body()
 }
 

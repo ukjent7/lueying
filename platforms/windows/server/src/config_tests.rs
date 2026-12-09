@@ -14,62 +14,18 @@ fn load_text(_name: &str, text: &str) -> AppConfig {
 }
 
 #[test]
-fn retired_candidate_materials_load_and_save_as_supported_choices() {
-    for (index, (old_material, old_ceramic, expected)) in [
-        ("milk-glass", "white", UiMaterial::Glass),
-        ("ceramic", "white", UiMaterial::Ceramic),
-        ("ceramic", "blue", UiMaterial::Ceramic),
-        ("ceramic-white", "white", UiMaterial::Ceramic),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let path = temp(&format!("retired-material-{index}.toml"));
-        std::fs::write(
-            &path,
-            format!("ui_material = '{old_material}'\nui_ceramic = '{old_ceramic}'\nui_glass_frost = 0.7\n"),
-        )
-        .unwrap();
-        let cfg = load(&path);
-        assert!(cfg.config_issues.is_empty(), "{:?}", cfg.config_issues);
-        assert_eq!(cfg.ui_material, expected);
-        save(&path, &cfg, &cfg).unwrap();
-        let table: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
-        assert!(!table.contains_key("ui_ceramic"));
-        assert_eq!(table["ui_material"].as_str(), Some(expected.as_str()));
-        assert_eq!(table["ui_glass_frost"].as_float(), Some(0.7));
-        std::fs::remove_file(path).unwrap();
-    }
-}
-
-#[test]
-fn rerank_models_survives_a_config_save_and_unknown_values_keep_the_default() {
-    let cfg = load_text(
-        "model-profile",
-        "rerank_models = \"25m\"\nrerank_25m_idle_secs = 30\n",
-    );
-    assert_eq!(cfg.rerank_models, RerankModels::Only25M);
-    let path = temp("model-profile.toml");
-    save(&path, &AppConfig::default(), &cfg).expect("write configuration");
-    let saved = load(&path);
-    assert_eq!(saved.rerank_models, RerankModels::Only25M);
-    assert_eq!(saved.rerank_25m_idle_secs, 30);
-    std::fs::remove_file(path).expect("remove test configuration");
-    let cfg = load_text(
-        "invalid-model-profile",
-        "rerank_models = \"wrong\"\nrerank_25m_idle_secs = -1\npage_size = 7",
-    );
-    assert_eq!(cfg.rerank_models, RerankModels::Unified);
-    assert_eq!(cfg.rerank_25m_idle_secs, 0);
-    assert_eq!(cfg.page_size, 7);
-
-    let cfg = load_text("model-profile-unified", "rerank_models = \"unified\"\n");
-    assert_eq!(cfg.rerank_models, RerankModels::Unified);
-    let path = temp("model-profile-unified.toml");
-    save(&path, &AppConfig::default(), &cfg).expect("write configuration");
-    let saved = load(&path);
-    assert_eq!(saved.rerank_models, RerankModels::Unified);
-    std::fs::remove_file(path).expect("remove test configuration");
+fn save_preserves_a_malformed_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let original = "page_size = [\n";
+    std::fs::write(&path, original).unwrap();
+    let before = AppConfig::default();
+    let after = AppConfig {
+        page_size: 7,
+        ..before.clone()
+    };
+    assert!(save(&path, &before, &after).is_err());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), original);
 }
 
 #[test]
@@ -159,19 +115,15 @@ fn valid_script_id_boundaries() {
 }
 
 #[test]
-fn ocr_engine_parses_aliases() {
+fn ocr_engine_uses_current_names() {
     assert_eq!(load_text("ocr-default", "").ocr_backend, OcrBackend::System);
-    for value in ["ppocr", "pp-ocr", "paddle"] {
-        let cfg = load_text(
-            &format!("ocr-{value}"),
-            &format!("ocr_engine = {}\n", toml_string(value)),
-        );
-        assert_eq!(cfg.ocr_backend, OcrBackend::Ppocr, "{value}");
-    }
     assert_eq!(
-        load_text("ocr-unknown", "ocr_engine = \"magic\"\n").ocr_backend,
-        OcrBackend::System
+        load_text("ocr-ppocr", "ocr_engine = \"ppocr\"\n").ocr_backend,
+        OcrBackend::Ppocr
     );
+    for value in ["pp-ocr", "paddle", "magic"] {
+        assert_eq!(OcrBackend::parse(value), None);
+    }
 }
 
 #[test]
@@ -304,8 +256,14 @@ limit = 3
 }
 
 #[test]
-fn toml_schema_rejects_unknown_keys() {
-    assert!(toml::from_str::<crate::config_file::FileConfig>("nope = 1").is_err());
+fn toml_schema_reports_unknown_keys_without_ignoring_current_settings() {
+    let file = toml::from_str("unrecognized = 1\npage_size = 7").unwrap();
+    let mut cfg = AppConfig::default();
+    let mut issues = Vec::new();
+    crate::config_file::apply(&mut cfg, file, "config.toml", &mut issues);
+    assert_eq!(cfg.page_size, 7);
+    assert_eq!(issues.len(), 1);
+    assert!(issues[0].message.contains("unrecognized"));
     assert!(toml::from_str::<crate::config_file::FileConfig>("page_size = \"big\"").is_err());
 }
 

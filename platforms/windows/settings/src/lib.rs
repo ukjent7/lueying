@@ -11,7 +11,6 @@ pub mod ext_cli;
 pub mod ext_install;
 pub mod ext_secret;
 pub mod ext_store;
-pub mod models;
 pub mod net;
 pub mod settings;
 #[cfg_attr(not(windows), allow(dead_code))]

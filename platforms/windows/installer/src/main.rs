@@ -1,10 +1,9 @@
 //! 当前用户辅助程序。机器级安装(复制文件、注册 TSF、卸载项)由 Inno Setup
 //! 完成;uiAccess 本体的机器级签名由本程序的提权路径(`--sign-server`)完成。
 //! 这里还处理必须落在发起安装的用户名下的状态:输入法列表、自启动项,
-//! 以及升级/卸载前停止常驻服务。
+//! 以及卸载前停止常驻服务。
 //!
-//! `--sign-server` 由安装包的 `[Run]`(提权上下文)调用;`--install` 由
-//! `[Run] runasoriginaluser` 调用;`--uninstall` 由卸载器提权调用。
+//! 安装包提权调用 `--sign-server`，以原用户身份调用 `--install`。
 //! 程序没有控制台输出,失败信息写入 `LUEYING_INSTALL_TRACE`。
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -19,7 +18,6 @@ fn main() {
 #[cfg(windows)]
 mod imp {
     use std::io::Write;
-    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
@@ -27,7 +25,6 @@ mod imp {
 
     use lueying_protocol::{Request, pipe_name};
     use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, FreeLibrary, HANDLE};
-    use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows::Win32::System::Pipes::{GetNamedPipeServerProcessId, WaitNamedPipeW};
     use windows::Win32::System::Registry::{
@@ -52,7 +49,7 @@ mod imp {
     const PROFILE_ID: &str =
         "0804:{8FFECD5B-DBA4-480C-9749-FECDCAA8FA17}{76F58072-AB35-4AA7-BA2D-324F994587DB}";
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    /// 自签名代码签名证书主题;升级按主题复用,卸载按主题清理。
+    /// 自签名代码签名证书主题，用于签名及卸载清理。
     const CERT_SUBJECT: &str = "CN=lueying dev";
 
     /// 安装包与更新器都看不到控制台输出;设置 `LUEYING_INSTALL_TRACE` 后把
@@ -87,33 +84,20 @@ mod imp {
                 trace("sign_server: done");
             }
             Some("--uninstall") => uninstall(),
-            Some("--stop-server") => {
-                stop_server();
-                trace("stop_server: done");
-            }
             Some("--start-server") => {
-                // 带 uiAccess 清单的 server 只能由普通过滤令牌拉起;本辅助
-                // 程序在提权安装器里被调用时自身也是提权令牌,ShellExecuteEx
-                // 拉起会把提权身份带给 server——管道属主落成 Administrators,
-                // 普通应用的按键全被 ACCESS_DENIED 挡在门外(唯有 AppContainer
-                // 宿主能连)。让 explorer 代拉:桌面 shell 是用户中完整性进程,
-                // 经它起的子进程一定是合格的普通过滤令牌。
-                match app_dir() {
-                    Ok(dir) => {
-                        let exe = dir.join("lueying-server.exe");
-                        let spawned = std::process::Command::new("explorer.exe")
-                            .arg(&exe)
-                            .spawn()
-                            .map_err(|e| e.to_string());
-                        match spawned {
-                            Err(error) => trace(&format!("start_server: 失败: {error}")),
-                            Ok(_) => trace("start_server: done"),
-                        }
-                    }
-                    Err(error) => trace(&format!("start_server: {error}")),
+                // 让桌面 shell 用当前用户令牌拉起 uiAccess 服务。
+                let result = app_dir().and_then(|dir| {
+                    Command::new("explorer.exe")
+                        .arg(dir.join("lueying-server.exe"))
+                        .spawn()
+                        .map_err(|error| error.to_string())
+                });
+                if let Err(error) = result {
+                    trace(&format!("start_server: 失败: {error}"));
+                    std::process::exit(1);
                 }
+                trace("start_server: done");
             }
-            Some("--prune") => prune(),
             _ => {
                 trace(&format!("helper: 未知参数 {args:?}"));
                 std::process::exit(2);
@@ -133,21 +117,8 @@ mod imp {
         // 不在这里拉起服务:本程序可能随安装器提权运行,拉起来的服务会带管理员
         // 令牌,普通应用里的 TSF 查不到它的映像名,按假服务拒连,所有键直通。
         // 服务由 TSF 在激活/首次按键时按宿主自己的权限拉起。
-        fetch_models(&target);
         trace("install: done");
         Ok(())
-    }
-
-    /// 重排模型不随安装包分发:装完在后台补齐,下完由设置窗让服务带新模型重启。
-    /// 词典与搭配表随包,断网装完也能打字,模型随后补上。
-    fn fetch_models(target: &Path) {
-        if let Err(error) = lueying_protocol::spawn_detached_args(
-            &target.join("lueying-settings.exe"),
-            &["models", "fetch"],
-            Some(target),
-        ) {
-            trace(&format!("install: spawn models fetch failed: {error}"));
-        }
     }
 
     fn uninstall() {
@@ -159,73 +130,7 @@ mod imp {
         remove_registry();
         trace("uninstall: cert");
         remove_code_sign_cert();
-        trace("uninstall: prune");
-        prune_on_uninstall();
         trace("uninstall: done");
-    }
-
-    /// 删除旧版 TSF 组件:版本化遗留与升级时改名让路的 .previous。
-    /// 被宿主加载的文件删不掉,留给下次安装;失败不报错。
-    fn prune() {
-        let Ok(target) = app_dir() else {
-            return;
-        };
-        prune_old_dlls(&target, "lueying_tsf.dll");
-    }
-
-    /// 卸载后再没有「下次安装」来收尾:删不掉的 TSF 组件直接排进重启删除队列。
-    /// profile 激活后系统宿主会长期加载本 DLL,改名让路的 .previous 同样删不掉。
-    fn prune_on_uninstall() {
-        let Ok(target) = app_dir() else {
-            return;
-        };
-        let Ok(entries) = std::fs::read_dir(&target) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            let lower = name.to_ascii_lowercase();
-            // 主 DLL 留给 Inno 的 regserver 注销与 uninsrestartdelete:
-            // [UninstallRun] 先于 regsvr32 /u 执行,这里删掉会让注销找不到文件。
-            if name.eq_ignore_ascii_case("lueying_tsf.dll") {
-                continue;
-            }
-            if !lower.starts_with("lueying_tsf")
-                || !(lower.ends_with(".dll") || lower.ends_with(".dll.previous"))
-            {
-                continue;
-            }
-            let path = entry.path();
-            if std::fs::remove_file(&path).is_ok() {
-                continue;
-            }
-            let wide: Vec<u16> = path
-                .as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            let scheduled =
-                unsafe { MoveFileExW(PCWSTR(wide.as_ptr()), None, MOVEFILE_DELAY_UNTIL_REBOOT) }
-                    .is_ok();
-            trace(&format!("uninstall: 重启删除 {name} = {scheduled}"));
-        }
-    }
-
-    fn prune_old_dlls(target: &Path, keep: &str) {
-        let Ok(entries) = std::fs::read_dir(target) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            let lower = name.to_ascii_lowercase();
-            if name.eq_ignore_ascii_case(keep)
-                || !lower.starts_with("lueying_tsf")
-                || !(lower.ends_with(".dll") || lower.ends_with(".dll.previous"))
-            {
-                continue;
-            }
-            let _ = std::fs::remove_file(entry.path());
-        }
     }
 
     fn app_dir() -> Result<PathBuf, String> {

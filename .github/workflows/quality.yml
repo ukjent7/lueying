@@ -115,7 +115,7 @@ jobs:
           echo "LUEYING_FIXTURE_WASM=$PWD/target/fixture-a.wasm" >> "$GITHUB_ENV"
           echo "LUEYING_FIXTURE_B_WASM=$PWD/target/fixture-b.wasm" >> "$GITHUB_ENV"
       - name: 主词典 E2E + 候选准确率基准
-        run: cargo run -p lueying-bench --release --locked -- --dict data/main.pyd --gram data/collocation.bin --rerank-dir data/rerank ${{ inputs.full && '--bench' || '--bench-fast' }}
+        run: cargo run -p lueying-bench --release --locked -- --dict data/main.pyd4 --gram data/collocation.bin --rerank-dir data/rerank ${{ inputs.full && '--bench' || '--bench-fast' }}
       - name: 报告摘要
         if: always()
         shell: bash
@@ -164,7 +164,7 @@ jobs:
         if: steps.dict-cache.outputs.cache-hit != 'true'
         run: bash tools/fetch_rerank.sh data/rerank
       - name: 学习模拟
-        run: cargo run -p lueying-bench --release --locked -- learn-sim --dict data/main.pyd --gram data/collocation.bin --rerank-dir data/rerank ${{ inputs.full && '--full' || '' }}
+        run: cargo run -p lueying-bench --release --locked -- learn-sim --dict data/main.pyd4 --gram data/collocation.bin --rerank-dir data/rerank ${{ inputs.full && '--full' || '' }}
       - name: 报告摘要
         if: always()
         shell: bash

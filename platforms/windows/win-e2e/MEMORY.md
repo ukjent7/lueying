@@ -2,9 +2,9 @@
 
 Use an interactive Windows desktop, a release build of the current server and a
 disposable staging directory. Build the test server with `LUEYING_NO_UIACCESS=1`
-so it can run outside the signed install directory. Place `main.pyd`,
+so it can run outside the signed install directory. Place `main.pyd4`,
 `collocation.bin` and `lueying-ext-host.exe` beside it. Point the probe at a
-directory with both production models. Do not run the installed server binary
+directory with `rerank-unified.safetensors` and `rerank-head.safetensors`. Do not run the installed server binary
 or run from a service desktop.
 
 ```powershell
@@ -18,7 +18,7 @@ if ($LASTEXITCODE) { throw "glass failed" }
 
 The probe creates a new profile and pipe per run, suppresses the global input
 hook/TSF bridge, and sends fixed input through the real server protocol. It
-checks both rerankers ran, composition and commits worked, the toolbar and
+checks the unified reranker ran, composition and commits worked, the toolbar and
 candidate window were actually visible in **the child's PID**, and the candidate
 window hid after use. The profile path printed at startup contains its log. It
 does not register a DLL, inject global keystrokes, or write personal settings.

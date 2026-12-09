@@ -21,6 +21,7 @@ use crate::host::pack::{self, Pack, Poll};
 use crate::host::{SceneIn, ScenePatch};
 use crate::manifest::consent::ConsentBook;
 use crate::manifest::{Manifest, Service, When};
+use crate::proto::link::PATCH_TIMEOUT;
 
 /// 命令包空闲多久卸载 Wasm worker。
 pub const IDLE_UNLOAD: Duration = Duration::from_secs(30);
@@ -276,30 +277,21 @@ impl Runtime {
         if scene.private && to.is_none() {
             return None;
         }
+        let receives = |slot: &Slot| to.is_none_or(|ids| ids.contains(&slot.id));
+        for index in 0..self.slots.len() {
+            let slot = &self.slots[index];
+            if receives(slot) && slot.resident && slot.pack.is_none() && slot.error.is_none() {
+                // Cold compilation runs before the deadline for guest callbacks.
+                let _ = self.ensure(index);
+            }
+        }
+        let deadline = Instant::now() + PATCH_TIMEOUT;
         let mut merged: Option<ScenePatch> = None;
-        for slot in &mut self.slots {
-            if to.is_some_and(|ids| !ids.contains(&slot.id)) {
-                continue;
-            }
-            if slot.pack.is_none() {
-                // 常驻包加载失败后不再每帧重试:修好文件或改配置才再试。
-                if !slot.resident || slot.error.is_some() {
-                    continue;
-                }
-                match Pack::load_with_gate(&slot.dir, Arc::clone(&self.services), self.gate.clone())
-                {
-                    Ok(pack) => {
-                        slot.pack = Some(pack);
-                        slot.error = None;
-                        slot.last_used = Instant::now();
-                    }
-                    Err(error) => {
-                        slot.error = Some(error);
-                        continue;
-                    }
-                }
-            }
-            let patch = slot.pack.as_mut().and_then(|pack| pack.dispatch(scene));
+        for slot in self.slots.iter_mut().filter(|slot| receives(slot)) {
+            let patch = slot
+                .pack
+                .as_mut()
+                .and_then(|pack| pack.dispatch_until(scene, deadline));
             if let Some(patch) = patch {
                 merged = Some(match merged {
                     Some(mut current) => {

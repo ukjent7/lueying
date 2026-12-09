@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""掠影词典构建：语料统计 + 拼音词表 → 多档 TSV、PYD2 和 PYD3。
+"""掠影词典构建：语料统计 + 拼音词表 → 多档 TSV 和 PYD4。
 
 根据语料统计选词并计算词频。读音由词级词表（phrase-pinyin-data、CC-CEDICT）提供，
 缺少整词读音时按最长匹配拼接。词典档位由同一条效用排序截断：
@@ -20,7 +20,7 @@ import math
 import os
 import pickle
 import re
-import struct
+import tempfile
 import sys
 import unicodedata
 import zlib
@@ -30,7 +30,6 @@ from legal_syllables import LEGAL_SYLLABLES
 from pyd3 import MAX_SYL, pack_pyd3
 from pyd4 import pack_pyd4
 
-MAGIC = b"PYD2\x00\x00\x00\x01"
 HANZI = re.compile(r"^[一-鿿]+$")
 HANZI_RUN = re.compile("[\u4e00-\u9fff]+")
 MAX_LEN = 10
@@ -314,7 +313,7 @@ class Lexicon:
 
     def __init__(self, paths: list[str], weights: list[float], min_count: int, min_df: int,
                  web_df: int = WEB_MIN_DF, web: set[str] = frozenset(),
-                 known: set[str] = frozenset()):
+                 known: set[str] = frozenset(), *, spike_scheme: str, excess: float):
         self.p: dict[str, float] = defaultdict(float)
         self.supported: set[str] = set()
         # 各来源观测到的词次总数（未加权），用来给「语料里一次没出现」的词一个显式先验。
@@ -335,12 +334,12 @@ class Lexicon:
                 share = count / tokens
                 if spiky:
                     bound = max(reference[word] * SPIKE, LONE)
-                    if scheme == "raw":
+                    if spike_scheme == "raw":
                         pass
-                    elif scheme == "soft":
+                    elif spike_scheme == "soft":
                         # 超出封顶的部分按 excess 线性折扣保留。
                         share = min(share, bound) + excess * max(share - bound, 0.0)
-                    elif scheme == "pow":
+                    elif spike_scheme == "pow":
                         # 超出部分按幂律收缩：bound·(share/bound)^excess。
                         # 极端尖峰（30~1000 倍，模板签名）被压在 bound 的小倍数上；
                         # 5~20 倍的真高频词按比例多留住证据。
@@ -469,29 +468,6 @@ def necessity(entries: dict[str, list[tuple[str, float]]], p: dict[str, float]) 
     return result
 
 
-def pack_pyd(entries: list[tuple[str, str, int]], path: str) -> None:
-    """PYD2：记录 14 字节，相邻同键共用字符串，签名表只存下标（与 crates/dict 同构）。"""
-    data = bytearray()
-    recs = bytearray()
-    last_key, key_off = None, 0
-    for word, key, freq in entries:
-        wb, kb = word.encode(), key.encode()
-        word_off = len(data)
-        data += wb
-        if key != last_key:
-            key_off = len(data)
-            data += kb
-            last_key = key
-        recs += struct.pack("<IIIBB", word_off, key_off, min(freq, 0xFFFFFFFF), len(wb), len(kb))
-    order = sorted(range(len(entries)),
-                   key=lambda i: ("".join(s[0] for s in entries[i][1].split("'")), i))
-    with open(path, "wb") as f:
-        f.write(MAGIC + struct.pack("<II", len(entries), len(data)))
-        f.write(recs)
-        f.write(data)
-        f.write(struct.pack(f"<{len(order)}I", *order))
-
-
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--stats", nargs="+", required=True, help="各来源统计，文件名去掉 .pkl 就是源标签")
@@ -584,7 +560,8 @@ def main() -> int:
     # 它们抬成高频词；它们仍可作为候选，只按社区词库先验排在后面。
     strong = set(cedict_common) | agreed
     lex = Lexicon(args.stats, weights, args.min_count, args.min_df,
-                  web_df=args.min_df_web, web=set(args.web), known=strong)
+                  web_df=args.min_df_web, web=set(args.web), known=strong,
+                  spike_scheme=args.spike_scheme, excess=args.excess)
     p = lex.p
 
     # 单字全收规范读音，以 pinyin-data 的顺序给常见读音更高的权重。
@@ -692,27 +669,23 @@ def main() -> int:
         with open(f"{args.out}/main-{tag}.tsv", "w", encoding="utf-8") as f:
             for word, key, freq in entries:
                 f.write(f"{word}\t{freq}\t{key}\n")
-        pack_pyd(entries, f"{args.out}/main-{tag}.pyd")
-        packed3 = pack_pyd3(entries, f"{args.out}/main-{tag}.pyd3", primary)
-        # PYD4 从刚写出的 .pyd3 转码：词池定长 3 字节/字，体积约为 PYD3 的一半，
-        # 读取端零拷贝借用不变；编码完自带逐条等价校验。
-        packed4 = pack_pyd4(f"{args.out}/main-{tag}.pyd3", f"{args.out}/main-{tag}.pyd4")
+        # PYD3 是编码器的中间文件。输出目录只保存最终词典。
+        with tempfile.TemporaryDirectory(dir=args.out) as scratch:
+            intermediate = os.path.join(scratch, "main.pyd3")
+            pack_pyd3(entries, intermediate, primary)
+            packed = pack_pyd4(intermediate, f"{args.out}/main-{tag}.pyd4")
         # 未观测词单独落盘：它们的 freq 是先验不是观测，审查和后续分层都要用。
         with open(f"{args.out}/unseen-{tag}.tsv", "w", encoding="utf-8") as f:
             for word in sorted(w for w in chosen if w in unseen_words):
                 f.write(f"{word}\n")
-        mib = os.path.getsize(f"{args.out}/main-{tag}.pyd") / 2**20
-        mib3 = packed3["bytes"] / 2**20
-        report[tag] = {"entries": len(entries), "mib": round(mib, 2),
-                       "words": len({w for w, _, _ in entries}),
-                       "pyd3": {"words": packed3["words"], "records": packed3["records"],
-                                "buckets": packed3["buckets"], "exceptions": packed3["exceptions"],
-                                "mib": round(mib3, 2)},
-                       "pyd4": {"words": packed4["words"], "records": packed4["records"],
-                                "buckets": packed4["buckets"], "mib": round(packed4["mib"], 2)}}
-        print(f"[pack] {tag} entries={len(entries)} {mib:.2f} MiB "
-              f"| pyd3 {packed3['words']} 词 {mib3:.2f} MiB "
-              f"| pyd4 {packed4['words']} 词 {packed4['mib']:.2f} MiB", flush=True)
+        report[tag] = {
+            "entries": len(entries),
+            "words": len({word for word, _, _ in entries}),
+            "mib": round(packed["mib"], 2),
+            "pyd4": packed,
+        }
+        print(f"[pack] {tag} entries={len(entries)} | PYD4 {packed['words']} 词 {packed['mib']:.2f} MiB",
+              flush=True)
     with open(f"{args.out}/build_report.json", "w", encoding="utf-8") as f:
         json.dump({"tiers": report, "candidates": len(candidates), "redundant": redundant,
                    "mix": dict(zip(map(os.path.basename, args.stats), weights)),

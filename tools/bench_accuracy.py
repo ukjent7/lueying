@@ -655,6 +655,10 @@ def merge(args: argparse.Namespace) -> int:
         contract = parts[0]["contract"]
         if contract.get("protocol") != PROTOCOL or contract.get("reference_revision") != BASE_REV:
             raise ValueError("partial contract has an unexpected protocol or reference revision")
+        for arm in ("base", "head"):
+            hashes = {part[f"{arm}_binary"] for part in parts}
+            if len(hashes) != 1 or not all(isinstance(value, str) and value for value in hashes):
+                raise ValueError(f"partial {arm} binary differs or is missing")
         total = parts[0]["shard"][1]
         seen = {}
         base = {}
@@ -684,9 +688,7 @@ def merge(args: argparse.Namespace) -> int:
         validate(base, expected)
         validate(head, expected)
         report = report_head(suite, cases, contract, overlap)
-        report += [f"- Shards: {total}; merged {len(base)} base / {len(head)} head rows; "
-                   f"head binaries: {len({p['head_binary'] for p in parts})}; "
-                   f"base binaries: {len({p['base_binary'] for p in parts})}.", ""]
+        report += [f"- Shards: {total}; merged {len(base)} base / {len(head)} head rows.", ""]
         stats, failures = compare(suite, cases, base, head)
         report.extend(stats)
         report.extend(report_footer(failures, time.monotonic() - t0, "merge only"))

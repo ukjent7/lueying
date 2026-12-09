@@ -1,4 +1,9 @@
+import argparse
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import bench_accuracy as accuracy
 import bench_shared as legacy
@@ -30,6 +35,20 @@ class AccuracyTests(unittest.TestCase):
                 rows = accuracy.load_base_snapshot(suite, contract)
                 self.assertEqual(len(cases), len(rows))
                 accuracy.validate(rows, {case.ref: (case, settle) for case, settle in cases})
+
+    def test_merge_rejects_shards_from_different_binaries(self):
+        part = {
+            "contract": {"protocol": accuracy.PROTOCOL, "reference_revision": accuracy.BASE_REV},
+            "suite": "nightly", "base_binary": "same", "head_binary": "first",
+            "shard": [0, 2], "head": {}, "base": {},
+        }
+        with TemporaryDirectory() as directory, patch.object(accuracy, "emit_report") as emit:
+            first, second = (Path(directory) / name for name in ("first.json", "second.json"))
+            first.write_text(json.dumps(part), encoding="utf-8")
+            second.write_text(json.dumps({**part, "shard": [1, 2], "head_binary": "second"}), encoding="utf-8")
+            args = argparse.Namespace(merge=[first, second], suite="nightly")
+            self.assertEqual(1, accuracy.merge(args))
+            self.assertIn("partial head binary differs", "\n".join(emit.call_args.args[1]))
 
     def test_numerical_interval_keeps_uncertainty_when_there_are_no_flips(self):
         lo, hi = accuracy.paired_interval(600, 0, 0, 0.025)

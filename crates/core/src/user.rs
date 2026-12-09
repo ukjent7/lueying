@@ -9,7 +9,7 @@
 //! 文件布局:`user_learn` 放学习与打分,`user_io` 放导出与导入。
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-#[cfg(any(test, feature = "sim-clock"))]
+#[cfg(all(not(test), feature = "sim-clock"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -34,18 +34,30 @@ const MISS_FLOOR: f64 = 0.5;
 pub(crate) const MISPICK_SECS: u64 = 60;
 
 /// 模拟时钟(秒);0 表示用系统时钟。只在测试与 `sim-clock` 特性下存在,产品构建没有这个口子。
-#[cfg(any(test, feature = "sim-clock"))]
+#[cfg(all(not(test), feature = "sim-clock"))]
 static SIM_NOW: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    // Unit tests run in parallel and use different simulated times.
+    static SIM_NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// 固定学习用的当前时间(秒);传 0 恢复系统时钟。仅供评测与测试使用(需 `sim-clock` 特性)。
 #[cfg(any(test, feature = "sim-clock"))]
 pub fn set_sim_now(secs: u64) {
+    #[cfg(test)]
+    SIM_NOW.set(secs);
+    #[cfg(not(test))]
     SIM_NOW.store(secs, Ordering::Relaxed);
 }
 
 pub(crate) fn now() -> u64 {
     #[cfg(any(test, feature = "sim-clock"))]
     {
+        #[cfg(test)]
+        let sim = SIM_NOW.get();
+        #[cfg(not(test))]
         let sim = SIM_NOW.load(Ordering::Relaxed);
         if sim != 0 {
             return sim;
