@@ -18,16 +18,28 @@ pub(super) fn activate(s: &mut State, base: String, index: usize) {
 pub(super) fn dispatch(s: &mut State, action: Action) {
     match action {
         Action::Close => {
-            if let Some(handle) = ui_handle() {
+            if close_request(s) == rune::CloseResponse::Close
+                && let Some(handle) = ui_handle()
+            {
                 handle.close();
             }
         }
-        Action::Save => actions::save(&mut s.core.settings),
+        Action::Save => save(s),
         Action::OpenScripts => actions::open_scripts(&mut s.core.settings),
         Action::OpenTypingLog => actions::open_typing_log(&mut s.core.settings),
         Action::ClearTypingLog => actions::clear_typing_log(&mut s.core.settings),
         Action::ImportLuext => actions::import_luext(&mut s.core.settings),
-        Action::ApproveExtension => actions::approve_extension(&mut s.core.settings),
+        Action::ApproveExtension => {
+            let ids = s.core.settings.cfg.extensions.clone();
+            run_operation(s, "正在更新扩展授权", move || {
+                let (notice, message) = actions::approve_extensions(&ids);
+                let scripts = actions::installed_scripts();
+                move |s| {
+                    s.core.settings.scripts = scripts;
+                    s.core.settings.say(notice, message);
+                }
+            });
+        }
         Action::RefreshExtMetrics => actions::refresh_ext_metrics(&mut s.core.settings),
         Action::OpenExtension(id) => {
             s.core.settings.clear_notice();
@@ -35,15 +47,52 @@ pub(super) fn dispatch(s: &mut State, action: Action) {
         }
         Action::OpenOcrModels => actions::open_ocr_models(&mut s.core.settings),
         Action::OpenApps => actions::open_apps(&mut s.core.settings),
-        Action::BackupExport => actions::backup_export(&mut s.core.settings),
-        Action::BackupImport => actions::backup_import(&mut s.core.settings),
-        Action::ImportUser => {
-            if actions::import_user(&mut s.core.settings) {
-                s.initial_groups_pending = false;
+        Action::BackupExport => {
+            if let Some(path) = actions::choose_backup_file(true) {
+                run_operation(s, "正在备份", move || {
+                    let result = actions::backup_export(&path);
+                    move |s| match result {
+                        Ok((notice, message)) => s.core.settings.say(notice, message),
+                        Err(error) => s.core.settings.say(Notice::Error, error),
+                    }
+                });
             }
         }
-        Action::ExportUser => actions::export_user(&mut s.core.settings),
-        Action::Diagnostics => actions::export_diagnostics(&mut s.core.settings),
+        Action::BackupImport => restore_backup(s),
+        Action::ImportUser => {
+            if let Some(path) = actions::choose_user_file(false) {
+                run_operation(s, "正在导入词库", move || {
+                    let result = actions::import_user(&path);
+                    move |s| match result {
+                        Ok((reply, notice, message)) => {
+                            apply_dictionary_reply(s, reply);
+                            s.core.settings.say(notice, message);
+                        }
+                        Err(error) => s.core.settings.say(Notice::Error, error),
+                    }
+                });
+            }
+        }
+        Action::ExportUser => {
+            if let Some(path) = actions::choose_user_file(true) {
+                run_operation(s, "正在导出词库", move || {
+                    notice_result(actions::export_user(&path))
+                });
+            }
+        }
+        Action::Diagnostics => {
+            if let Some(path) = actions::choose_diag_file() {
+                let settings = &s.core.settings;
+                let (current, cfg, groups) = (
+                    settings.current.clone(),
+                    settings.cfg.clone(),
+                    settings.groups.clone(),
+                );
+                run_operation(s, "正在导出诊断", move || {
+                    notice_result(actions::export_diagnostics(&path, &current, &cfg, &groups))
+                });
+            }
+        }
         Action::ChooseScript => choose_script(s),
         Action::AddApp => add_app(s),
         Action::EditSecret(ext, key, title) => open_secret(s, ext, key, title),
@@ -52,6 +101,178 @@ pub(super) fn dispatch(s: &mut State, action: Action) {
         Action::CheckUpdate => start_update_check(s),
         Action::InstallUpdate(_) => confirm_install(s),
     }
+}
+
+pub(super) fn close_request(s: &mut State) -> rune::CloseResponse {
+    if s.file_operation_pending {
+        s.close_when_idle = true;
+        s.core.settings.say(Notice::Info, "操作完成后关闭设置");
+        rune::CloseResponse::Defer
+    } else {
+        rune::CloseResponse::Close
+    }
+}
+
+/// 串行执行设置文件与词库操作，只把结果提交给窗口线程。
+pub(super) fn run_operation<F>(
+    s: &mut State,
+    message: &'static str,
+    work: impl FnOnce() -> F + Send + 'static,
+) where
+    F: FnOnce(&mut State) + Send + 'static,
+{
+    let Some(handle) = ui_handle() else {
+        return;
+    };
+    if s.file_operation_pending {
+        s.core.settings.say(Notice::Info, "请等待当前操作完成");
+        return;
+    }
+    s.file_operation_pending = true;
+    s.core.settings.say(Notice::Info, message);
+    if let Err(error) = rune::task::spawn("settings-operation", move || {
+        let apply = work();
+        handle.update(move |s: &mut State, tx| {
+            s.file_operation_pending = false;
+            apply(s);
+            if std::mem::take(&mut s.close_when_idle)
+                && !matches!(s.core.settings.notice, Notice::Error)
+            {
+                tx.close_window();
+            }
+        });
+    }) {
+        s.file_operation_pending = false;
+        s.core
+            .settings
+            .say(Notice::Error, format!("后台任务启动失败：{error}"));
+    }
+}
+
+pub(super) fn approve_and_enable(
+    s: &mut State,
+    id: String,
+    message: String,
+    replace_selection: bool,
+) {
+    run_operation(s, "正在更新扩展授权", move || {
+        let approval = actions::approve_package(&id);
+        let reload = approval
+            .as_ref()
+            .ok()
+            .filter(|check| check.required && !check.approved)
+            .map(|_| actions::reload());
+        let scripts = actions::installed_scripts();
+        move |s| {
+            let settings = &mut s.core.settings;
+            settings.scripts = scripts;
+            let index = settings
+                .scripts
+                .iter()
+                .position(|script| script.id == id && script.consent == ConsentState::Approved);
+            match approval {
+                Ok(_) => {
+                    if let Some(index) = index {
+                        if replace_selection {
+                            settings.select_script(Some(index));
+                        } else {
+                            settings.set_extension_enabled(&id, true);
+                        }
+                        let (notice, message) =
+                            actions::reload_notice(message, reload.unwrap_or(Ok(())));
+                        settings.say(notice, message);
+                    } else {
+                        let message = match reload {
+                            None | Some(Ok(())) => "扩展已变更，请重新查看权限".to_string(),
+                            Some(Err(error)) => {
+                                format!("扩展已变更，请重新查看权限；重载配置失败：{error}")
+                            }
+                        };
+                        settings.say(Notice::Error, message);
+                    }
+                }
+                Err(error) => settings.say(Notice::Error, format!("同意失败：{error}")),
+            }
+        }
+    });
+}
+
+fn notice_result(result: Result<String, String>) -> impl FnOnce(&mut State) {
+    move |s| match result {
+        Ok(message) => s.core.settings.say(Notice::Success, message),
+        Err(error) => s.core.settings.say(Notice::Error, error),
+    }
+}
+
+pub(super) fn save(s: &mut State) {
+    let settings = &mut s.core.settings;
+    let Some(path) = settings.path.clone() else {
+        settings.say(Notice::Error, "没有可写的配置路径");
+        return;
+    };
+    if s.file_operation_pending {
+        settings.say(Notice::Info, "请等待当前操作完成");
+        return;
+    }
+    let dropped = crate::settings::ext::normalize(&mut settings.cfg, &settings.scripts);
+    let before = settings.saved.clone();
+    let mut saved = settings.cfg.clone();
+    run_operation(s, "正在保存", move || {
+        let result = config::save(&path, &before, &saved).map(|()| actions::reload());
+        saved.config_issues.clear();
+        move |s| {
+            let settings = &mut s.core.settings;
+            match result {
+                Ok(reload) => {
+                    settings.cfg.config_issues.clear();
+                    settings.saved = saved;
+                    let message = if dropped == 0 {
+                        "已保存".into()
+                    } else {
+                        format!("已保存，移除了 {dropped} 个清单外的扩展设置")
+                    };
+                    let (notice, message) = actions::reload_notice(message, reload);
+                    settings.say(notice, message);
+                }
+                Err(error) => settings.say(Notice::Error, format!("保存失败：{error}")),
+            }
+        }
+    });
+}
+
+fn apply_dictionary_reply(s: &mut State, reply: Option<lueying_protocol::Reply>) {
+    if let Some(reply) = reply {
+        s.initial_groups_pending = false;
+        s.core.settings.groups = reply.groups;
+    }
+}
+
+fn restore_backup(s: &mut State) {
+    let Some(path) = actions::choose_backup_file(false) else {
+        return;
+    };
+    let draft = s.core.settings.cfg.clone();
+    run_operation(s, "正在恢复备份", move || {
+        let result = actions::backup_import(&path);
+        move |s| match result {
+            Ok(mut restored) => {
+                apply_dictionary_reply(s, restored.dictionary);
+                let settings = &mut s.core.settings;
+                if let Some(config) = restored.config {
+                    if settings.cfg == draft {
+                        settings.cfg = config.clone();
+                        settings.saved = config;
+                    } else {
+                        restored
+                            .message
+                            .push_str("。恢复期间的未保存编辑仍保留在界面");
+                    }
+                }
+                settings.say(restored.notice, restored.message);
+            }
+            Err(error) => s.core.settings.say(Notice::Error, error),
+        }
+    });
 }
 
 /// 选运行期扩展:关闭、直接选中,或先弹同意确认。
@@ -133,7 +354,6 @@ pub(super) fn pick(s: &mut State, action: PickerAction, index: usize) {
                     action: ConfirmAction::Consent {
                         id: script.id,
                         name,
-                        index: index - 1,
                     },
                 };
                 return;
@@ -163,7 +383,11 @@ pub(super) fn confirm(s: &mut State, action: ConfirmAction) {
                                 .say(Notice::Error, format!("更新失败: {error}"));
                         });
                     } else {
-                        handle.close();
+                        handle.update(|s: &mut State, tx| {
+                            if close_request(s) == rune::CloseResponse::Close {
+                                tx.close_window();
+                            }
+                        });
                     }
                 });
                 if let Err(error) = spawned {
@@ -173,18 +397,8 @@ pub(super) fn confirm(s: &mut State, action: ConfirmAction) {
                 }
             }
         }
-        ConfirmAction::Consent { id, name, index } => {
-            if let Err(error) = actions::approve_package(&id) {
-                s.core
-                    .settings
-                    .say(Notice::Error, format!("同意失败: {error}"));
-                return;
-            }
-            s.core.settings.scripts = actions::installed_scripts();
-            s.core.settings.select_script(Some(index));
-            s.core
-                .settings
-                .say(Notice::Info, format!("已同意 {name},保存后生效"));
+        ConfirmAction::Consent { id, name } => {
+            approve_and_enable(s, id, format!("已同意 {name}，保存后生效"), true);
         }
     }
 }
@@ -277,7 +491,7 @@ pub(super) fn save_text(s: &mut State, path: std::path::PathBuf, kind: TextKind)
     let Some(handle) = ui_handle() else {
         match write_text(&path, &body) {
             Ok(()) => {
-                actions::reload();
+                let _ = actions::reload();
                 s.core
                     .settings
                     .say(Notice::Success, format!("已保存{}", kind.title()));
@@ -295,13 +509,10 @@ pub(super) fn save_text(s: &mut State, path: std::path::PathBuf, kind: TextKind)
             Ok(()) => format!("已保存{}", kind.title()),
             Err(error) => format!("写入 {} 失败: {error}", path.display()),
         };
-        if result.is_ok() {
-            actions::reload();
-        }
-        let notice = if result.is_ok() {
-            Notice::Success
+        let (notice, message) = if result.is_ok() {
+            actions::reload_notice(message, actions::reload())
         } else {
-            Notice::Error
+            (Notice::Error, message)
         };
         handle.update(move |s: &mut State, _| s.core.settings.say(notice, message));
     });
@@ -385,7 +596,7 @@ pub(super) fn start_startup_load(handle: AppHandle<State>) {
         let groups = actions::call(&Request::FuzzyStats)
             .map(|reply| reply.groups)
             .unwrap_or_default();
-        let status = actions::call(&Request::Status).and_then(|reply| reply.status);
+        let status = actions::call(&Request::Status);
         let scripts = actions::installed_scripts();
         let ppocr_ready = actions::ppocr_ready();
         let ext_metrics = actions::read_ext_metrics();
@@ -393,7 +604,13 @@ pub(super) fn start_startup_load(handle: AppHandle<State>) {
             if std::mem::take(&mut s.initial_groups_pending) {
                 s.core.settings.groups = groups;
             }
-            s.core.settings.status = status;
+            match status {
+                Ok(reply) => {
+                    s.core.settings.status = reply.status;
+                    s.core.settings.status_error = None;
+                }
+                Err(error) => s.core.settings.status_error = Some(error.to_string()),
+            }
             s.core.settings.status_loading = false;
             s.core.settings.scripts = scripts;
             s.core.settings.ppocr_ready = ppocr_ready;
@@ -401,8 +618,8 @@ pub(super) fn start_startup_load(handle: AppHandle<State>) {
         });
     });
     if let Err(error) = spawned {
-        eprintln!("设置后台加载任务启动失败: {error}");
-        fallback.update(|s: &mut State, _| {
+        fallback.update(move |s: &mut State, _| {
+            s.core.settings.status_error = Some(format!("启动引擎状态查询失败：{error}"));
             s.initial_groups_pending = false;
             s.core.settings.status_loading = false;
         });

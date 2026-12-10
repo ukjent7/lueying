@@ -67,7 +67,7 @@ pub(super) fn detail(
         buttons = buttons.child(
             KitButton::new("保存")
                 .variant(ButtonVariant::Contrast)
-                .on_press(|s: &mut State| actions::save(&mut s.core.settings))
+                .on_press(save)
                 .build(kit),
         );
         if enabled
@@ -179,19 +179,8 @@ fn change_enabled(s: &mut State, id: &str, enabled: bool) {
             .iter()
             .any(|script| script.id == id && script.consent != ConsentState::Approved)
     {
-        if let Err(error) = actions::approve_package(id) {
-            settings.say(Notice::Error, format!("同意失败: {error}"));
-            return;
-        }
-        settings.scripts = actions::installed_scripts();
-        if !settings
-            .scripts
-            .iter()
-            .any(|script| script.id == id && script.consent == ConsentState::Approved)
-        {
-            settings.say(Notice::Error, "扩展已变更，请重新查看权限");
-            return;
-        }
+        approve_and_enable(s, id.to_string(), "已同意，保存后生效".into(), false);
+        return;
     }
     settings.set_extension_enabled(id, enabled);
     if settings.message.is_empty() {
