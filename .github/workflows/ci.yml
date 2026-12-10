@@ -347,7 +347,8 @@ jobs:
           $release = "target/release/lueying-server.release.exe"
           Copy-Item $server $release -Force
           try {
-            cargo build --release --locked -p lueying-server
+            # 与 Build (release) 用同一组包，feature 统一后只重编 server 本体。
+            cargo build --release --locked -p lueying-server -p lueying-settings -p lueying-ext-host -p lueying-installer
             Copy-Item $server "$stage/lueying-server.exe" -Force
           } finally {
             Copy-Item $release $server -Force

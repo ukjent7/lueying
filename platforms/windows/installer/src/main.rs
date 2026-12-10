@@ -312,6 +312,7 @@ mod imp {
     }
 
     const SIGN_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
+Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1" -Force
 $cn = '{cn}'
 $target = '{target}'
 $cert = Get-ChildItem Cert:\LocalMachine\My |
@@ -331,7 +332,8 @@ Set-AuthenticodeSignature -FilePath $target -Certificate $cert | Out-Null
 Write-Output (Get-AuthenticodeSignature -FilePath $target).Status
 "#;
 
-    const REMOVE_CERT_SCRIPT: &str = r#"$cn = '{cn}'
+    const REMOVE_CERT_SCRIPT: &str = r#"Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1" -Force
+$cn = '{cn}'
 Get-ChildItem Cert:\LocalMachine\My, Cert:\LocalMachine\Root, Cert:\LocalMachine\TrustedPublisher |
   Where-Object { $_.Subject -eq $cn } | Remove-Item
 "#;
