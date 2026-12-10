@@ -40,10 +40,15 @@ fn main() {
 #[cfg(windows)]
 fn finish(code: i32) -> ! {
     use std::io::Write as _;
+    use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+
     let mut stdout = std::io::stdout();
     let _ = stdout.flush();
     let mut stderr = std::io::stderr();
     let _ = stderr.flush();
+    // ExitProcess 会等 DLL detach，TSF/COM 的退出钩子可能把测试进程拖住数分钟，
+    // 最后再在线程析构里 panic。测试报告已经落盘，直接终止进程。
+    let _ = unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
     std::process::exit(code);
 }
 
