@@ -1,4 +1,5 @@
 /target
+/crates/ext/tests/fixture-guest/target/
 /data
 /edition-guide
 /work/

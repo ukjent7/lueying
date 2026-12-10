@@ -145,20 +145,11 @@ jobs:
       # 运行期 Wasm 官方 guest 用 wasm32 工具链编一遍:SDK 或扩展编不过在这里红。
       # 产物包成组件放进扩展目录,扩展层单测与 Linux E2E 都用仓库路径读取。
       - name: Wasm guest 构建
-        run: |
-          cargo build --release -p shot-ocr --target wasm32-unknown-unknown --locked
-          cargo build --release -p clipboard-history --target wasm32-unknown-unknown --locked
-          cargo build --release -p voice-asr --target wasm32-unknown-unknown --locked
-          wasm-tools component new target/wasm32-unknown-unknown/release/shot_ocr.wasm -o extensions/shot-ocr/extension.wasm
-          wasm-tools component new target/wasm32-unknown-unknown/release/clipboard_history.wasm -o extensions/clipboard-history/extension.wasm
-          wasm-tools component new target/wasm32-unknown-unknown/release/voice_asr.wasm -o extensions/voice-asr/extension.wasm
+        run: python tools/build_wasm.py official
       # 组件测试客人:扩展宿主行为测试的真实组件(SDK 编出 + wasm-tools 打包)。
       - name: 组件测试客人构建
         run: |
-          python tools/cargo_artifact.py --output target/fixture_guest.wasm fixture_guest.wasm -- --release --locked --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown
-          wasm-tools component new target/fixture_guest.wasm -o target/fixture-a.wasm
-          python tools/cargo_artifact.py --output target/fixture_guest.wasm fixture_guest.wasm -- --release --locked --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown --features variant-b
-          wasm-tools component new target/fixture_guest.wasm -o target/fixture-b.wasm
+          python tools/build_wasm.py fixture-a fixture-b
           echo "LUEYING_FIXTURE_WASM=$PWD/target/fixture-a.wasm" >> "$GITHUB_ENV"
           echo "LUEYING_FIXTURE_B_WASM=$PWD/target/fixture-b.wasm" >> "$GITHUB_ENV"
       # JS 组件客人:非 Rust 工具链(componentize-qjs)的端到端验证。
@@ -247,21 +238,14 @@ jobs:
       - name: 构建官方 guest
         if: github.event_name != 'pull_request'
         shell: pwsh
-        run: |
-          cargo build --release -p shot-ocr --target wasm32-unknown-unknown --locked
-          cargo build --release -p clipboard-history --target wasm32-unknown-unknown --locked
-          cargo build --release -p voice-asr --target wasm32-unknown-unknown --locked
-          wasm-tools component new target/wasm32-unknown-unknown/release/shot_ocr.wasm -o extensions/shot-ocr/extension.wasm
-          wasm-tools component new target/wasm32-unknown-unknown/release/clipboard_history.wasm -o extensions/clipboard-history/extension.wasm
-          wasm-tools component new target/wasm32-unknown-unknown/release/voice_asr.wasm -o extensions/voice-asr/extension.wasm
+        run: python tools/build_wasm.py official
       # 扩展自检的外观客人:fixture-guest 编出的组件(固定主题色)。
       - name: 组件测试客人构建
         if: github.event_name != 'pull_request'
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          python tools/cargo_artifact.py --output target/fixture_guest.wasm fixture_guest.wasm -- --release --locked --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown
-          wasm-tools component new target/fixture_guest.wasm -o target/fixture-a.wasm
+          python tools/build_wasm.py fixture-a
           "LUEYING_SELFTEST_WASM=$PWD/target/fixture-a.wasm" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       # 测试安装包(push 到 main)与发版打包共用同一份 Inno 脚本;PR 不需要安装器。
       # 直接下载固定版本,避免 choco 包版本漂移。
@@ -423,11 +407,7 @@ jobs:
       - name: 下载神经重排模型(发布包)
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main'
         shell: bash
-        run: bash tools/fetch_rerank.sh data/rerank
-      - name: 下载 PP-OCRv6 模型(发布包)
-        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
-        shell: bash
-        run: bash tools/fetch_ppocr.sh data/ppocr
+        run: bash tools/fetch_rerank.sh --unified-only data/rerank
       - name: 读取发布版本
         if: startsWith(github.ref, 'refs/tags/')
         shell: bash

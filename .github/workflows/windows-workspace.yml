@@ -48,12 +48,7 @@ jobs:
       - name: Build Rust component test fixtures
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $manifest = 'crates/ext/tests/fixture-guest/Cargo.toml'
-          $wasm = 'target/fixture_guest.wasm'
-          python tools/cargo_artifact.py --output $wasm fixture_guest.wasm -- --release --locked --manifest-path $manifest --target wasm32-unknown-unknown
-          wasm-tools component new $wasm -o target/fixture-a.wasm
-          python tools/cargo_artifact.py --output $wasm fixture_guest.wasm -- --release --locked --manifest-path $manifest --target wasm32-unknown-unknown --features variant-b
-          wasm-tools component new $wasm -o target/fixture-b.wasm
+          python tools/build_wasm.py fixture-a fixture-b
           "LUEYING_FIXTURE_WASM=$PWD/target/fixture-a.wasm" >> $env:GITHUB_ENV
           "LUEYING_FIXTURE_B_WASM=$PWD/target/fixture-b.wasm" >> $env:GITHUB_ENV
       - name: Test native workspace without interactive desktop

@@ -20,10 +20,24 @@ def main():
         cargo_args = cargo_args[1:]
     if not cargo_args:
         parser.error("pass the Cargo build arguments after the artifact name")
-    return stage(args.filename, args.output, cargo_args)
+    try:
+        artifact = find_artifact(build(cargo_args), args.filename)
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            output = args.output.resolve()
+            if artifact != output:
+                shutil.copy2(artifact, output)
+            artifact = output
+    except subprocess.CalledProcessError as error:
+        return error.returncode
+    except (OSError, ValueError) as error:
+        print(error, file=sys.stderr)
+        return 1
+    print(artifact)
+    return 0
 
 
-def stage(filename, output, cargo_args):
+def build(cargo_args):
     command = ["cargo", "build", "--message-format=json-render-diagnostics", *cargo_args]
     artifacts = set()
     with subprocess.Popen(command, stdout=subprocess.PIPE, encoding="utf-8") as process:
@@ -34,28 +48,22 @@ def stage(filename, output, cargo_args):
                 print(line, file=sys.stderr, end="")
                 continue
             if message["reason"] == "compiler-artifact":
-                for candidate in message["filenames"]:
-                    path = Path(candidate)
-                    if path.name == filename:
-                        artifacts.add(path.resolve())
+                artifacts.update(Path(path) for path in message["filenames"])
         status = process.wait()
     if status:
-        return status
+        raise subprocess.CalledProcessError(status, command)
+    return artifacts
+
+
+def find_artifact(filenames, filename):
+    artifacts = {path.resolve() for path in filenames if path.name == filename}
     if len(artifacts) != 1:
         found = ", ".join(map(str, sorted(artifacts))) or "none"
-        print(f"Expected one Cargo artifact named {filename}; found {found}", file=sys.stderr)
-        return 1
+        raise ValueError(f"Expected one Cargo artifact named {filename}; found {found}")
     artifact = artifacts.pop()
     if not artifact.is_file():
-        print(f"Cargo reported a missing artifact: {artifact}", file=sys.stderr)
-        return 1
-    if output is not None:
-        output.parent.mkdir(parents=True, exist_ok=True)
-        if artifact != output.resolve():
-            shutil.copy2(artifact, output)
-        artifact = output.resolve()
-    print(artifact)
-    return 0
+        raise FileNotFoundError(f"Cargo reported a missing artifact: {artifact}")
+    return artifact
 
 
 if __name__ == "__main__":

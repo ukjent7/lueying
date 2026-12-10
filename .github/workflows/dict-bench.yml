@@ -169,20 +169,11 @@ jobs:
         with:
           tool: wasm-tools
       - name: 构建官方 guest
-        run: |
-          cargo build --release -p shot-ocr --target wasm32-unknown-unknown --locked
-          cargo build --release -p clipboard-history --target wasm32-unknown-unknown --locked
-          cargo build --release -p voice-asr --target wasm32-unknown-unknown --locked
-          wasm-tools component new target/wasm32-unknown-unknown/release/shot_ocr.wasm -o extensions/shot-ocr/extension.wasm
-          wasm-tools component new target/wasm32-unknown-unknown/release/clipboard_history.wasm -o extensions/clipboard-history/extension.wasm
-          wasm-tools component new target/wasm32-unknown-unknown/release/voice_asr.wasm -o extensions/voice-asr/extension.wasm
+        run: python tools/build_wasm.py official
       # 组件测试客人:场景 E2E 的扩展行为检查由它驱动。
       - name: 组件测试客人构建
         run: |
-          python tools/cargo_artifact.py --output target/fixture_guest.wasm fixture_guest.wasm -- --release --locked --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown
-          wasm-tools component new target/fixture_guest.wasm -o target/fixture-a.wasm
-          python tools/cargo_artifact.py --output target/fixture_guest.wasm fixture_guest.wasm -- --release --locked --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown --features variant-b
-          wasm-tools component new target/fixture_guest.wasm -o target/fixture-b.wasm
+          python tools/build_wasm.py fixture-a fixture-b
           echo "LUEYING_FIXTURE_WASM=$PWD/target/fixture-a.wasm" >> "$GITHUB_ENV"
           echo "LUEYING_FIXTURE_B_WASM=$PWD/target/fixture-b.wasm" >> "$GITHUB_ENV"
       - name: 场景 E2E
