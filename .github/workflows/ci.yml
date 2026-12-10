@@ -332,7 +332,7 @@ jobs:
       # 一项 Windows 验证就往 YAML 里加一步。
       - name: Windows 全链路 E2E
         if: (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main') && steps.build.outcome == 'success' && steps.build_e2e.outcome == 'success'
-        # 实测 8m50s–13m16s；卡住时 20 分钟兜底，不再陪跑整条 Windows job。
+        # E2E 本体实测约 20 秒；20 分钟只兜住构建/启动卡死。
         timeout-minutes: 20
         shell: pwsh
         env:
@@ -340,7 +340,19 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $stage = Join-Path $PWD "target/e2e-bin"
-          python tools/cargo_artifact.py --output "$stage/lueying-server.exe" lueying-server.exe -- --release --locked -p lueying-server --target x86_64-pc-windows-msvc
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          # 复用宿主 target 目录：环境变量只让 server 重编，不再整锅重编依赖。
+          # 发版 server 先挪开，E2E 用无 uiAccess 版本，跑完/失败都放回。
+          $server = "target/release/lueying-server.exe"
+          $release = "target/release/lueying-server.release.exe"
+          Copy-Item $server $release -Force
+          try {
+            cargo build --release --locked -p lueying-server
+            Copy-Item $server "$stage/lueying-server.exe" -Force
+          } finally {
+            Copy-Item $release $server -Force
+            Remove-Item $release
+          }
           Copy-Item "target/release/lueying-win-e2e.exe", `
             "target/release/lueying_tsf.dll", `
             "target/release/lueying-settings.exe", `
