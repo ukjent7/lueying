@@ -4,10 +4,15 @@
 //! 把别的窗口排在后面。改动结束把视图发布出去并叫醒候选窗。
 
 use lueying_protocol::{EngineStatus, RerankLatency};
+use lueying_render::panel::GridLayout;
 
 use super::*;
 
 use super::ext::{command_run, commands_list, invoke_extension, sync_action};
+
+#[cfg(all(test, debug_assertions))]
+#[path = "server_request/tests.rs"]
+mod tests;
 
 pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
     match req {
@@ -59,6 +64,7 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             let chinese = engine.mode() == Mode::Chinese;
             let handle = SessionHandle::new(Session {
                 expanded: false,
+                grid_clipped_slot: None,
                 engine,
                 view: SessionView {
                     host,
@@ -631,6 +637,9 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             state.activate(session);
             let mut reply = Reply::default();
             let _ = state.with_session(session, |s| {
+                if index < s.engine.candidates_detailed().len() {
+                    s.grid_clipped_slot = None;
+                }
                 if s.engine.set_highlight(index) {
                     // 用户正在挑候选,停顿重排不能把高亮挪走。
                     refresh_view(s);
@@ -662,7 +671,8 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             let _ = state.with_session(session, |s| {
                 if s.expanded {
                     // 拖动滚动条期间同样冻结重排,列表不会在指下换词。
-                    scroll_grid_to(s, offset);
+                    let layout = GridLayout::new(s.view.candidates.iter().map(String::as_str));
+                    scroll_grid_to(s, &layout, offset);
                     sync_ui_reply(s);
                 }
             });
@@ -833,55 +843,50 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
 /// 打开棋盘:以高亮所在行为中心取第一屏,并冻结后台重排。
 fn expand_grid(s: &mut Session) {
     s.expanded = true;
-    let len = s.view.candidates.len();
-    s.view.grid_scroll = lueying_render::panel::grid_scroll_for(s.view.highlight, len);
+    s.grid_clipped_slot = None;
+    let layout = GridLayout::new(s.view.candidates.iter().map(String::as_str));
+    s.view.grid_scroll = layout.centered_offset(s.view.highlight);
     // 棋盘打开后列表冻结,停顿重排不能再换首选。
     refresh_view(s);
 }
 
 /// 棋盘整屏滚动;高亮留在屏内原格,内容整行推进。
 fn scroll_grid(s: &mut Session, delta: i32) {
-    let len = s.engine.candidates().len();
-    if len == 0 {
-        return;
-    }
-    let cap = lueying_render::panel::GRID_MAX;
-    let old = lueying_render::panel::grid_clamp_scroll(s.view.grid_scroll, len);
-    let pos = s.engine.highlight().saturating_sub(old).min(cap - 1);
-    let max_scroll = lueying_render::panel::grid_max_scroll(len);
-    let step = cap as i64 * i64::from(delta);
-    let scroll = (old as i64 + step).clamp(0, max_scroll as i64) as usize;
-    let scroll = lueying_render::panel::grid_clamp_scroll(scroll, len);
-    s.view.grid_scroll = scroll;
-    s.engine.set_highlight((scroll + pos).min(len - 1));
-    refresh_view(s);
+    let layout = GridLayout::new(s.view.candidates.iter().map(String::as_str));
+    let offset = layout.page_offset(s.view.grid_scroll, delta);
+    scroll_grid_to(s, &layout, offset);
 }
 
-/// 拖动滚动条:定位到目标起点;高亮不在屏内时收进屏内。
-fn scroll_grid_to(s: &mut Session, offset: usize) {
-    let len = s.engine.candidates().len();
-    if len == 0 {
+/// 滚轮、翻页键和滚动条都保留屏内的高亮槽位。
+fn scroll_grid_to(s: &mut Session, layout: &GridLayout, offset: usize) {
+    let old = layout.window(s.view.grid_scroll).start;
+    let scroll = layout.window(offset).start;
+    if scroll == old {
         return;
     }
-    let cap = lueying_render::panel::GRID_MAX;
-    let scroll = lueying_render::panel::grid_clamp_scroll(offset, len);
+    let highlight = s.engine.highlight();
+    let anchor = s
+        .grid_clipped_slot
+        .filter(|&anchor| layout.at_anchor(old, anchor) == Some(highlight))
+        .or_else(|| layout.anchor(old, highlight));
+    let Some((anchor, target)) = anchor.and_then(|anchor| {
+        layout
+            .at_anchor(scroll, anchor)
+            .map(|target| (anchor, target))
+    }) else {
+        return;
+    };
+    s.grid_clipped_slot = (layout.anchor(scroll, target) != Some(anchor)).then_some(anchor);
     s.view.grid_scroll = scroll;
-    let highlight = s.engine.highlight().min(len - 1);
-    s.engine.set_highlight(if highlight < scroll {
-        scroll.min(len - 1)
-    } else if highlight >= scroll + cap {
-        (scroll + cap - 1).min(len - 1)
-    } else {
-        highlight
-    });
+    s.engine.set_highlight(target);
     refresh_view(s);
 }
 
 /// 棋盘里按格移动;到底行/顶行时整屏滚一行。
 fn step_grid(s: &mut Session, dc: i32, dr: i32) {
-    let len = s.engine.candidates().len();
-    let step =
-        lueying_render::panel::grid_step(s.engine.highlight(), s.view.grid_scroll, len, dc, dr);
+    let layout = GridLayout::new(s.view.candidates.iter().map(String::as_str));
+    let step = layout.step(s.engine.highlight(), s.view.grid_scroll, dc, dr);
+    s.grid_clipped_slot = None;
     s.view.grid_scroll = step.scroll;
     s.engine.set_highlight(step.highlight);
     refresh_view(s);

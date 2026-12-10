@@ -17,6 +17,9 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::paint::{Canvas, Color, Point};
 
+mod grid;
+pub use grid::{GridAnchor, GridLayout, GridStep};
+
 /// 列表上下内边距;上下对称,行区在窗口里竖直居中。
 const PAD_Y: f32 = 5.0;
 /// 候选间距(`gap_1`)。
@@ -42,14 +45,13 @@ pub const STRIP_W: f32 = 480.0;
 const CHEVRON: f32 = 22.0;
 /// 条尾与控制轨共用的水平内缩:展开/收起期间圆心对齐,按钮不重新定位。
 const CHEVRON_INSET: f32 = 9.0;
-/// 展开棋盘的列数;480 逻辑宽下每格基准约 114×30,四字词也装得下。
+/// 棋盘每行的基准格数,长候选可以跨格。
 pub const GRID_COLS: usize = 4;
 /// 棋盘文字两侧的最小留白;同一份内距用于排布、绘制与命中。
 pub const GRID_TEXT_PAD: f32 = 8.0;
 /// 展开棋盘的行数;滚动按整行推进,候选列始终对齐。
 pub const GRID_ROWS: usize = 6;
-/// 展开棋盘一屏多少条候选:4×6 满格。收起钮浮在首行右端的候选格角上,
-/// 不占候选格,四列每行都是满的,滚动时列不会错位。
+/// 短候选每条占一格时的一屏上限。
 pub const GRID_MAX: usize = GRID_COLS * GRID_ROWS;
 /// 滚动条静止/悬停宽度:细条不挡候选,悬停时展开到方便抓取。
 pub const SCROLLBAR_IDLE: f32 = 3.0;
@@ -75,7 +77,7 @@ pub struct GridItem {
     pub selected: bool,
 }
 
-/// 展开棋盘的滚动条:一屏放 `cap` 条,当前从 `offset` 开始。
+/// 展开棋盘滚动条的行数、每屏行数和当前首行(从 0 开始)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Scroll {
     pub offset: usize,
@@ -95,9 +97,9 @@ pub struct PanelSpec {
     /// 当前页候选。
     pub items: Vec<Item>,
     /// 展开棋盘的候选:当前可见的一屏,点选带绝对序号。
-    /// 滚动时由 `scroll` 指明这一屏在完整候选列表里的起点。
+    /// 每屏从首行开始,长候选可跨格。
     pub grid: Vec<GridItem>,
-    /// 展开棋盘的滚动位置;候选不足一屏或固定条为 `None`。
+    /// 展开棋盘的滚动位置;固定条为 `None`。
     pub scroll: Option<Scroll>,
     pub layout: Layout,
 }
@@ -505,80 +507,6 @@ pub fn page_bounds(page: usize, page_size: usize, len: usize) -> std::ops::Range
     start..(start + ps).min(len)
 }
 
-/// 棋盘导航的一步:新的高亮与新的滚动起点。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GridStep {
-    pub highlight: usize,
-    pub scroll: usize,
-}
-
-/// 棋盘可滚动的最大起点:按整行对齐,最后一屏允许不满一行。
-pub fn grid_max_scroll(len: usize) -> usize {
-    (len.div_ceil(GRID_COLS).saturating_sub(GRID_ROWS)) * GRID_COLS
-}
-
-/// 把滚动起点夹进合法范围并向下对齐到整行。
-pub fn grid_clamp_scroll(scroll: usize, len: usize) -> usize {
-    (scroll / GRID_COLS * GRID_COLS).min(grid_max_scroll(len))
-}
-
-/// 打开棋盘时的首屏起点:让高亮落在中间行附近,整行对齐。
-pub fn grid_scroll_for(highlight: usize, len: usize) -> usize {
-    let row = highlight / GRID_COLS;
-    let start = row.saturating_sub(GRID_ROWS / 2);
-    (start * GRID_COLS).min(grid_max_scroll(len))
-}
-
-/// 棋盘里按格移动;`scroll` 是一屏起点,`len` 是候选总数。
-///
-/// 每次滚动都推进整行:候选在屏内的列固定不变。右方向键越过末格时,
-/// 下一行的第一个候选从底行左端进入,选中的词跟着左移;上下方向键在
-/// 顶行/底行同样整行滚,选中格在原列。
-pub fn grid_step(highlight: usize, scroll: usize, len: usize, dc: i32, dr: i32) -> GridStep {
-    if len == 0 {
-        return GridStep {
-            highlight: 0,
-            scroll: 0,
-        };
-    }
-    let cap = GRID_MAX.min(len);
-    let max_scroll = grid_max_scroll(len);
-    let scroll = grid_clamp_scroll(scroll, len);
-    let highlight = highlight.min(len - 1);
-    let stay = GridStep { highlight, scroll };
-    let target = if dr > 0 {
-        highlight.saturating_add(GRID_COLS)
-    } else if dr < 0 {
-        if highlight < GRID_COLS {
-            return stay;
-        }
-        highlight - GRID_COLS
-    } else if dc > 0 {
-        highlight.saturating_add(1)
-    } else if dc < 0 {
-        if highlight == 0 {
-            return stay;
-        }
-        highlight - 1
-    } else {
-        return stay;
-    };
-    if target >= len {
-        return stay;
-    }
-    let scroll = if target < scroll {
-        scroll.saturating_sub(GRID_COLS)
-    } else if target >= scroll + cap {
-        (scroll + GRID_COLS).min(max_scroll)
-    } else {
-        scroll
-    };
-    GridStep {
-        highlight: target,
-        scroll,
-    }
-}
-
 /// 展开棋盘的滚动条:轨道与滑块;候选不足一屏时返回 None。
 /// `hover` 为 true 时展开到 7px,方便鼠标抓取。
 pub fn scrollbar_rects(
@@ -606,7 +534,7 @@ pub fn scrollbar_rects(
         bar_w,
         (bottom - top).max(0.0),
     );
-    let max_scroll = grid_max_scroll(scroll.len).max(1);
+    let max_scroll = scroll.len - scroll.cap;
     let frac = scroll.offset.min(max_scroll) as f32 / max_scroll as f32;
     let thumb_h = (scroll.cap as f32 / scroll.len as f32 * track.height())
         .max(18.0 * s)
@@ -666,8 +594,8 @@ pub fn scrollbar_offset(
         None => y - thumb.height() * 0.5,
     };
     let frac = ((top - track.top) / travel).clamp(0.0, 1.0);
-    let max_scroll = grid_max_scroll(scroll.len);
-    ((frac * max_scroll as f32).round() as usize / GRID_COLS * GRID_COLS).min(max_scroll)
+    let max_scroll = scroll.len - scroll.cap;
+    (frac * max_scroll as f32).round() as usize
 }
 
 /// 固定条单条正文的显示上限:约 10 个全角字。长句不再整条占满,
@@ -754,59 +682,18 @@ fn cell_width(width: f32, s: f32) -> f32 {
     (rail_left(width, s) - PAD_X * s - (GRID_COLS as f32 - 1.0) * GAP * s) / GRID_COLS as f32
 }
 
-/// 展开棋盘的全部候选格:按 `items`、`grid` 的顺序一格一条。
-/// 每行四个序号;同行长词可以借用空格与短词的余量,但不越过右侧控制轨。
-pub fn grid_cells(spec: &PanelSpec, metrics: &Metrics, measure: &dyn Measure) -> Vec<Rect> {
-    let s = scale_of(metrics);
-    let gap = GAP * s;
-    let base = cell_width(panel_width(spec, metrics, measure), s);
-    let min_cell = 64.0 * s;
-    let count = spec.items.len() + spec.grid.len();
-    let mut cells = Vec::with_capacity(count);
-    let mut text = spec
-        .items
-        .iter()
-        .map(|item| item.text.as_str())
-        .chain(spec.grid.iter().map(|item| item.text.as_str()));
-    while cells.len() < count {
-        let mut needs = [0.0; GRID_COLS];
-        let mut n = 0;
-        for word in text.by_ref().take(GRID_COLS) {
-            needs[n] = measure.width(word, metrics.text) + 2.0 * GRID_TEXT_PAD * s;
-            n += 1;
-        }
-        let row = cells.len() / GRID_COLS;
-        let needs = &needs[..n];
-        let demand: f32 = needs.iter().map(|&w| (w - base).max(0.0)).sum();
-        let spare: f32 = needs
+fn grid_layout(spec: &PanelSpec) -> GridLayout {
+    GridLayout::new(
+        spec.items
             .iter()
-            .map(|&w| (base - w.max(min_cell)).max(0.0))
-            .sum();
-        let open = (GRID_COLS - n) as f32 * (base + gap);
-        let grow = if demand > 0.0 {
-            ((open + spare) / demand).min(1.0)
-        } else {
-            0.0
-        };
-        let shrink = if spare > 0.0 {
-            ((demand - open).max(0.0) / spare).min(1.0)
-        } else {
-            0.0
-        };
-        let mut x = PAD_X * s;
-        for &need in needs {
-            let width = base + grow * (need - base).max(0.0)
-                - shrink * (base - need.max(min_cell)).max(0.0);
-            cells.push(Rect::from_xywh(
-                x,
-                PAD_Y * s + row as f32 * metrics.row,
-                width,
-                metrics.visual_row(),
-            ));
-            x += width + gap;
-        }
-    }
-    cells
+            .map(|item| item.text.as_str())
+            .chain(spec.grid.iter().map(|item| item.text.as_str())),
+    )
+}
+
+/// 当前视口的候选格,与点击和方向键共用同一套跨格规则。
+pub fn grid_cells(spec: &PanelSpec, metrics: &Metrics, _measure: &dyn Measure) -> Vec<Rect> {
+    grid_layout(spec).rects(metrics)
 }
 
 /// 竖排一行一条的矩形。
@@ -955,8 +842,7 @@ pub fn measure_items_width<'a>(
     (widest + 18.0 * s).clamp(360.0 * s, 680.0 * s)
 }
 
-/// 候选占几行。固定条恒为一行;竖排一行一条;展开棋盘按格数折算,
-/// 每行四个序号,收起钮浮在首行右端,不占候选格。
+/// 候选占几行。固定条恒为一行,竖排一行一条,棋盘按跨格后的实际行数。
 pub fn layout_rows(spec: &PanelSpec, _metrics: &Metrics, _measure: &dyn Measure) -> usize {
     if spec.is_strip() {
         return usize::from(!spec.items.is_empty());
@@ -964,7 +850,10 @@ pub fn layout_rows(spec: &PanelSpec, _metrics: &Metrics, _measure: &dyn Measure)
     if matches!(spec.layout, Layout::Column) {
         return spec.items.len();
     }
-    (spec.items.len() + spec.grid.len()).div_ceil(GRID_COLS)
+    spec.scroll.map_or_else(
+        || grid_layout(spec).row_count(),
+        |scroll| scroll.len.min(scroll.cap),
+    )
 }
 
 /// 鼠标位置(画布坐标)→ 命中区域。

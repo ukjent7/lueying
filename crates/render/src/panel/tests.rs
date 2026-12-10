@@ -114,76 +114,85 @@ fn ellipsize_preserves_head_and_tail() {
 }
 
 #[test]
-fn grid_rows_redistribute_only_spare_width() {
+fn grid_gives_long_words_more_space_and_caps_them_at_the_rail() {
+    let long = "曾在夜色中捕捉微光";
+    let very_long = "这个候选句子超过了整行能放下的内容需要保留首尾省略中间部分";
+    let texts = [long, "掠影", "空", "飞", very_long, "回声"];
     for factor in [1.0_f32, 1.5] {
         let metrics = Metrics::scaled(factor);
-        let rows: [Vec<&str>; 3] = [
-            vec!["曾在夜色捕捉微光", "掠影", "空", "飞"],
-            vec!["这一句话确实非常非常长"; 4],
-            vec!["曾在夜色捕捉微光"],
-        ];
-        let grid: Vec<_> = rows
-            .concat()
-            .into_iter()
-            .enumerate()
-            .map(|(i, text)| GridItem {
-                text: text.into(),
-                index: 8 + i,
-                selected: false,
-            })
-            .collect();
         let spec = PanelSpec {
             width: 0.0,
             max_text_width: 0.0,
             expand: true,
             items: Vec::new(),
-            grid,
+            grid: texts
+                .iter()
+                .enumerate()
+                .map(|(index, &text)| GridItem {
+                    text: text.into(),
+                    index,
+                    selected: false,
+                })
+                .collect(),
             scroll: None,
             layout: Layout::Wrap,
         };
-        let measure = Estimate;
-        let cells = grid_cells(&spec, &metrics, &measure);
-        assert_eq!(cells.len(), 9);
-        let width = panel_width(&spec, &metrics, &measure);
-        let base = cell_width(width, factor);
-        let rail = chevron_rect(&spec, &metrics, &measure).unwrap().left;
+        let cells = grid_cells(&spec, &metrics, &Estimate);
+        let rail = chevron_rect(&spec, &metrics, &Estimate).unwrap().left;
+        let display = |index: usize| {
+            ellipsize(
+                texts[index],
+                cells[index].width() - 2.0 * GRID_TEXT_PAD * factor,
+                metrics.text,
+                &Estimate,
+            )
+        };
 
-        assert!(cells[0].width() > cells[4].width());
+        assert_eq!(cells.len(), texts.len());
+        assert!(cells[0].width() > cells[1].width());
+        assert_eq!(cells[0].top, cells[2].top);
+        assert!(cells[3].top > cells[2].top);
+        assert_eq!(display(0), long);
+        assert!((cells[4].right - rail).abs() <= 0.01);
         assert!(
-            cells[0].width() - 2.0 * GRID_TEXT_PAD * factor
-                >= measure.width(&spec.grid[0].text, metrics.text)
-        );
-        for index in 1..4 {
-            assert!(
-                measure.width(&spec.grid[index].text, metrics.text)
-                    <= cells[index].width() - 2.0 * GRID_TEXT_PAD * factor
-            );
-        }
-        for (index, rect) in cells.iter().enumerate() {
-            assert!(rect.width() >= 64.0 * factor);
-            assert!(rect.right <= rail + 0.01);
-            assert!(
-                (rect.top - (PAD_Y * factor + (index / GRID_COLS) as f32 * metrics.row)).abs()
-                    < 0.001
-            );
-            assert!(rect.contains(rect.center_x(), rect.center_y()));
-            assert_eq!(
-                hit_test(&spec, &metrics, &measure, rect.center_x(), rect.center_y()),
-                Hit::GridItem(8 + index)
-            );
-        }
-        let shown = ellipsize(
-            &spec.grid[4].text,
-            cells[4].width() - 2.0 * GRID_TEXT_PAD * factor,
-            metrics.text,
-            &measure,
-        );
-        assert!(
-            shown
+            display(4)
                 .split_once('…')
                 .is_some_and(|(head, tail)| { !head.is_empty() && !tail.is_empty() })
         );
-        assert!(cells[8].width() > base);
-        assert!(cells[8].right <= rail + 0.01);
+        for (index, rect) in cells.iter().enumerate() {
+            assert!(rect.right <= rail + 0.01);
+            assert_eq!(
+                hit_test(&spec, &metrics, &Estimate, rect.center_x(), rect.center_y()),
+                Hit::GridItem(index)
+            );
+        }
+        assert!(
+            (panel_height(&spec, &metrics, &Estimate)
+                - cells.last().unwrap().bottom
+                - PAD_Y * factor)
+                .abs()
+                <= 0.01
+        );
     }
+}
+
+#[test]
+fn grid_navigation_follows_packed_rows_and_spans() {
+    let long = "曾在夜色中捕捉微光";
+    let first = ["一", "二", "三", "四", long, "五", "六"];
+    let grid = GridLayout::new(first.into_iter().chain(std::iter::repeat_n(long, GRID_MAX)));
+    let second = grid.step(1, 0, 0, 1);
+    assert_eq!(second.highlight, 4);
+    assert_eq!(grid.step(4, 0, 1, 0).highlight, 5);
+    assert_eq!(grid.step(6, 0, 1, 0).highlight, 7);
+
+    let page = grid.page_offset(0, 1);
+    assert_eq!(grid.scroll(page).offset, GRID_ROWS);
+    assert!(page < GRID_MAX);
+    let anchor = grid.anchor(0, 1).unwrap();
+    assert!(
+        grid.window(page)
+            .contains(&grid.at_anchor(page, anchor).unwrap())
+    );
+    assert_eq!(grid.at_anchor(0, anchor), Some(1));
 }

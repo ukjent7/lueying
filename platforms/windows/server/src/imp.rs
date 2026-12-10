@@ -71,6 +71,8 @@ pub(super) struct Session {
     pub(super) host_draws: bool,
     /// 候选窗展开网格;编辑组合的键把它收回去。
     pub(super) expanded: bool,
+    /// 滚动后原位置落在跨格候选或行末空白中时,记住原来的屏内位置。
+    pub(super) grid_clipped_slot: Option<lueying_render::panel::GridAnchor>,
     /// 当前输入范围是密码/隐私字段;运行期扩展整个跳过。
     pub(super) private: bool,
     /// 最近一次 Context 的焦点代次;异步 UIA 结果据此丢弃过期文本。
@@ -780,14 +782,16 @@ pub(super) fn refresh_view(s: &mut Session) {
     lueying_core::session::refresh(&s.engine, &mut s.view);
     s.view.expanded = s.expanded;
     // 展开棋盘的滚动起点:夹进可滚范围并保持整行对齐,高亮始终在窗口里。
-    let len = s.view.candidates.len();
-    let cap = lueying_render::panel::GRID_MAX;
     if s.view.expanded {
-        s.view.grid_scroll = lueying_render::panel::grid_clamp_scroll(s.view.grid_scroll, len);
-        if s.view.highlight < s.view.grid_scroll || s.view.highlight >= s.view.grid_scroll + cap {
-            s.view.grid_scroll = lueying_render::panel::grid_scroll_for(s.view.highlight, len);
-        }
+        let grid = lueying_render::panel::GridLayout::new(s.view.candidates.iter().map(String::as_str));
+        let window = grid.window(s.view.grid_scroll);
+        s.view.grid_scroll = if window.contains(&s.view.highlight) {
+            window.start
+        } else {
+            grid.centered_offset(s.view.highlight)
+        };
     } else {
         s.view.grid_scroll = 0;
+        s.grid_clipped_slot = None;
     }
 }

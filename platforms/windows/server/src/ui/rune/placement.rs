@@ -60,8 +60,7 @@ fn drawn_range(s: &Candidate, view: &SessionView) -> std::ops::Range<usize> {
     let (layout, _, _) = place::ui_options(&s.state);
     let len = view.candidates.len();
     if view.expanded && matches!(layout, UiLayout::Horizontal) {
-        let start = panel::grid_clamp_scroll(view.grid_scroll, len);
-        start..(start + panel::GRID_MAX).min(len)
+        panel::GridLayout::new(view.candidates.iter().map(String::as_str)).window(view.grid_scroll)
     } else {
         panel::page_bounds(view.page, view.page_size, len)
     }
@@ -91,7 +90,8 @@ pub(super) fn sync_selection(
     tx: &mut Tx,
 ) {
     let previous = s.fx.last.as_ref().map(|last| &last.view);
-    let words_changed = previous.is_some_and(|prev| visible_words_changed(s, prev, view));
+    let words_changed =
+        !fresh && !instant && previous.is_some_and(|prev| visible_words_changed(s, prev, view));
     if next != s.fx.sel_rect {
         let animate = !fresh
             && !instant
@@ -256,7 +256,17 @@ pub(super) fn place(s: &mut Candidate, tx: &mut Tx, instant_motion: bool) {
     // 选中矩形只是记录:胶囊元素 keyed 持久,矩形渐变由 Rune 原生
     // motion 推进;是否开启动画事务集中由 sync_selection 判定。
     let cur_sel = sel_rect_of(s, &geom);
-    sync_selection(s, view, cur_sel, fresh, instant_motion, tx);
+    if geom.grid_scrolled {
+        s.fx.lifted = None;
+    }
+    sync_selection(
+        s,
+        view,
+        cur_sel,
+        fresh,
+        instant_motion || geom.grid_scrolled,
+        tx,
+    );
     // 挂起回合也用 accepted caret 重新计算:条/棋盘尺寸、缩放与翻边随
     // 当前内容更新,只是不按可疑新坐标移动锚点。
     let placement = rect_for_caret(s, view, &geom, effective_caret);
@@ -300,13 +310,7 @@ pub(super) fn place(s: &mut Candidate, tx: &mut Tx, instant_motion: bool) {
     // 棋盘滚动起点变化:animated 提交让滑块沿布局弹簧行进去——行进
     // 时后缘欠阻尼,撞端过冲即压缩、回弹复原。poll 引发的提交默认
     // 全部即时落地,必须显式要动画,否则滑块瞬移而原生果冻不播。
-    if !instant_motion
-        && s.effects()
-        && !fresh
-        && s.fx.last.as_ref().is_some_and(|last| {
-            last.view.grid_scroll != view.grid_scroll && last.view.expanded && view.expanded
-        })
-    {
+    if !instant_motion && s.effects() && !fresh && geom.grid_scrolled {
         tx.animated();
     }
     if dragging {
@@ -503,7 +507,9 @@ pub(super) fn geom_of(s: &mut Candidate, view: &SessionView) -> Geom {
     let (layout, ui_font, _) = place::ui_options(&s.state);
     let scale = s.scale;
     let metrics = Metrics::scaled(ui_font.factor() * scale);
-    let (mut spec, fit) = place::spec_of(view, layout, &metrics, s);
+    let grid_layout = (view.expanded && matches!(layout, UiLayout::Horizontal))
+        .then(|| panel::GridLayout::new(view.candidates.iter().map(String::as_str)));
+    let (mut spec, fit) = place::spec_of(view, layout, &metrics, s, grid_layout.as_ref());
     spec.max_text_width = MAX_TEXT_WIDTH * ui_font.factor() * scale;
     // 竖排宽度按全量候选估,翻页时保持同一宽;横排/棋盘宽度固定,
     // 交给 panel_width。终值回写 spec,后续行矩形与命中共用。
@@ -526,6 +532,12 @@ pub(super) fn geom_of(s: &mut Candidate, view: &SessionView) -> Geom {
     } else {
         Vec::new()
     };
+    let grid_scrolled = s
+        .geom
+        .as_ref()
+        .and_then(|old| old.spec.scroll)
+        .zip(spec.scroll)
+        .is_some_and(|(old, new)| old.offset != new.offset);
     let reference = sentence_diff::reference(&spec.grid);
     let grid_labels = spec
         .grid
@@ -537,8 +549,10 @@ pub(super) fn geom_of(s: &mut Candidate, view: &SessionView) -> Geom {
         width,
         height: panel::panel_height(&spec, &metrics, s),
         spec,
+        grid_layout,
         grid_cells,
         grid_labels,
+        grid_scrolled,
         metrics,
         fit,
     }

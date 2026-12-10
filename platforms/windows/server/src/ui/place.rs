@@ -4,7 +4,9 @@
 //! 无窗口启动兜底和前台全屏检测保留 Win32。
 
 use lueying_protocol::SessionView;
-use lueying_render::panel::{self, GridItem, Item, Layout, Measure, Metrics, PanelSpec};
+use lueying_render::panel::{
+    self, GridItem, GridLayout, Item, Layout, Measure, Metrics, PanelSpec,
+};
 use lueying_server::config::{UiFont, UiLayout};
 use rune::{Display, displays};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
@@ -253,9 +255,10 @@ pub(super) fn spec_of(
     layout: UiLayout,
     metrics: &Metrics,
     measure: &dyn Measure,
+    grid_layout: Option<&GridLayout>,
 ) -> (PanelSpec, usize) {
     let horizontal = matches!(layout, UiLayout::Horizontal);
-    let expand = view.expanded && horizontal;
+    let expand = grid_layout.is_some();
     let len = view.candidates.len();
     // 只有横排固定条按自然宽计算本页容量;竖排直接跟引擎页大小,
     // 不必为一次用不上的容量遍历逐条测宽。
@@ -281,27 +284,16 @@ pub(super) fn spec_of(
             })
             .collect();
         (items, Vec::new(), None)
-    } else if expand {
-        // 棋盘是一屏滚动窗口:一屏 24 条,方向键到底行时整行滚动。
-        let cap = panel::GRID_MAX;
-        let start = panel::grid_clamp_scroll(view.grid_scroll, len);
-        let end = (start + cap).min(len);
-        let grid: Vec<GridItem> = (start..end)
+    } else if let Some(layout) = grid_layout {
+        let grid: Vec<GridItem> = layout
+            .window(view.grid_scroll)
             .map(|i| GridItem {
                 text: view.candidates[i].clone(),
                 index: i,
                 selected: i == view.highlight,
             })
             .collect();
-        (
-            Vec::new(),
-            grid,
-            Some(panel::Scroll {
-                offset: start,
-                len,
-                cap,
-            }),
-        )
+        (Vec::new(), grid, Some(layout.scroll(view.grid_scroll)))
     } else {
         let items = page
             .map(|i| Item {

@@ -4,7 +4,9 @@
 //! 覆盖;Linux 这里只验布局数学,文字宽度走 `Estimate` 估算,两个平台同一
 //! 套几何公式。
 
-use lueying_render::panel::{self, Estimate, GridItem, Item, Layout, Measure, Metrics, STRIP_W};
+use lueying_render::panel::{
+    self, Estimate, GridItem, GridLayout, Item, Layout, Measure, Metrics, STRIP_W,
+};
 
 use crate::harness::{push, spec};
 
@@ -54,10 +56,11 @@ pub(crate) fn panel_geometry(checks: &mut Vec<(&'static str, bool, String)>) {
 
     // 棋盘是连续滚动窗口:底行按下滚一行,末格按右滚一行,顶行按上滚回去。
     // 滚动始终按整行推进,候选在屏内的列不变。
-    let down = panel::grid_step(20, 0, 50, 0, 1);
-    let down_last = panel::grid_step(23, 0, 50, 1, 0);
-    let up_row = panel::grid_step(24, 4, 50, 0, -1);
-    let up_top = panel::grid_step(4, 4, 50, 0, -1);
+    let grid = GridLayout::new(std::iter::repeat_n("短词", 50));
+    let down = grid.step(20, 0, 0, 1);
+    let down_last = grid.step(23, 0, 1, 0);
+    let up_row = grid.step(24, 4, 0, -1);
+    let up_top = grid.step(4, 4, 0, -1);
     let move_ok =
         down == panel::GridStep {
             highlight: 24,
@@ -77,22 +80,22 @@ pub(crate) fn panel_geometry(checks: &mut Vec<(&'static str, bool, String)>) {
                     highlight: 0,
                     scroll: 0,
                 }
-            && panel::grid_step(0, 0, 50, 1, 0)
+            && grid.step(0, 0, 1, 0)
                 == panel::GridStep {
                     highlight: 1,
                     scroll: 0,
                 }
-            && panel::grid_step(2, 0, 50, 1, 0)
+            && grid.step(2, 0, 1, 0)
                 == panel::GridStep {
                     highlight: 3,
                     scroll: 0,
                 }
-            && panel::grid_step(3, 0, 50, -1, 0)
+            && grid.step(3, 0, -1, 0)
                 == panel::GridStep {
                     highlight: 2,
                     scroll: 0,
                 }
-            && panel::grid_step(6, 0, 50, 0, -1)
+            && grid.step(6, 0, 0, -1)
                 == panel::GridStep {
                     highlight: 2,
                     scroll: 0,
@@ -104,7 +107,7 @@ pub(crate) fn panel_geometry(checks: &mut Vec<(&'static str, bool, String)>) {
         format!("底行↓ {down:?},末格→ {down_last:?},上一行↑ {up_row:?}"),
     );
     // 第六行第四列按右:下一行第一个候选从底行左端进入,旧词保持列不变。
-    let right_at_end = panel::grid_step(23, 0, 50, 1, 0);
+    let right_at_end = grid.step(23, 0, 1, 0);
     let old_col = (19usize.wrapping_sub(right_at_end.scroll)) % panel::GRID_COLS;
     push(
         checks,
@@ -112,34 +115,10 @@ pub(crate) fn panel_geometry(checks: &mut Vec<(&'static str, bool, String)>) {
         right_at_end.highlight == 24 && right_at_end.scroll == 4 && old_col == 3,
         format!("right={right_at_end:?}, 原第四列词新列={old_col}"),
     );
-    let bar = panel::scrollbar_rects(
-        panel::Scroll {
-            offset: 0,
-            len: 50,
-            cap: panel::GRID_MAX,
-        },
-        480.0,
-        210.0,
-        &metrics,
-        false,
-    );
-    let hot = panel::scrollbar_rects(
-        panel::Scroll {
-            offset: 0,
-            len: 50,
-            cap: panel::GRID_MAX,
-        },
-        480.0,
-        210.0,
-        &metrics,
-        true,
-    );
+    let bar = panel::scrollbar_rects(grid.scroll(0), 480.0, 210.0, &metrics, false);
+    let hot = panel::scrollbar_rects(grid.scroll(0), 480.0, 210.0, &metrics, true);
     let no_bar = panel::scrollbar_rects(
-        panel::Scroll {
-            offset: 0,
-            len: 20,
-            cap: panel::GRID_MAX,
-        },
+        GridLayout::new(std::iter::repeat_n("短词", 20)).scroll(0),
         480.0,
         210.0,
         &metrics,
@@ -223,8 +202,7 @@ pub(crate) fn panel_geometry(checks: &mut Vec<(&'static str, bool, String)>) {
         format!("height={height}"),
     );
 
-    // 展开棋盘:4 列单元可按行借用余宽,顶右一格留给收起钮;窗口宽度恒定,
-    // 不随候选长短伸缩。
+    // 短候选按四列排;收起钮在独立的右侧控制轨。
     let mut expanded = spec();
     expanded.expand = true;
     expanded.grid = (0..3)
