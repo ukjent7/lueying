@@ -1,5 +1,6 @@
 //! 在 Windows 上验证安装、覆盖更新及卸载。
 
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -19,8 +20,36 @@ const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 /// Inno 的卸载项;AppId 与 installer/lueying.iss 必须一致。
 const INNO_UNINSTALL_KEY: &str = r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\{5F0C8C3E-9B7A-4E2D-9A6B-2C1D8E4F7A10}_is1";
 
-pub fn run() {
-    let (passed, report) = match real_run() {
+struct Candidate {
+    setup: PathBuf,
+    version: String,
+    previous: Option<PathBuf>,
+}
+
+pub fn run(mut args: impl Iterator<Item = OsString>) {
+    let result = (|| {
+        let candidate = match args.next() {
+            Some(setup) => Some(Candidate {
+                setup: std::fs::canonicalize(setup)
+                    .map_err(|error| format!("查找待发布安装包：{error}"))?,
+                version: args
+                    .next()
+                    .and_then(|value| value.into_string().ok())
+                    .ok_or("缺少待发布版本")?,
+                previous: args
+                    .next()
+                    .map(std::fs::canonicalize)
+                    .transpose()
+                    .map_err(|error| format!("查找上一个版本安装包：{error}"))?,
+            }),
+            None => None,
+        };
+        if args.next().is_some() {
+            return Err("用法：install [候选安装包 版本 [上一个版本的安装包]]".into());
+        }
+        real_run(candidate.as_ref())
+    })();
+    let (passed, report) = match result {
         Ok(body) => (true, format!("# 安装/卸载 E2E\n\nPASS\n\n{body}\n")),
         Err(error) => (false, format!("# 安装/卸载 E2E\n\nFAIL\n\n{error}\n")),
     };
@@ -108,9 +137,12 @@ fn apply_env(command: &mut Command, local: &Path, appdata: &Path, target: &Path,
         .env("LUEYING_INSTALL_TRACE", trace);
 }
 
-fn real_run() -> Result<String, String> {
+fn real_run(candidate: Option<&Candidate>) -> Result<String, String> {
     if !unsafe { IsUserAnAdmin() }.as_bool() {
         return Err("当前进程不是管理员，无法验证安装和 TSF 注册".into());
+    }
+    if reg_query(INNO_UNINSTALL_KEY, None) {
+        return Err("当前机器已安装掠影，安装测试需要干净的 Windows 环境".into());
     }
     let trace = trace_path();
     let _ = std::fs::remove_file(&trace);
@@ -127,19 +159,45 @@ fn real_run() -> Result<String, String> {
     let dist = root.join("dist");
     let local = root.join("local");
     let appdata = root.join("appdata");
-    let program = root.join("program-files");
+    // uiAccess 进程必须从真正的 Program Files 启动。
+    let program = if candidate.is_some() {
+        PathBuf::from(std::env::var_os("ProgramFiles").ok_or("缺少 ProgramFiles")?)
+            .join(format!("lueying-install-e2e-{}", std::process::id()))
+    } else {
+        root.join("program-files")
+    };
     std::fs::create_dir_all(&payload).map_err(|e| format!("创建 payload: {e}"))?;
     std::fs::create_dir_all(&local).map_err(|e| format!("创建 LOCALAPPDATA: {e}"))?;
     std::fs::create_dir_all(&appdata).map_err(|e| format!("创建 APPDATA: {e}"))?;
     std::fs::create_dir_all(&program).map_err(|e| format!("创建 Program Files: {e}"))?;
 
     let version = env!("CARGO_PKG_VERSION");
-    stage_payload(&bin, &payload, version)?;
-    let target = program.join("lueying");
+    let target = if candidate.is_some() {
+        program
+    } else {
+        program.join("lueying")
+    };
     let result = (|| -> Result<String, String> {
-        phase("编译首次安装包");
-        let setup = compile_setup(&payload, version, &dist)?;
+        let setup = if let Some(candidate) = candidate {
+            candidate
+                .previous
+                .as_ref()
+                .unwrap_or(&candidate.setup)
+                .clone()
+        } else {
+            phase("编译首次安装包");
+            stage_payload(&bin, &payload, version)?;
+            compile_setup(&payload, version, &dist)?
+        };
 
+        let fresh_candidate = candidate.filter(|candidate| candidate.previous.is_none());
+        let user_dict = local.join("lueying/user.tsv");
+        let user_entry = "p\ttest\t掠影升级测试";
+        if fresh_candidate.is_none() {
+            std::fs::create_dir_all(local.join("lueying"))
+                .and_then(|()| std::fs::write(&user_dict, format!("{user_entry}\n")))
+                .map_err(|error| format!("写入升级测试词库：{error}"))?;
+        }
         phase("首次安装");
         run_setup(
             "首次安装",
@@ -151,95 +209,56 @@ fn real_run() -> Result<String, String> {
             &trace,
         )?;
         phase("首次安装: 完成");
-        phase("检查安装结果");
-
-        let mut checks = Vec::new();
-        for name in [
-            "lueying-user.exe",
-            "lueying-server.exe",
-            "lueying-ext-host.exe",
-            "lueying-settings.exe",
-            "version.txt",
-            "licenses/README.md",
-        ] {
-            if !target.join(name).exists() {
-                return Err(format!("安装目录缺少 {name}"));
-            }
-            checks.push(format!("文件 {name}"));
-        }
-        let dll64 = "lueying_tsf.dll";
-        if !target.join(dll64).is_file() {
-            return Err(format!("安装目录缺少 {dll64}"));
-        }
-        checks.push(format!("TSF DLL {dll64}"));
-
-        if !reg_query(RUN_KEY, Some("Lueying")) {
-            return Err("缺少 HKCU 自启动项".into());
-        }
-        checks.push("自启动项".into());
-        if !reg_query(INNO_UNINSTALL_KEY, None) {
-            return Err("缺少 Inno 卸载项".into());
-        }
-        checks.push("卸载项".into());
         let inproc64 = format!(r"HKCR\CLSID\{CLSID}\InprocServer32");
-        let target_text = target.to_string_lossy().to_ascii_lowercase();
-        let value = reg_read(&inproc64, Some(""))
-            .ok_or_else(|| "缺少 x64 TSF CLSID InprocServer32".to_string())?;
-        if !value.to_ascii_lowercase().contains(&target_text) {
-            return Err(format!("x64 TSF 注册指向了错误路径: {value}"));
-        }
-        checks.push("x64 TSF 注册指向安装目录".into());
-        // 注册 profile 不等于进入用户输入法列表;辅助程序必须显式启用,
-        // 否则装完按 Win+空格 找不到「掠影」。profile 管理器有缓存,短暂重试。
-        let mut enabled = false;
-        for _ in 0..10 {
-            enabled = profile_enabled()?;
-            if enabled {
-                break;
+        let mut checks = Vec::new();
+        if let Some(candidate) = fresh_candidate {
+            verify_version(&target, &candidate.version)?;
+            checks.extend(verify_installation(&target, &inproc64)?);
+            check_installed_typing(&local, &appdata, &target, &trace)?;
+            checks.push("首次安装后可输入中文".into());
+        } else {
+            let config = appdata.join("lueying/config.toml");
+            let config_contents = "chinese_punct = false\n";
+            std::fs::create_dir_all(config.parent().ok_or("配置路径缺少父目录")?)
+                .and_then(|()| std::fs::write(&config, config_contents))
+                .map_err(|e| format!("写更新测试配置: {e}"))?;
+            let (upgrade, upgrade_setup) = if let Some(candidate) = candidate {
+                (candidate.version.as_str(), candidate.setup.clone())
+            } else {
+                // 冒烟测试用第二个测试包验证版本文件和用户配置。
+                let upgrade = "9.9.9";
+                std::fs::write(payload.join("version.txt"), format!("{upgrade}\n"))
+                    .map_err(|e| format!("写更新包版本: {e}"))?;
+                (upgrade, compile_setup(&payload, upgrade, &dist)?)
+            };
+            run_setup(
+                "覆盖更新",
+                &upgrade_setup,
+                &target,
+                &root.join("upgrade.log"),
+                &local,
+                &appdata,
+                &trace,
+            )?;
+            verify_version(&target, upgrade)?;
+            let retained =
+                std::fs::read_to_string(&config).map_err(|e| format!("读更新后的配置: {e}"))?;
+            if retained != config_contents {
+                return Err("覆盖更新改动了用户配置".into());
             }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        if !enabled {
-            return Err("安装后「掠影」未加入当前用户输入法列表".into());
-        }
-        checks.push("已加入当前用户输入法列表".into());
+            checks.extend(verify_installation(&target, &inproc64)?);
+            let user = std::fs::read_to_string(&user_dict)
+                .map_err(|error| format!("读取覆盖更新后的词库：{error}"))?;
+            if !user.lines().any(|line| line == user_entry) {
+                return Err("覆盖更新未保留用户词库".into());
+            }
+            checks.push("已覆盖更新并保留用户配置和词库".into());
 
-        let config = appdata.join("lueying/config.toml");
-        let config_contents = "chinese_punct = false\n";
-        std::fs::create_dir_all(config.parent().ok_or("配置路径缺少父目录")?)
-            .and_then(|()| std::fs::write(&config, config_contents))
-            .map_err(|e| format!("写更新测试配置: {e}"))?;
-        // 用第二个安装包验证版本文件更新和用户配置保留。
-        let upgrade = "9.9.9";
-        std::fs::write(payload.join("version.txt"), format!("{upgrade}\n"))
-            .map_err(|e| format!("写更新包版本: {e}"))?;
-        let upgrade_setup = compile_setup(&payload, upgrade, &dist)?;
-        run_setup(
-            "覆盖更新",
-            &upgrade_setup,
-            &target,
-            &root.join("upgrade.log"),
-            &local,
-            &appdata,
-            &trace,
-        )?;
-        let installed = std::fs::read_to_string(target.join("version.txt"))
-            .map_err(|e| format!("读安装版本: {e}"))?;
-        if installed.trim() != upgrade {
-            return Err(format!(
-                "更新后版本应为 {upgrade}，实际是 {}",
-                installed.trim()
-            ));
+            if candidate.is_some() {
+                check_installed_typing(&local, &appdata, &target, &trace)?;
+                checks.push("覆盖更新后可输入中文".into());
+            }
         }
-        let retained =
-            std::fs::read_to_string(&config).map_err(|e| format!("读更新后的配置: {e}"))?;
-        if retained != config_contents {
-            return Err("覆盖更新改动了用户配置".into());
-        }
-        if !profile_enabled()? {
-            return Err("覆盖更新后输入法不可用".into());
-        }
-        checks.push("已覆盖更新并保留用户配置和输入法配置".into());
 
         phase("卸载");
         uninstall(&target, &root, &local, &appdata, &trace)?;
@@ -261,6 +280,14 @@ fn real_run() -> Result<String, String> {
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default();
+                // Inno 卸载器自己会留下 is-*.tmp 临时文件；不是产品残留。
+                if name.starts_with("is-") && name.ends_with(".tmp") {
+                    let _ = std::fs::remove_file(&file);
+                    if file.exists() {
+                        unexpected.push(file.display().to_string());
+                    }
+                    continue;
+                }
                 if !is_tsf_dll_leftover(&name) {
                     unexpected.push(file.display().to_string());
                     continue;
@@ -318,10 +345,83 @@ fn real_run() -> Result<String, String> {
     // 失败时尽力卸载,别把 runner 的注册表/目录留脏。
     if result.is_err() {
         phase("清理: 尝试卸载");
-        let _ = cleanup_install(&target, &payload, &local, &appdata, &trace);
+        cleanup_install(&target, &root, &local, &appdata, &trace);
+    }
+    let logs = Path::new("target/install-e2e-logs");
+    let _ = std::fs::create_dir_all(logs);
+    for name in ["install.log", "upgrade.log", "uninstall.log"] {
+        if root.join(name).is_file() {
+            let _ = std::fs::copy(root.join(name), logs.join(name));
+        }
     }
     let _ = std::fs::remove_dir_all(&root);
     result.map(|checks| format!("- {checks}\n"))
+}
+
+fn verify_installation(target: &Path, inproc64: &str) -> Result<Vec<String>, String> {
+    let mut checks = Vec::new();
+    for name in [
+        "lueying-user.exe",
+        "lueying-server.exe",
+        "lueying-ext-host.exe",
+        "lueying-settings.exe",
+        "version.txt",
+        "licenses/README.md",
+    ] {
+        if !target.join(name).exists() {
+            return Err(format!("安装目录缺少 {name}"));
+        }
+        checks.push(format!("文件 {name}"));
+    }
+    let dll64 = "lueying_tsf.dll";
+    if !target.join(dll64).is_file() {
+        return Err(format!("安装目录缺少 {dll64}"));
+    }
+    checks.push(format!("TSF DLL {dll64}"));
+
+    if !reg_query(RUN_KEY, Some("Lueying")) {
+        return Err("缺少 HKCU 自启动项".into());
+    }
+    checks.push("自启动项".into());
+    if !reg_query(INNO_UNINSTALL_KEY, None) {
+        return Err("缺少 Inno 卸载项".into());
+    }
+    checks.push("卸载项".into());
+    let target_text = target.to_string_lossy().to_ascii_lowercase();
+    let value = reg_read(inproc64, Some(""))
+        .ok_or_else(|| "缺少 x64 TSF CLSID InprocServer32".to_string())?;
+    if !value.to_ascii_lowercase().contains(&target_text) {
+        return Err(format!("x64 TSF 注册指向了错误路径: {value}"));
+    }
+    checks.push("x64 TSF 注册指向安装目录".into());
+    // 注册 profile 不等于进入用户输入法列表;辅助程序必须显式启用,
+    // 否则装完按 Win+空格 找不到「掠影」。profile 管理器有缓存,短暂重试。
+    let mut enabled = false;
+    for _ in 0..10 {
+        enabled = profile_enabled()?;
+        if enabled {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    if !enabled {
+        return Err("安装后「掠影」未加入当前用户输入法列表".into());
+    }
+    checks.push("已加入当前用户输入法列表".into());
+
+    Ok(checks)
+}
+
+fn verify_version(target: &Path, expected: &str) -> Result<(), String> {
+    let installed = std::fs::read_to_string(target.join("version.txt"))
+        .map_err(|error| format!("读安装版本：{error}"))?;
+    if installed.trim() != expected {
+        return Err(format!(
+            "安装版本应为 {expected}，实际是 {}",
+            installed.trim()
+        ));
+    }
+    Ok(())
 }
 
 /// 复制构建产物与许可文件。发布目录的 DLL 用原名,由 Inno 在安装时改名。
@@ -466,37 +566,43 @@ fn uninstall(
     }
 }
 
-fn cleanup_install(
-    target: &Path,
-    payload: &Path,
+fn check_installed_typing(
     local: &Path,
     appdata: &Path,
+    target: &Path,
     trace: &Path,
 ) -> Result<(), String> {
-    let uninstaller = target.join("unins000.exe");
-    if uninstaller.is_file() {
-        let mut command = Command::new(&uninstaller);
-        command
-            .arg("/VERYSILENT")
-            .arg("/SUPPRESSMSGBOXES")
-            .arg("/NORESTART");
-        apply_env(&mut command, local, appdata, target, trace);
-        let _ = run_command("清理卸载", &mut command, Duration::from_secs(60));
+    for name in [
+        "main.pyd4",
+        "collocation.bin",
+        "rerank-unified.safetensors",
+        "rerank-head.safetensors",
+    ] {
+        if !target.join(name).is_file() {
+            return Err(format!("发布安装包缺少 {name}"));
+        }
     }
-    let helper = target.join("lueying-user.exe");
-    let helper = if helper.is_file() {
-        helper
+    let mut command = Command::new(std::env::current_exe().map_err(|error| error.to_string())?);
+    command
+        .arg("installed-typing")
+        .env("LUEYING_TSF_LOG", trace);
+    apply_env(&mut command, local, appdata, target, trace);
+    let output = run_command("已安装输入法打字", &mut command, Duration::from_secs(30))?;
+    if output.status.success() {
+        Ok(())
     } else {
-        payload.join("lueying-user.exe")
-    };
-    if helper.is_file() {
-        let mut command = Command::new(helper);
-        command.arg("--stop-server");
-        apply_env(&mut command, local, appdata, target, trace);
-        let _ = run_command("清理停止服务", &mut command, Duration::from_secs(30));
+        Err(format!(
+            "已安装输入法打字失败：{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+fn cleanup_install(target: &Path, root: &Path, local: &Path, appdata: &Path, trace: &Path) {
+    if target.join("unins000.exe").is_file() {
+        let _ = uninstall(target, root, local, appdata, trace);
     }
     let _ = std::fs::remove_dir_all(target);
-    Ok(())
 }
 
 fn tail(bytes: &[u8]) -> String {

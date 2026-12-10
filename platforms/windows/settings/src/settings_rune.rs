@@ -82,7 +82,6 @@ enum ConfirmAction {
     Consent {
         id: String,
         name: String,
-        index: usize,
     },
 }
 
@@ -134,6 +133,8 @@ struct State {
     secret: TextEdit,
     text: TextEdit,
     overlay: Overlay,
+    file_operation_pending: bool,
+    close_when_idle: bool,
     downloading_extension: Option<&'static str>,
 }
 
@@ -170,6 +171,7 @@ pub fn run() {
     };
     let app = App::new(spec)
         .tab_visits_controls(true)
+        .on_close_request(|s, _| close_request(s))
         .compositor(PreviewFx::new(preview_fetch))
         .init(move || state);
     let handle = app.handle();

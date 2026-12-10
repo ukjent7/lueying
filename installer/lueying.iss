@@ -6,7 +6,7 @@
 ;
 ; 编译参数(xtask pack 与安装 E2E 共用):
 ;   /DPayloadDir=<发布目录>  /DOutDir=<输出目录>
-;   /DVersion=<版本>  /DVersionInfo=<x.y.z.w>
+;   /DVersion=<版本>  /DVersionInfo=<x.y.z.w>  /DServerSigned=1(发版签名)
 
 #ifndef AppName
   #define AppName "掠影"
@@ -76,7 +76,11 @@ english.HelperFailed=Lueying setup failed: %1
 Source: "{#PayloadDir}\lueying-server.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\lueying-ext-host.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\lueying-settings.exe"; DestDir: "{app}"; Flags: ignoreversion
+#ifdef ServerSigned
+Source: "{#PayloadDir}\lueying-user.exe"; DestDir: "{app}"; Flags: ignoreversion
+#else
 Source: "{#PayloadDir}\lueying-user.exe"; DestDir: "{app}"; Flags: ignoreversion; AfterInstall: SignServer
+#endif
 Source: "{#PayloadDir}\lueying-user.exe"; Flags: dontcopy noencryption
 Source: "{#PayloadDir}\lueying_tsf.dll"; DestDir: "{app}"; \
     Flags: ignoreversion regserver 64bit restartreplace uninsrestartdelete
@@ -100,8 +104,13 @@ Name: "{group}\掠影设置"; Filename: "{app}\lueying-settings.exe"
 Name: "{group}\卸载掠影"; Filename: "{uninstallexe}"
 
 [UninstallRun]
+#ifdef ServerSigned
 Filename: "{app}\lueying-user.exe"; Parameters: "--uninstall"; \
     Flags: runhidden waituntilterminated; RunOnceId: "LueyingUserCleanup"
+#else
+Filename: "{app}\lueying-user.exe"; Parameters: "--uninstall --dev-signing"; \
+    Flags: runhidden waituntilterminated; RunOnceId: "LueyingUserCleanup"
+#endif
 
 [Code]
 var
@@ -149,6 +158,7 @@ begin
     RaiseException(Args + ': ' + IntToStr(ResultCode));
 end;
 
+#ifndef ServerSigned
 procedure SignServer;
 begin
   try
@@ -160,6 +170,8 @@ begin
     Abort;
   end;
 end;
+
+#endif
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin

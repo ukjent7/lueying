@@ -3,7 +3,6 @@
 //! 页面与配置改动在 [`crate::settings::view`];这里只做「要动文件系统、
 //! 要问常驻服务」的事,以及那些离不开 Windows API 的对话框。
 
-use std::io::{BufReader, Write};
 use std::path::PathBuf;
 
 use crate::dict_import;
@@ -12,8 +11,8 @@ use crate::settings::view::{ConsentState, Notice, ScriptEntry, Settings, status_
 use crate::update;
 use lueying_ext::host::{ConsentBook, ConsentCheck};
 use lueying_ext::manifest::metrics::ExtMetrics;
-use lueying_protocol::{Reply, Request, pipe_name};
-use lueying_server::config::{self, AppOverride};
+use lueying_protocol::{Reply, Request};
+use lueying_server::config::{self, AppConfig, AppOverride};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
@@ -31,56 +30,21 @@ use windows::core::{BOOL, PCWSTR, PWSTR};
 /// 一次导入的分块大小(字节);管道单帧上限 1 MiB,留一半给协议开销。
 const IMPORT_CHUNK: usize = 512 * 1024;
 
-/// 给常驻 Server 发一条请求并取回应答;没在运行返回 None。
-pub fn call(request: &Request) -> Option<Reply> {
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(pipe_name())
-        .ok()?;
-    let frame = lueying_protocol::encode(request).ok()?;
-    file.write_all(&frame).and_then(|()| file.flush()).ok()?;
-    let mut reader = BufReader::new(file);
-    let body = lueying_protocol::read_frame(&mut reader).ok()?;
-    lueying_protocol::decode::<Reply>(&body).ok()
-}
+mod backup;
+mod pipe;
 
-/// 给常驻 Server 发一条请求;没在运行返回 false。
-pub fn send(request: &Request) -> bool {
-    call(request).is_some()
-}
+pub use backup::{backup_export, backup_import, choose_backup_file};
+pub use pipe::call;
 
 /// 通知常驻 Server 重读配置。
-pub fn reload() {
-    let _ = send(&Request::ReloadConfig);
+pub fn reload() -> std::io::Result<()> {
+    call(&Request::ReloadConfig).map(|_| ())
 }
 
-mod backup;
-
-pub use backup::{backup_export, backup_import};
-
-/// 存盘:写配置并让常驻服务重读。
-pub fn save(settings: &mut Settings) {
-    let Some(path) = settings.path.clone() else {
-        settings.say(Notice::Error, "没有可写的配置路径");
-        return;
-    };
-    let dropped = crate::settings::ext::normalize(&mut settings.cfg, &settings.scripts);
-    match config::save(&path, &settings.saved, &settings.cfg) {
-        Ok(()) => {
-            settings.cfg.config_issues.clear();
-            settings.saved = settings.cfg.clone();
-            reload();
-            if dropped == 0 {
-                settings.say(Notice::Success, "已保存");
-            } else {
-                settings.say(
-                    Notice::Info,
-                    format!("已保存;丢弃 {dropped} 个清单外的扩展设置"),
-                );
-            }
-        }
-        Err(e) => settings.say(Notice::Error, format!("保存失败: {e}")),
+pub(crate) fn reload_notice(message: String, result: std::io::Result<()>) -> (Notice, String) {
+    match result {
+        Ok(()) => (Notice::Success, message),
+        Err(error) => (Notice::Info, format!("{message}，尚未确认生效。{error}")),
     }
 }
 
@@ -340,29 +304,31 @@ pub fn installed_scripts() -> Vec<ScriptEntry> {
 }
 
 /// 同意配置里启用的扩展;单项列表与多项有序列表用同一条路径。
-pub fn approve_extension(settings: &mut Settings) {
-    let ids = settings.cfg.extensions.clone();
+pub fn approve_extensions(ids: &[String]) -> (Notice, String) {
     if ids.is_empty() {
-        settings.say(Notice::Error, "先在「运行期扩展」选择要启用的扩展");
-        return;
+        return (Notice::Error, "先在「运行期扩展」选择要启用的扩展".into());
     }
     let mut approved = 0usize;
     let mut failed = Vec::new();
-    for id in &ids {
+    for id in ids {
         match approve_package(id) {
             Ok(check) if check.required && !check.approved => approved += 1,
             Ok(_) => {}
             Err(error) => failed.push(format!("{id}: {error}")),
         }
     }
-    settings.scripts = installed_scripts();
+    let reload = if approved > 0 { Some(reload()) } else { None };
     if failed.is_empty() {
-        settings.say(
-            Notice::Success,
-            format!("已同意 {approved} 个扩展(共启用 {} 个)", ids.len()),
-        );
+        reload_notice(
+            format!("已同意 {approved} 个扩展（共启用 {} 个）", ids.len()),
+            reload.unwrap_or(Ok(())),
+        )
     } else {
-        settings.say(Notice::Error, format!("同意失败:{}", failed.join(";")));
+        let mut message = format!("部分扩展授权失败：{}", failed.join("。"));
+        if let Some(Err(error)) = reload {
+            message.push_str(&format!("；配置重载失败：{error}"));
+        }
+        (Notice::Error, message)
     }
 }
 
@@ -377,8 +343,6 @@ pub fn approve_package(id: &str) -> Result<ConsentCheck, String> {
     if check.required && !check.approved {
         book.approve(&dir, &manifest, now_ms())?;
         book.save(&path)?;
-        // 服务端在重载时按同意记录重算私密收件人,同意变了就要让它重算。
-        reload();
     }
     Ok(check)
 }
@@ -447,106 +411,99 @@ pub fn refresh_ext_metrics(settings: &mut Settings) {
 }
 
 /// 导出用户词库到文件。
-pub fn export_user(settings: &mut Settings) {
-    let Some(path) = choose_user_file(true) else {
-        return;
-    };
-    match call(&Request::ExportUser) {
-        Some(reply) => match std::fs::write(&path, reply.user) {
-            Ok(()) => settings.say(Notice::Success, format!("已导出到 {}", path.display())),
-            Err(e) => settings.say(Notice::Error, format!("导出失败: {e}")),
-        },
-        None => settings.say(Notice::Error, "输入法服务未运行,启动后再试"),
-    }
+pub fn export_user(path: &std::path::Path) -> Result<String, String> {
+    let reply = call(&Request::ExportUser).map_err(|error| error.to_string())?;
+    std::fs::write(path, reply.user).map_err(|error| format!("导出失败：{error}"))?;
+    Ok(format!("已导出到 {}", path.display()))
 }
 
 /// 从文件导入用户词库:本机导出的原生格式、标准 TSV 词表与纯汉字词表都能读。
-pub fn import_user(settings: &mut Settings) -> bool {
-    let Some(path) = choose_user_file(false) else {
-        return false;
-    };
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            settings.say(Notice::Error, format!("读取失败: {e}"));
-            return false;
-        }
-    };
+pub fn import_user(path: &std::path::Path) -> Result<(Option<Reply>, Notice, String), String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("读取失败：{error}"))?;
     let mut report = dict_import::parse(&dict_import::decode(&bytes));
     // 纯汉字词表没有读音,主词典能查到就并入,查不到整条跳过。
-    let dict = if report.needs_dict() {
-        dict_import::open_main_dict()
-    } else {
-        None
-    };
+    let dict = report
+        .needs_dict()
+        .then(dict_import::open_main_dict)
+        .flatten();
     report.resolve(dict.as_ref());
-    let mut groups = settings.groups.clone();
-    let mut entries = 0usize;
-    for chunk in dict_import::split(&report.text, IMPORT_CHUNK) {
+    let (reply, failure) = import_user_chunks(&report.text);
+    let mut text = format!("已导入 {} 词", report.imported);
+    if report.no_pinyin > 0 {
+        text.push_str(&format!("，{} 行查不到读音", report.no_pinyin));
+    }
+    if report.skipped > report.no_pinyin {
+        text.push_str(&format!("，跳过 {} 行", report.skipped - report.no_pinyin));
+    }
+    if let Some(error) = failure {
+        let message = if reply.is_some() {
+            format!("已确认部分词条导入，剩余结果未确认。{error}")
+        } else {
+            format!("未确认导入结果。{error}")
+        };
+        return Ok((reply, Notice::Error, message));
+    }
+    if let Some(reply) = &reply
+        && reply.user_entries != report.imported
+    {
+        text.push_str(&format!("，词库现有 {} 条", reply.user_entries));
+    }
+    Ok((reply, Notice::Success, text))
+}
+
+fn import_user_chunks(text: &str) -> (Option<Reply>, Option<std::io::Error>) {
+    let mut last = None;
+    for chunk in dict_import::split(text, IMPORT_CHUNK) {
         match call(&Request::ImportUser {
             text: chunk.to_string(),
         }) {
-            Some(reply) => {
-                groups = reply.groups;
-                entries = reply.user_entries;
-            }
-            None => {
-                settings.say(Notice::Error, "输入法服务未运行,启动后再试");
-                return false;
-            }
+            Ok(reply) => last = Some(reply),
+            Err(error) => return (last, Some(error)),
         }
     }
-    settings.groups = groups;
-    let mut text = format!("已导入 {} 词", report.imported);
-    if report.no_pinyin > 0 {
-        text.push_str(&format!(",{} 行查不到读音", report.no_pinyin));
-    }
-    if report.skipped > report.no_pinyin {
-        text.push_str(&format!(",跳过 {} 行", report.skipped - report.no_pinyin));
-    }
-    if entries != report.imported {
-        text.push_str(&format!(",词库现有 {entries} 条"));
-    }
-    settings.say(Notice::Success, text);
-    true
+    (last, None)
 }
 
 /// 导出诊断报告:版本、配置、模糊组统计与服务日志末尾。
-pub fn export_diagnostics(settings: &mut Settings) {
-    let Some(path) = choose_diag_file() else {
-        return;
-    };
+pub fn export_diagnostics(
+    path: &std::path::Path,
+    current: &str,
+    cfg: &AppConfig,
+    groups: &[(String, u32)],
+) -> Result<String, String> {
     let log = config::log_path().and_then(|path| std::fs::read(path).ok());
     let (note, tail) = match &log {
         Some(bytes) => ("", tail_text(bytes, 64 * 1024)),
         None => ("(没有找到服务日志)\n", String::new()),
     };
-    let groups = settings
-        .groups
+    let groups = groups
         .iter()
         .filter(|(_, count)| *count > 0)
         .map(|(name, count)| format!("{name} {count}"))
         .collect::<Vec<_>>();
-    let status = call(&Request::Status).and_then(|reply| reply.status);
+    let status = call(&Request::Status);
+    let (status, detail) = match status {
+        Ok(reply) => {
+            let detail = status_detail(&reply.status);
+            (reply.status, detail)
+        }
+        Err(error) => (None, error.to_string()),
+    };
     let server_version = status
         .as_ref()
-        .map(|s| s.server_version.clone())
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        .map_or("未知", |s| s.server_version.as_str());
     let report = format!(
         "掠影诊断报告\n\
          生成时间: {}\n\
-         设置窗版本: {}\n\
-         服务版本: {}\n\
-         资源: {}\n\
+         设置窗版本: {current}\n\
+         服务版本: {server_version}\n\
+         资源: {detail}\n\
          系统: {} / {}\n\
          模糊组: {}\n\
-         配置: {:?}\n\n\
+         配置: {cfg:?}\n\
          --- 服务日志(末尾 64 KB)---\n\
          {note}{tail}\n",
         local_stamp(),
-        settings.current,
-        server_version,
-        status_detail(&status),
         std::env::consts::OS,
         std::env::consts::ARCH,
         if groups.is_empty() {
@@ -554,12 +511,9 @@ pub fn export_diagnostics(settings: &mut Settings) {
         } else {
             groups.join(", ")
         },
-        settings.cfg,
     );
-    match std::fs::write(&path, report) {
-        Ok(()) => settings.say(Notice::Success, format!("已导出到 {}", path.display())),
-        Err(e) => settings.say(Notice::Error, format!("导出失败: {e}")),
-    }
+    std::fs::write(path, report).map_err(|error| format!("导出失败：{error}"))?;
+    Ok(format!("已导出到 {}", path.display()))
 }
 
 /// 后台下载并验证安装包，再以 Windows 安装程序的权限启动。
@@ -587,7 +541,7 @@ pub fn download_and_run_installer(release: &update::Release) -> Result<(), Strin
 }
 
 /// 系统文件对话框;取消或失败时返回 None。
-fn choose_user_file(save: bool) -> Option<PathBuf> {
+pub fn choose_user_file(save: bool) -> Option<PathBuf> {
     if save {
         choose_file(
             true,
@@ -608,7 +562,7 @@ fn choose_user_file(save: bool) -> Option<PathBuf> {
 }
 
 /// 诊断报告的另存对话框。
-fn choose_diag_file() -> Option<PathBuf> {
+pub fn choose_diag_file() -> Option<PathBuf> {
     choose_file(
         true,
         "lueying-diag.txt",
