@@ -177,7 +177,7 @@ def assets(root: Path) -> dict[str, str]:
     for script, subdir in (("fetch_dict.sh", ""), ("fetch_rerank.sh", "rerank")):
         text = (ROOT / "tools" / script).read_text(encoding="utf-8")
         pins = dict((name, checksum) for checksum, name in
-                    re.findall(r"^fetch ([0-9a-f]{64}) (\S+)$", text, re.MULTILINE))
+                    re.findall(r"^[ \t]*fetch[ \t]+([0-9a-f]{64})[ \t]+(\S+)[ \t]*$", text, re.MULTILINE))
         required = ("main.pyd4", "collocation.bin") if not subdir else tuple(
             f"rerank-{tier}.{ext}" for tier in ("8m", "25m") for ext in ("ort", "model.json", "vocab.json")
         )
