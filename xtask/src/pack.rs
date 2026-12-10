@@ -11,6 +11,7 @@ pub(crate) struct PackArgs {
     out: PathBuf,
     version: String,
     allow_missing_data: bool,
+    server_signed: bool,
 }
 
 pub(crate) fn parse_pack(it: &mut impl Iterator<Item = String>) -> PackArgs {
@@ -20,6 +21,7 @@ pub(crate) fn parse_pack(it: &mut impl Iterator<Item = String>) -> PackArgs {
         out: PathBuf::from("dist/lueying"),
         version: env!("CARGO_PKG_VERSION").to_string(),
         allow_missing_data: false,
+        server_signed: false,
     };
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -28,6 +30,7 @@ pub(crate) fn parse_pack(it: &mut impl Iterator<Item = String>) -> PackArgs {
             "--out" => args.out = it.next().map(PathBuf::from).unwrap_or(args.out),
             "--version" => args.version = it.next().unwrap_or(args.version),
             "--allow-missing-data" => args.allow_missing_data = true,
+            "--server-signed" => args.server_signed = true,
             other => {
                 eprintln!("未知参数: {other}");
                 std::process::exit(2);
@@ -193,7 +196,13 @@ b8f84f0b80c529de40b4fbb3544b84fa7233a513);\
         files.len() + 2,
         total as f64 / (1024.0 * 1024.0)
     );
-    let compiled = compile_setup(&payload, staging.path(), &root, &version)?;
+    let compiled = compile_setup(
+        &payload,
+        staging.path(),
+        &root,
+        &version,
+        args.server_signed,
+    )?;
     let mut installer =
         tempfile::NamedTempFile::new_in(parent).map_err(|e| format!("暂存安装包: {e}"))?;
     let mut source = std::fs::File::open(compiled).map_err(|e| format!("读取安装包: {e}"))?;
@@ -245,6 +254,7 @@ fn compile_setup(
     out_dir: &Path,
     root: &Path,
     version: &semver::Version,
+    server_signed: bool,
 ) -> Result<PathBuf, String> {
     let iscc = iscc_path()?;
     let script = root.join("installer/lueying.iss");
@@ -256,6 +266,9 @@ fn compile_setup(
         .arg(format!("/DOutDir={}", out_dir.display()))
         .arg(format!("/DVersion={version}"))
         .arg(format!("/DVersionInfo={}", version_info(version)));
+    if server_signed {
+        command.arg("/DServerSigned=1");
+    }
     command.arg(&script);
     let output = command
         .output()

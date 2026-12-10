@@ -37,6 +37,7 @@ toml = "1.2.3"
 encoding_rs = "0.8.44"
 
 [target."cfg(windows)".dependencies]
+tokio = { version = "1.54.1", features = ["io-util", "net", "rt", "time"] }
 # 扩展宿主模块:同意记录的读写与设置页的扩展列表,只在 Windows 设置窗里用。
 lueying-ext = { workspace = true, default-features = false, features = ["host"] }
 # 设置窗界面层:Rune 普通窗口 + 控件库(与候选窗同一框架)。

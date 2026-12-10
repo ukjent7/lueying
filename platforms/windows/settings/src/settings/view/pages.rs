@@ -151,7 +151,9 @@ impl Settings {
                         detail: if self.status_loading {
                             "正在读取引擎状态…".to_string()
                         } else {
-                            status_detail(&self.status)
+                            self.status_error
+                                .clone()
+                                .unwrap_or_else(|| status_detail(&self.status))
                         },
                         control: Control::None,
                     },

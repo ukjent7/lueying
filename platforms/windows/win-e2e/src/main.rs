@@ -10,13 +10,46 @@ fn main() {
     }
     #[cfg(windows)]
     {
-        // `install` 子命令跑安装/卸载冒烟,无参数跑 TSF 全链路。
-        if std::env::args().nth(1).as_deref() == Some("install") {
-            install::run();
-        } else {
-            imp::run();
+        let mut args = std::env::args_os().skip(1);
+        match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+            None => {
+                imp::run();
+                finish(0);
+            }
+            Some("install") => {
+                install::run(args);
+                finish(0);
+            }
+            Some("installed-typing") => {
+                if let Err(error) = imp::installed_typing() {
+                    eprintln!("{error}");
+                    finish(1);
+                }
+                finish(0);
+            }
+            Some(other) => {
+                eprintln!("未知测试命令：{other}");
+                finish(2);
+            }
         }
     }
+}
+
+/// 测试进程退出时，TSF/COM 的后台线程可能与 Rust TLS 销毁竞态，导致报告已 PASS
+/// 却以 0xC0000409 结束。报告落盘后直接结束进程，只用于测试 harness。
+#[cfg(windows)]
+fn finish(code: i32) -> ! {
+    use std::io::Write as _;
+    use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+
+    let mut stdout = std::io::stdout();
+    let _ = stdout.flush();
+    let mut stderr = std::io::stderr();
+    let _ = stderr.flush();
+    // ExitProcess 会等 DLL detach，TSF/COM 的退出钩子可能把测试进程拖住数分钟，
+    // 最后再在线程析构里 panic。测试报告已经落盘，直接终止进程。
+    let _ = unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
+    std::process::exit(code);
 }
 
 #[cfg(windows)]

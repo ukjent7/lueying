@@ -22,16 +22,16 @@ mod imp {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
     use lueying_protocol::{Request, pipe_name};
-    use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, FreeLibrary, HANDLE};
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-    use windows::Win32::System::Pipes::{GetNamedPipeServerProcessId, WaitNamedPipeW};
-    use windows::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
-        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
+    use windows::Win32::Foundation::{FreeLibrary, HANDLE};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
     };
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
     use windows::Win32::System::Threading::{
         PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
@@ -42,9 +42,7 @@ mod imp {
         CLSID_TF_InputProcessorProfiles, ITfInputProcessorProfileMgr, ITfInputProcessorProfiles,
         TF_IPPMF_DISABLEPROFILE, TF_IPPMF_FORSESSION, TF_PROFILETYPE_INPUTPROCESSOR,
     };
-    use windows::core::{
-        GUID, HSTRING, Interface, PCSTR, PCWSTR, PWSTR, create_instance, init_sta, w,
-    };
+    use windows::core::{GUID, Interface, PCSTR, PWSTR, create_instance, init_sta, w};
 
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const RUN_VALUE: &str = "Lueying";
@@ -55,6 +53,7 @@ mod imp {
     /// `<LANGID>:<TIP CLSID><PROFILE GUID>`。
     const PROFILE_ID: &str =
         "0804:{8FFECD5B-DBA4-480C-9749-FECDCAA8FA17}{76F58072-AB35-4AA7-BA2D-324F994587DB}";
+    const PROCESS_EXIT_WAIT_MS: u32 = 800;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     /// 自签名代码签名证书主题，用于签名及卸载清理。
     const CERT_SUBJECT: &str = "CN=lueying dev";
@@ -90,12 +89,19 @@ mod imp {
                 }
                 trace("sign_server: done");
             }
-            Some("--uninstall") => uninstall(),
+            Some("--uninstall") => {
+                uninstall(args.get(1).is_some_and(|flag| flag == "--dev-signing"))
+            }
             Some("--prepare-update") => {
                 let result = args
                     .get(1)
                     .ok_or("缺少待更新的服务路径".to_string())
-                    .and_then(|target| request_update_shutdown(Path::new(target)));
+                    .and_then(|target| {
+                        let target = Path::new(target);
+                        let dir = target.parent().ok_or("服务路径缺少父目录")?;
+                        // 先请求正常退出；仍占用安装目录的进程按路径强制停掉。
+                        stop_installed_processes(dir)
+                    });
                 if let Err(error) = result {
                     trace(&format!("prepare_update: {error}"));
                     std::process::exit(1);
@@ -138,15 +144,24 @@ mod imp {
         Ok(())
     }
 
-    fn uninstall() {
-        trace("uninstall: stop_server");
-        stop_server();
+    fn uninstall(dev_signing: bool) {
+        if let Err(error) = app_dir().and_then(|target| stop_installed_processes(&target)) {
+            trace(&format!("uninstall: 停止安装目录内的进程失败: {error}"));
+        }
         trace("uninstall: profile");
         let _ = set_profile_enabled(false);
         trace("uninstall: registry");
-        remove_registry();
-        trace("uninstall: cert");
-        remove_code_sign_cert();
+        if let Ok(key) = windows_registry::CURRENT_USER
+            .options()
+            .write()
+            .open(RUN_KEY)
+        {
+            let _ = key.remove_value(RUN_VALUE);
+        }
+        if dev_signing {
+            trace("uninstall: cert");
+            remove_code_sign_cert();
+        }
         trace("uninstall: done");
     }
 
@@ -255,7 +270,7 @@ mod imp {
             .replace("{cn}", CERT_SUBJECT)
             .replace("{target}", &ps_single_quoted(&target.display().to_string()));
         let output = run_script(&script)?;
-        if !output.contains("Valid") {
+        if output.trim() != "Valid" {
             return Err(format!("签名验证未通过: {output}"));
         }
         Ok(())
@@ -302,6 +317,7 @@ mod imp {
     }
 
     const SIGN_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
+Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1" -Force
 $cn = '{cn}'
 $target = '{target}'
 $cert = Get-ChildItem Cert:\LocalMachine\My |
@@ -321,7 +337,8 @@ Set-AuthenticodeSignature -FilePath $target -Certificate $cert | Out-Null
 Write-Output (Get-AuthenticodeSignature -FilePath $target).Status
 "#;
 
-    const REMOVE_CERT_SCRIPT: &str = r#"$cn = '{cn}'
+    const REMOVE_CERT_SCRIPT: &str = r#"Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1" -Force
+$cn = '{cn}'
 Get-ChildItem Cert:\LocalMachine\My, Cert:\LocalMachine\Root, Cert:\LocalMachine\TrustedPublisher |
   Where-Object { $_.Subject -eq $cn } | Remove-Item
 "#;
@@ -348,6 +365,23 @@ Get-ChildItem Cert:\LocalMachine\My, Cert:\LocalMachine\Root, Cert:\LocalMachine
         .map_err(|error| format!("打开服务进程: {error}"))?;
         let owned = unsafe { OwnedHandle::from_raw_handle(process.0) };
 
+        if process_image(process)?
+            .canonicalize()
+            .map_err(|error| error.to_string())?
+            != target.canonicalize().map_err(|error| error.to_string())?
+        {
+            return Ok(());
+        }
+
+        let frame =
+            lueying_protocol::encode(&Request::Shutdown).map_err(|error| error.to_string())?;
+        pipe.write_all(&frame).map_err(|error| error.to_string())?;
+        trace("prepare_update: requested server shutdown");
+        let _ = unsafe { WaitForSingleObject(HANDLE(owned.as_raw_handle()), PROCESS_EXIT_WAIT_MS) };
+        Ok(())
+    }
+
+    fn process_image(process: HANDLE) -> Result<PathBuf, String> {
         let mut image = [0u16; 1024];
         let mut length = image.len() as u32;
         unsafe {
@@ -359,75 +393,63 @@ Get-ChildItem Cert:\LocalMachine\My, Cert:\LocalMachine\Root, Cert:\LocalMachine
             )
         }
         .map_err(|error| format!("查询服务程序路径: {error}"))?;
-        let image = PathBuf::from(std::ffi::OsString::from_wide(&image[..length as usize]));
-        let expected = target.canonicalize().map_err(|error| error.to_string())?;
-        let running = image.canonicalize().map_err(|error| error.to_string())?;
-        if running != expected {
-            return Ok(());
-        }
-
-        let frame =
-            lueying_protocol::encode(&Request::Shutdown).map_err(|error| error.to_string())?;
-        pipe.write_all(&frame).map_err(|error| error.to_string())?;
-        trace("prepare_update: requested server shutdown");
-        let _ = unsafe { WaitForSingleObject(HANDLE(owned.as_raw_handle()), 800) };
-        Ok(())
+        Ok(PathBuf::from(std::ffi::OsString::from_wide(
+            &image[..length as usize],
+        )))
     }
 
-    /// 先按当前用户的管道名请服务退出,再按进程名兜底。
-    /// 管理员代装时,提权进程的管道名与被安装用户不同,连不上原用户的服务;
-    /// 而升级必须替换 lueying-server.exe。TSF 会在下次输入时按需重新拉起服务,
-    /// 所以这里接受停止本机所有 lueying-server 进程。
-    fn stop_server() {
-        trace("stop_server: wait pipe");
-        let name = HSTRING::from(pipe_name());
-        if unsafe { WaitNamedPipeW(&name, 200) }.as_bool() {
-            if let Ok(file) = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(pipe_name())
+    /// 先让服务正常退出，再处理仍在占用本次卸载目录的本项目进程。
+    fn stop_installed_processes(target: &Path) -> Result<(), String> {
+        if let Err(error) = request_update_shutdown(&target.join("lueying-server.exe")) {
+            trace(&format!("uninstall: 请求服务退出失败: {error}"));
+        }
+        let images = [
+            "lueying-server.exe",
+            "lueying-ext-host.exe",
+            "lueying-settings.exe",
+        ];
+        let paths = images.map(|name| target.join(name).canonicalize().ok());
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
+            .map_err(|error| format!("枚举进程: {error}"))?;
+        let _snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot.0) };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut next = unsafe { Process32FirstW(snapshot, &mut entry) };
+        while next.is_ok() {
+            let end = entry
+                .szExeFile
+                .iter()
+                .position(|&ch| ch == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+            if let Some(index) = images
+                .iter()
+                .position(|image| name.eq_ignore_ascii_case(image))
+                && let Some(expected) = &paths[index]
+                && let Ok(process) = unsafe {
+                    OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+                        false,
+                        entry.th32ProcessID,
+                    )
+                }
             {
-                let mut pid = 0u32;
-                unsafe {
-                    let _ = GetNamedPipeServerProcessId(HANDLE(file.as_raw_handle()), &mut pid);
+                let _process = unsafe { OwnedHandle::from_raw_handle(process.0) };
+                let running = process_image(process)
+                    .ok()
+                    .and_then(|path| path.canonicalize().ok());
+                if running.as_ref() == Some(expected) {
+                    trace(&format!("uninstall: 停止 {}", expected.display()));
+                    if unsafe { TerminateProcess(process, 0) }.is_ok() {
+                        let _ = unsafe { WaitForSingleObject(process, PROCESS_EXIT_WAIT_MS) };
+                    }
                 }
-                if let Ok(frame) = lueying_protocol::encode(&Request::Shutdown) {
-                    let mut writer = file;
-                    let _ = writer.write_all(&frame);
-                    let _ = writer.flush();
-                }
-                trace("stop_server: terminate pipe owner");
-                std::thread::sleep(std::time::Duration::from_millis(800));
-                if pid != 0 {
-                    terminate(pid);
-                }
-            } else {
-                trace("stop_server: open failed");
             }
-        } else {
-            trace("stop_server: no server");
+            next = unsafe { Process32NextW(snapshot, &mut entry) };
         }
-        // 扩展宿主是服务端的子进程,升级替换文件前一并停掉;没有在跑时 taskkill 报错即可忽略。
-        for image in ["lueying-server.exe", "lueying-ext-host.exe"] {
-            trace("stop_server: taskkill");
-            let mut command = Command::new(system32("taskkill.exe"));
-            command
-                .args(["/F", "/IM", image])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW);
-            let _ = command.status();
-        }
-        std::thread::sleep(std::time::Duration::from_millis(300));
-    }
-
-    fn terminate(pid: u32) {
-        unsafe {
-            if let Ok(process) = OpenProcess(PROCESS_TERMINATE, false, pid) {
-                let _ = TerminateProcess(process, 0);
-                let _ = CloseHandle(process);
-            }
-        }
+        Ok(())
     }
 
     fn system32(name: &str) -> PathBuf {
@@ -439,81 +461,19 @@ Get-ChildItem Cert:\LocalMachine\My, Cert:\LocalMachine\Root, Cert:\LocalMachine
     }
 
     fn set_run_key(server: &Path) -> Result<(), String> {
-        let key =
-            create_key(HKEY_CURRENT_USER, RUN_KEY).map_err(|e| format!("打开自启动注册表: {e}"))?;
-        set_string(key, RUN_VALUE, &format!("\"{}\"", server.display()))
-            .map_err(|e| format!("写自启动: {e}"))?;
-        let _ = unsafe { RegCloseKey(key) };
-        Ok(())
-    }
-
-    fn remove_registry() {
-        delete_value(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE);
-    }
-
-    fn create_key(parent: HKEY, subkey: &str) -> Result<HKEY, String> {
-        let subkey = HSTRING::from(subkey);
-        let mut key = HKEY::default();
-        let err = unsafe {
-            RegCreateKeyExW(
-                parent,
-                PCWSTR(subkey.as_ptr()),
-                Some(0),
-                PCWSTR::null(),
-                REG_OPTION_NON_VOLATILE,
-                KEY_WRITE,
-                None,
-                &mut key,
-                None,
-            )
-        };
-        if err == ERROR_SUCCESS {
-            Ok(key)
-        } else {
-            Err(format!("注册表错误 0x{:08x}", err.0))
-        }
-    }
-
-    fn set_string(key: HKEY, name: &str, value: &str) -> Result<(), String> {
-        let name = HSTRING::from(name);
-        let data: Vec<u8> = value
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .chain([0, 0])
-            .collect();
-        let err = unsafe {
-            RegSetValueExW(
-                key,
-                PCWSTR(name.as_ptr()),
-                Some(0),
-                REG_SZ,
-                Some(data.as_slice()),
-            )
-        };
-        if err == ERROR_SUCCESS {
-            Ok(())
-        } else {
-            Err(format!("注册表错误 0x{:08x}", err.0))
-        }
-    }
-
-    /// 清理语义:键打不开就当没有,不报错。
-    fn delete_value(parent: HKEY, subkey: &str, name: &str) {
-        let subkey = HSTRING::from(subkey);
-        let name = HSTRING::from(name);
-        let mut key = HKEY::default();
-        let opened = unsafe {
-            RegOpenKeyExW(
-                parent,
-                PCWSTR(subkey.as_ptr()),
-                Some(0),
-                KEY_SET_VALUE,
-                &mut key,
-            )
-        };
-        if opened == ERROR_SUCCESS {
-            let _ = unsafe { RegDeleteValueW(key, PCWSTR(name.as_ptr())) };
-            let _ = unsafe { RegCloseKey(key) };
-        }
+        let key = windows_registry::CURRENT_USER
+            .options()
+            .write()
+            .create()
+            .open(RUN_KEY)
+            .map_err(|error| format!("打开自启动注册表: {error}"))?;
+        let mut command = std::ffi::OsString::from("\"");
+        command.push(server);
+        command.push("\"");
+        key.set_hstring(
+            RUN_VALUE,
+            &windows_registry::HSTRING::from(command.as_os_str()),
+        )
+        .map_err(|error| format!("写自启动: {error}"))
     }
 }

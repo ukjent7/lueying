@@ -1,7 +1,7 @@
 # push/PR:格式、构建、静态检查、单测;PR 的 Windows 只做编译检查,main/tag 才做 release、记录体积、查导入表与打包。
 # Windows 全链路 E2E 与安装冒烟在 push 到 main 与手动 dispatch 时随 windows job 直跑;
 # Linux 场景 E2E、候选基准与学习模拟在 quality.yml,核心路径改动时由本工作流调用。
-# tag 发版先过准确率复核再构建打包;E2E 与冒烟不挡发版。
+# tag 发版先过准确率复核，再对实际发布安装包跑安装和打字验证。
 name: ci
 
 on:
@@ -324,7 +324,7 @@ jobs:
           "合计 {0:N1} MiB" -f ($bytes / 1MB)
       - name: Build Windows E2E harness
         id: build_e2e
-        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
         run: cargo build --release --locked -p lueying-win-e2e
       # E2E 用显式目标构建无 uiAccess 的测试 server，发布版保留在宿主构建目录。uiAccess 清单
       # 要求受信任签名,CI 的未签名产品 server 会被进程创建直接拒绝。
@@ -332,13 +332,23 @@ jobs:
       # 一项 Windows 验证就往 YAML 里加一步。
       - name: Windows 全链路 E2E
         if: (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main') && steps.build.outcome == 'success' && steps.build_e2e.outcome == 'success'
+        # E2E 本体实测约 20 秒；20 分钟只兜住启动卡死。
+        timeout-minutes: 20
         shell: pwsh
-        env:
-          LUEYING_NO_UIACCESS: "1"
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $stage = Join-Path $PWD "target/e2e-bin"
-          python tools/cargo_artifact.py --output "$stage/lueying-server.exe" lueying-server.exe -- --release --locked -p lueying-server --target x86_64-pc-windows-msvc
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          # 不重编 server：复制发版 server，用 mt.exe 换掉 uiAccess 清单。
+          # E2E 运行目录不是 Program Files，未签名的 uiAccess 进程会被系统拒绝。
+          $server = "target/release/lueying-server.exe"
+          $testServer = "$stage/lueying-server.exe"
+          Copy-Item $server $testServer -Force
+          $mt = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Filter mt.exe -Recurse -File |
+            Where-Object { $_.Directory.Name -eq "x64" } |
+            Sort-Object { $_.Directory.Parent.Name -as [version] } -Descending | Select-Object -First 1
+          if (-not $mt) { throw "找不到 mt.exe" }
+          & $mt.FullName -nologo -manifest "platforms/windows/server/server.no-uiaccess.manifest" -outputresource:"$testServer;#1"
           Copy-Item "target/release/lueying-win-e2e.exe", `
             "target/release/lueying_tsf.dll", `
             "target/release/lueying-settings.exe", `
@@ -410,35 +420,39 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           # xtask pack validates the SemVer tag before writing output.
           echo "VERSION=$version" >> "$GITHUB_ENV"
-      - name: 打包发布目录
+      - name: 打包发布目录并签名
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main'
-        shell: bash
-        run: |
-          version_args=()
-          if [ -n "${VERSION:-}" ]; then version_args=(--version "$VERSION"); fi
-          cargo run -p xtask --release --locked -- pack --bin target/release --data data --out dist/lueying "${version_args[@]}"
-      # 签名脚手架:仓库里配 WINDOWS_PFX_BASE64(PFX 证书的 base64)与
-      # WINDOWS_PFX_PASSWORD 两个 secret 后,tag 构建自动签 setup.exe 并加
-      # RFC3161 时间戳;没配 secret 时跳过,发布物与现状一致。
-      - name: 代码签名(有证书才执行)
-        # if 里不能用 secrets 上下文,判空放进脚本。
-        if: startsWith(github.ref, 'refs/tags/')
         env:
-          WINDOWS_PFX_BASE64: ${{ secrets.WINDOWS_PFX_BASE64 }}
-          WINDOWS_PFX_PASSWORD: ${{ secrets.WINDOWS_PFX_PASSWORD }}
+          WINDOWS_PFX_BASE64: ${{ startsWith(github.ref, 'refs/tags/') && secrets.WINDOWS_PFX_BASE64 || '' }}
+          WINDOWS_PFX_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/') && secrets.WINDOWS_PFX_PASSWORD || '' }}
         shell: pwsh
         run: |
-          if (-not $env:WINDOWS_PFX_BASE64) { "未配置证书,跳过签名"; exit 0 }
-          $pfx = Join-Path $env:RUNNER_TEMP "lueying.pfx"
-          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_PFX_BASE64))
-          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Filter signtool.exe -Recurse -File |
-            Where-Object { $_.Directory.Name -eq "x64" } |
-            Sort-Object FullName -Descending | Select-Object -First 1
-          if (-not $signtool) { throw "找不到 signtool.exe" }
-          $setup = "dist/lueying-$env:VERSION-setup.exe"
-          & $signtool.FullName sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $pfx /p $env:WINDOWS_PFX_PASSWORD $setup
-          if ($LASTEXITCODE -ne 0) { throw "signtool 失败" }
-          Remove-Item $pfx
+          $PSNativeCommandUseErrorActionPreference = $true
+          $packArgs = @('--bin', 'target/release', '--data', 'data', '--out', 'dist/lueying')
+          if ($env:VERSION) { $packArgs += @('--version', $env:VERSION) }
+          $pfx = $null
+          try {
+            if ($env:WINDOWS_PFX_BASE64) {
+              $pfx = [IO.Path]::ChangeExtension((Join-Path $env:RUNNER_TEMP ([guid]::NewGuid())), 'pfx')
+              [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_PFX_BASE64))
+              $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Filter signtool.exe -Recurse -File |
+                Where-Object { $_.Directory.Name -eq "x64" } |
+                Sort-Object { $_.Directory.Parent.Name -as [version] } -Descending | Select-Object -First 1
+              if (-not $signtool) { throw "找不到 signtool.exe" }
+              function Sign-ReleaseFile($path) {
+                & $signtool.FullName sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $pfx /p $env:WINDOWS_PFX_PASSWORD $path
+                & $signtool.FullName verify /pa $path
+              }
+              Sign-ReleaseFile "target/release/lueying-server.exe"
+              $packArgs += '--server-signed'
+            } elseif ($env:VERSION) {
+              Write-Warning "未配置发布证书，本次沿用安装时的本地签名"
+            }
+            cargo run -p xtask --release --locked -- pack @packArgs
+            if ($pfx) { Sign-ReleaseFile "dist/lueying-$env:VERSION-setup.exe" }
+          } finally {
+            if ($pfx) { Remove-Item -LiteralPath $pfx -ErrorAction SilentlyContinue }
+          }
       - name: 校验发布目录
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main'
         shell: bash
@@ -456,6 +470,53 @@ jobs:
           fi
           du -sh dist/lueying
           ls -lh dist/lueying-*-setup.exe
+      - name: 验证实际发布安装包
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+        # 全新安装和覆盖升级各跑一次，安装器内部已有单项超时；这里再兜一层。
+        timeout-minutes: 15
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = (Get-Content -Raw dist/lueying/version.txt).Trim()
+          $setup = "dist/lueying-$version-setup.exe"
+          $test = "target/release/lueying-win-e2e.exe"
+          $artifacts = "target/release-install-e2e"
+          New-Item -ItemType Directory -Path $artifacts -Force | Out-Null
+          function Test-Installer($name, $previous) {
+            $testArgs = @('install', $setup, $version)
+            if ($previous) { $testArgs += $previous }
+            try {
+              & $test @testArgs
+            } finally {
+              $output = New-Item -ItemType Directory -Path "$artifacts/$name" -Force
+              @("target/install-e2e-report.md", "target/install-e2e-trace.log", "target/install-e2e-logs") |
+                Where-Object { Test-Path $_ } | Copy-Item -Destination $output.FullName -Recurse -Force
+            }
+          }
+          Test-Installer "fresh"
+          if (-not $env:VERSION) { exit 0 }
+          $releases = gh api "repos/$env:GITHUB_REPOSITORY/releases" `
+            --jq '[.[] | {tag_name, draft, published_at, assets: [.assets[].name]}]' | ConvertFrom-Json
+          # 用上一个实际发布的应用安装包做覆盖测试，预发布也算。
+          $previous = $releases | Where-Object {
+            $tag = $_.tag_name
+            -not $_.draft -and $tag -like 'v*' -and $tag -ne $env:GITHUB_REF_NAME -and
+              $_.assets -contains "lueying-$($tag.Substring(1))-setup.exe"
+          } | Sort-Object published_at -Descending | Select-Object -First 1
+          if ($previous) {
+            $old = Join-Path $env:RUNNER_TEMP "lueying-previous-setup.exe"
+            gh release download $previous.tag_name --pattern "lueying-*-setup.exe" --output $old
+            Remove-Item target/install-e2e-logs -Recurse -Force -ErrorAction SilentlyContinue
+            Test-Installer "upgrade-from-$($previous.tag_name)" $old
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/'))
+        with:
+          name: release-install-e2e
+          path: target/release-install-e2e/
+          if-no-files-found: ignore
       # 主分支每次推送的测试安装包;artifact 名带短提交号,重跑同一提交时覆盖旧包。
       - name: 取短提交号
         id: short
