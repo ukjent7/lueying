@@ -81,6 +81,16 @@ fn without(texts: &[String], removed: &[usize]) -> Vec<String> {
         .collect()
 }
 
+#[test]
+fn unified_pruning_uses_the_reordered_positions_and_protects_fixed_items() {
+    let mut engine = synthetic(5);
+    engine.cands[1].no_learn = true;
+
+    assert!(engine.apply_unified_decision(&[4, 0, 2], &[2, 1, 4], None));
+
+    assert_eq!(engine.candidates(), ["词4", "词1", "词0", "词3"]);
+}
+
 /// 随机子集:删掉的恰好是点名的那些,幸存者保持原顺序,版本号加一。
 #[test]
 fn survivors_keep_their_relative_order() {

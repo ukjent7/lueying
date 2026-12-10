@@ -92,6 +92,9 @@ mod probe {
         let models = PathBuf::from(args.next().expect("models"))
             .canonicalize()
             .unwrap();
+        for name in ["rerank-unified.safetensors", "rerank-head.safetensors"] {
+            assert!(models.join(name).is_file(), "missing model asset {name}");
+        }
         let mode = args.next().unwrap().into_string().unwrap();
         assert!(matches!(mode.as_str(), "ceramic" | "glass" | "headless"));
         let (mut measure_only, mut rounds, mut badge) = (false, 8usize, false);
@@ -330,7 +333,7 @@ mod probe {
         let (_, peak, _) = sample(&p, "resume");
         send(&mut pipe, Request::Goodbye { session });
         println!(
-            "commits={} sample_candidate_hash={hash:x} models=8m+25m",
+            "commits={} sample_candidate_hash={hash:x} models=unified",
             rounds * 3
         );
         keys_us.sort_unstable();
