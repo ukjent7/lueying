@@ -126,7 +126,7 @@ impl Cache {
             text,
         );
         rt.set_srgb_blend(srgb_blend);
-        rt.transparent = true;
+        rt.set_transparent(true);
         rt.frame(0.0);
         rt.settle_all();
         rt.frame(0.0);

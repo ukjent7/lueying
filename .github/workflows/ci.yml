@@ -114,7 +114,7 @@ jobs:
       # nextest 按测试进程并行,多 crate 单测一次跑完;范围与逐 crate 时代相同,
       # 只换执行器,不新增测试面。
       - name: 安装 cargo-nextest
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: cargo-nextest
       # 缺陷清单里的路径会随重构漂移;清单与代码对不上时这里红。
@@ -124,7 +124,7 @@ jobs:
           python3 tools/bug_inventory.py --check
       # 组件缝验证桩:lueying-ext 宿主的测试要在运行时把 guest 包成组件。
       - name: 安装 wasm-tools
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: wasm-tools
       - name: 单元测试
@@ -153,12 +153,11 @@ jobs:
           wasm-tools component new target/wasm32-unknown-unknown/release/clipboard_history.wasm -o extensions/clipboard-history/extension.wasm
           wasm-tools component new target/wasm32-unknown-unknown/release/voice_asr.wasm -o extensions/voice-asr/extension.wasm
       # 组件测试客人:扩展宿主行为测试的真实组件(SDK 编出 + wasm-tools 打包)。
-      # 独立 crate,自带锁文件生成,不加 --locked。
       - name: 组件测试客人构建
         run: |
-          python tools/cargo_artifact.py --output target/fixture_guest.wasm fixture_guest.wasm -- --release --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown
+          python tools/cargo_artifact.py --output target/fixture_guest.wasm fixture_guest.wasm -- --release --locked --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown
           wasm-tools component new target/fixture_guest.wasm -o target/fixture-a.wasm
-          python tools/cargo_artifact.py --output target/fixture_guest.wasm fixture_guest.wasm -- --release --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown --features variant-b
+          python tools/cargo_artifact.py --output target/fixture_guest.wasm fixture_guest.wasm -- --release --locked --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown --features variant-b
           wasm-tools component new target/fixture_guest.wasm -o target/fixture-b.wasm
           echo "LUEYING_FIXTURE_WASM=$PWD/target/fixture-a.wasm" >> "$GITHUB_ENV"
           echo "LUEYING_FIXTURE_B_WASM=$PWD/target/fixture-b.wasm" >> "$GITHUB_ENV"
@@ -168,8 +167,8 @@ jobs:
       - name: JS 组件客人构建
         run: |
           cd crates/ext/tests/js-guest
-          npm install --no-fund --no-audit --loglevel=error
-          npx componentize-qjs --wit ../../lueying.wit --js guest.js --world extension --sync --opt-size --minify -o "$GITHUB_WORKSPACE/target/js-fixture.wasm"
+          npm ci --no-fund --no-audit --loglevel=error
+          npm exec --no -- componentize-qjs --wit ../../lueying.wit --js guest.js --world extension --sync --opt-size --minify -o "$GITHUB_WORKSPACE/target/js-fixture.wasm"
           echo "LUEYING_JS_FIXTURE_WASM=$GITHUB_WORKSPACE/target/js-fixture.wasm" >> "$GITHUB_ENV"
       # 扩展层单测:清单、权限与补丁的边界矩阵,E2E 覆盖不到的取值组合;
       # CLI 的子命令解析与扩展宿主的白名单、规范化同场。
@@ -242,7 +241,7 @@ jobs:
       # 官方 guest:win-e2e 装扩展与发布包都要它;产物拷进仓库路径供运行期读取。
       - name: 安装 wasm-tools
         if: github.event_name != 'pull_request'
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: wasm-tools
       - name: 构建官方 guest
@@ -261,7 +260,7 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          python tools/cargo_artifact.py --output target/fixture_guest.wasm fixture_guest.wasm -- --release --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown
+          python tools/cargo_artifact.py --output target/fixture_guest.wasm fixture_guest.wasm -- --release --locked --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown
           wasm-tools component new target/fixture_guest.wasm -o target/fixture-a.wasm
           "LUEYING_SELFTEST_WASM=$PWD/target/fixture-a.wasm" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       # 测试安装包(push 到 main)与发版打包共用同一份 Inno 脚本;PR 不需要安装器。

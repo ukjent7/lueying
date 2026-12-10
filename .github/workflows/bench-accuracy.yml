@@ -185,8 +185,9 @@ jobs:
         env:
           SUITE: ${{ inputs.release && 'release' || 'nightly' }}
         run: |
+          mapfile -d '' -t parts < <(find target/accuracy-parts -name 'accuracy-part-*.json' -print0)
           timeout 600s python3 tools/bench_accuracy.py "$SUITE" \
-            --merge $(find target/accuracy-parts -name 'accuracy-part-*.json' -print) \
+            --merge "${parts[@]}" \
             --report target/accuracy-full.md
       - name: 报告摘要
         if: always()

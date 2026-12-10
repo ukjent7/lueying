@@ -381,7 +381,7 @@ fn scene(s: &State) -> El {
                     Color::TRANSPARENT
                 })
                 .hover(color(colors.hover))
-                .on_press_tx(move |s: &mut State, _| activate(s, base.clone(), 0))
+                .on_press(move |s: &mut State| activate(s, base.clone(), 0))
                 .child(
                     text(item.text.clone())
                         .font(TextStyle::new(13.0, if selected { 500.0 } else { 400.0 }))

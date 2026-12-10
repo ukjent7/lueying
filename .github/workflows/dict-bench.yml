@@ -155,7 +155,7 @@ jobs:
       - name: Clippy
         run: cargo clippy -p lueying-core -p lueying-rerank -p lueying-bench --all-targets --locked -- -D warnings
       - name: 安装 cargo-nextest
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: cargo-nextest
       - name: 单元测试
@@ -165,7 +165,7 @@ jobs:
           bash tools/fetch_dict.sh data
           bash tools/fetch_rerank.sh data/rerank
       - name: 安装 wasm-tools
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: wasm-tools
       - name: 构建官方 guest
@@ -179,9 +179,9 @@ jobs:
       # 组件测试客人:场景 E2E 的扩展行为检查由它驱动。
       - name: 组件测试客人构建
         run: |
-          python tools/cargo_artifact.py --output target/fixture_guest.wasm fixture_guest.wasm -- --release --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown
+          python tools/cargo_artifact.py --output target/fixture_guest.wasm fixture_guest.wasm -- --release --locked --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown
           wasm-tools component new target/fixture_guest.wasm -o target/fixture-a.wasm
-          python tools/cargo_artifact.py --output target/fixture_guest.wasm fixture_guest.wasm -- --release --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown --features variant-b
+          python tools/cargo_artifact.py --output target/fixture_guest.wasm fixture_guest.wasm -- --release --locked --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown --features variant-b
           wasm-tools component new target/fixture_guest.wasm -o target/fixture-b.wasm
           echo "LUEYING_FIXTURE_WASM=$PWD/target/fixture-a.wasm" >> "$GITHUB_ENV"
           echo "LUEYING_FIXTURE_B_WASM=$PWD/target/fixture-b.wasm" >> "$GITHUB_ENV"

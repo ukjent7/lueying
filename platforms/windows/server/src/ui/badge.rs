@@ -551,10 +551,7 @@ pub(crate) fn snap(scene: &str, output: String, frames: String) -> Result<(), St
         args.extend(["--trace".into(), trace]);
     }
     rune::App::new(spec)
-        .window_options(rune::WindowOptions {
-            transparent: true,
-            ..Default::default()
-        })
+        .window_options(rune::WindowOptions::default().transparent(true))
         .init(move || s)
         .args(args)
         .try_run()
