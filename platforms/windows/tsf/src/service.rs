@@ -19,6 +19,7 @@ use windows::Win32::UI::TextServices::{
 };
 use windows::core::{BOOL, GUID, IUnknown, IUnknownImpl, Interface, Ref, Result, implement};
 
+use crate::apartment::ApartmentState;
 use crate::attr;
 use crate::client::Client;
 use crate::edit;
@@ -164,9 +165,14 @@ struct Pending {
     ITfThreadFocusSink,
     ITfDisplayAttributeProvider,
     ITfFunctionProvider,
-    ITfTextLayoutSink
+    ITfTextLayoutSink,
+    Agile = false
 )]
 pub(crate) struct TextService {
+    state: ApartmentState<TextServiceState>,
+}
+
+struct TextServiceState {
     thread_mgr: RefCell<Option<ITfThreadMgr>>,
     client_id: Cell<u32>,
     client: SharedClient,
@@ -205,6 +211,14 @@ fn host_app_name() -> String {
 
 impl TextService {
     pub(crate) fn new() -> Self {
+        Self {
+            state: ApartmentState::new(TextServiceState::new()),
+        }
+    }
+}
+
+impl TextServiceState {
+    fn new() -> Self {
         // 线程号只在进程内唯一;不同宿主进程的线程号会重复,必须带上进程号。
         let session = (u64::from(unsafe { GetCurrentProcessId() }) << 32)
             | u64::from(unsafe { GetCurrentThreadId() });
@@ -370,7 +384,7 @@ impl TextService {
     }
 }
 
-impl Drop for TextService {
+impl Drop for TextServiceState {
     fn drop(&mut self) {
         crate::unlock_module();
     }
@@ -449,9 +463,9 @@ pub(crate) fn apply_reply(shared: &Rc<Shared>, client: &SharedClient, reply: &Re
     }
 }
 
-impl TextService_Impl {
+impl TextServiceState {
     /// 监听当前输入框的布局变化;滚动或改窗口大小时候选窗跟着光标重摆。
-    fn advise_layout(&self) {
+    fn advise_layout(&self, object: &TextService_Impl) {
         self.unadvise_layout();
         let Some(thread_mgr) = self.thread_mgr.borrow().clone() else {
             return;
@@ -462,16 +476,15 @@ impl TextService_Impl {
         let Ok(context) = (unsafe { doc.GetTop() }) else {
             return;
         };
-        self.advise_layout_context(&context);
+        self.advise_layout_context(object, &context);
     }
 
-    fn advise_layout_context(&self, context: &ITfContext) {
+    fn advise_layout_context(&self, object: &TextService_Impl, context: &ITfContext) {
         let Ok(source) = context.cast::<ITfSource>() else {
             return;
         };
-        let sink: ITfTextLayoutSink = self.to_interface();
-        let unknown: IUnknown = sink.into();
-        if let Ok(cookie) = unsafe { source.AdviseSink(&ITfTextLayoutSink::IID, &unknown) } {
+        let identity = object.as_interface::<IUnknown>();
+        if let Ok(cookie) = unsafe { source.AdviseSink(&ITfTextLayoutSink::IID, identity) } {
             *self.layout.borrow_mut() = Some((context.clone(), source, cookie));
             log("登记布局监听");
         }
@@ -487,12 +500,12 @@ impl TextService_Impl {
 
     /// 焦点变化:失焦把敲了一半的拼音落定到最近上下文。
     /// `ITfKeyEventSink::OnSetFocus`(同应用换输入框)与线程焦点走同一条。
-    fn focus_changed(&self, focused: bool) {
+    fn focus_changed(&self, object: &TextService_Impl, focused: bool) {
         if self.secure.get() {
             return;
         }
         if focused {
-            self.advise_layout();
+            self.advise_layout(object);
         } else {
             self.unadvise_layout();
             crate::ui_element::end(&self.shared, &self.client);
@@ -521,11 +534,11 @@ impl TextService_Impl {
         }
     }
 
-    fn activate(&self, ptim: Ref<ITfThreadMgr>, tid: u32) -> Result<()> {
+    fn activate(&self, object: &TextService_Impl, ptim: Ref<ITfThreadMgr>, tid: u32) -> Result<()> {
         let thread_mgr = ptim.ok()?.clone();
         let keystroke: ITfKeystrokeMgr = thread_mgr.cast()?;
-        let sink: ITfKeyEventSink = self.to_interface();
-        unsafe { keystroke.AdviseKeyEventSink(tid, &sink, true)? };
+        let sink = object.as_interface::<ITfKeyEventSink>();
+        unsafe { keystroke.AdviseKeyEventSink(tid, sink, true)? };
 
         // Ctrl+. 由本输入法保留,应用即使也注册了同一快捷键也先到 TSF。
         let preserved = TF_PRESERVEDKEY {
@@ -540,9 +553,8 @@ impl TextService_Impl {
         }
 
         let source: ITfSource = thread_mgr.cast()?;
-        let focus_sink: ITfThreadFocusSink = self.to_interface();
-        let unknown: windows::core::IUnknown = focus_sink.into();
-        let cookie = unsafe { source.AdviseSink(&ITfThreadFocusSink::IID, &unknown)? };
+        let identity = object.as_interface::<IUnknown>();
+        let cookie = unsafe { source.AdviseSink(&ITfThreadFocusSink::IID, identity)? };
         *self.source.borrow_mut() = Some(source);
         self.focus_cookie.set(cookie);
 
@@ -556,9 +568,7 @@ impl TextService_Impl {
         // Chromium/QQNT 会检查本线程是否登记了 Function Provider;登记后
         // 才把 Ctrl+数字一类组合键完整交给输入法,不再与宿主抢。
         if let Ok(single) = thread_mgr.cast::<ITfSourceSingle>() {
-            let provider: ITfFunctionProvider = self.to_interface();
-            let unknown: IUnknown = provider.into();
-            match unsafe { single.AdviseSingleSink(tid, &ITfFunctionProvider::IID, &unknown) } {
+            match unsafe { single.AdviseSingleSink(tid, &ITfFunctionProvider::IID, identity) } {
                 Ok(()) => *self.function_source.borrow_mut() = Some(single),
                 Err(error) => log(&format!("登记 Function Provider 失败: {error}")),
             }
@@ -568,7 +578,7 @@ impl TextService_Impl {
         if !self.secure.get() {
             crate::client::warm_server();
             crate::keyfeed::install(&keystroke);
-            self.advise_layout();
+            self.advise_layout(object);
         }
         // 激活时 Caps 已经亮着:记下当前模式,灭灯时恢复到它而不是默认中文。
         let caps = keys::caps_on();
@@ -686,79 +696,85 @@ impl TextService_Impl {
 
 impl ITfTextInputProcessor_Impl for TextService_Impl {
     fn Activate(&self, ptim: Ref<ITfThreadMgr>, tid: u32) -> Result<()> {
-        self.secure.set(false);
-        self.activate(ptim, tid)
+        self.state.call(|state| {
+            state.secure.set(false);
+            state.activate(self, ptim, tid)
+        })
     }
 
     fn Deactivate(&self) -> Result<()> {
-        crate::keyfeed::remove();
-        let secure = self.secure.replace(false);
-        self.unadvise_layout();
-        crate::ui_element::end(&self.shared, &self.client);
-        self.shared.ui_mgr.borrow_mut().take();
-        self.poll.borrow_mut().take();
-        self.shared.bump_context_epoch();
-        self.shared.langbar_sink.borrow_mut().take();
-        // 停用可能发生在切换输入法/关闭应用时;先把敲了一半的拼音落定。
-        self.pending.borrow_mut().take();
-        if !secure
-            && let Some(context) = self.shared.last_context.borrow().clone()
-            && let Some(reply) = self.request(Request::Focus {
-                session: self.shared.session,
-                focused: false,
-            })
-        {
-            self.apply(&context, &reply);
-        }
-        if let Some(key) = self.preserved.take()
-            && let Some(thread_mgr) = self.thread_mgr.borrow().clone()
-            && let Ok(keystroke) = thread_mgr.cast::<ITfKeystrokeMgr>()
-        {
-            let _ = unsafe { keystroke.UnpreserveKey(&GUID_PRESERVED_PUNCT, &key) };
-        }
-        crate::mode::unadvise(std::mem::take(&mut *self.mode_advice.borrow_mut()));
-        if let Some(single) = self.function_source.borrow_mut().take() {
-            let _ = unsafe {
-                single.UnadviseSingleSink(self.client_id.get(), &ITfFunctionProvider::IID)
-            };
-        }
-        if let Some(button) = self.langbar.borrow_mut().take() {
-            crate::langbar::remove(&button, self.thread_mgr.borrow().as_ref());
-        }
-        if let Some(source) = self.source.borrow().clone() {
-            unsafe {
-                let _ = source.UnadviseSink(self.focus_cookie.get());
+        self.state.call(|state| {
+            crate::keyfeed::remove();
+            let secure = state.secure.replace(false);
+            state.unadvise_layout();
+            crate::ui_element::end(&state.shared, &state.client);
+            state.shared.ui_mgr.borrow_mut().take();
+            state.poll.borrow_mut().take();
+            state.shared.bump_context_epoch();
+            state.shared.langbar_sink.borrow_mut().take();
+            // 停用可能发生在切换输入法/关闭应用时;先把敲了一半的拼音落定。
+            state.pending.borrow_mut().take();
+            if !secure
+                && let Some(context) = state.shared.last_context.borrow().clone()
+                && let Some(reply) = state.request(Request::Focus {
+                    session: state.shared.session,
+                    focused: false,
+                })
+            {
+                state.apply(&context, &reply);
             }
-        }
-        *self.source.borrow_mut() = None;
-        if let Some(thread_mgr) = self.thread_mgr.borrow().clone()
-            && let Ok(keystroke) = thread_mgr.cast::<ITfKeystrokeMgr>()
-        {
-            unsafe {
-                let _ = keystroke.UnadviseKeyEventSink(self.client_id.get());
+            if let Some(key) = state.preserved.take()
+                && let Some(thread_mgr) = state.thread_mgr.borrow().clone()
+                && let Ok(keystroke) = thread_mgr.cast::<ITfKeystrokeMgr>()
+            {
+                let _ = unsafe { keystroke.UnpreserveKey(&GUID_PRESERVED_PUNCT, &key) };
             }
-        }
-        *self.thread_mgr.borrow_mut() = None;
-        *self.shared.thread_mgr.borrow_mut() = None;
-        self.client_id.set(0);
-        if let Some(mut client) = self.client.borrow_mut().take() {
-            let _ = client.round_trip(&Request::Goodbye {
-                session: self.shared.session,
-            });
-        }
-        log("停用");
-        Ok(())
+            crate::mode::unadvise(std::mem::take(&mut *state.mode_advice.borrow_mut()));
+            if let Some(single) = state.function_source.borrow_mut().take() {
+                let _ = unsafe {
+                    single.UnadviseSingleSink(state.client_id.get(), &ITfFunctionProvider::IID)
+                };
+            }
+            if let Some(button) = state.langbar.borrow_mut().take() {
+                crate::langbar::remove(&button, state.thread_mgr.borrow().as_ref());
+            }
+            if let Some(source) = state.source.borrow().clone() {
+                unsafe {
+                    let _ = source.UnadviseSink(state.focus_cookie.get());
+                }
+            }
+            *state.source.borrow_mut() = None;
+            if let Some(thread_mgr) = state.thread_mgr.borrow().clone()
+                && let Ok(keystroke) = thread_mgr.cast::<ITfKeystrokeMgr>()
+            {
+                unsafe {
+                    let _ = keystroke.UnadviseKeyEventSink(state.client_id.get());
+                }
+            }
+            *state.thread_mgr.borrow_mut() = None;
+            *state.shared.thread_mgr.borrow_mut() = None;
+            state.client_id.set(0);
+            if let Some(mut client) = state.client.borrow_mut().take() {
+                let _ = client.round_trip(&Request::Goodbye {
+                    session: state.shared.session,
+                });
+            }
+            log("停用");
+            Ok(())
+        })
     }
 }
 
 impl ITfTextInputProcessorEx_Impl for TextService_Impl {
     /// 安全桌面(登录/凭据 UI)以 Ex 接口激活;记下标记后全部按键直通。
     fn ActivateEx(&self, ptim: Ref<ITfThreadMgr>, tid: u32, dwflags: u32) -> Result<()> {
-        self.secure.set(dwflags & TF_TMAE_SECUREMODE != 0);
-        if self.secure.get() {
-            log("安全桌面:输入法只直通按键");
-        }
-        self.activate(ptim, tid)
+        self.state.call(|state| {
+            state.secure.set(dwflags & TF_TMAE_SECUREMODE != 0);
+            if state.secure.get() {
+                log("安全桌面:输入法只直通按键");
+            }
+            state.activate(self, ptim, tid)
+        })
     }
 }
 
@@ -766,12 +782,16 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
     /// 线程焦点:切窗口时 ITfKeyEventSink::OnSetFocus 不触发,走这条。
     /// 失焦侧清组合(由 Server 落定),避免拼音串跟随到下一个窗口。
     fn OnSetThreadFocus(&self) -> Result<()> {
-        let _ = catch_unwind(AssertUnwindSafe(|| self.focus_changed(true)));
-        Ok(())
+        self.state.call(|state| {
+            let _ = catch_unwind(AssertUnwindSafe(|| state.focus_changed(self, true)));
+            Ok(())
+        })
     }
 
     fn OnKillThreadFocus(&self) -> Result<()> {
-        let _ = catch_unwind(AssertUnwindSafe(|| self.focus_changed(false)));
-        Ok(())
+        self.state.call(|state| {
+            let _ = catch_unwind(AssertUnwindSafe(|| state.focus_changed(self, false)));
+            Ok(())
+        })
     }
 }

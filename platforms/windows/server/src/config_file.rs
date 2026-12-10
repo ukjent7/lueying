@@ -1,7 +1,7 @@
 //! `config.toml` 的 schema、合并与渲染。
 //!
 //! 分层顺序是默认值(代码)→ 用户 `config.toml` → 按应用 `apps.toml`
-//! → 扩展命名空间 `[ext.<id>]`。未知键由 serde 直接拒绝;值域错误
+//! → 扩展命名空间 `[ext.<id>]`。未知键与值域错误
 //! 收集成 [`ConfigIssue`],设置页与日志按层展示,坏值不阻断其余配置。
 
 use std::collections::BTreeMap;
@@ -11,28 +11,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::{
-    AppConfig, AppOverride, Channel, ConfigIssue, OcrBackend, Region, RerankModels, UiFont,
-    UiLayout, UiMaterial, accent_by_name, valid_script_id,
+    AppConfig, AppOverride, Channel, ConfigIssue, OcrBackend, Region, UiFont, UiLayout, UiMaterial,
+    accent_by_name, valid_script_id,
 };
 
 /// 用户配置文件 schema。字段都是可选层,合并时只覆盖写了的项。
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(default)]
 pub struct FileConfig {
     pub page_size: Option<usize>,
-    /// 旧键(已取消):候选浏览改成纯展开,翻页开关不再生效;读到即忽略。
-    #[serde(default, skip_serializing)]
-    pub bracket_page: Option<serde::de::IgnoredAny>,
     pub chinese_punct: Option<bool>,
-    pub settled_promote: Option<bool>,
-    pub selective_25m: Option<bool>,
-    pub rerank_25m_idle_secs: Option<i64>,
-    pub rerank_models: Option<String>,
     pub toolbar_scale: Option<f32>,
     pub toolbar_x: Option<i32>,
     pub toolbar_y: Option<i32>,
-    /// 模糊音已取消、始终开启;旧配置里的 `fuzzy` 只为不让整份配置解析失败而保留,值一律忽略。
-    pub fuzzy: Option<serde::de::IgnoredAny>,
     pub shift_toggle: Option<bool>,
     pub traditional: Option<bool>,
     pub traditional_region: Option<String>,
@@ -43,10 +34,6 @@ pub struct FileConfig {
     pub ui_layout: Option<String>,
     pub ui_material: Option<String>,
     pub ui_glass_frost: Option<f32>,
-    pub ui_glass_variant: Option<String>,
-    pub ui_glass_band: Option<f32>,
-    /// 旧陶瓷胎色:现在只有黑瓷,为兼容旧文件继续接受。
-    pub ui_ceramic: Option<serde::de::IgnoredAny>,
     pub ui_font: Option<String>,
     pub ui_accent: Option<AccentValue>,
     pub effects: Option<bool>,
@@ -57,9 +44,8 @@ pub struct FileConfig {
     pub update_channel: Option<String>,
     /// 扩展命名空间:`[ext.<id>]` 下的自由键值。
     pub ext: Option<BTreeMap<String, BTreeMap<String, Value>>>,
-    /// 旧键(已取消):扩展同意之后不再逐域名拦截,读到即忽略,不报未知键。
-    #[serde(default, skip_serializing)]
-    pub allow_all_extension_network: Option<serde::de::IgnoredAny>,
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, toml::Value>,
 }
 
 /// `ui_accent` 接受下标或颜色名。
@@ -98,6 +84,9 @@ pub fn apply(
 ) {
     let mut note = |message: String| issues.push(ConfigIssue::new(layer, message));
 
+    for key in file.unknown.keys() {
+        note(format!("未知配置键 {key}"));
+    }
     if let Some(size) = file.page_size {
         if (3..=9).contains(&size) {
             cfg.page_size = size;
@@ -114,33 +103,6 @@ pub fn apply(
     if let (Some(x), Some(y)) = (file.toolbar_x, file.toolbar_y) {
         cfg.toolbar_pos = Some((x, y));
     }
-    if let Some(on) = file.settled_promote {
-        cfg.settled_promote = on;
-    }
-    if let Some(on) = file.selective_25m {
-        cfg.selective_25m = on;
-    }
-    if let Some(secs) = file.rerank_25m_idle_secs {
-        if secs == 0 || (5..=600).contains(&secs) {
-            cfg.rerank_25m_idle_secs = secs as u64;
-        } else {
-            note(format!(
-                "rerank_25m_idle_secs={secs} 超出 0 或 5–600,已忽略"
-            ));
-        }
-    }
-    if let Some(value) = file.rerank_models {
-        match RerankModels::parse(&value) {
-            Some(models) => cfg.rerank_models = models,
-            None => note(format!("rerank_models={value} 不合法,已忽略")),
-        }
-    }
-    // 模糊音已取消、始终开启;旧配置里的 fuzzy 键不再生效。
-    let _ = file.fuzzy;
-    // 中括号翻页已取消,候选浏览改成纯展开;旧键读到即忽略。
-    let _ = file.bracket_page;
-    // 「允许扩展自由联网」已取消:同意之后本就不再逐域名拦截,旧键读到即忽略。
-    let _ = file.allow_all_extension_network;
     if let Some(on) = file.shift_toggle {
         cfg.shift_toggle = on;
     }
@@ -182,18 +144,6 @@ pub fn apply(
     }
     if let Some(value) = file.ui_glass_frost {
         cfg.ui_glass_frost = value.clamp(0.0, 1.0);
-    }
-    if let Some(value) = file.ui_glass_variant {
-        // 临时调参键:只认 A/B/C/D,不合法保持默认并不入库面提示。
-        if matches!(value.as_str(), "A" | "B" | "C" | "D") {
-            cfg.ui_glass_variant = value;
-        } else {
-            note(format!("ui_glass_variant={value} 不合法"));
-        }
-    }
-    if let Some(value) = file.ui_glass_band {
-        // 临时调参键:0 跟随变体;带宽上限受捕获外扩与短边约束。
-        cfg.ui_glass_band = value.clamp(2.0, 30.0);
     }
     if let Some(value) = file.ui_font {
         match UiFont::parse(&value) {
@@ -356,10 +306,6 @@ pub fn table(cfg: &AppConfig) -> Result<toml::Table, String> {
     let file = SaveFile {
         page_size: cfg.page_size,
         chinese_punct: cfg.chinese_punct,
-        settled_promote: cfg.settled_promote,
-        selective_25m: cfg.selective_25m,
-        rerank_25m_idle_secs: cfg.rerank_25m_idle_secs,
-        rerank_models: cfg.rerank_models.as_str(),
         toolbar_scale: cfg.toolbar_scale,
         toolbar_x: cfg.toolbar_pos.map(|pos| pos.0),
         toolbar_y: cfg.toolbar_pos.map(|pos| pos.1),
@@ -390,10 +336,6 @@ pub fn table(cfg: &AppConfig) -> Result<toml::Table, String> {
 struct SaveFile<'a> {
     page_size: usize,
     chinese_punct: bool,
-    settled_promote: bool,
-    selective_25m: bool,
-    rerank_25m_idle_secs: u64,
-    rerank_models: &'static str,
     toolbar_scale: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
     toolbar_x: Option<i32>,

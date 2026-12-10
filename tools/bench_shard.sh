@@ -7,7 +7,7 @@ bin=$(realpath "$1")
 root=$(cd "$(dirname "$(realpath "$0")")/.." && pwd)
 cd "$2"
 shard=$3
-args=(--dict "$root/data/main.pyd" --gram "$root/data/collocation.bin" --rerank-dir "$root/data/rerank" --only-shared --shard "$shard")
+args=(--dict "${BENCH_DICT:-$root/data/main.pyd4}" --gram "$root/data/collocation.bin" --rerank-dir "$root/data/rerank" --only-shared --shard "$shard")
 run() {
   if [ -n "$1" ]; then "$bin" "${args[@]}" --corpus "$1"; else "$bin" "${args[@]}"; fi
 }

@@ -1,38 +1,36 @@
-//! GitHub Release 自动更新:查询 latest、比较版本、HTTPS 下载、SHA-256 校验。
-//! Release 里带签名清单(`lueying-manifest.json` + `.sig`)时,镜像与哈希以
-//! 验签后的清单为准(见 [`crate::update_manifest`]);设置窗把安装包下载到
-//! 临时目录、校验后直接运行,由安装包完成替换。
+//! 从 GitHub 查询更新，验证发布资源并下载安装包。
 
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use lueying_protocol::version::{is_newer, parse_sha256};
+use lueying_protocol::version::is_newer;
 
 use crate::net;
 use crate::update_manifest::{self, MANIFEST_NAME};
 
-/// 更新来源;发布工作流把 `lueying-<version>-setup.exe` 与 `.sha256` 传到这个仓库的 Release。
+/// 发布工作流将安装包和 SHA-256 校验文件上传到 GitHub Release。
 const API_LATEST: &str = "https://api.github.com/repos/ukjent7/lueying/releases/latest";
 /// 测试渠道要看到预发布,latest 接口只回正式版,这里取最近 20 条。
 const API_RELEASES: &str = "https://api.github.com/repos/ukjent7/lueying/releases?per_page=20";
 const API_LIMIT: u64 = 2 * 1024 * 1024;
-const SHA_LIMIT: u64 = 8 * 1024;
-/// 签名文件是 64 字节 Ed25519 的十六进制,留足余量。
-const SIG_LIMIT: u64 = 4 * 1024;
+const VERIFICATION_TEXT_LIMIT: u64 = 4 * 1024;
+const RELEASE_DOWNLOAD: &str = "https://github.com/ukjent7/lueying/releases/download/";
 
 #[derive(Clone, Debug)]
 pub struct Release {
     pub version: String,
-    pub tag: String,
     pub notes: String,
-    pub installer_url: String,
-    pub sha_url: String,
-    /// GitHub 记录的资源字节数;0 表示不校验大小。
-    pub size: u64,
-    /// 签名清单给出的安装包哈希;有值时设置窗不再拉 `.sha256` 文件。
-    pub sha256: Option<String>,
+    installer_url: String,
+    size: u64,
+    sha256: String,
+}
+
+struct Candidate {
+    version: String,
+    notes: String,
+    assets: Vec<serde_json::Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -71,37 +69,35 @@ pub fn install_dir() -> PathBuf {
 /// 20 条 Release(含预发布),取首个比当前新的——列表按时间倒序,
 /// 首条就是 GitHub 上的最新版,版本号比较兜底乱序。
 pub fn check_channel(channel: Channel) -> Result<Check, String> {
+    let current = current_version();
     match channel {
         Channel::Stable => {
-            let Some((release, value)) = latest_release()? else {
+            let Some(candidate) = latest_release()? else {
                 return Ok(Check::NoRelease);
             };
-            available_or_latest(release, value)
+            if is_newer(&candidate.version, &current) {
+                Ok(Check::Available(verify_candidate(candidate, fetch_asset)?))
+            } else {
+                Ok(Check::Latest)
+            }
         }
         Channel::Beta => {
-            let releases = releases_list()?;
-            let candidate = releases
-                .iter()
-                .find(|(release, _)| is_newer(&release.version, &current_version()))
-                .map(|(release, value)| (release.clone(), value.clone()));
-            Ok(match candidate {
-                Some((release, value)) => Check::Available(attach_manifest(&value, release)?),
-                None if releases.is_empty() => Check::NoRelease,
-                None => Check::Latest,
-            })
+            let candidates = releases_list()?;
+            if candidates.is_empty() {
+                return Ok(Check::NoRelease);
+            }
+            match candidates
+                .into_iter()
+                .find(|c| is_newer(&c.version, &current))
+            {
+                Some(candidate) => Ok(Check::Available(verify_candidate(candidate, fetch_asset)?)),
+                None => Ok(Check::Latest),
+            }
         }
     }
 }
 
-fn available_or_latest(release: Release, value: serde_json::Value) -> Result<Check, String> {
-    if is_newer(&release.version, &current_version()) {
-        Ok(Check::Available(attach_manifest(&value, release)?))
-    } else {
-        Ok(Check::Latest)
-    }
-}
-
-fn latest_release() -> Result<Option<(Release, serde_json::Value)>, String> {
+fn latest_release() -> Result<Option<Candidate>, String> {
     let (status, body) = fetch(API_LATEST, API_LIMIT)?;
     if status == 404 {
         return Ok(None);
@@ -109,31 +105,26 @@ fn latest_release() -> Result<Option<(Release, serde_json::Value)>, String> {
     if !(200..300).contains(&status) {
         return Err(http_error(status));
     }
-    let json: serde_json::Value =
-        serde_json::from_slice(&body).map_err(|e| format!("解析 GitHub 响应: {e}"))?;
-    release_from_value(&json).map(|release| Some((release, json)))
+    let value = serde_json::from_slice(&body).map_err(|e| format!("解析 GitHub 响应: {e}"))?;
+    candidate_from_value(value).map(Some)
 }
 
-/// 最近 20 条 Release;没有 setup.exe 资源的条目(纯源码发布)跳过。
-fn releases_list() -> Result<Vec<(Release, serde_json::Value)>, String> {
+fn releases_list() -> Result<Vec<Candidate>, String> {
     let (status, body) = fetch(API_RELEASES, API_LIMIT)?;
     if !(200..300).contains(&status) {
         return Err(http_error(status));
     }
-    let json: serde_json::Value =
+    let list: Vec<serde_json::Value> =
         serde_json::from_slice(&body).map_err(|e| format!("解析 GitHub 响应: {e}"))?;
-    let list = json
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .iter()
+    Ok(list
+        .into_iter()
         .filter_map(|value| {
-            release_from_value(value)
-                .ok()
-                .map(|release| (release, value.clone()))
+            let candidate = candidate_from_value(value).ok()?;
+            let setup = format!("lueying-{}-setup.exe", candidate.version);
+            asset_url(&candidate.assets, &setup)?;
+            Some(candidate)
         })
-        .collect();
-    Ok(list)
+        .collect())
 }
 
 fn http_error(status: u16) -> String {
@@ -144,155 +135,127 @@ fn http_error(status: u16) -> String {
     }
 }
 
-/// 从一条 Release JSON 里取版本与安装包资源;资源缺失时报错。
-fn release_from_value(json: &serde_json::Value) -> Result<Release, String> {
-    let tag = json["tag_name"]
+fn candidate_from_value(mut value: serde_json::Value) -> Result<Candidate, String> {
+    let tag = value["tag_name"]
         .as_str()
-        .ok_or("GitHub 响应缺少 tag_name")?
-        .to_string();
-    let version = normalize_version(&tag);
-    if version.is_empty() {
-        return Err("GitHub Release 的 tag 为空".into());
-    }
-    let assets = json["assets"].as_array().cloned().unwrap_or_default();
-    let setup_name = format!("lueying-{version}-setup.exe");
-    let installer = assets
-        .iter()
-        .find(|asset| {
-            asset
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|name| name.eq_ignore_ascii_case(&setup_name))
-        })
-        .or_else(|| {
-            assets.iter().find(|asset| {
-                asset
-                    .get("name")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|name| name.to_ascii_lowercase().ends_with("-setup.exe"))
-            })
-        })
-        .ok_or_else(|| format!("Release {tag} 没有 setup.exe 安装包"))?;
-    let installer_url = installer["browser_download_url"]
-        .as_str()
-        .ok_or("安装包缺少下载地址")?
-        .to_string();
-    let installer_name = installer["name"].as_str().unwrap_or(&setup_name);
-    let sha_name = format!("{installer_name}.sha256");
-    let sha = assets
-        .iter()
-        .find(|asset| {
-            asset
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|name| name.eq_ignore_ascii_case(&sha_name))
-        })
-        .or_else(|| {
-            assets.iter().find(|asset| {
-                asset
-                    .get("name")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|name| name.to_ascii_lowercase().ends_with(".sha256"))
-            })
-        })
-        .ok_or_else(|| format!("Release {tag} 没有 .sha256 校验文件"))?;
-    Ok(Release {
+        .ok_or("GitHub 响应缺少 tag_name")?;
+    let version = normalize_version(tag);
+    let notes = value["body"].as_str().unwrap_or("").to_string();
+    let assets = serde_json::from_value(value["assets"].take())
+        .map_err(|error| format!("解析 GitHub 发布资源: {error}"))?;
+    Ok(Candidate {
         version,
-        tag,
-        notes: json["body"].as_str().unwrap_or("").to_string(),
-        installer_url,
-        sha_url: sha["browser_download_url"]
-            .as_str()
-            .ok_or("校验文件缺少下载地址")?
-            .to_string(),
-        size: installer["size"].as_u64().unwrap_or(0),
-        sha256: None,
+        notes,
+        assets,
     })
 }
 
-/// Release 资源里有签名清单时改用它:镜像、大小与哈希都来自验签后的内容,
-/// 不再单独拉 `.sha256` 文件。清单在但验不过属于硬错误(被篡改或损坏的
-/// 已签名资源,静默降级等于没签);清单缺失或拉取失败退回旧流程,
-/// 兼容还没签名的历史 Release。
-fn attach_manifest(value: &serde_json::Value, release: Release) -> Result<Release, String> {
-    let assets = value["assets"].as_array().cloned().unwrap_or_default();
-    let asset_url = |name: &str| {
-        assets
-            .iter()
-            .find(|asset| {
-                asset
-                    .get("name")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|asset| asset.eq_ignore_ascii_case(name))
-            })
-            .and_then(|asset| asset["browser_download_url"].as_str())
-            .map(str::to_string)
-    };
-    let (Some(manifest_url), Some(sig_url)) = (
-        asset_url(MANIFEST_NAME),
-        asset_url(&format!("{MANIFEST_NAME}.sig")),
-    ) else {
-        return Ok(release);
-    };
-    let (status, manifest_body) = fetch(&manifest_url, update_manifest::MAX_MANIFEST_BYTES as u64)?;
+fn asset<'a>(assets: &'a [serde_json::Value], name: &str) -> Option<&'a serde_json::Value> {
+    assets
+        .iter()
+        .find(|asset| asset["name"].as_str() == Some(name))
+}
+
+fn asset_url<'a>(assets: &'a [serde_json::Value], name: &str) -> Option<&'a str> {
+    asset(assets, name)?.get("browser_download_url")?.as_str()
+}
+
+fn fetch_asset(name: &str, url: &str, limit: u64) -> Result<Vec<u8>, String> {
+    let (status, body) = fetch(url, limit)?;
     if !(200..300).contains(&status) {
-        return Ok(release);
+        return Err(format!("下载 {name} 返回 HTTP {status}"));
     }
-    let (status, sig_body) = fetch(&sig_url, SIG_LIMIT)?;
-    if !(200..300).contains(&status) {
-        return Ok(release);
+    Ok(body)
+}
+
+fn verify_candidate(
+    candidate: Candidate,
+    fetch_asset: impl Fn(&str, &str, u64) -> Result<Vec<u8>, String>,
+) -> Result<Release, String> {
+    let signature_name = format!("{MANIFEST_NAME}.sig");
+    if asset(&candidate.assets, &signature_name).is_none() {
+        return verify_checksum(candidate, fetch_asset);
     }
-    let signature =
-        String::from_utf8(sig_body).map_err(|_| "签名文件不是 UTF-8 文本".to_string())?;
+    let url = |name| {
+        asset_url(&candidate.assets, name)
+            .ok_or_else(|| format!("Release {} 缺少 {name}", candidate.version))
+    };
+    let manifest_url = url(MANIFEST_NAME)?;
+    let signature_url = url(&signature_name)?;
+    let manifest_body = fetch_asset(
+        MANIFEST_NAME,
+        manifest_url,
+        update_manifest::MAX_MANIFEST_BYTES as u64,
+    )?;
+    let sig_body = fetch_asset(&signature_name, signature_url, VERIFICATION_TEXT_LIMIT)?;
+    let signature = String::from_utf8(sig_body).map_err(|_| "签名文件不是 UTF-8 文本")?;
     let manifest = update_manifest::verify(&manifest_body, &signature)?;
-    if manifest.release != release.version {
+    if manifest.release != candidate.version {
         return Err(format!(
             "清单版本 {} 与 Release 版本 {} 不一致",
-            manifest.release, release.version
+            manifest.release, candidate.version
         ));
     }
-    let file = manifest.installer(&release.version)?;
+    let file = manifest.installer(&candidate.version)?;
+    if file.size == 0 {
+        return Err("安装包大小必须大于 0".into());
+    }
     Ok(Release {
-        sha256: Some(file.sha256.clone()),
+        version: candidate.version,
+        notes: candidate.notes,
+        sha256: file.sha256.to_ascii_lowercase(),
         size: file.size,
         installer_url: file.mirror()?.to_string(),
-        ..release
     })
 }
 
-/// 把安装包下载到临时目录并校验;完成后由设置窗直接运行安装器。
-///
-/// 签名清单给过哈希就用它,否则拉 Release 的 `.sha256` 文件;写入前
-/// 先卡大小,校验不过不留半截安装包。
-pub fn download_installer(release: &Release) -> Result<PathBuf, String> {
-    let dest = std::env::temp_dir().join(format!("lueying-{}-setup.exe", release.version));
-    let _ = std::fs::remove_file(&dest);
-    let limit = if release.size > 0 {
-        release.size + 1024 * 1024
-    } else {
-        512 * 1024 * 1024
-    };
-    let (status, bytes) = fetch_bytes(&release.installer_url, limit)?;
-    if !(200..300).contains(&status) {
-        return Err(format!("下载安装包返回 HTTP {status}"));
+/// 未签名的发布从官方 GitHub 仓库取安装包与校验文件。
+fn verify_checksum(
+    candidate: Candidate,
+    fetch_asset: impl Fn(&str, &str, u64) -> Result<Vec<u8>, String>,
+) -> Result<Release, String> {
+    let setup = format!("lueying-{}-setup.exe", candidate.version);
+    let checksum = format!("{setup}.sha256");
+    let destination = format!("{RELEASE_DOWNLOAD}v{}/{setup}", candidate.version);
+    let checksum_url = format!("{destination}.sha256");
+    for (name, canonical) in [(&setup, &destination), (&checksum, &checksum_url)] {
+        if asset_url(&candidate.assets, name) != Some(canonical.as_str()) {
+            return Err(format!("Release {} 缺少官方资源 {name}", candidate.version));
+        }
     }
-    if release.size > 0 && bytes.len() as u64 != release.size {
-        return Err(format!(
-            "安装包大小不符: {} != {}",
-            bytes.len(),
-            release.size
-        ));
-    }
-    std::fs::write(&dest, &bytes).map_err(|e| format!("写 {}: {e}", dest.display()))?;
-    let expected = match &release.sha256 {
-        Some(sha) => sha.clone(),
-        None => fetch_sha256(&release.sha_url)?,
-    };
-    if sha256_file(&dest)? != expected {
-        let _ = std::fs::remove_file(&dest);
+    let size = asset(&candidate.assets, &setup)
+        .and_then(|asset| asset["size"].as_u64())
+        .filter(|size| *size > 0)
+        .ok_or("安装包大小必须大于 0")?;
+    let body = fetch_asset(&checksum, &checksum_url, VERIFICATION_TEXT_LIMIT)?;
+    let sha256 = std::str::from_utf8(&body)
+        .ok()
+        .and_then(|text| text.split_ascii_whitespace().next())
+        .filter(|hash| update_manifest::is_sha256_hex(hash))
+        .ok_or("SHA-256 文件格式不对")?
+        .to_ascii_lowercase();
+    Ok(Release {
+        version: candidate.version,
+        notes: candidate.notes,
+        installer_url: destination,
+        size,
+        sha256,
+    })
+}
+
+/// 在临时目录下载并验证安装包。调用方在成功启动后保留目录。
+pub fn download_installer(release: &Release) -> Result<(tempfile::TempDir, PathBuf), String> {
+    let dir = tempfile::Builder::new()
+        .prefix("lueying-update-")
+        .tempdir()
+        .map_err(|e| format!("创建下载目录: {e}"))?;
+    let name = format!("lueying-{}-setup.exe", release.version);
+    let dest = dir.path().join(name);
+    download(&release.installer_url, &dest, release.size)?;
+    if sha256_file(&dest)? != release.sha256 {
         return Err("安装包 SHA-256 校验失败".into());
     }
-    Ok(dest)
+    Ok((dir, dest))
 }
 
 pub fn download(url: &str, dest: &Path, expected: u64) -> Result<(), String> {
@@ -343,15 +306,6 @@ pub fn fetch_bytes(url: &str, limit: u64) -> Result<(u16, Vec<u8>), String> {
     fetch_with(url, limit, true)
 }
 
-pub fn fetch_sha256(url: &str) -> Result<String, String> {
-    let (status, body) = fetch(url, SHA_LIMIT)?;
-    if !(200..300).contains(&status) {
-        return Err(format!("下载 SHA-256 返回 HTTP {status}"));
-    }
-    let text = String::from_utf8_lossy(&body);
-    parse_sha256(&text).ok_or_else(|| "SHA-256 文件格式不对".into())
-}
-
 pub fn sha256_file(path: &Path) -> Result<String, String> {
     let file = File::open(path).map_err(|e| format!("打开 {}: {e}", path.display()))?;
     let mut reader = std::io::BufReader::new(file);
@@ -389,5 +343,76 @@ fn fetch_with(url: &str, limit: u64, download: bool) -> Result<(u16, Vec<u8>), S
         // 非 2xx 只要状态码,调用方按状态判断,与成功响应走同一条路径。
         Err(ureq::Error::StatusCode(code)) => Ok((code, Vec::new())),
         Err(error) => Err(format!("请求 {url} 失败: {error}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SETUP: &str = "lueying-1.2.3-setup.exe";
+    const SETUP_URL: &str =
+        "https://github.com/ukjent7/lueying/releases/download/v1.2.3/lueying-1.2.3-setup.exe";
+
+    fn candidate() -> serde_json::Value {
+        serde_json::json!({
+            "tag_name": "v1.2.3",
+            "assets": [
+                { "name": SETUP, "browser_download_url": SETUP_URL, "size": 123 },
+                { "name": format!("{SETUP}.sha256"), "browser_download_url": format!("{SETUP_URL}.sha256") },
+                { "name": MANIFEST_NAME, "browser_download_url": "https://example.invalid/manifest" }
+            ]
+        })
+    }
+
+    #[test]
+    fn unsigned_release_uses_official_installer_and_checksum() {
+        let release = verify_candidate(
+            candidate_from_value(candidate()).unwrap(),
+            |name, url, _| {
+                assert_eq!(name, format!("{SETUP}.sha256"));
+                assert_eq!(url, format!("{SETUP_URL}.sha256"));
+                Ok(format!("{}  {SETUP}", "A".repeat(64)).into_bytes())
+            },
+        )
+        .unwrap();
+        assert_eq!(release.installer_url, SETUP_URL);
+        assert_eq!(release.size, 123);
+        assert_eq!(release.sha256, "a".repeat(64));
+    }
+
+    #[test]
+    fn unsigned_release_rejects_external_installer_and_invalid_checksum() {
+        let mut external = candidate();
+        external["assets"][0]["browser_download_url"] = "https://example.invalid/setup.exe".into();
+        let error = verify_candidate(candidate_from_value(external).unwrap(), |_, _, _| {
+            panic!("拒绝外部地址后不得请求校验文件")
+        })
+        .unwrap_err();
+        assert!(error.contains("缺少官方资源"));
+
+        let error = verify_candidate(candidate_from_value(candidate()).unwrap(), |_, _, _| {
+            Ok(b"not a checksum".to_vec())
+        })
+        .unwrap_err();
+        assert!(error.contains("校验") || error.contains("SHA-256"));
+    }
+
+    #[test]
+    fn bad_signature_never_uses_unsigned_checksum() {
+        let mut signed = candidate();
+        let signature = format!("{MANIFEST_NAME}.sig");
+        signed["assets"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "name": signature, "browser_download_url": "https://example.invalid/signature"
+            }));
+        let error = verify_candidate(candidate_from_value(signed).unwrap(), |name, _, _| {
+            assert!(name == MANIFEST_NAME || name == signature);
+            Ok(b"invalid".to_vec())
+        })
+        .unwrap_err();
+        assert!(error.contains("签名文件"));
     }
 }

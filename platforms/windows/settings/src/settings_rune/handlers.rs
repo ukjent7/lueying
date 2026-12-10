@@ -153,22 +153,18 @@ pub(super) fn confirm(s: &mut State, action: ConfirmAction) {
             let Some(release) = s.core.release.clone() else {
                 return;
             };
-            s.core
-                .settings
-                .say(Notice::Info, "正在下载安装包;界面可以继续使用");
+            s.core.settings.say(Notice::Info, "正在下载安装包");
             if let Some(handle) = ui_handle() {
                 let spawned = rune::task::spawn("settings-update", move || {
-                    let result = actions::download_and_run_installer(&release);
-                    handle.update(move |s: &mut State, _| match result {
-                        Ok(()) => s
-                            .core
-                            .settings
-                            .say(Notice::Success, "安装程序已启动;按提示完成更新"),
-                        Err(error) => s
-                            .core
-                            .settings
-                            .say(Notice::Error, format!("更新失败: {error}")),
-                    });
+                    if let Err(error) = actions::download_and_run_installer(&release) {
+                        handle.update(move |s: &mut State, _| {
+                            s.core
+                                .settings
+                                .say(Notice::Error, format!("更新失败: {error}"));
+                        });
+                    } else {
+                        handle.close();
+                    }
                 });
                 if let Err(error) = spawned {
                     s.core
@@ -368,19 +364,21 @@ pub(super) fn confirm_install(s: &mut State) {
     let Some(release) = s.core.release.clone() else {
         return;
     };
+    let mut message = format!(
+        "安装掠影 {}？\n\n设置会验证安装包并启动更新，随后关闭此窗口。",
+        release.version
+    );
+    if s.core.settings.cfg != s.core.settings.saved {
+        message.push_str("\n\n你有未保存的设置。可以取消并保存后再更新。");
+    }
     s.overlay = Overlay::Confirm {
-        title: "检查更新".into(),
-        message: format!(
-            "安装掠影 {}？\n\n安装包会下载到临时目录,校验后直接运行安装程序。",
-            release.version
-        ),
+        title: "安装更新".into(),
+        message,
         action: ConfirmAction::Install,
     };
 }
 
-/// 首帧后的后台加载:先读引擎状态与模糊组,再补齐重排模型,最后再读
-/// 一次状态。管道请求全在工作线程完成,两个 update 只搬数据,保持
-/// 初始/刷新顺序,不覆盖用户已改的配置、页面或搜索。
+/// 首帧后的后台加载。工作线程读取引擎状态与扩展列表，再交给界面线程。
 pub(super) fn start_startup_load(handle: AppHandle<State>) {
     let fallback = handle.clone();
     let spawned = rune::task::spawn("settings-startup", move || {
@@ -400,26 +398,6 @@ pub(super) fn start_startup_load(handle: AppHandle<State>) {
             s.core.settings.scripts = scripts;
             s.core.settings.ppocr_ready = ppocr_ready;
             s.core.settings.ext_metrics = ext_metrics;
-        });
-
-        let result = crate::models::ensure();
-        if result.as_ref().is_ok_and(|&count| count > 0) {
-            actions::restart_server();
-        }
-        let status = actions::call(&Request::Status).and_then(|reply| reply.status);
-        handle.update(move |s: &mut State, _| {
-            s.core.settings.status = status;
-            match result {
-                Ok(0) => {}
-                Ok(count) => s.core.settings.say(
-                    Notice::Success,
-                    format!("重排模型已就绪(补齐 {count} 个文件)"),
-                ),
-                Err(error) => s
-                    .core
-                    .settings
-                    .say(Notice::Error, format!("重排模型补齐失败: {error}")),
-            }
         });
     });
     if let Err(error) = spawned {

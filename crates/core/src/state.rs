@@ -367,10 +367,9 @@ impl Engine {
     /// Applies the unified zero-settle decision: reorder plus prune plus optional promote.
     ///
     /// The permutation must satisfy the same eligibility predicate as
-    /// [`Self::reorder_candidates`]; removals additionally pass a hard engine guardrail
-    /// (`full`, not trusted/quick/pinned/learned/attested, non-positive personal score)
-    /// and never touch slot 0, so a corrupted scorer state degrades to a no-op instead
-    /// of eating candidates the user can see. Returns `true` when anything changed.
+    /// [`Self::reorder_candidates`]; removals use the same guardrail as
+    /// [`Self::remove_candidates`], evaluated at each candidate's new position.
+    /// Returns `true` when anything changed.
     pub fn apply_unified_decision(
         &mut self,
         order: &[usize],
@@ -420,18 +419,7 @@ impl Engine {
                     .position(|&original| original == index)
                     .map(|rank| slots[rank])
                     .unwrap_or(index);
-                if pos == 0 || pos >= self.cands.len() || removals.contains(&pos) {
-                    continue;
-                }
-                let c = &self.cands[pos];
-                if c.full
-                    && !c.trusted
-                    && !c.quick
-                    && !c.pinned
-                    && !c.learned_enough()
-                    && !c.attested_context
-                    && c.personal <= 0.0
-                {
+                if self.prunable(pos) {
                     removals.push(pos);
                 }
             }

@@ -21,7 +21,7 @@ serde_json = "1.0.157"
 # 联网只在这个进程里:受限 HTTPS 客户端,扩展的域名清单在安装时同意。
 ureq.workspace = true
 rustls.workspace = true
-windows = { version = "0.62.2", features = [
+windows = { workspace = true, features = [
     "Foundation",
     "Globalization",
     "Graphics_Imaging",

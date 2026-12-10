@@ -168,10 +168,7 @@ pub(crate) fn snap(scene: &str, output: String) -> Result<(), String> {
         )
     };
     App::new(spec)
-        .window_options(rune::WindowOptions {
-            transparent: glass_sample,
-            ..Default::default()
-        })
+        .window_options(rune::WindowOptions::default().transparent(glass_sample))
         .compositor(crate::ui::lens::LensFx::new())
         .init(move || s)
         .args([
@@ -556,10 +553,7 @@ pub(crate) fn snap_motion(
         args.extend(["--trace".to_owned(), trace]);
     }
     App::new(spec)
-        .window_options(rune::WindowOptions {
-            transparent: true,
-            ..Default::default()
-        })
+        .window_options(rune::WindowOptions::default().transparent(true))
         .compositor(crate::ui::lens::LensFx::new())
         .init(move || s)
         .args(args)

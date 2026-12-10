@@ -16,12 +16,12 @@ pub(crate) mod toolbar;
 use std::sync::Arc;
 
 use windows::Win32::Foundation::{HANDLE, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::Threading::INFINITE;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
     PeekMessageW, QS_ALLINPUT, TranslateMessage,
 };
+use windows::core::init_sta;
 
 use crate::imp::State;
 
@@ -51,13 +51,13 @@ pub(crate) fn run_candidate(state: Arc<State>) {
 pub(super) fn run(state: Arc<State>) {
     // A live overlay benchmark owns its test pipe, not the user's keyboard or TSF bridge.
     if std::env::var_os("LUEYING_ISOLATED_UI").is_some()
-        && lueying_protocol::pipe_name().starts_with(r"\\.\pipe\lueying-v2.t")
+        && lueying_protocol::pipe_name()
+            .strip_prefix(lueying_protocol::PIPE_NAME)
+            .is_some_and(|suffix| suffix.starts_with(".t"))
     {
         return;
     }
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
+    let _apartment = init_sta().ok();
     // 回落通道自带专用消息线程:低层钩子的回调靠取消息派发,
     // 不能挂在界面线程的等待上。
     crate::imp::fallback::install(&state);

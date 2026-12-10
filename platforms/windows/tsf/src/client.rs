@@ -182,7 +182,7 @@ impl Client {
     ) -> Option<u32> {
         let mut done = 0u32;
         if let Err(error) = started {
-            if error.code() != HRESULT::from_win32(ERROR_IO_PENDING.0) {
+            if error.code() != HRESULT::from(ERROR_IO_PENDING) {
                 return None;
             }
         } else {

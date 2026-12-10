@@ -47,6 +47,9 @@ lueying-rerank = { path = "crates/rerank" }
 lueying-win-keys = { path = "crates/win-keys" }
 lueying-server = { path = "platforms/windows/server" }
 lueying-settings = { path = "platforms/windows/settings" }
+# TSF 的 #[implement] 与 Windows 接口必须用同一代 windows-core。
+windows = "0.101.0"
+windows-core = "0.101.0"
 flate2 = "1.1.11"
 # 设置窗和扩展宿主使用系统证书库，并显式配置 ring 作为 TLS 后端。
 ureq = { version = "3.6.0", default-features = false, features = [
@@ -67,19 +70,15 @@ wasmtime = { version = "51.0.1", default-features = false, features = [
 ] }
 # Rune GPU UI 框架:候选窗与设置窗统一到这一个界面层。0.0.1 尚未发版,
 # 以 git rev 锁定可复现;字体不内嵌,中文走系统 Noto Sans SC(DirectWrite 解析)。
-rune = { git = "https://github.com/anomalyco/rune", rev = "2c23e0a197e7024dfa247111e3a484e9d9e5d1bb", default-features = false, features = ["accessibility"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "4ea92d0092fa1d66170972f195e9e79dc9bad460", default-features = false, features = ["accessibility"] }
 
 # Rune vendored patches must be pinned to the same fork revision as Rune.
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "2c23e0a197e7024dfa247111e3a484e9d9e5d1bb" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "2c23e0a197e7024dfa247111e3a484e9d9e5d1bb" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "2c23e0a197e7024dfa247111e3a484e9d9e5d1bb" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "2c23e0a197e7024dfa247111e3a484e9d9e5d1bb" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "2c23e0a197e7024dfa247111e3a484e9d9e5d1bb" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "2c23e0a197e7024dfa247111e3a484e9d9e5d1bb" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "2c23e0a197e7024dfa247111e3a484e9d9e5d1bb" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "2c23e0a197e7024dfa247111e3a484e9d9e5d1bb" }
-accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "2c23e0a197e7024dfa247111e3a484e9d9e5d1bb" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "4ea92d0092fa1d66170972f195e9e79dc9bad460" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "4ea92d0092fa1d66170972f195e9e79dc9bad460" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "4ea92d0092fa1d66170972f195e9e79dc9bad460" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "4ea92d0092fa1d66170972f195e9e79dc9bad460" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "4ea92d0092fa1d66170972f195e9e79dc9bad460" }
 
 # 视觉验证专用:release 的优化与体积 + debug_assertions(快照 harness
 # 门控)。不污染发布 profile,产物在 target/.../visual/。
@@ -89,7 +88,7 @@ debug-assertions = true
 
 [profile.release]
 lto = "thin"
-# 发布产物链接期去掉符号表,CI 体积门禁与发布目录量到的就是用户拿到的文件。
+# 发布产物链接期去掉符号表,CI 记录的体积与用户拿到的文件一致。
 strip = "symbols"
 # 不开 panic = "abort":TSF DLL 的 catch_unwind 是宿主崩溃前最后一道边界,
 # Server/Settings 的 unwind 也用于线程级兜底;strip 后的体积收益很小。

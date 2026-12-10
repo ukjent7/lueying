@@ -3,6 +3,7 @@
 //! 经异步编辑会话写组句/上屏。激活流程、按键模式参考青简(qingjian)验证过的写法。
 
 mod active;
+mod apartment;
 mod attr;
 mod client;
 mod context;

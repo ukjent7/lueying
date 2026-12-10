@@ -71,7 +71,7 @@ pub fn add(source: &str) -> Result<String, String> {
             ("仓库源码包", bytes, files)
         }
     };
-    let fingerprint = lueying_ext::manifest::sha256::hex(&hash(&packed));
+    let fingerprint = lueying_ext::manifest::sha256::hex(hash(&packed));
 
     let root = config::extensions_dir().ok_or("找不到扩展目录(APPDATA 或 LUEYING_CONFIG)")?;
     let (manifest, target) = install_files(&files, &root)?;
@@ -400,9 +400,9 @@ pub fn summary(manifest: &Manifest) -> String {
 
 /// 包内容的 SHA-256。
 fn hash(bytes: &[u8]) -> [u8; 32] {
-    let mut hasher = lueying_ext::manifest::sha256::Sha256::new();
-    hasher.update(bytes);
-    hasher.finish()
+    use lueying_ext::manifest::sha256::{Digest, Sha256};
+
+    Sha256::digest(bytes).into()
 }
 
 /// 进程内唯一的临时目录;用完即删。

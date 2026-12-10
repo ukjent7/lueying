@@ -1,7 +1,7 @@
 ; 掠影拼音输入法安装包。
 ;
 ; 安装包负责机器级动作:复制文件、注册 x64 TSF、写卸载项。
-; 当前用户状态(输入法列表、自启动、旧版快捷方式)交给 lueying-user.exe:
+; 当前用户状态(输入法列表、自启动)交给 lueying-user.exe:
 ; 安装时用 runasoriginaluser 以原用户身份运行,卸载时随卸载器提权运行。
 ;
 ; 编译参数(xtask pack 与安装 E2E 共用):
@@ -54,9 +54,10 @@ VersionInfoVersion={#VersionInfo}
 VersionInfoDescription={#AppName} 安装程序
 VersionInfoProductName={#AppName}
 SetupLogging=yes
-; Never register files with Restart Manager, even with /CLOSEAPPLICATIONS.
-CloseApplications=no
-CloseApplicationsFilterExcludes=*
+; 让 Restart Manager 处理本程序自己的进程。TSF 由其他应用持有，
+; 被占用时安排重启替换，避免要求用户关掉正在输入的应用。
+CloseApplications=yes
+CloseApplicationsFilter=lueying-server.exe,lueying-ext-host.exe,lueying-settings.exe
 RestartApplications=no
 
 [Languages]
@@ -67,18 +68,18 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 chinesesimplified.WelcomeLabel2=即将在您的计算机上安装 [name/ver]。
 english.WelcomeLabel2=This will install [name/ver] on your computer.
 
+[CustomMessages]
+chinesesimplified.HelperFailed=掠影安装失败：%1
+english.HelperFailed=Lueying setup failed: %1
+
 [Files]
 Source: "{#PayloadDir}\lueying-server.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\lueying-ext-host.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\lueying-settings.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#PayloadDir}\lueying-user.exe"; DestDir: "{app}"; Flags: ignoreversion
-; PrepareToInstall 在复制文件前就要停掉旧服务,所以再嵌一份临时副本。
-Source: "{#PayloadDir}\lueying-user.exe"; DestDir: "{tmp}"; Flags: dontcopy noencryption
-; 宿主继续使用已加载的旧组件;PrepareTsfDll 改名让路,不关闭宿主。
-; 新组件仍用同一个文件名,注册表指向的路径长期稳定。
-Source: "{#PayloadDir}\lueying_tsf.dll"; DestDir: "{app}"; DestName: "lueying_tsf.dll"; \
-    Flags: ignoreversion regserver 64bit uninsrestartdelete; \
-    BeforeInstall: PrepareTsfDll
+Source: "{#PayloadDir}\lueying-user.exe"; DestDir: "{app}"; Flags: ignoreversion; AfterInstall: SignServer
+Source: "{#PayloadDir}\lueying-user.exe"; Flags: dontcopy noencryption
+Source: "{#PayloadDir}\lueying_tsf.dll"; DestDir: "{app}"; \
+    Flags: ignoreversion regserver 64bit restartreplace uninsrestartdelete
 Source: "{#PayloadDir}\version.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\manifest.json"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#PayloadDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
@@ -87,81 +88,104 @@ Source: "{#PayloadDir}\licenses\*"; DestDir: "{app}\licenses"; \
 ; 安装冒烟只验证安装/注册/卸载;发版时 xtask 会先确认词典与搭配表齐全,
 ; --allow-missing-data 只用于本地调试。
 Source: "{#PayloadDir}\main.pyd4"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "{#PayloadDir}\main.pyd"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#PayloadDir}\collocation.bin"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#PayloadDir}\rerank-unified.safetensors"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#PayloadDir}\rerank-head.safetensors"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 ; 一体化零停顿重排模型(约 7.5 MB)随包离线捆绑,装完即可打字即重排。
 ; PP-OCR 模型体积大且很少变动,仍由设置窗按需下载到用户数据目录
-; (%LOCALAPPDATA%\lueying\models),升级与卸载都不动它。
-
-[InstallDelete]
-; 旧的自建安装器已被 lueying-user.exe 取代,不再随包分发。
-Type: files; Name: "{app}\lueying-install.exe"
-; 历次升级改名让路的旧 TSF 组件;仍被宿主加载时删不掉,留给下次。
-Type: files; Name: "{app}\lueying_tsf*.dll.previous"
+; (%LOCALAPPDATA%\lueying\models)。
 
 [Icons]
 Name: "{group}\掠影设置"; Filename: "{app}\lueying-settings.exe"
 Name: "{group}\卸载掠影"; Filename: "{uninstallexe}"
-
-[Run]
-; 带 uiAccess 清单的 server 本体没有受信任根下的签名时,进程创建会被系统
-; 直接拒绝,所以签名必须在任何东西尝试拉起服务之前做完。Inno 不检查
-; [Run] 进程退出码,失败的痕迹在 LUEYING_INSTALL_TRACE。
-Filename: "{app}\lueying-user.exe"; Parameters: "--sign-server"; \
-    StatusMsg: "正在建立签名信任..."; \
-    Flags: runhidden waituntilterminated
-; 输入法列表、自启动和旧版快捷方式都属于当前用户;Setup 是提权进程,
-; 直接写 HKCU 会落到管理员账号上,所以交给以原用户身份运行的辅助程序。
-Filename: "{app}\lueying-user.exe"; Parameters: "--install"; \
-    StatusMsg: "正在完成当前用户设置..."; \
-    Flags: runasoriginaluser runhidden waituntilterminated
-; 旧版本 DLL 可能仍被宿主加载,删不掉的留给下次。Inno 不检查 [Run]
-; 进程退出码,所以 prune 失败不会中断安装。
-Filename: "{app}\lueying-user.exe"; Parameters: "--prune"; \
-    Flags: runhidden waituntilterminated
-; PrepareToInstall 停了常驻服务,装完按原用户令牌拉起:uiAccess 程序
-; 不接受提权进程降级(CreateProcessAsUser 740),要由普通过滤令牌经
-; lueying-user 中转,与 TSF 按需拉起同机制;不再依赖用户切换才拉起。
-Filename: "{app}\lueying-user.exe"; Parameters: "--start-server"; \
-    Flags: runasoriginaluser runhidden waituntilterminated
 
 [UninstallRun]
 Filename: "{app}\lueying-user.exe"; Parameters: "--uninstall"; \
     Flags: runhidden waituntilterminated; RunOnceId: "LueyingUserCleanup"
 
 [Code]
-// 宿主进程仍加载着旧 TSF 组件时,覆盖同名文件会失败。改名让路:
-// 已加载的模块照常运行,新进程从原名拿到新文件。让路名带时间戳:
-// 上一次让路的文件可能仍被长期宿主(explorer、SearchHost 等)加载而
-// 删不掉,固定名会让本次改名撞名失败,进而整个升级中止回滚。
-// 旧让路文件由 [InstallDelete] 与 --prune 在能删时清掉。
-procedure PrepareTsfDll;
 var
-  Target, Previous: String;
-begin
-  Target := ExpandConstant('{app}\lueying_tsf.dll');
-  if not FileExists(Target) then
-    exit;
-  Previous := ExpandConstant('{app}\lueying_tsf-') +
-    GetDateTimeString('yyyymmddhhnnsszzz', '-', '-') + '.dll.previous';
-  RenameFile(Target, Previous);
-end;
+  SetupFailure: String;
+  Updating: Boolean;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Helper: String;
+  Target: String;
   ResultCode: Integer;
 begin
-  NeedsRestart := False;
   Result := '';
-  { 复制文件前先停掉常驻服务,否则 lueying-server.exe 会被占用。
-    Setup 已提权时 ExecAsOriginalUser 可用;罕见情况下回退到提权执行,
-    辅助程序按进程名停止服务,不依赖管道归属。 }
+  Updating := RegKeyExists(HKLM64,
+    ExpandConstant('Software\Microsoft\Windows\CurrentVersion\Uninstall\{#AppId}_is1'));
+  Target := ExpandConstant('{app}\lueying-server.exe');
+  if not FileExists(Target) then
+    exit;
   ExtractTemporaryFile('lueying-user.exe');
-  Helper := ExpandConstant('{tmp}\lueying-user.exe');
-  if not ExecAsOriginalUser(Helper, '--stop-server', '', SW_HIDE,
-      ewWaitUntilTerminated, ResultCode) then
-    Exec(Helper, '--stop-server', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  { 请求该安装目录的服务退出并保存学习记录。仍占用文件时交给 Restart Manager。 }
+  try
+    if not ExecAsOriginalUser(ExpandConstant('{tmp}\lueying-user.exe'),
+        '--prepare-update ' + AddQuotes(Target), '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+      Log('Could not start the update helper: ' + SysErrorMessage(ResultCode))
+    else if ResultCode <> 0 then
+      Log('Update helper could not stop the service: ' + IntToStr(ResultCode));
+  except
+    Log(GetExceptionMessage);
+  end;
+end;
+
+procedure RunHelper(const Args: String; AsOriginalUser: Boolean);
+var
+  Helper: String;
+  ResultCode: Integer;
+  Started: Boolean;
+begin
+  Helper := ExpandConstant('{app}\lueying-user.exe');
+  if AsOriginalUser then
+    Started := ExecAsOriginalUser(Helper, Args, '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
+  else
+    Started := Exec(Helper, Args, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  if not Started then
+    RaiseException(Args + ': ' + SysErrorMessage(ResultCode));
+  if ResultCode <> 0 then
+    RaiseException(Args + ': ' + IntToStr(ResultCode));
+end;
+
+procedure SignServer;
+begin
+  try
+    RunHelper('--sign-server', False);
+  except
+    SetupFailure := FmtMessage(CustomMessage('HelperFailed'), [GetExceptionMessage]);
+    Log(SetupFailure);
+    SuppressibleMsgBox(SetupFailure, mbCriticalError, MB_OK, IDOK);
+    Abort;
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+  begin
+    try
+      if not Updating then
+        RunHelper('--install', True);
+      RunHelper('--start-server', True);
+    except
+      SetupFailure := FmtMessage(CustomMessage('HelperFailed'), [GetExceptionMessage]);
+      Log(SetupFailure);
+      SuppressibleMsgBox(SetupFailure, mbCriticalError, MB_OK, IDOK);
+    end;
+  end;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID = wpFinished) and (SetupFailure <> '') then
+    WizardForm.FinishedLabel.Caption := SetupFailure;
+end;
+
+function GetCustomSetupExitCode: Integer;
+begin
+  Result := 0;
+  if SetupFailure <> '' then
+    Result := 4;
 end;

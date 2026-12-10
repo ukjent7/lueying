@@ -47,7 +47,7 @@ pub(super) fn overlay_scene(
                     .px(10.0)
                     .py(8.0)
                     .radius(8.0)
-                    .on_press_tx(move |s: &mut State, _| pick(s, picked, i))
+                    .on_press(move |s: &mut State| pick(s, picked, i))
                     .child(
                         text(label)
                             .font(TextStyle::new(13.0, 400.0))
@@ -126,7 +126,7 @@ pub(super) fn overlay_actions(kit: &Kit, overlay: &Overlay) -> El {
         Overlay::Picker { .. } | Overlay::Extension(_) | Overlay::None => el(),
         Overlay::Confirm { action, .. } => {
             let label = match action {
-                ConfirmAction::Install => "安装",
+                ConfirmAction::Install => "安装更新",
                 ConfirmAction::Consent { .. } => "同意",
             };
             KitButton::new(label)

@@ -13,16 +13,11 @@ pub(crate) use measure::{
     pump_for, report_tsf_focus, server_memory, tap, type_text, wait_for_tsf_focus,
 };
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     CloseHandle, FreeLibrary, HINSTANCE, HWND, LPARAM, LRESULT, TRUE, WPARAM,
-};
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-    CoUninitialize,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -43,7 +38,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW, WS_CHILD, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW,
     WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
-use windows::core::{GUID, HSTRING, Interface, PCSTR, PCWSTR, implement};
+use windows::core::{
+    GUID, HSTRING, Interface, PCSTR, PCWSTR, create_instance, implement, init_sta,
+};
 
 const CLSID_IME: GUID = GUID::from_u128(0x8ffecd5b_dba4_480c_9749_fecdcaa8fa17);
 const GUID_PROFILE: GUID = GUID::from_u128(0x76f58072_ab35_4aa7_ba2d_324f994587db);
@@ -59,7 +56,7 @@ struct UiEvents {
 
 #[implement(ITfUIElementSink)]
 struct UiSink {
-    events: Rc<RefCell<UiEvents>>,
+    events: Arc<Mutex<UiEvents>>,
 }
 
 impl ITfUIElementSink_Impl for UiSink_Impl {
@@ -68,7 +65,7 @@ impl ITfUIElementSink_Impl for UiSink_Impl {
         dwuielementid: u32,
         pbshow: *mut windows::core::BOOL,
     ) -> windows::core::Result<()> {
-        let mut events = self.events.borrow_mut();
+        let mut events = self.events.lock().unwrap_or_else(PoisonError::into_inner);
         events.began = true;
         events.id = dwuielementid;
         // 宿主保留输入法自己的候选窗;服务端候选窗在 CI 里被 NO_UI 关掉,
@@ -80,34 +77,48 @@ impl ITfUIElementSink_Impl for UiSink_Impl {
     }
 
     fn UpdateUIElement(&self, _dwuielementid: u32) -> windows::core::Result<()> {
-        self.events.borrow_mut().updates += 1;
+        self.events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .updates += 1;
         Ok(())
     }
 
     fn EndUIElement(&self, _dwuielementid: u32) -> windows::core::Result<()> {
-        self.events.borrow_mut().ended = true;
+        self.events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ended = true;
         Ok(())
     }
 }
 
 pub(super) fn run() {
-    let report = match real_run() {
-        Ok((text, extra)) => {
-            format!("# Windows E2E\n\nPASS\n\nEDIT 文本:`{text}`\n\n{extra}\n")
-        }
+    let (passed, report) = match real_run() {
+        Ok((text, extra)) => (
+            true,
+            format!("# Windows E2E\n\nPASS\n\nEDIT 文本:`{text}`\n\n{extra}\n"),
+        ),
         Err(e) => {
             let tsf = tail_of(std::env::var_os("LUEYING_TSF_LOG").map(std::path::PathBuf::from));
             let server = tail_of(Some(server_log()));
             let ext = tail_of(Some(ext_host_log()));
-            format!(
-                "# Windows E2E\n\nFAIL\n\n{e}\n\n## TSF 日志(末尾)\n\n```\n{tsf}\n```\n\n## Server 日志(末尾)\n\n```\n{server}\n```\n\n## 扩展宿主日志(末尾)\n\n```\n{ext}\n```\n"
+            (
+                false,
+                format!(
+                    "# Windows E2E\n\nFAIL\n\n{e}\n\n## TSF 日志(末尾)\n\n```\n{tsf}\n```\n\n## Server 日志(末尾)\n\n```\n{server}\n```\n\n## 扩展宿主日志(末尾)\n\n```\n{ext}\n```\n"
+                ),
             )
         }
     };
     println!("{report}");
-    let _ = std::fs::create_dir_all("target");
-    let _ = std::fs::write("target/win-e2e-report.md", &report);
-    if !report.contains("PASS") {
+    let saved = std::fs::create_dir_all("target")
+        .and_then(|()| std::fs::write("target/win-e2e-report.md", &report));
+    if let Err(error) = saved {
+        eprintln!("无法保存 E2E 报告: {error}");
+        std::process::exit(1);
+    }
+    if !passed {
         std::process::exit(1);
     }
 }
@@ -146,7 +157,7 @@ fn install_shot_ocr(data: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 设置窗自检:Slint 组件实例化、页面模型灌入与关键控件在位。
+/// 设置窗自检:Rune 组件实例化、页面模型灌入与关键控件在位。
 ///
 /// 设置窗是独立进程,自检铺模型、建组件、回读属性;报告写进文件,
 /// 这里原样带进 E2E 报告。
@@ -159,7 +170,6 @@ fn settings_selftest(dir: &std::path::Path) -> Result<String, String> {
         .unwrap_or_default()
         .join("target")
         .join("lueying-settings-selftest.txt");
-    let _ = std::fs::create_dir_all("target");
     let _ = std::fs::remove_file(&report);
     let output = std::process::Command::new(&exe)
         .arg("--selftest")
@@ -200,7 +210,6 @@ fn panel_selftest(dir: &std::path::Path) -> Result<String, String> {
         .unwrap_or_default()
         .join("target")
         .join("lueying-panel-selftest.txt");
-    let _ = std::fs::create_dir_all("target");
     let _ = std::fs::remove_file(&report);
     let output = std::process::Command::new(&exe)
         .arg("--panel-selftest")
@@ -253,13 +262,13 @@ fn tail_of(path: Option<std::path::PathBuf>) -> String {
 
 fn install_ui_sink(
     thread_mgr: &ITfThreadMgr,
-) -> Result<(ITfSource, u32, Rc<RefCell<UiEvents>>), String> {
+) -> Result<(ITfSource, u32, Arc<Mutex<UiEvents>>), String> {
     let source: ITfSource = thread_mgr
         .cast()
         .map_err(|e| format!("cast ITfSource: {e}"))?;
-    let events = Rc::new(RefCell::new(UiEvents::default()));
+    let events = Arc::new(Mutex::new(UiEvents::default()));
     let sink: ITfUIElementSink = UiSink {
-        events: Rc::clone(&events),
+        events: Arc::clone(&events),
     }
     .into();
     let unknown: windows::core::IUnknown = sink.into();
@@ -275,7 +284,6 @@ fn real_run() -> Result<(String, String), String> {
         .unwrap_or_default()
         .join("target")
         .join("win-e2e-tsf.log");
-    let _ = std::fs::create_dir_all("target");
     let _ = std::fs::remove_file(&log);
     unsafe {
         // 尚未启动任何线程,设置环境变量不会与并发读取竞争。
@@ -354,14 +362,11 @@ fn real_run() -> Result<(String, String), String> {
         return Err(format!("Server 提前退出 {status}: {detail}"));
     }
 
-    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
-        .ok()
-        .map_err(|e| format!("CoInitializeEx: {e}"))?;
+    let _apartment = init_sta().map_err(|e| format!("初始化 TSF 宿主线程的 COM: {e}"))?;
 
     // 应用必须激活 TSF 线程管理器,按键才会送到文本服务;只选 profile 不够。
     let thread_mgr: ITfThreadMgr =
-        unsafe { CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER) }
-            .map_err(|e| format!("CoCreateInstance(ThreadMgr): {e}"))?;
+        create_instance(&CLSID_TF_ThreadMgr).map_err(|e| format!("创建 TSF 线程管理器: {e}"))?;
     match unsafe { thread_mgr.Activate() } {
         Ok(_) => println!("ITfThreadMgr::Activate: ok"),
         Err(e) => println!("ITfThreadMgr::Activate: {e}"),
@@ -385,15 +390,10 @@ fn real_run() -> Result<(String, String), String> {
         }
 
         // 3. 激活本输入法(本进程)
-        let profiles = unsafe {
-            CoCreateInstance::<_, windows::core::IUnknown>(
-                &CLSID_TF_InputProcessorProfiles,
-                None,
-                CLSCTX_INPROC_SERVER,
-            )
-        }
-        .map_err(|e| format!("CoCreateInstance: {e}"))?;
-        let mgr: ITfInputProcessorProfileMgr = profiles
+        let profiles_api: ITfInputProcessorProfiles =
+            create_instance(&CLSID_TF_InputProcessorProfiles)
+                .map_err(|e| format!("创建 TSF profile 管理器: {e}"))?;
+        let mgr: ITfInputProcessorProfileMgr = profiles_api
             .cast()
             .map_err(|e| format!("cast ITfInputProcessorProfileMgr: {e}"))?;
 
@@ -429,9 +429,6 @@ fn real_run() -> Result<(String, String), String> {
         // 2. 激活本输入法。CI runner 的当前语言通常是 en-US,
         //    ActivateLanguageProfile 会因此返回 E_INVALIDARG;新版接口带
         //    DONTCARECURRENTINPUTLANGUAGE,不依赖宿主当前语言。
-        let profiles_api: ITfInputProcessorProfiles = profiles
-            .cast()
-            .map_err(|e| format!("cast ITfInputProcessorProfiles: {e}"))?;
         match unsafe {
             profiles_api.EnableLanguageProfile(&CLSID_IME, LANGID_ZH_CN, &GUID_PROFILE, true)
         } {
@@ -553,7 +550,11 @@ fn real_run() -> Result<(String, String), String> {
         }
         tap(0x20)?; // 空格
         pump_for(Duration::from_millis(600));
-        if !ui_events.borrow().ended {
+        if !ui_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ended
+        {
             return Err("候选 UI 元素在组合结束后没有 EndUIElement".into());
         }
 
@@ -589,7 +590,7 @@ fn real_run() -> Result<(String, String), String> {
         let fullwidth_note = check_fullwidth(edit)?;
         // 运行期扩展自检:Wasm guest 在 Windows 上加载、派发、隐私拦截。
         let ext_note = check_ext_selftest(&dir)?;
-        // 设置窗自检:Slint 组件实例化,页面模型吃得进、关键控件在位。
+        // 设置窗自检:Rune 组件实例化,页面模型吃得进、关键控件在位。
         let settings_note = settings_selftest(&dir)?;
         // 选择面板自检:独立进程建可获焦窗口、拼音搜索、执行与焦点归还。
         let panel_note = panel_selftest(&dir)?;
@@ -613,6 +614,7 @@ fn real_run() -> Result<(String, String), String> {
         // 扩展平台验证放最后:它会抢焦点建自己的窗口,后面的检查都已完成。
         let verify = crate::verify::section();
         let _ = unsafe { ui_source.UnadviseSink(ui_cookie) };
+        let verify = verify?;
         Ok((
             text,
             format!(
@@ -636,7 +638,6 @@ fn real_run() -> Result<(String, String), String> {
         .status();
     drop(thread_mgr);
     let _ = unsafe { FreeLibrary(dll_h) };
-    unsafe { CoUninitialize() };
     result
 }
 

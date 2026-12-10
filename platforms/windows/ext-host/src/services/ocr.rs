@@ -219,11 +219,11 @@ fn ocr_inner(file: &str, lang: Option<String>) -> Result<String, String> {
     let text = recognized
         .Text()
         .map_err(|e| format!("OcrResult.Text: {e}"))?
-        .to_string();
+        .to_string_lossy();
     let actual = engine
         .RecognizerLanguage()
         .and_then(|language| language.LanguageTag())
-        .map(|tag| tag.to_string())
+        .map(|tag| tag.to_string_lossy())
         .unwrap_or_default();
     serde_json::to_string(&json!({ "text": text, "lang": actual })).map_err(|e| e.to_string())
 }

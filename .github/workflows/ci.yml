@@ -1,4 +1,4 @@
-# push/PR:格式、构建、静态检查、单测;PR 的 Windows 只做编译检查,main/tag 才做 release、体积、导入表与安装包。
+# push/PR:格式、构建、静态检查、单测;PR 的 Windows 只做编译检查,main/tag 才做 release、记录体积、查导入表与打包。
 # Windows 全链路 E2E 与安装冒烟在 push 到 main 与手动 dispatch 时随 windows job 直跑;
 # Linux 场景 E2E、候选基准与学习模拟在 quality.yml,核心路径改动时由本工作流调用。
 # tag 发版先过准确率复核再构建打包;E2E 与冒烟不挡发版。
@@ -114,7 +114,7 @@ jobs:
       # nextest 按测试进程并行,多 crate 单测一次跑完;范围与逐 crate 时代相同,
       # 只换执行器,不新增测试面。
       - name: 安装 cargo-nextest
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: cargo-nextest
       # 缺陷清单里的路径会随重构漂移;清单与代码对不上时这里红。
@@ -124,7 +124,7 @@ jobs:
           python3 tools/bug_inventory.py --check
       # 组件缝验证桩:lueying-ext 宿主的测试要在运行时把 guest 包成组件。
       - name: 安装 wasm-tools
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: wasm-tools
       - name: 单元测试
@@ -145,31 +145,21 @@ jobs:
       # 运行期 Wasm 官方 guest 用 wasm32 工具链编一遍:SDK 或扩展编不过在这里红。
       # 产物包成组件放进扩展目录,扩展层单测与 Linux E2E 都用仓库路径读取。
       - name: Wasm guest 构建
-        run: |
-          cargo build --release -p shot-ocr --target wasm32-unknown-unknown --locked
-          cargo build --release -p clipboard-history --target wasm32-unknown-unknown --locked
-          cargo build --release -p voice-asr --target wasm32-unknown-unknown --locked
-          wasm-tools component new target/wasm32-unknown-unknown/release/shot_ocr.wasm -o extensions/shot-ocr/extension.wasm
-          wasm-tools component new target/wasm32-unknown-unknown/release/clipboard_history.wasm -o extensions/clipboard-history/extension.wasm
-          wasm-tools component new target/wasm32-unknown-unknown/release/voice_asr.wasm -o extensions/voice-asr/extension.wasm
+        run: python tools/build_wasm.py official
       # 组件测试客人:扩展宿主行为测试的真实组件(SDK 编出 + wasm-tools 打包)。
-      # 独立 crate,自带锁文件生成,不加 --locked。
       - name: 组件测试客人构建
         run: |
-          python tools/cargo_artifact.py --output target/fixture_guest.wasm fixture_guest.wasm -- --release --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown
-          wasm-tools component new target/fixture_guest.wasm -o target/fixture-a.wasm
-          python tools/cargo_artifact.py --output target/fixture_guest.wasm fixture_guest.wasm -- --release --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown --features variant-b
-          wasm-tools component new target/fixture_guest.wasm -o target/fixture-b.wasm
+          python tools/build_wasm.py fixture-a fixture-b
           echo "LUEYING_FIXTURE_WASM=$PWD/target/fixture-a.wasm" >> "$GITHUB_ENV"
           echo "LUEYING_FIXTURE_B_WASM=$PWD/target/fixture-b.wasm" >> "$GITHUB_ENV"
       # JS 组件客人:非 Rust 工具链(componentize-qjs)的端到端验证。
-      # --sync 出非 async 组件,宿主按同步组件实例化;QuickJS 产物不到
+      # --sync 生成同步组件接口;QuickJS 产物不到
       # 1 MiB,默认限额内即可运行。
       - name: JS 组件客人构建
         run: |
           cd crates/ext/tests/js-guest
-          npm install --no-fund --no-audit --loglevel=error
-          npx componentize-qjs --wit ../../lueying.wit --js guest.js --world extension --sync --opt-size --minify -o "$GITHUB_WORKSPACE/target/js-fixture.wasm"
+          npm ci --no-fund --no-audit --loglevel=error
+          npm exec --no -- componentize-qjs --wit ../../lueying.wit --js guest.js --world extension --sync --opt-size --minify -o "$GITHUB_WORKSPACE/target/js-fixture.wasm"
           echo "LUEYING_JS_FIXTURE_WASM=$GITHUB_WORKSPACE/target/js-fixture.wasm" >> "$GITHUB_ENV"
       # 扩展层单测:清单、权限与补丁的边界矩阵,E2E 覆盖不到的取值组合;
       # CLI 的子命令解析与扩展宿主的白名单、规范化同场。
@@ -242,27 +232,20 @@ jobs:
       # 官方 guest:win-e2e 装扩展与发布包都要它;产物拷进仓库路径供运行期读取。
       - name: 安装 wasm-tools
         if: github.event_name != 'pull_request'
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: wasm-tools
       - name: 构建官方 guest
         if: github.event_name != 'pull_request'
         shell: pwsh
-        run: |
-          cargo build --release -p shot-ocr --target wasm32-unknown-unknown --locked
-          cargo build --release -p clipboard-history --target wasm32-unknown-unknown --locked
-          cargo build --release -p voice-asr --target wasm32-unknown-unknown --locked
-          wasm-tools component new target/wasm32-unknown-unknown/release/shot_ocr.wasm -o extensions/shot-ocr/extension.wasm
-          wasm-tools component new target/wasm32-unknown-unknown/release/clipboard_history.wasm -o extensions/clipboard-history/extension.wasm
-          wasm-tools component new target/wasm32-unknown-unknown/release/voice_asr.wasm -o extensions/voice-asr/extension.wasm
+        run: python tools/build_wasm.py official
       # 扩展自检的外观客人:fixture-guest 编出的组件(固定主题色)。
       - name: 组件测试客人构建
         if: github.event_name != 'pull_request'
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          python tools/cargo_artifact.py --output target/fixture_guest.wasm fixture_guest.wasm -- --release --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown
-          wasm-tools component new target/fixture_guest.wasm -o target/fixture-a.wasm
+          python tools/build_wasm.py fixture-a
           "LUEYING_SELFTEST_WASM=$PWD/target/fixture-a.wasm" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       # 测试安装包(push 到 main)与发版打包共用同一份 Inno 脚本;PR 不需要安装器。
       # 直接下载固定版本,避免 choco 包版本漂移。
@@ -276,9 +259,7 @@ jobs:
           Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/SP-" -Wait
           $iscc = @(
             "C:\Program Files\Inno Setup 7\ISCC.exe",
-            "C:\Program Files (x86)\Inno Setup 7\ISCC.exe",
-            "C:\Program Files\Inno Setup 6\ISCC.exe",
-            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            "C:\Program Files (x86)\Inno Setup 7\ISCC.exe"
           ) | Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $iscc) { throw "Inno Setup 安装失败" }
           "LUEYING_ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
@@ -328,12 +309,8 @@ jobs:
           RUSTFLAGS: -C target-feature=+crt-static
         run: |
           python tools/cargo_artifact.py --output target/release/lueying_tsf.dll lueying_tsf.dll -- --release --locked -p lueying-tsf --target x86_64-pc-windows-msvc
-      # 运行时体积:server + ext-host + settings + user + TSF。
-      # 2026-11-30 合计 80.2 MiB。2026-12-08 Rune 升到 2c23e0a 之后,
-      # server 33.5、settings 34.0,其余不变,合计 91.3 MiB
-      # (Actions run 48164384879),超过旧的 90。门禁收到 92 MiB,贴住这次实测。
-      # 发布包另有总门禁。
-      - name: 运行时体积门禁
+      # 记录运行文件体积。安装包体积由 xtask pack 校验。
+      - name: 记录运行时体积
         if: github.event_name != 'pull_request'
         shell: pwsh
         run: |
@@ -344,8 +321,7 @@ jobs:
             $bytes += $length
             "{0} {1:N1} MiB" -f $name, ($length / 1MB)
           }
-          "{0:N1} MiB / 92 MiB" -f ($bytes / 1MB)
-          if ($bytes -gt 92MB) { throw "运行时体积超过 92 MiB" }
+          "合计 {0:N1} MiB" -f ($bytes / 1MB)
       - name: Build Windows E2E harness
         id: build_e2e
         if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
@@ -418,8 +394,7 @@ jobs:
             # 子进程输出走文件,超时/非零退出时看最后一段。
             target/install-e2e-logs/
       # 发布目录在手动触发、push 到 main 与打 tag 时生成;push 到 main 只出测试安装包(见校验步骤后的 artifact),
-      # 不签名、不发 Release。tag 构建同时上传 setup.exe/sha256 并创建 Release;
-      # 代码签名是脚手架:配了 secret 才签,没配就维持未签名发布。
+      # main 只出测试安装包。tag 发布同时上传安装包、SHA-256 和已签名的更新清单。
       - name: 下载词典与搭配表(发布包)
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main'
         shell: bash
@@ -427,20 +402,13 @@ jobs:
       - name: 下载神经重排模型(发布包)
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main'
         shell: bash
-        run: bash tools/fetch_rerank.sh data/rerank
-      - name: 下载 PP-OCRv6 模型(发布包)
-        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
-        shell: bash
-        run: bash tools/fetch_ppocr.sh data/ppocr
+        run: bash tools/fetch_rerank.sh --unified-only data/rerank
       - name: 读取发布版本
         if: startsWith(github.ref, 'refs/tags/')
         shell: bash
         run: |
           version="${GITHUB_REF_NAME#v}"
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-            echo "tag 必须是 vX.Y.Z 或 vX.Y.Z-预发布: ${GITHUB_REF_NAME}" >&2
-            exit 1
-          fi
+          # xtask pack validates the SemVer tag before writing output.
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: 打包发布目录
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main'
@@ -513,15 +481,15 @@ jobs:
           $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  lueying-$version-setup.exe" | Set-Content -Path "$setup.sha256" -Encoding ascii -NoNewline
           Get-Item $setup | Select-Object Name, Length
-      # 签名更新清单:客户端内置公钥验签后才信镜像与哈希;私钥是 64 位十六进制
-      # 的 Ed25519 种子,存在 LUEYING_SIGN_KEY secret。未配置时只上传不签名清单,
-      # 客户端退回 .sha256 流程。
+      # 配有 Ed25519 种子时发布签名清单；其余版本发布官方安装包与 SHA-256 校验文件。
       - name: 生成签名更新清单
         if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         env:
           LUEYING_SIGN_KEY: ${{ secrets.LUEYING_SIGN_KEY }}
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (-not $env:LUEYING_SIGN_KEY) { exit 0 }
           $version = $env:VERSION
           if (-not $version) { throw "缺少 VERSION" }
           $setup = "dist/lueying-$version-setup.exe"
@@ -535,12 +503,8 @@ jobs:
             --sha256 $hash `
             --mirror $mirror `
             --out dist
-          if ($env:LUEYING_SIGN_KEY) {
-            cargo run -p xtask --release --locked -- sign-manifest `
-              --manifest dist/lueying-manifest.json --key-env LUEYING_SIGN_KEY
-          } else {
-            "未配置 LUEYING_SIGN_KEY,清单不签名;客户端退回 .sha256 流程"
-          }
+          cargo run -p xtask --release --locked -- sign-manifest `
+            --manifest dist/lueying-manifest.json --key-env LUEYING_SIGN_KEY
       - name: 发布 GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
@@ -551,14 +515,18 @@ jobs:
           $tag = $env:GITHUB_REF_NAME
           $setup = "dist/lueying-$version-setup.exe"
           $sha = "$setup.sha256"
+          $manifest = "dist/lueying-manifest.json"
+          $signed = Test-Path -LiteralPath "$manifest.sig"
           $assets = @($setup, $sha)
-          if (Test-Path "dist/lueying-manifest.json") { $assets += "dist/lueying-manifest.json" }
-          if (Test-Path "dist/lueying-manifest.json.sig") { $assets += "dist/lueying-manifest.json.sig" }
+          if ($signed) { $assets += @($manifest, "$manifest.sig") }
           # Release 说明用 GitHub 自动生成的提交列表,仓库不再维护 CHANGELOG。
-          gh release view $tag 2>$null | Out-Null
+          $published = gh release view $tag --json assets --jq '.assets[].name' 2>$null
           if ($LASTEXITCODE -eq 0) {
+            if (-not $signed -and $published -contains 'lueying-manifest.json.sig') {
+              throw "重发已签名版本需要发布签名密钥"
+            }
             gh release upload $tag @assets --clobber
-          } elseif ($version.Contains('-')) {
+          } elseif (($version -split '\+', 2)[0].Contains('-')) {
             # 预发布不能成为 releases/latest,否则稳定版用户会被升级到 beta。
             gh release create $tag @assets --title "掠影 $version" --generate-notes --prerelease
           } else {

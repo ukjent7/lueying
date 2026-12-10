@@ -12,8 +12,7 @@ use lueying_core::CONTEXT_KEEP;
 use lueying_ext::host::Done;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
-    SAFEARRAY,
+    COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize, SAFEARRAY,
 };
 use windows::Win32::System::Ole::{
     SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
@@ -25,7 +24,7 @@ use windows::Win32::UI::Accessibility::{
     TextUnit_Character, UIA_EditControlTypeId, UIA_TextPattern2Id, UIA_TextPatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
-use windows::core::Interface;
+use windows::core::{Interface, create_instance};
 
 use crate::imp::State;
 
@@ -87,13 +86,7 @@ fn anchor_worker(rx: &mpsc::Receiver<AnchorJob>) {
         say("锚点线程 COM 初始化失败");
         return;
     }
-    let automation: IUIAutomation = match unsafe {
-        CoCreateInstance(
-            &CUIAutomation8,
-            None::<&windows::core::IUnknown>,
-            CLSCTX_INPROC_SERVER,
-        )
-    } {
+    let automation: IUIAutomation = match create_instance(&CUIAutomation8) {
         Ok(automation) => automation,
         Err(error) => {
             say(&format!("锚点 UIA 创建失败: {error}"));
@@ -117,6 +110,7 @@ fn anchor_worker(rx: &mpsc::Receiver<AnchorJob>) {
         .unwrap_or(None);
         (job.reply)(rect);
     }
+    drop(automation);
     unsafe { CoUninitialize() };
 }
 
@@ -134,13 +128,7 @@ fn worker(state: &Arc<State>, rx: &mpsc::Receiver<Work>) {
         say("UIA 线程 COM 初始化失败");
         return;
     }
-    let automation: IUIAutomation = match unsafe {
-        CoCreateInstance(
-            &CUIAutomation8,
-            None::<&windows::core::IUnknown>,
-            CLSCTX_INPROC_SERVER,
-        )
-    } {
+    let automation: IUIAutomation = match create_instance(&CUIAutomation8) {
         Ok(automation) => automation,
         Err(error) => {
             say(&format!("UIA 创建失败: {error}"));
@@ -187,6 +175,7 @@ fn worker(state: &Arc<State>, rx: &mpsc::Receiver<Work>) {
             }
         }
     }
+    drop(automation);
     unsafe { CoUninitialize() };
 }
 
@@ -246,7 +235,7 @@ fn read(automation: &IUIAutomation, job: &Job) -> Option<String> {
         return Some(String::new());
     }
     let text = unsafe { before.GetText((CONTEXT_KEEP * 2) as i32) }.ok()?;
-    let text = sanitize(&text.to_string());
+    let text = sanitize(&String::from_utf16_lossy(&text));
     debug(&format!("读到 {} 字", text.chars().count()));
     Some(text)
 }
@@ -462,7 +451,7 @@ fn selection(automation: &IUIAutomation) -> Option<String> {
         let Ok(chunk) = (unsafe { range.GetText(-1) }) else {
             break;
         };
-        text.push_str(&chunk.to_string());
+        text.push_str(&String::from_utf16_lossy(&chunk));
     }
     Some(trim_selection(&text))
 }

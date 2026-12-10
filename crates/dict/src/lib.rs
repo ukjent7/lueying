@@ -235,6 +235,19 @@ impl Dictionary {
         (dict, bad)
     }
 
+    /// 打开应用随附的 PYD4 主词典。
+    pub fn from_pyd4_file(path: &Path) -> std::io::Result<Self> {
+        let file = std::fs::File::open(path)?;
+        Self::map_pyd4(&file)
+    }
+
+    fn map_pyd4(file: &std::fs::File) -> std::io::Result<Self> {
+        let mapped = unsafe { Mmap::map(file)? };
+        let modern = crate::Dictionary3::from_bytes(Backing::Mapped(mapped))
+            .ok_or_else(|| std::io::Error::other("PYD4 词典损坏"))?;
+        Self::from_modern(modern).map(|(dict, _)| dict)
+    }
+
     /// 打开词典:二进制则 mmap(零解析),否则按 UTF-8 文本解析。
     ///
     /// 两种二进制并存:PYD2 把读音键写进词典,PYD4 用「默认音 + 词级例外」还原。
@@ -247,11 +260,7 @@ impl Dictionary {
         let mut probe = &file;
         let count = probe.read(&mut magic)?;
         if count == magic.len() && &magic == lib3::MAGIC4 {
-            let mapped = unsafe { Mmap::map(&file)? };
-            return Self::from_modern(
-                crate::Dictionary3::from_bytes(Backing::Mapped(mapped))
-                    .ok_or_else(|| std::io::Error::other("PYD4 词典损坏"))?,
-            );
+            return Self::map_pyd4(&file).map(|dict| (dict, 0));
         }
         // 映射失败(空文件、权限等)时走下面的整份读入。
         if count == MAGIC.len()

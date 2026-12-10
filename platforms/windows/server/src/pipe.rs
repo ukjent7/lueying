@@ -219,7 +219,7 @@ fn wait_client(stream: File) -> io::Result<File> {
     let handle = HANDLE(stream.as_raw_handle());
     // 客户端在建实例与 ConnectNamedPipe 之间就连上了也算成功。
     if let Err(error) = unsafe { ConnectNamedPipe(handle, None) }
-        && error.code() != HRESULT::from_win32(ERROR_PIPE_CONNECTED.0)
+        && error.code() != HRESULT::from(ERROR_PIPE_CONNECTED)
     {
         return Err(io::Error::other(error));
     }

@@ -155,7 +155,7 @@ jobs:
       - name: Clippy
         run: cargo clippy -p lueying-core -p lueying-rerank -p lueying-bench --all-targets --locked -- -D warnings
       - name: 安装 cargo-nextest
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: cargo-nextest
       - name: 单元测试
@@ -165,28 +165,19 @@ jobs:
           bash tools/fetch_dict.sh data
           bash tools/fetch_rerank.sh data/rerank
       - name: 安装 wasm-tools
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: wasm-tools
       - name: 构建官方 guest
-        run: |
-          cargo build --release -p shot-ocr --target wasm32-unknown-unknown --locked
-          cargo build --release -p clipboard-history --target wasm32-unknown-unknown --locked
-          cargo build --release -p voice-asr --target wasm32-unknown-unknown --locked
-          wasm-tools component new target/wasm32-unknown-unknown/release/shot_ocr.wasm -o extensions/shot-ocr/extension.wasm
-          wasm-tools component new target/wasm32-unknown-unknown/release/clipboard_history.wasm -o extensions/clipboard-history/extension.wasm
-          wasm-tools component new target/wasm32-unknown-unknown/release/voice_asr.wasm -o extensions/voice-asr/extension.wasm
+        run: python tools/build_wasm.py official
       # 组件测试客人:场景 E2E 的扩展行为检查由它驱动。
       - name: 组件测试客人构建
         run: |
-          python tools/cargo_artifact.py --output target/fixture_guest.wasm fixture_guest.wasm -- --release --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown
-          wasm-tools component new target/fixture_guest.wasm -o target/fixture-a.wasm
-          python tools/cargo_artifact.py --output target/fixture_guest.wasm fixture_guest.wasm -- --release --manifest-path crates/ext/tests/fixture-guest/Cargo.toml --target wasm32-unknown-unknown --features variant-b
-          wasm-tools component new target/fixture_guest.wasm -o target/fixture-b.wasm
+          python tools/build_wasm.py fixture-a fixture-b
           echo "LUEYING_FIXTURE_WASM=$PWD/target/fixture-a.wasm" >> "$GITHUB_ENV"
           echo "LUEYING_FIXTURE_B_WASM=$PWD/target/fixture-b.wasm" >> "$GITHUB_ENV"
       - name: 场景 E2E
-        run: cargo run -p lueying-bench --release --locked -- --dict data/main.pyd --gram data/collocation.bin --rerank-dir data/rerank --bench-fast
+        run: cargo run -p lueying-bench --release --locked -- --dict data/main.pyd4 --gram data/collocation.bin --rerank-dir data/rerank --bench-fast
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -236,7 +227,7 @@ jobs:
         run: |
           if [ -n "$TAG" ]; then
             base="https://github.com/ukjent7/lueying-dict/releases/download/${TAG}"
-            curl -fsSL --retry 5 --retry-delay 15 -o data/main.pyd "${base}/main-${TIER}.pyd"
+            curl -fsSL --retry 5 --retry-delay 15 -o data/tier.pyd "${base}/main-${TIER}.pyd"
             curl -fsSL --retry 5 --retry-delay 15 -o data/collocation.bin "${base}/${GRAM}"
           else
             bash tools/fetch_dict.sh data
@@ -250,6 +241,7 @@ jobs:
         run: |
           chmod +x base-bin/lueying-bench
           mkdir -p "$RUNNER_TEMP/base-run" base
+          if [[ -f "$PWD/data/tier.pyd" ]]; then export BENCH_DICT="$PWD/data/tier.pyd"; fi
           bash tools/bench_shard.sh base-bin/lueying-bench "$RUNNER_TEMP/base-run" "$SHARD/$TOTAL"
           find "$RUNNER_TEMP/base-run/target/bench" -name '*.tsv' -exec mv -t base {} +
           find "$RUNNER_TEMP/base-run/target/bench" -name '*.gpg' -exec mv -t base {} +
@@ -261,6 +253,7 @@ jobs:
           TOTAL: "12"
         run: |
           chmod +x lueying-bench
+          if [[ -f "$PWD/data/tier.pyd" ]]; then export BENCH_DICT="$PWD/data/tier.pyd"; fi
           bash tools/bench_shard.sh lueying-bench . "$SHARD/$TOTAL"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -380,7 +373,7 @@ jobs:
         run: |
           chmod +x lueying-bench base-bin/lueying-bench
           ./lueying-bench latency --old base-bin/lueying-bench --new ./lueying-bench \
-            --dict data/main.pyd --gram data/collocation.bin --rerank-dir data/rerank --rounds 6
+            --dict data/main.pyd4 --gram data/collocation.bin --rerank-dir data/rerank --rounds 6
       - name: 报告摘要
         if: always()
         run: cat target/latency.md >> "$GITHUB_STEP_SUMMARY" || true
