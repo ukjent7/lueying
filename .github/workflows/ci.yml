@@ -332,28 +332,23 @@ jobs:
       # 一项 Windows 验证就往 YAML 里加一步。
       - name: Windows 全链路 E2E
         if: (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main') && steps.build.outcome == 'success' && steps.build_e2e.outcome == 'success'
-        # E2E 本体实测约 20 秒；20 分钟只兜住构建/启动卡死。
+        # E2E 本体实测约 20 秒；20 分钟只兜住启动卡死。
         timeout-minutes: 20
         shell: pwsh
-        env:
-          LUEYING_NO_UIACCESS: "1"
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $stage = Join-Path $PWD "target/e2e-bin"
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
-          # 复用宿主 target 目录：环境变量只让 server 重编，不再整锅重编依赖。
-          # 发版 server 先挪开，E2E 用无 uiAccess 版本，跑完/失败都放回。
+          # 不重编 server：复制发版 server，用 mt.exe 换掉 uiAccess 清单。
+          # E2E 运行目录不是 Program Files，未签名的 uiAccess 进程会被系统拒绝。
           $server = "target/release/lueying-server.exe"
-          $release = "target/release/lueying-server.release.exe"
-          Copy-Item $server $release -Force
-          try {
-            # 与 Build (release) 用同一组包，feature 统一后只重编 server 本体。
-            cargo build --release --locked -p lueying-server -p lueying-settings -p lueying-ext-host -p lueying-installer
-            Copy-Item $server "$stage/lueying-server.exe" -Force
-          } finally {
-            Copy-Item $release $server -Force
-            Remove-Item $release
-          }
+          $testServer = "$stage/lueying-server.exe"
+          Copy-Item $server $testServer -Force
+          $mt = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Filter mt.exe -Recurse -File |
+            Where-Object { $_.Directory.Name -eq "x64" } |
+            Sort-Object { $_.Directory.Parent.Name -as [version] } -Descending | Select-Object -First 1
+          if (-not $mt) { throw "找不到 mt.exe" }
+          & $mt.FullName -nologo -manifest "platforms/windows/server/server.no-uiaccess.manifest" -outputresource:"$testServer;#1"
           Copy-Item "target/release/lueying-win-e2e.exe", `
             "target/release/lueying_tsf.dll", `
             "target/release/lueying-settings.exe", `
