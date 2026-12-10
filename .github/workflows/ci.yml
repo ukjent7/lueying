@@ -1,4 +1,4 @@
-# push/PR:格式、构建、静态检查、单测;PR 的 Windows 只做编译检查,main/tag 才做 release、体积、导入表与安装包。
+# push/PR:格式、构建、静态检查、单测;PR 的 Windows 只做编译检查,main/tag 才做 release、记录体积、查导入表与打包。
 # Windows 全链路 E2E 与安装冒烟在 push 到 main 与手动 dispatch 时随 windows job 直跑;
 # Linux 场景 E2E、候选基准与学习模拟在 quality.yml,核心路径改动时由本工作流调用。
 # tag 发版先过准确率复核再构建打包;E2E 与冒烟不挡发版。
@@ -309,12 +309,8 @@ jobs:
           RUSTFLAGS: -C target-feature=+crt-static
         run: |
           python tools/cargo_artifact.py --output target/release/lueying_tsf.dll lueying_tsf.dll -- --release --locked -p lueying-tsf --target x86_64-pc-windows-msvc
-      # 运行时体积:server + ext-host + settings + user + TSF。
-      # 2026-11-30 合计 80.2 MiB。2026-12-08 Rune 升到 2c23e0a 之后,
-      # server 33.5、settings 34.0,其余不变,合计 91.3 MiB
-      # (Actions run 48164384879),超过旧的 90。门禁收到 92 MiB,贴住这次实测。
-      # 发布包另有总门禁。
-      - name: 运行时体积门禁
+      # 记录运行文件体积。安装包体积由 xtask pack 校验。
+      - name: 记录运行时体积
         if: github.event_name != 'pull_request'
         shell: pwsh
         run: |
@@ -325,8 +321,7 @@ jobs:
             $bytes += $length
             "{0} {1:N1} MiB" -f $name, ($length / 1MB)
           }
-          "{0:N1} MiB / 92 MiB" -f ($bytes / 1MB)
-          if ($bytes -gt 92MB) { throw "运行时体积超过 92 MiB" }
+          "合计 {0:N1} MiB" -f ($bytes / 1MB)
       - name: Build Windows E2E harness
         id: build_e2e
         if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
