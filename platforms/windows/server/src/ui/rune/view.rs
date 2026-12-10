@@ -219,6 +219,9 @@ fn content(s: &Candidate, geom: &Geom, look: &Look) -> El {
             .key("face")
             .motion(motion::SETTLE)
             .transition(Transition::none());
+        if geom.grid_scrolled {
+            capsule = capsule.instant_changes();
+        }
         if !expanded && let Some(index) = geom.spec.items.iter().position(|item| item.selected) {
             // 序号画在胶囊自己的圆角裁剪内:换页/形变时跟随蓝底,
             // 不会像选中格里的序号那样跨到蓝边外。

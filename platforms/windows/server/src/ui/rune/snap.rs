@@ -81,6 +81,8 @@ fn shot_state(
         for candidate in &mut session.candidates[4..8] {
             *candidate = "候选中间实在太长但结尾可见".into();
         }
+        session.candidates[7] =
+            "即使这句候选跨满了整行也可能放不下全部内容此时保留首尾更容易辨认".into();
     }
     let geom = geom_of(&mut s, &session);
     // 生产里 sel_rect 由 place 在发布回合算出;冻结快照要胶囊在场,
@@ -599,6 +601,131 @@ fn moving_chevron_is_the_live_click_target() {
             .unwrap();
         assert_eq!(hit.key(), Some("chev"));
     }
+}
+
+#[cfg(all(test, debug_assertions))]
+#[test]
+fn scrollable_grid_expands_long_labels_and_ellipsizes_overflow() {
+    let long = "曾在夜色中捕捉微光";
+    let very_long = "这个候选句子超过了整行能放下的内容需要保留首尾省略中间部分";
+    let mut state = shot_state(false, true, false, 0, false);
+    let mut view = state.fx.last.as_ref().unwrap().view.clone();
+    view.candidates = [long, very_long]
+        .into_iter()
+        .chain(std::iter::repeat_n(long, panel::GRID_MAX))
+        .map(String::from)
+        .collect();
+    let geom = geom_of(&mut state, &view);
+    let scroll = geom.spec.scroll.unwrap();
+    assert!(scroll.len > scroll.cap);
+    assert!(geom.spec.grid.len() < panel::GRID_MAX);
+    assert_eq!(geom.grid_labels[0].text, long);
+    assert!(geom.grid_cells[1].width() > geom.grid_cells[0].width());
+    assert!(
+        geom.grid_labels[1]
+            .text
+            .split_once('…')
+            .is_some_and(|(head, tail)| {
+                very_long.starts_with(head)
+                    && very_long.ends_with(tail)
+                    && !head.is_empty()
+                    && !tail.is_empty()
+            })
+    );
+}
+
+#[cfg(all(test, debug_assertions))]
+#[test]
+fn grid_page_scroll_keeps_the_capsule_at_the_same_position() {
+    let slot = 1;
+    let mut state = shot_state(false, true, false, slot, false);
+    state.fx.reduce = false;
+    let mut published = (**state.fx.last.as_ref().unwrap()).clone();
+    published
+        .view
+        .candidates
+        .resize(2 * panel::GRID_MAX, "短词".into());
+    // 下一屏的第二行有长词,首行同一个短词格仍与上一屏对齐。
+    published.view.candidates[panel::GRID_MAX + panel::GRID_COLS] = "曾在夜色中捕捉一瞬微光".into();
+    let geom = geom_of(&mut state, &published.view);
+    state.fx.sel_rect = sel_rect_of(&state, &geom);
+    let size = (geom.width, geom.height);
+    state.geom = Some(geom);
+    state.fx.last = Some(Arc::new(published));
+    let mut runtime = rune::Runtime::new(state, view, size, rune::Env::new(true, 1.0));
+    runtime.frame(0.0);
+    let before = runtime.presented("face").unwrap().0;
+
+    for offset in [panel::GRID_MAX, 0, panel::GRID_MAX, 0] {
+        runtime.update(|s, tx| {
+            let mut published = (**s.fx.last.as_ref().unwrap()).clone();
+            published.view.grid_scroll = offset;
+            published.view.highlight = offset + slot;
+            sync_shot_selection(s, &published.view, tx);
+            s.fx.last = Some(Arc::new(published));
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.presented("face").unwrap().0, before);
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+#[test]
+fn rapid_grid_scroll_keeps_candidate_text_full_size() {
+    let mut state = shot_state(false, true, false, panel::GRID_MAX - 1, false);
+    state.fx.reduce = false;
+    let mut published = (**state.fx.last.as_ref().unwrap()).clone();
+    published.view.candidates = (0..3 * panel::GRID_MAX)
+        .map(|index| format!("候选{index:02}"))
+        .collect();
+    let geom = geom_of(&mut state, &published.view);
+    state.fx.sel_rect = sel_rect_of(&state, &geom);
+    let size = (geom.width, geom.height);
+    state.geom = Some(geom);
+    state.fx.last = Some(Arc::new(published));
+    let mut runtime = rune::Runtime::new(state, view, size, rune::Env::new(true, 1.0));
+    runtime.frame(0.0);
+
+    let mut scrolled_up = false;
+    let mut scrolled_down = false;
+    let directions = std::iter::repeat_n(1, panel::GRID_ROWS)
+        .chain(std::iter::repeat_n(-1, 2 * panel::GRID_ROWS))
+        .chain(std::iter::repeat_n(1, 2 * panel::GRID_ROWS));
+    for direction in directions {
+        let before = runtime.state.fx.last.as_ref().unwrap().view.grid_scroll;
+        runtime.update(|s, tx| {
+            let mut published = (**s.fx.last.as_ref().unwrap()).clone();
+            let view = &mut published.view;
+            let grid = panel::GridLayout::new(view.candidates.iter().map(String::as_str));
+            let step = grid.step(view.highlight, view.grid_scroll, 0, direction);
+            view.highlight = step.highlight;
+            view.grid_scroll = step.scroll;
+            sync_shot_selection(s, view, tx);
+            s.fx.last = Some(Arc::new(published));
+        });
+        runtime.frame(1.0 / 60.0);
+        let after = runtime.state.fx.last.as_ref().unwrap().view.grid_scroll;
+        scrolled_up |= after < before;
+        scrolled_down |= after > before;
+        let words = runtime.elements().into_iter().filter(|node| {
+            node.key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("word-"))
+        });
+        let mut visible = 0;
+        for word in words {
+            assert!(!word.exiting, "ghost word while scrolling: {word:?}");
+            assert_eq!(word.scale, 1.0, "word shrank while scrolling: {word:?}");
+            assert_eq!(word.opacity, 1.0, "word faded while scrolling: {word:?}");
+            assert!(
+                (word.rect[1] - word.target[1]).abs() <= 1.0,
+                "word lagged behind its row while scrolling: {word:?}"
+            );
+            visible += 1;
+        }
+        assert_eq!(visible, panel::GRID_MAX);
+    }
+    assert!(scrolled_up && scrolled_down);
 }
 
 #[cfg(all(test, debug_assertions))]

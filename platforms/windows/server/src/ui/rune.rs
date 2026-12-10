@@ -180,8 +180,10 @@ use lueying_server::candidate_panel::Look;
 /// 最近一帧的绘制几何;命中测试与控件树共用,保证所指即所画。
 struct Geom {
     spec: PanelSpec,
+    grid_layout: Option<panel::GridLayout>,
     grid_cells: Vec<Rect>,
     grid_labels: Vec<sentence_diff::GridLabel>,
+    grid_scrolled: bool,
     metrics: Metrics,
     /// 布局宽高(逻辑点)。
     width: f32,
@@ -772,10 +774,14 @@ impl Candidate {
                 scroll.offset,
             ))
         });
-        if let Some((offset, current)) = plan
-            && offset != current
+        if let Some((row, current)) = plan
+            && row != current
+            && let Some(layout) = self
+                .geom
+                .as_ref()
+                .and_then(|geom| geom.grid_layout.as_ref())
         {
-            self.scroll_to(offset);
+            self.scroll_to(layout.offset_at_row(row));
         }
     }
 }
@@ -808,7 +814,9 @@ fn cell_el(
         .transition(Transition::none())
         .press_on_down()
         .on_press(move |s: &mut Candidate| s.pick_index(index));
-    let cell = if s.fx.scroll_drag.is_some() {
+    // 滚动时整窗候选一起换行。新行直接落位,旧行也须同帧落位,
+    // 否则各格的弹簧会把两行压在一处,新进来的字还会缩放淡入。
+    let cell = if geom.grid_scrolled || s.fx.scroll_drag.is_some() {
         cell.instant_changes()
     } else {
         cell.animated_changes()
