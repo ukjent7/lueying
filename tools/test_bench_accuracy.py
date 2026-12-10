@@ -10,6 +10,34 @@ import bench_shared as legacy
 
 
 class AccuracyTests(unittest.TestCase):
+    def test_assets_read_indented_fetch_calls(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            tools = root / "tools"
+            data = root / "data"
+            tools.mkdir()
+            (data / "rerank").mkdir(parents=True)
+            expected = {}
+            models = [f"rerank/rerank-{tier}.{ext}" for tier in ("8m", "25m")
+                      for ext in ("ort", "model.json", "vocab.json")]
+            for script, names in (
+                ("fetch_dict.sh", ["main.pyd4", "collocation.bin"]),
+                ("fetch_rerank.sh", models),
+            ):
+                calls = []
+                for name in names:
+                    path = data / name
+                    path.write_bytes(name.encode())
+                    expected[name] = accuracy.digest(path)
+                    calls.append(f"  fetch {expected[name]} {path.name}\n")
+                (tools / script).write_text("if true; then\n" + "".join(calls) + "fi\n",
+                                            encoding="utf-8")
+            with patch.object(accuracy, "ROOT", root):
+                self.assertEqual(expected, accuracy.assets(data))
+                (data / models[0]).write_bytes(b"corrupt")
+                with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                    accuracy.assets(data)
+
     def test_frozen_suites_and_release_overlap(self):
         for suite, n, n_settled in (("nightly", 2000, 2000), ("release", 2000, 2000)):
             with self.subTest(suite=suite):
