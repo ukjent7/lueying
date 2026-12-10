@@ -341,7 +341,8 @@ pub(super) fn installed_typing() -> Result<(), String> {
     }
     .map_err(|error| format!("激活已安装的掠影输入法：{error}"))?;
 
-    let deadline = Instant::now() + Duration::from_secs(3);
+    // 冷启动要读词典和重排模型；CI 上 3 秒不够时给到 10 秒。
+    let deadline = Instant::now() + Duration::from_secs(10);
     let pipe = lueying_protocol::pipe_name();
     loop {
         pump_for(Duration::from_millis(100));
