@@ -125,6 +125,9 @@ struct Fx {
     /// 上一份内容的 sel 矩形(逻辑点,面板本地);比 view 数据可靠——
     /// 「我→我们」这类纯文字替换也会让胶囊变宽,view.highlight 不变。
     sel_rect: Option<Rect>,
+    /// 胶囊还盖着上一格时,那一格继续抬在蓝底上面(全局序号,到期)。
+    /// 一换高亮就放下的话,不透明胶囊会先把字盖没,看起来闪一下。
+    lifted: Option<(usize, f64)>,
     /// 形态切换提交:控件同帧落位,共享格子与胶囊继续走各自的矩形弹簧。
     form_changed: bool,
     sentence_reveal: sentence_diff::Reveal,
@@ -441,6 +444,10 @@ fn poll(s: &mut Candidate, now: f64, tx: &mut Tx) -> bool {
     // 全窗一口钟:poll 的 t 是 Rune 帧钟,view 里所有采样都读它。
     s.fx.now = now;
     let mut changed = false;
+    if s.fx.lifted.is_some_and(|(_, until)| now >= until) {
+        s.fx.lifted = None;
+        changed = true;
+    }
     // client_area_animation 约 1 秒缓存;可见窗口每秒复查一次,运行中
     // 就能响应系统偏好。减动效与配置里的 effects 一起喂给 Rune。
     let reduce = !lueying_server::theme::client_area_animation();
@@ -792,10 +799,11 @@ fn cell_el(
         .cursor(Cursor::Pointer)
         .role("button")
         .label(candidate.to_string())
-        // key 持久身份:同一 comp/全局序号/正文在条↔棋盘是同一节点;
+        // key 持久身份:同一 comp/全局序号在条↔棋盘是同一格。正文不写进
+        // key,换字只重挂字节点,格子本身留着跟胶囊一起伸缩。
         // 视口即时落位时,格子显式回到 animated 车道,与选中胶囊共用
         // SETTLE 矩形轨迹。transition 关闭,只在棋盘的槽位进出不留淡影。
-        .key(format!("cell-{}-{index}-{candidate}", s.comp))
+        .key(format!("cell-{}-{index}", s.comp))
         .motion(motion::SETTLE)
         .transition(Transition::none())
         .press_on_down()
@@ -808,12 +816,12 @@ fn cell_el(
     // 格子本身透明不可见;动画只搬矩形,不画额外出入场。
     // 与条侧同一结构(cell > 字):文字 key 两侧一致,节点跨翻转持久,
     // 跟随格子的矩形轨迹。居中用实测宽度,不走 row 的 grow。
-    let ink = look.word_ink(rect, selected, false);
+    let ink = look.word_ink(selected, false);
     let mut cell = cell.child(
         text(label.text.clone())
             .absolute(label.x, ink_y(rect.height(), geom.metrics.text))
             .key(format!("word-{}-{index}-{candidate}", s.comp))
-            .transition(Transition::none())
+            .transition(lueying_server::candidate_panel::word_swap())
             .font(TextStyle::new(geom.metrics.text, 400.0))
             .color(ink)
             .a11y_hidden(),

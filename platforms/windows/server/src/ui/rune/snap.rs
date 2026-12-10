@@ -262,8 +262,8 @@ fn sync_shot_selection(s: &mut Candidate, view: &SessionView, tx: &mut Tx) {
 }
 
 /// 文本只在原地重写的场景:选中的第 2 项按固定时刻换成宽度不同的词
-/// (含单字/双字),检验文字替换与选中胶囊同帧对齐。轮询只提交真实视图,
-/// 不人工标 animated。
+/// (含单字/双字)。换字由 sync_selection 标成动画:字淡入并微缩放,
+/// 胶囊弹簧跟新字宽。这里不另外手工 animated。
 #[cfg(debug_assertions)]
 fn shot_typing_poll(s: &mut Candidate, now: f64, tx: &mut Tx) -> bool {
     s.fx.now = now;
