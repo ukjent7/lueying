@@ -6,4 +6,4 @@ license.workspace = true
 description = "输入法表面渲染核心:布局、命中与绘制指令,平台无关"
 
 [dependencies]
-unicode-segmentation = "1.13.3"
+unicode-segmentation = "1.14.0"

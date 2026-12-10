@@ -37,87 +37,52 @@ pub(crate) fn parse_pack(it: &mut impl Iterator<Item = String>) -> PackArgs {
     args
 }
 
-/// 发布目录的必需文件。DLL 文件名随 Cargo 包名生成,两种拼写都接受。
+/// 发布目录的必需文件。
 const PACK_BINS: &[&str] = &[
     "lueying-server.exe",
     "lueying-ext-host.exe",
     "lueying-settings.exe",
     "lueying-user.exe",
 ];
-const PACK_DLLS: &[&str] = &["lueying_tsf.dll", "lueying-tsf.dll"];
-/// 默认包带精确词典与原生紧凑搭配表——装完离线即可打字。发布格式是 `.pyd4`
-/// (定长词池 + 音节位图,体积约为 PYD2 的三成);服务端按
-/// `main.pyd4` → `main.pyd` → `main.tsv` 的顺序找。PYD3 已退役:新二进制的
-/// 读路径删除,包里不再带 `main.pyd3`。一体化零停顿重排模型(约 7.5 MiB,
-/// DeepUp-9L W4E8 + SetDecisionHeadV2,Apache-2.0)随包离线捆绑;旧两档
-/// 38 MiB 模型不再分发,只有显式回退时才按需下载(见
-/// `platforms/windows/settings/src/models.rs`)。`collocation.bin` 缺失时
-/// 引擎退回纯词频;词典与搭配表由 `tools/fetch_dict.sh` 钉版本。
-/// PP-OCR 模型体积大,同样不随包分发。
+const PACK_DLL: &str = "lueying_tsf.dll";
+/// 发布包自带词典、搭配表和单阶段重排模型。
 const PACK_DATA: &[&str] = &[
     "main.pyd4",
     "collocation.bin",
     "rerank-unified.safetensors",
     "rerank-head.safetensors",
 ];
-/// 回滚档:没有 `.pyd4` 就用老格式 `.pyd`,别让缺文件把打包卡死。
-const PACK_DATA_FALLBACK: &[&str] = &["main.pyd"];
 /// 发布体积门禁:只带词典后发布目录约 80 MiB、安装包约 25 MB。
 /// 产品上限是安装包 200 MB;发布目录按当前压缩比约一半折算,只防失控。
 const MAX_PAYLOAD_BYTES: u64 = 400 * 1024 * 1024;
 const MAX_SETUP_BYTES: u64 = 200 * 1000 * 1000;
 
 pub(crate) fn pack(args: PackArgs) -> Result<(), String> {
-    // 只清理自己生成的目录(有 manifest),避免误删用户给的其他路径。
-    if args.out.exists() {
-        let manifest = args.out.join("manifest.json");
-        if !manifest.exists() {
-            return Err(format!(
-                "{} 已存在且不是发布目录;请换 --out 或先删除它",
-                args.out.display()
-            ));
-        }
-        std::fs::remove_dir_all(&args.out)
-            .map_err(|e| format!("清理 {}: {e}", args.out.display()))?;
+    let version =
+        semver::Version::parse(&args.version).map_err(|e| format!("发布版本无效: {e}"))?;
+    let out = std::path::absolute(&args.out).map_err(|e| format!("解析输出目录: {e}"))?;
+    let parent = out.parent().ok_or("发布目录没有父目录")?;
+    let setup = parent.join(format!("lueying-{version}-setup.exe"));
+    for path in [&out, &setup] {
+        require_absent(path).map_err(|error| format!("检查 {}: {error}", path.display()))?;
     }
-    std::fs::create_dir_all(&args.out).map_err(|e| format!("创建 {}: {e}", args.out.display()))?;
 
+    std::fs::create_dir_all(parent).map_err(|e| format!("创建 {}: {e}", parent.display()))?;
+    let staging = tempfile::tempdir_in(parent).map_err(|e| format!("创建暂存目录: {e}"))?;
+    let payload = staging.path().join("payload");
+    std::fs::create_dir(&payload).map_err(|e| format!("创建暂存包: {e}"))?;
     let mut files = Vec::new();
-    for name in PACK_BINS {
-        copy_file(&args.bin.join(name), &args.out, name, &mut files)?;
+    for name in PACK_BINS.iter().copied().chain([PACK_DLL]) {
+        copy_file(&args.bin.join(name), &payload, name, &mut files)?;
     }
-    let dll = PACK_DLLS
-        .iter()
-        .map(|name| args.bin.join(name))
-        .find(|path| path.exists())
-        .ok_or_else(|| format!("{} 里缺少 lueying_tsf.dll", args.bin.display()))?;
-    // 版本号由 Inno 在安装时写进目标文件名(见 installer/lueying.iss),
-    // 发布目录保持构建产物的原名,便于 E2E 直接复用。
-    copy_file(&dll, &args.out, "lueying_tsf.dll", &mut files)?;
-    for name in PACK_DATA {
-        // 词典与搭配表平铺在 `data/`;重排模型在仓库里按 `data/rerank/` 归置。
+    for &name in PACK_DATA {
         let source = [args.data.join(name), args.data.join("rerank").join(name)]
             .into_iter()
-            .find(|path| path.exists())
-            .unwrap_or_else(|| args.data.join(name));
-        if source.exists() {
-            copy_file(&source, &args.out, name, &mut files)?;
-            continue;
-        }
-        // `.pyd4` 缺席时回滚到 `.pyd`,并按原名拷进发布目录(服务端会按顺序找)。
-        if *name == "main.pyd4"
-            && let Some(fallback) = PACK_DATA_FALLBACK
-                .iter()
-                .find(|n| args.data.join(n).exists())
-        {
-            println!("提示: 没有 {name},改用 {fallback}");
-            copy_file(&args.data.join(fallback), &args.out, fallback, &mut files)?;
-            continue;
-        }
-        if args.allow_missing_data {
-            println!("警告: 缺少数据文件 {name},跳过");
-        } else {
-            return Err(format!("缺少数据文件 {}", source.display()));
+            .find(|path| path.is_file());
+        match source {
+            Some(source) => copy_file(&source, &payload, name, &mut files)?,
+            None if args.allow_missing_data => println!("警告: 缺少数据文件 {name},跳过"),
+            None => return Err(format!("缺少数据文件 {name}")),
         }
     }
 
@@ -129,27 +94,27 @@ pub(crate) fn pack(args: PackArgs) -> Result<(), String> {
         .ok_or("找不到仓库根目录")?;
     let license = root.join("LICENSE");
     if license.exists() {
-        copy_file(&license, &args.out, "LICENSE", &mut files)?;
+        copy_file(&license, &payload, "LICENSE", &mut files)?;
     }
-    let licenses = args.out.join("licenses");
+    let licenses = payload.join("licenses");
     std::fs::create_dir_all(&licenses).map_err(|e| format!("创建 {}: {e}", licenses.display()))?;
     let apache_license = root.join("crates/rerank/LICENSE");
     if apache_license.exists() {
         copy_file(
             &apache_license,
-            &args.out,
+            &payload,
             "licenses/Apache-2.0.txt",
             &mut files,
         )?;
     }
     let cc_license = root.join("licenses/CC-BY-4.0.txt");
-    copy_file(&cc_license, &args.out, "licenses/CC-BY-4.0.txt", &mut files)?;
+    copy_file(&cc_license, &payload, "licenses/CC-BY-4.0.txt", &mut files)?;
     // 模型仓库的 NOTICE 是训练语料署名,Apache-2.0 要求随权重一起再分发。
     let model_notice = [args.data.join("rerank/NOTICE"), args.data.join("NOTICE")]
         .into_iter()
         .find(|path| path.exists());
     if let Some(path) = model_notice {
-        copy_file(&path, &licenses, "NOTICE", &mut files)?;
+        copy_file(&path, &payload, "licenses/NOTICE", &mut files)?;
     }
     for name in [
         "Rune-MIT.txt",
@@ -159,7 +124,7 @@ pub(crate) fn pack(args: PackArgs) -> Result<(), String> {
     ] {
         copy_file(
             &root.join("licenses").join(name),
-            &args.out,
+            &payload,
             &format!("licenses/{name}"),
             &mut files,
         )?;
@@ -199,7 +164,7 @@ b8f84f0b80c529de40b4fbb3544b84fa7233a513);\
         .map_err(|e| format!("写 licenses/README.md: {e}"))?;
     files.push(("licenses/README.md".into(), notice.len() as u64));
 
-    std::fs::write(args.out.join("version.txt"), format!("{}\n", args.version))
+    std::fs::write(payload.join("version.txt"), format!("{}\n", args.version))
         .map_err(|e| format!("写 version.txt: {e}"))?;
     let manifest = serde_json::json!({
         "name": "lueying",
@@ -209,7 +174,7 @@ b8f84f0b80c529de40b4fbb3544b84fa7233a513);\
         }).collect::<Vec<_>>(),
     });
     std::fs::write(
-        args.out.join("manifest.json"),
+        payload.join("manifest.json"),
         serde_json::to_vec_pretty(&manifest).map_err(|e| format!("生成清单: {e}"))?,
     )
     .map_err(|e| format!("写 manifest.json: {e}"))?;
@@ -224,35 +189,73 @@ b8f84f0b80c529de40b4fbb3544b84fa7233a513);\
     }
     println!(
         "发布目录 {}: {} 个文件, {:.1} MiB",
-        args.out.display(),
+        out.display(),
         files.len() + 2,
         total as f64 / (1024.0 * 1024.0)
     );
-    compile_setup(&args, &root)?;
+    let compiled = compile_setup(&payload, staging.path(), &root, &version)?;
+    let mut installer =
+        tempfile::NamedTempFile::new_in(parent).map_err(|e| format!("暂存安装包: {e}"))?;
+    let mut source = std::fs::File::open(compiled).map_err(|e| format!("读取安装包: {e}"))?;
+    std::io::copy(&mut source, installer.as_file_mut()).map_err(|e| format!("暂存安装包: {e}"))?;
+    installer
+        .persist_noclobber(&setup)
+        .map_err(|e| format!("发布 {}: {e}", setup.display()))?;
+    if let Err(error) = publish_payload(&payload, &out) {
+        let _ = std::fs::remove_file(&setup);
+        return Err(format!("发布 {}: {error}", out.display()));
+    }
     Ok(())
 }
 
-/// 调 ISCC 把发布目录打成 Inno Setup 安装包。输出在发布目录的父目录,
-/// 文件名与 CI 的发版资产一致:`lueying-<version>-setup.exe`。
-fn compile_setup(args: &PackArgs, root: &Path) -> Result<PathBuf, String> {
+fn require_absent(path: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+
+    match path.symlink_metadata() {
+        Ok(_) => Err(Error::new(
+            ErrorKind::AlreadyExists,
+            "已存在，请指定新的发布目录或版本",
+        )),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn publish_payload(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        use rustix::io::Errno;
+
+        match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            // Some mounts, including Windows drives mounted from WSL, lack RENAME_NOREPLACE.
+            Err(Errno::INVAL | Errno::OPNOTSUPP | Errno::NOSYS) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    require_absent(to)?;
+    std::fs::rename(from, to)
+}
+
+/// 用 ISCC 在暂存目录编译安装包，验证体积后才发布。
+fn compile_setup(
+    payload: &Path,
+    out_dir: &Path,
+    root: &Path,
+    version: &semver::Version,
+) -> Result<PathBuf, String> {
     let iscc = iscc_path()?;
     let script = root.join("installer/lueying.iss");
-    let payload = std::path::absolute(&args.out)
-        .map_err(|e| format!("解析发布目录 {}: {e}", args.out.display()))?;
-    let out_dir = payload
-        .parent()
-        .ok_or_else(|| "发布目录没有父目录".to_string())?
-        .to_path_buf();
-    std::fs::create_dir_all(&out_dir).map_err(|e| format!("创建 {}: {e}", out_dir.display()))?;
-    let setup = out_dir.join(format!("lueying-{}-setup.exe", args.version));
-    let _ = std::fs::remove_file(&setup);
+    let setup = out_dir.join(format!("lueying-{version}-setup.exe"));
 
     let mut command = Command::new(&iscc);
     command
         .arg(format!("/DPayloadDir={}", payload.display()))
         .arg(format!("/DOutDir={}", out_dir.display()))
-        .arg(format!("/DVersion={}", args.version))
-        .arg(format!("/DVersionInfo={}", version_info(&args.version)));
+        .arg(format!("/DVersion={version}"))
+        .arg(format!("/DVersionInfo={}", version_info(version)));
     command.arg(&script);
     let output = command
         .output()
@@ -283,7 +286,7 @@ fn compile_setup(args: &PackArgs, root: &Path) -> Result<PathBuf, String> {
     Ok(setup)
 }
 
-/// CI 通过 `LUEYING_ISCC` 指定;本地默认 Inno Setup 7 的安装位置,旧版 6 兜底。
+/// CI 通过 `LUEYING_ISCC` 指定;本地默认 Inno Setup 7 的安装位置。
 fn iscc_path() -> Result<PathBuf, String> {
     if let Some(path) = std::env::var_os("LUEYING_ISCC").map(PathBuf::from) {
         if path.is_file() {
@@ -294,8 +297,6 @@ fn iscc_path() -> Result<PathBuf, String> {
     [
         PathBuf::from(r"C:\Program Files\Inno Setup 7\ISCC.exe"),
         PathBuf::from(r"C:\Program Files (x86)\Inno Setup 7\ISCC.exe"),
-        PathBuf::from(r"C:\Program Files\Inno Setup 6\ISCC.exe"),
-        PathBuf::from(r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe"),
     ]
     .into_iter()
     .find(|path| path.is_file())
@@ -303,14 +304,8 @@ fn iscc_path() -> Result<PathBuf, String> {
 }
 
 /// Inno 的 VersionInfoVersion 只接受最多四段数字;预发布后缀不进资源版本。
-fn version_info(version: &str) -> String {
-    let core = version.split('-').next().unwrap_or(version);
-    let mut parts = core
-        .split('.')
-        .map(|part| part.parse::<u32>().unwrap_or(0))
-        .collect::<Vec<_>>();
-    parts.resize(4, 0);
-    format!("{}.{}.{}.{}", parts[0], parts[1], parts[2], parts[3])
+fn version_info(version: &semver::Version) -> String {
+    format!("{}.{}.{}.0", version.major, version.minor, version.patch)
 }
 
 /// 复制并记录大小;源文件名与目标名可以不同。

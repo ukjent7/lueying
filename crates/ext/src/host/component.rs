@@ -3,35 +3,39 @@
 //! 扩展必须是标准 WebAssembly 组件(核心模块用 `wasm-tools component new`
 //! 打包);12 个服务接口全量链接(非 Rust 工具链不裁剪导入),调用一律放行:
 //! 授权在安装时由用户一次性同意;同意之后服务调用按清单放行,唯独联网逐请求核对白名单。
-//! 不设燃料、内存或时间预算,扩展的资源用量由扩展自己决定。宿主服务阻塞在扩展
+//! 宿主服务阻塞在扩展
 //! 自己的 worker 线程上,失败以 result 的 Err 分支回给扩展并记入失败槽(吞错
 //! 保护)。
 //!
 //! 绑定全部由 [`bindgen!`] 从 `lueying.wit` 生成:导入接口按包路径镜像
 //! (`lueying:ext/clipboard` → [`lueying::ext::clipboard`]),世界级导出
 //! ([`Extension`])在根。生成的 record 带 serde 派生,桥接层走 JSON 值与
-//! [`Registry`] 互通,与 v1 的 JSON 契约逐字节兼容。
+//! [`Registry`] 互通。
 //!
 //! WASI 0.2 也挂在 linker 上,给非 Rust 工具链的组件用;能力全关(无文件、
 //! 无网络、无环境变量、无标准流),只有时钟与随机。
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::future::Future;
+use std::pin::pin;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
+use futures_util::future::{Either, select};
 use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
-use wasmtime::{Engine, Store};
+use wasmtime::{Engine, Store, UpdateDeadline};
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 use crate::manifest::{Manifest, NetworkGrant, Service};
 use crate::proto::{SceneIn, ScenePatch};
 
 use crate::host::services::Registry;
-use crate::host::worker::{Metrics, timeout_for};
+use crate::host::worker::{Cancellation, DEFAULT_SERVICE_TIMEOUT, Metrics, timeout_for};
 
 wasmtime::component::bindgen!({
     path: "lueying.wit",
     world: "extension",
+    exports: { default: async },
     additional_derives: [serde::Serialize, serde::Deserialize],
 });
 
@@ -41,7 +45,8 @@ pub struct GuestState {
     /// 清单的联网白名单;没声明 `network` 的扩展是 `None`,一次联网都不许。
     network: Option<NetworkGrant>,
     services: Arc<Registry>,
-    cancelled: Arc<AtomicBool>,
+    cancelled: Arc<Cancellation>,
+    deadline: Instant,
     /// 本次调用里失败的服务;guest 仍返回成功时用它把这次调用判失败。
     failure: Arc<Mutex<Option<String>>>,
     /// WASI 0.2 状态:非 Rust 工具链的组件会导入;能力全关,只有时钟与随机。
@@ -66,14 +71,18 @@ impl GuestState {
             .copied()
             .find(|s| s.key() == service)
             .ok_or_else(|| format!("未知服务 {service:?}"))?;
-        let timeout = timeout_for(service_enum, method);
+        let time_left = self.deadline.saturating_duration_since(Instant::now());
+        if time_left.is_zero() || self.cancelled.is_stopped() {
+            return Err("扩展运行已超时或取消".into());
+        }
+        let timeout = time_left.min(timeout_for(service_enum, method));
         let result = self.services.call_cancellable(
             &self.caller,
             service,
             method,
             args,
             timeout,
-            Some(&self.cancelled),
+            Some(&self.cancelled.stopped),
         );
         if let Err(error) = &result
             && let Ok(mut slot) = self.failure.lock()
@@ -280,33 +289,48 @@ impl lueying::ext::asr::Host for GuestState {
 
 /// 一个组件扩展的常驻句柄:引擎、存储与类型化绑定都归 worker 线程所有。
 pub(crate) struct ComponentGuest {
+    runtime: tokio::runtime::Runtime,
     store: Store<GuestState>,
     bindings: Extension,
     metrics: Arc<Metrics>,
+    deadlines: mpsc::Sender<Option<Instant>>,
 }
 
 impl ComponentGuest {
     /// 装载组件并跑 init。
     ///
     /// 引擎与组件由调用方先行编译(见 [`build_engine`]/[`build_component`])。
-    pub(crate) fn new(
+    pub(super) fn new(
         engine: Engine,
         component: Component,
         manifest: Arc<Manifest>,
         services: Arc<Registry>,
-        cancelled: Arc<AtomicBool>,
+        cancelled: Arc<Cancellation>,
         metrics: Arc<Metrics>,
+        deadlines: mpsc::Sender<Option<Instant>>,
     ) -> Result<Self, String> {
         let state = GuestState {
             caller: manifest.id.clone(),
             network: manifest.network.clone(),
             services,
-            cancelled,
+            cancelled: Arc::clone(&cancelled),
+            deadline: Instant::now(),
             failure: Arc::new(Mutex::new(None)),
             table: ResourceTable::new(),
             wasi: WasiCtx::builder().build(),
         };
         let mut store = Store::new(&engine, state);
+        store.epoch_deadline_callback(|store| {
+            let state = store.data();
+            // A timer for an earlier call can arrive as the next call starts.
+            Ok(
+                if state.cancelled.is_stopped() || Instant::now() >= state.deadline {
+                    UpdateDeadline::Interrupt
+                } else {
+                    UpdateDeadline::Continue(1)
+                },
+            )
+        });
 
         // 12 个服务接口全部进 linker:非 Rust 工具链(componentize-qjs、
         // componentize-py)按整个世界生成导入,不做裁剪。同意之后调用直接放行。
@@ -373,51 +397,107 @@ impl ComponentGuest {
         // 导入 WASI 0.2。导入即可用,但能力全关——
         // 无参数、无环境变量、无文件、无网络、无标准流,只有时钟与随机;
         // 联网仍只能走宿主的 network 服务。
-        wasmtime_wasi::p2::add_to_linker_sync(&mut linker)
+        wasmtime_wasi::p2::add_to_linker_async(&mut linker)
             .map_err(|error| format!("WASI 链接失败: {error}"))?;
-        let bindings =
-            Extension::instantiate(&mut store, &component, &linker).map_err(|error| {
-                format!("组件实例化失败: {}", explain_link_error(&error.to_string()))
-            })?;
-        let init = bindings
-            .entry()
-            .call_init(&mut store)
-            .map_err(|error| format!("扩展 init 失败: {error}"))?;
-        init.map_err(|error| format!("扩展 init 返回错误: {error}"))?;
-        Ok(Self {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| format!("扩展异步运行时启动失败: {error}"))?;
+        let deadline = Instant::now() + DEFAULT_SERVICE_TIMEOUT;
+        Self::arm(&mut store, &deadlines, deadline)?;
+        let (bindings, init) = run_until(&runtime, &cancelled, deadline, async {
+            let bindings = Extension::instantiate_async(&mut store, &component, &linker)
+                .await
+                .map_err(|error| {
+                    format!("组件实例化失败: {}", explain_link_error(&error.to_string()))
+                })?;
+            let init = bindings
+                .entry()
+                .call_init(&mut store)
+                .await
+                .map_err(|error| format!("扩展 init 失败: {error}"))?
+                .map_err(|error| format!("扩展 init 返回错误: {error}"));
+            Ok((bindings, init))
+        })?;
+        let mut guest = Self {
+            runtime,
             store,
             bindings,
             metrics,
-        })
+            deadlines,
+        };
+        guest.finish_call(init)?;
+        Ok(guest)
+    }
+
+    fn arm(
+        store: &mut Store<GuestState>,
+        deadlines: &mpsc::Sender<Option<Instant>>,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        store.data_mut().deadline = deadline;
+        store.set_epoch_deadline(1);
+        if store.data().cancelled.is_stopped() || Instant::now() >= deadline {
+            return Err("扩展运行已超时或取消".into());
+        }
+        deadlines
+            .send(Some(deadline))
+            .map_err(|_| "扩展计时线程已退出".into())
+    }
+
+    fn finish_call<T>(&mut self, outcome: Result<T, String>) -> Result<T, String> {
+        let _ = self.deadlines.send(None);
+        let result = self.harvest_failure(outcome);
+        let state = self.store.data();
+        if state.cancelled.is_stopped() || Instant::now() >= state.deadline {
+            return Err("扩展运行已超时或取消".into());
+        }
+        result
     }
 
     /// 跑一条命令;服务失败经失败槽判死,不被吞掉。
-    pub(crate) fn command(&mut self, id: &str, args: &str) -> Result<String, String> {
+    pub(crate) fn command(
+        &mut self,
+        id: &str,
+        args: &str,
+        deadline: Instant,
+    ) -> Result<String, String> {
+        Self::arm(&mut self.store, &self.deadlines, deadline)?;
         let started = Instant::now();
-        let outcome = self
-            .bindings
-            .entry()
-            .call_command(&mut self.store, id, args)
-            .map_err(|error| format!("扩展命令执行失败: {error}"))
-            // 外层是 trap,内层是 WIT result;展平后统一按结果结算。
-            .flatten();
+        let cancelled = Arc::clone(&self.store.data().cancelled);
+        let entry = self.bindings.entry();
+        let outcome = run_until(&self.runtime, &cancelled, deadline, async {
+            entry
+                .call_command(&mut self.store, id, args)
+                .await
+                .map_err(|error| format!("扩展命令执行失败: {error}"))
+                .flatten()
+        });
         self.note(started);
-        self.harvest_failure(outcome)
+        self.finish_call(outcome)
     }
 
     /// 跑一帧外观;`None` 表示这一帧不改。
-    pub(crate) fn appearance(&mut self, scene: &SceneIn) -> Result<Option<ScenePatch>, String> {
+    pub(crate) fn appearance(
+        &mut self,
+        scene: &SceneIn,
+        deadline: Instant,
+    ) -> Result<Option<ScenePatch>, String> {
         let scene_json =
             serde_json::to_string(scene).map_err(|error| format!("场景序列化失败: {error}"))?;
+        Self::arm(&mut self.store, &self.deadlines, deadline)?;
         let started = Instant::now();
-        let outcome = self
-            .bindings
-            .entry()
-            .call_appearance(&mut self.store, &scene_json)
-            .map_err(|error| format!("扩展外观执行失败: {error}"))
-            .flatten();
+        let cancelled = Arc::clone(&self.store.data().cancelled);
+        let entry = self.bindings.entry();
+        let outcome = run_until(&self.runtime, &cancelled, deadline, async {
+            entry
+                .call_appearance(&mut self.store, &scene_json)
+                .await
+                .map_err(|error| format!("扩展外观执行失败: {error}"))
+                .flatten()
+        });
         self.note(started);
-        let json = self.harvest_failure(outcome)?;
+        let json = self.finish_call(outcome)?;
         json.map(|json| ScenePatch::parse(&json))
             .transpose()
             .map_err(|error| format!("外观补丁解析失败: {error}"))
@@ -442,6 +522,24 @@ impl ComponentGuest {
     }
 }
 
+/// 中断等待 WASI 服务的异步调用。CPU 执行由 epoch 计时线程中断。
+fn run_until<T>(
+    runtime: &tokio::runtime::Runtime,
+    cancelled: &Cancellation,
+    deadline: Instant,
+    call: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    runtime.block_on(async {
+        let call = pin!(tokio::time::timeout_at(deadline.into(), call));
+        let stop = pin!(cancelled.wake.notified());
+        match select(stop, call).await {
+            Either::Left(_) => Err("扩展已取消".into()),
+            Either::Right((Ok(result), _)) => result,
+            Either::Right((Err(_), _)) => Err("扩展运行超时".into()),
+        }
+    })
+}
+
 /// 载入判定:组件魔数(版本段 0x0d)为真。
 pub(crate) fn is_component(wasm: &[u8]) -> bool {
     wasm.len() >= 8 && wasm[4..8] == [0x0d, 0x00, 0x01, 0x00]
@@ -450,7 +548,7 @@ pub(crate) fn is_component(wasm: &[u8]) -> bool {
 /// 建 wasm 引擎;编译前的调用方步骤,失败即加载失败。
 pub(crate) fn build_engine() -> Result<Engine, String> {
     let mut config = wasmtime::Config::default();
-    config.wasm_component_model(true);
+    config.wasm_component_model(true).epoch_interruption(true);
     Engine::new(&config).map_err(|error| format!("组件引擎启动失败: {error}"))
 }
 
@@ -472,4 +570,54 @@ fn explain_link_error(text: &str) -> String {
         }
     }
     text.to_string()
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
+    #[test]
+    fn suspended_call_stops_when_cancelled_or_expired() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let pending = std::future::pending::<Result<(), String>>;
+        let expired = run_until(
+            &runtime,
+            &Cancellation::default(),
+            Instant::now(),
+            pending(),
+        );
+        assert!(expired.unwrap_err().contains("超时"));
+
+        let cancellation = Cancellation::default();
+        cancellation.stop();
+        let stopped = run_until(
+            &runtime,
+            &cancellation,
+            Instant::now() + DEFAULT_SERVICE_TIMEOUT,
+            pending(),
+        );
+        assert!(stopped.unwrap_err().contains("取消"));
+    }
+
+    #[test]
+    fn epoch_tick_interrupts_wasm_execution() {
+        let engine = build_engine().unwrap();
+        let module = wasmtime::Module::new(&engine, "(module (func (export \"ping\")))").unwrap();
+        let mut store = Store::new(&engine, ());
+        store.set_epoch_deadline(1);
+        let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+        let ping = instance
+            .get_typed_func::<(), ()>(&mut store, "ping")
+            .unwrap();
+        ping.call(&mut store, ()).unwrap();
+        engine.increment_epoch();
+        let error = ping.call(&mut store, ()).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<wasmtime::Trap>(),
+            Some(&wasmtime::Trap::Interrupt)
+        );
+    }
 }

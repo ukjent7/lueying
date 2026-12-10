@@ -1,8 +1,7 @@
 //! 用户词库落盘:整份快照原子替换,学习结果跨重启保留。
 //!
 //! 写盘在独立线程里按修订号检查,按键路径只碰内存。临时文件写完再改名,
-//! 进程中途退出或掉电都只会留下上一份完整快照。文本导入导出格式是词库的
-//! 交换格式,备份、清空与迁移都走它。
+//! 目标路径始终是完整快照。文本导入导出格式是词库的交换格式，备份、清空与迁移都走它。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -86,12 +85,29 @@ fn write_if_current(user: &SharedUser, path: &Path, rev: u64) -> std::io::Result
     Ok(true)
 }
 
-/// 临时文件写完落盘,再原子替身;目标路径要么是旧快照,要么是新快照。
+/// 用同目录的独立临时文件写完落盘，再原子替换目标文件。
 fn write(path: &Path, text: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension("tsv.tmp");
-    let mut file = std::fs::File::create(&tmp)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp, path)
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(text.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn save_replaces_snapshot_even_if_old_temp_path_is_blocked() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("user.tsv");
+        std::fs::create_dir(path.with_extension("tsv.tmp")).unwrap();
+        super::write(&path, "旧词库\n").unwrap();
+        super::write(&path, "新词库\n").unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "新词库\n");
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
 }

@@ -1,4 +1,4 @@
-//! 签名更新清单:ed25519 内置公钥验签,替代「只防损坏」的 `.sha256` 文件。
+//! 已签名发布的更新清单，以内置 Ed25519 公钥验签。
 //!
 //! 清单 [`MANIFEST_NAME`] 列出安装包的名称、大小、SHA-256 与多镜像下载地址;
 //! 签名文件是清单字节原文的 Ed25519 签名,128 位小写十六进制。客户端先验签
@@ -16,8 +16,7 @@ pub const MANIFEST_NAME: &str = "lueying-manifest.json";
 /// 清单大小上限;清单只放元数据,超了说明放错东西。
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 
-/// 内置发布公钥;与 `~/.config/lueying-sign` 的种子配对,CI 里 `sign-manifest`
-/// 签完会回显同一指纹,便于人工核对。
+/// 内置发布公钥。`sign-manifest` 回显签名密钥对应的公钥，便于核对。
 pub const PUBLIC_KEY: [u8; 32] = [
     0x88, 0xed, 0xa0, 0xc1, 0xe5, 0x5b, 0x03, 0xe6, 0x8f, 0xdd, 0x50, 0x9f, 0x64, 0x0a, 0x93, 0x7d,
     0xe2, 0x96, 0xe8, 0xb1, 0x02, 0xf5, 0xba, 0xaf, 0xba, 0x47, 0x8b, 0xd6, 0xf5, 0x5f, 0x04, 0xeb,
@@ -167,7 +166,7 @@ fn decode_signature(signature_hex: &str) -> Result<Signature, String> {
     Ok(Signature::from_bytes(&bytes))
 }
 
-fn is_sha256_hex(text: &str) -> bool {
+pub(super) fn is_sha256_hex(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 

@@ -19,9 +19,7 @@ use windows::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, DeleteDC, DeleteObject, FF_DONTCARE, FW_NORMAL, GetDC, OUT_DEFAULT_PRECIS,
     PatBlt, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW, WHITENESS,
 };
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
-};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation, UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID,
     UIA_EditControlTypeId,
@@ -34,7 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW,
     WS_TABSTOP, WS_VISIBLE,
 };
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR, create_instance, w};
 
 /// 一条验证结果。
 enum Verdict {
@@ -49,7 +47,7 @@ enum Verdict {
 type Row = (&'static str, &'static str, Verdict, String);
 
 /// 跑全部验证,返回报告小节并落盘独立 artifact。
-pub(super) fn section() -> String {
+pub(super) fn section() -> Result<String, String> {
     let mut rows: Vec<Row> = Vec::new();
     v3_sizes(&mut rows);
     v8_hotkey(&mut rows);
@@ -60,6 +58,9 @@ pub(super) fn section() -> String {
     let mut text = String::from(
         "## 扩展平台验证(任务书 V1–V8)\n\n| 项 | 检查 | 结果 | 说明 |\n|---|---|---|---|\n",
     );
+    let failed = rows
+        .iter()
+        .any(|(_, _, verdict, _)| matches!(verdict, Verdict::Fail));
     for (id, name, verdict, note) in &rows {
         let flag = match verdict {
             Verdict::Pass => "PASS",
@@ -69,12 +70,13 @@ pub(super) fn section() -> String {
         let note = note.replace('|', "\\|").replace('\n', " ");
         text.push_str(&format!("| {id} | {name} | {flag} | {note} |\n"));
     }
-    let _ = std::fs::create_dir_all("target");
-    let _ = std::fs::write("target/ext-verify-report.md", &text);
-    text
+    std::fs::create_dir_all("target")
+        .and_then(|()| std::fs::write("target/ext-verify-report.md", &text))
+        .map_err(|error| format!("保存扩展验证报告失败: {error}"))?;
+    if failed { Err(text) } else { Ok(text) }
 }
 
-/// V3(部分):二进制体积;候选窗已换 D2D,帧级基准随旧管线一起退场。
+/// V3(部分):记录二进制体积。
 fn v3_sizes(rows: &mut Vec<Row>) {
     let mut parts = Vec::new();
     for name in [
@@ -237,8 +239,7 @@ fn uia_focus_probe() -> Result<(UIA_CONTROLTYPE_ID, UIA_CONTROLTYPE_ID, UIA_CONT
     unsafe {
         let _ = ShowWindow(parent, SW_SHOWNORMAL);
         let automation: IUIAutomation =
-            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
-                .map_err(|e| format!("CoCreateInstance(UIAutomation): {e}"))?;
+            create_instance(&CUIAutomation8).map_err(|e| format!("COM UIAutomation: {e}"))?;
         let kind_of = |target| -> Result<UIA_CONTROLTYPE_ID, String> {
             let _ = SetFocus(Some(target));
             let focused = automation
@@ -300,7 +301,7 @@ fn ocr_inner() -> Result<(Verdict, String), String> {
             .GetAt(index)
             .and_then(|language| language.LanguageTag())
             .map_err(|e| format!("识别语言 {index}: {e}"))?;
-        tags.push(tag.to_string());
+        tags.push(tag.to_string_lossy());
     }
     let zh_language = Language::CreateLanguage(&HSTRING::from("zh-Hans-CN"))
         .map_err(|e| format!("建 zh-Hans-CN 语言对象失败: {e}"))?;
@@ -322,7 +323,7 @@ fn ocr_inner() -> Result<(Verdict, String), String> {
         ));
     };
     let sample = write_sample_bitmap()?;
-    let path = HSTRING::from(sample.to_str().unwrap_or_default());
+    let path = HSTRING::from(sample.as_os_str());
     let file = StorageFile::GetFileFromPathAsync(&path)
         .and_then(|operation| operation.join())
         .map_err(|e| format!("GetFileFromPathAsync: {e}"))?;
@@ -344,16 +345,16 @@ fn ocr_inner() -> Result<(Verdict, String), String> {
     let text = recognized
         .Text()
         .map_err(|e| format!("OcrResult.Text: {e}"))?
-        .to_string();
+        .to_string_lossy();
     let compact = text.split_whitespace().collect::<Vec<_>>().join("");
     let matched = ["掠影", "输入法", "扩展", "验证", "2026"]
         .iter()
         .filter(|needle| compact.contains(*needle))
         .count();
-    let verdict = if zh_supported && matched >= 3 {
-        Verdict::Pass
-    } else {
-        Verdict::Note
+    let verdict = match (zh_supported, matched >= 3) {
+        (false, _) => Verdict::Note,
+        (true, false) => Verdict::Fail,
+        (true, true) => Verdict::Pass,
     };
     let note = if zh_supported {
         format!(
@@ -433,18 +434,20 @@ fn write_sample_bitmap() -> Result<PathBuf, String> {
             std::mem::size_of::<BITMAPFILEHEADER>(),
         )
     };
+    let info = BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: WIDTH,
+        biHeight: HEIGHT,
+        biPlanes: 1,
+        biBitCount: 24,
+        biCompression: BI_RGB.0,
+        ..Default::default()
+    };
+    // BITMAPINFOHEADER 的字段恰好占满 C 布局，info 在写出字节前保持存活。
     let info_bytes = unsafe {
         std::slice::from_raw_parts(
-            (&BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: WIDTH,
-                biHeight: HEIGHT,
-                biPlanes: 1,
-                biBitCount: 24,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            } as *const BITMAPINFOHEADER) as *const u8,
-            std::mem::size_of::<BITMAPINFOHEADER>(),
+            std::ptr::from_ref(&info).cast::<u8>(),
+            std::mem::size_of_val(&info),
         )
     };
     let mut bytes = Vec::with_capacity(pixels.len() + 54);

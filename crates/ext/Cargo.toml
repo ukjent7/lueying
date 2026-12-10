@@ -9,16 +9,20 @@ description = "掠影扩展:清单与包、场景协议、Wasm 契约;宿主与 
 # Wasm 扩展作者 SDK:只依赖协议层,可编到 wasm32-unknown-unknown。
 guest = []
 # 宿主侧:Wasm 组件运行时与原生进程;只有扩展宿主进程链接它。
-host = ["dep:wasmtime", "dep:wasmtime-wasi"]
+host = ["dep:futures-util", "dep:tokio", "dep:wasmtime", "dep:wasmtime-wasi"]
 
 [dependencies]
-serde = { version = "1.0.229", features = ["derive"] }
+hex = "0.4.3"
+sha2 = { version = "0.11.3", default-features = false }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-wasmtime = { workspace = true, optional = true }
+futures-util = { version = "0.3.34", default-features = false, optional = true }
+tokio = { version = "1.54.1", features = ["rt", "sync", "time"], optional = true }
+wasmtime = { workspace = true, features = ["async"], optional = true }
 # WASI 0.2:非 Rust 工具链编出的组件会导入 WASI 接口。能力按最紧配置给:
 # 无文件、无网络、无环境变量,只有时钟与随机;联网只能走宿主的 network 服务。
 wasmtime-wasi = { version = "51.0.1", optional = true }
 
 # 系统代理(注册表 Internet Settings)只在 Windows 上读。
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Registry"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_Registry"] }

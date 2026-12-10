@@ -189,9 +189,6 @@ mod residency;
 
 #[cfg(windows)]
 #[cfg(windows)]
-mod settle;
-
-#[cfg(windows)]
 mod sync_rerank;
 
 #[cfg(windows)]

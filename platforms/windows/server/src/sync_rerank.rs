@@ -1,4 +1,4 @@
-//! 8M 按键重排:按键只取一份快照,推理与候选提升都在后台线程完成。
+//! 按键重排:按键只取一份快照,推理与候选提升都在后台线程完成。
 //!
 //! 结果落地前核对 revision/页/高亮:输入已经往前走了就丢弃。按键路径因此
 //! 只花引擎本身的时间,模型快慢不再决定一次按键的延迟。
@@ -96,9 +96,6 @@ pub(super) fn schedule(state: &State, session: u64, s: &Session) {
     if lueying_core::session::pinned_candidates(&s.engine) {
         return;
     }
-    if !state.unified_rerank && s.engine.context().is_empty() {
-        return;
-    }
     let Some(snap) = lueying_core::session::snapshot(&s.engine) else {
         return;
     };
@@ -140,38 +137,6 @@ fn run(state: &State, job: &Job, worker: &mut Worker<'_>) {
     if !job.is_current(state) {
         return;
     }
-    if state.unified_rerank {
-        return run_unified(state, job, worker);
-    }
-    let ranking =
-        lueying_core::session::rank_context_with_gap(worker.rerank(job.session), &job.snap);
-    if ranking.order.is_empty() {
-        return;
-    }
-    let skip_25m =
-        state.settled_model.is_some() && lueying_core::session::can_skip_25m(&job.snap, &ranking);
-    let Some(handle) = state.session(job.session) else {
-        return;
-    };
-    let mut s = handle.lock();
-    if !job.matches(&s) {
-        return;
-    }
-    let changed = s.engine.reorder_candidates(&ranking.order);
-    s.skip_25m_at = skip_25m.then_some((s.engine.revision(), s.context_seq));
-    if changed {
-        crate::settle::refresh_after_sync(state, job.session, &s);
-        crate::imp::refresh_view(&mut s);
-        crate::imp::sync_pending(&mut s);
-        if handle.publish(&s) {
-            crate::imp::touch_view(state);
-        }
-    }
-}
-
-/// 一体化零停顿决策:一次同步推理同时完成重排、剪枝与首位裁决,
-/// 结果直接落地,没有 25M 停顿槽需要刷新。
-fn run_unified(state: &State, job: &Job, worker: &mut Worker<'_>) {
     let decision = lueying_core::session::decide_unified(
         worker.rerank(job.session),
         state.decision_head.as_deref(),

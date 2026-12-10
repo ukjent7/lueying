@@ -57,8 +57,8 @@ impl Region {
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "general" => Some(Self::General),
-            "tw" | "taiwan" => Some(Self::Taiwan),
-            "hk" | "hongkong" => Some(Self::HongKong),
+            "tw" => Some(Self::Taiwan),
+            "hk" => Some(Self::HongKong),
             _ => None,
         }
     }
@@ -98,11 +98,11 @@ impl UiMaterial {
         }
     }
 
-    /// 配置值转枚举;未知值返回 None。旧值 glass-clear/glass-frosted 归玻璃。
+    /// 配置值转枚举;未知值返回 None。
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "glass" | "glass-clear" | "glass-frosted" | "milk-glass" => Some(Self::Glass),
-            "ceramic" | "ceramic-black" | "ceramic-white" => Some(Self::Ceramic),
+            "glass" => Some(Self::Glass),
+            "ceramic" => Some(Self::Ceramic),
             _ => None,
         }
     }
@@ -141,8 +141,8 @@ impl UiLayout {
     /// 配置值转枚举;未知值返回 None。
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "horizontal" | "h" => Some(Self::Horizontal),
-            "vertical" | "v" => Some(Self::Vertical),
+            "horizontal" => Some(Self::Horizontal),
+            "vertical" => Some(Self::Vertical),
             _ => None,
         }
     }
@@ -225,7 +225,7 @@ impl Channel {
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "stable" => Some(Self::Stable),
-            "beta" | "test" => Some(Self::Beta),
+            "beta" => Some(Self::Beta),
             _ => None,
         }
     }
@@ -260,7 +260,7 @@ impl OcrBackend {
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "system" => Some(Self::System),
-            "ppocr" | "pp-ocr" | "paddle" => Some(Self::Ppocr),
+            "ppocr" => Some(Self::Ppocr),
             _ => None,
         }
     }
@@ -282,54 +282,11 @@ pub struct AppOverride {
     pub learning: Option<bool>,
 }
 
-/// 常驻服务启动时选择加载哪些重排模型。
-///
-/// 默认 `Unified` 是一体化零停顿引擎(同步档 + 决策头,无 25M 停顿槽);
-/// `dual`/`8m`/`25m` 是一体化模型文件缺失或显式回退时的旧架构。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum RerankModels {
-    /// 一体化零停顿引擎:DeepUp-9L 同步档 + SetDecisionHeadV2,无 25M、无停顿槽。
-    #[default]
-    Unified,
-    Dual,
-    Only8M,
-    Only25M,
-}
-
-impl RerankModels {
-    pub(crate) fn parse(value: &str) -> Option<Self> {
-        match value {
-            "unified" => Some(Self::Unified),
-            "dual" => Some(Self::Dual),
-            "8m" => Some(Self::Only8M),
-            "25m" => Some(Self::Only25M),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Unified => "unified",
-            Self::Dual => "dual",
-            Self::Only8M => "8m",
-            Self::Only25M => "25m",
-        }
-    }
-}
-
 /// 运行时配置。引擎只关心其中若干项,`shift_toggle` 由 Server 处理。
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppConfig {
     pub page_size: usize,
     pub chinese_punct: bool,
-    /// 停顿重排是否允许换首选;关闭后首选只随按键变化。
-    pub settled_promote: bool,
-    /// 双模型时允许根据 8M 的分差跳过部分 25M 待办。
-    pub selective_25m: bool,
-    /// 25M 空闲释放秒数;0 表示启动预载并常驻。
-    pub rerank_25m_idle_secs: u64,
-    /// 启动时选择加载的模型;修改后重启常驻服务生效。
-    pub rerank_models: RerankModels,
     /// 工具栏大小倍率,限定在 0.75–1.5。
     pub toolbar_scale: f32,
     /// 工具栏上次拖到的位置(屏幕坐标);没有就停在右下角。
@@ -352,10 +309,6 @@ pub struct AppConfig {
     pub ui_material: UiMaterial,
     /// 玻璃的磨砂程度 0..=1:0 是高透,1 是磨砂;陶瓷材质忽略它。
     pub ui_glass_frost: f32,
-    /// 临时调参:玻璃变体 A/B/C/D,选定后落常数并移除本字段。
-    pub ui_glass_variant: String,
-    /// 临时调参:折射带宽覆盖值(逻辑像素);0 表示跟随变体默认。
-    pub ui_glass_band: f32,
     /// 候选字号档位。
     pub ui_font: UiFont,
     /// 主题色预设下标(`theme::ACCENTS`);高对比度主题忽略它。
@@ -387,10 +340,6 @@ impl Default for AppConfig {
         Self {
             page_size: 5,
             chinese_punct: true,
-            settled_promote: true,
-            selective_25m: false,
-            rerank_25m_idle_secs: 0,
-            rerank_models: RerankModels::default(),
             toolbar_scale: 1.0,
             toolbar_pos: None,
             // 零配置:模糊音默认自动召回,设置页不再逐项开关。
@@ -405,8 +354,6 @@ impl Default for AppConfig {
             ui_layout: UiLayout::Horizontal,
             ui_material: UiMaterial::Glass,
             ui_glass_frost: 0.0,
-            ui_glass_variant: "A".to_string(),
-            ui_glass_band: 0.0,
             ui_font: UiFont::Standard,
             ui_accent: 0,
             effects: true,
@@ -545,33 +492,6 @@ fn ppocr_complete(dir: &Path) -> bool {
     .all(|name| dir.join(name).is_file())
 }
 
-/// 按需下载模型的用户目录;`LUEYING_MODEL_DIR` 给自动化测试隔离用。
-pub fn models_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("LUEYING_MODEL_DIR") {
-        return Some(PathBuf::from(dir));
-    }
-    #[cfg(windows)]
-    {
-        // 模型是可再生的大文件缓存,放 Local,不进漫游 profile。
-        if let Some(path) = std::env::var_os("LUEYING_CONFIG") {
-            return Path::new(&path).parent().map(|dir| dir.join("models"));
-        }
-        let base = PathBuf::from(
-            std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("APPDATA"))?,
-        );
-        Some(base.join("lueying").join("models"))
-    }
-    #[cfg(not(windows))]
-    {
-        let base = std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
-            })?;
-        Some(base.join("lueying").join("models"))
-    }
-}
-
 fn user_file(name: &str) -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("LUEYING_CONFIG") {
         return Path::new(&path).parent().map(|dir| dir.join(name));
@@ -619,14 +539,19 @@ pub fn clipboard_history_path() -> Option<PathBuf> {
 pub fn load(path: &Path) -> AppConfig {
     let mut cfg = AppConfig::default();
     let mut issues = Vec::new();
-    if let Ok(text) = std::fs::read_to_string(path) {
-        match toml::from_str::<crate::config_file::FileConfig>(&text) {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match toml::from_str::<crate::config_file::FileConfig>(&text) {
             Ok(file) => crate::config_file::apply(&mut cfg, file, "config.toml", &mut issues),
             Err(error) => issues.push(ConfigIssue::new(
                 "config.toml",
                 format!("TOML 解析失败: {error}"),
             )),
-        }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => issues.push(ConfigIssue::new(
+            "config.toml",
+            format!("读取失败: {error}"),
+        )),
     }
     cfg.apps = load_apps(&mut issues);
     cfg.punct = load_punct(punct_path().as_deref());
@@ -707,27 +632,28 @@ pub fn save(path: &Path, before: &AppConfig, after: &AppConfig) -> std::io::Resu
     let invalid = |error: String| std::io::Error::new(std::io::ErrorKind::InvalidData, error);
     let before = crate::config_file::table(before).map_err(invalid)?;
     let after = crate::config_file::table(after).map_err(invalid)?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
+    use std::io::Write as _;
+
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
     with_file_lock(|| {
-        // 磁盘上坏掉的文件当空表处理:读不出的键本来就按默认值生效。
-        let mut disk: toml::Table = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| text.parse().ok())
-            .unwrap_or_default();
+        let mut disk: toml::Table = match std::fs::read_to_string(path) {
+            Ok(text) => text
+                .parse()
+                .map_err(|error: toml::de::Error| invalid(error.to_string()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
+            Err(error) => return Err(error),
+        };
         merge(&mut disk, &before, &after);
-        disk.remove("ui_ceramic");
-        if let Some(value) = disk.get("ui_material").and_then(toml::Value::as_str)
-            && let Some(material) = UiMaterial::parse(value)
-            && value != material.as_str()
-        {
-            disk.insert("ui_material".into(), material.as_str().into());
-        }
         let body = toml::to_string_pretty(&disk).map_err(|error| invalid(error.to_string()))?;
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, format!("{}{body}", crate::config_file::HEADER))?;
-        std::fs::rename(&tmp, path)
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        write!(temp, "{}{body}", crate::config_file::HEADER)?;
+        temp.as_file().sync_all()?;
+        temp.persist(path)?;
+        Ok(())
     })
 }
 
@@ -753,29 +679,41 @@ fn merge(disk: &mut toml::Table, before: &toml::Table, after: &toml::Table) {
     }
 }
 
-/// 配置的读改写串行化:设置窗与服务端共用一个命名互斥量。等待有上限,
-/// 挂住的一方不能拖死另一方;超时仍写,只是失去串行保证。
+/// 设置窗与服务端在持有同一个命名互斥量时才读改写配置。
 #[cfg(windows)]
-fn with_file_lock<T>(run: impl FnOnce() -> T) -> T {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
-    let name = windows::core::HSTRING::from("Local\\lueying-config");
-    let Ok(mutex) = (unsafe { CreateMutexW(None, false, &name) }) else {
-        return run();
+fn with_file_lock<T>(run: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+    use std::io::{Error, ErrorKind};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows::Win32::Foundation::{
+        HANDLE, WAIT_ABANDONED, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
-    unsafe {
-        WaitForSingleObject(mutex, 3000);
+    use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+    use windows::core::w;
+
+    struct Lock(OwnedHandle);
+    impl Drop for Lock {
+        fn drop(&mut self) {
+            let _ = unsafe { ReleaseMutex(HANDLE(self.0.as_raw_handle())) };
+        }
     }
-    let out = run();
-    unsafe {
-        let _ = ReleaseMutex(mutex);
-        let _ = CloseHandle(mutex);
-    }
-    out
+
+    let raw = unsafe { CreateMutexW(None, false, w!("Local\\lueying-config")) }?;
+    // CreateMutexW 成功时转交由 CloseHandle 释放的句柄。
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw.0) };
+    let _lock = match unsafe { WaitForSingleObject(raw, 3000) } {
+        // 上一个写入者意外退出时也获得锁，随后仍要验证磁盘上的 TOML。
+        WAIT_OBJECT_0 | WAIT_ABANDONED => Lock(handle),
+        WAIT_TIMEOUT => return Err(Error::new(ErrorKind::TimedOut, "配置正在写入")),
+        WAIT_FAILED => return Err(Error::last_os_error()),
+        status => return Err(Error::other(format!("等待配置互斥量失败: {status:?}"))),
+    };
+    run()
 }
 
 #[cfg(not(windows))]
-fn with_file_lock<T>(run: impl FnOnce() -> T) -> T {
+fn with_file_lock<T>(run: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _lock = LOCK.lock().unwrap_or_else(|error| error.into_inner());
     run()
 }
 

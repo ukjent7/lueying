@@ -211,7 +211,6 @@ struct Candidate {
     material: UiMaterial,
     /// 玻璃磨砂程度 0..=1;高透到磨砂连续可调。
     frost: f32,
-    /// 生效的折射带宽:变体默认或 `ui_glass_band` 覆盖值(临时调参)。
     /// 配置里的主题色下标;变化时让调色板用弹簧渐变过去。
     accent: usize,
     /// 当前系统外观;约 1 秒复查,变化即让 view 重跑(即使没有背板要清)。

@@ -180,21 +180,13 @@ pub fn split(text: &str, budget: usize) -> Vec<&str> {
     out
 }
 
-/// 主词典(exe 同目录的 main.pyd4 / main.pyd / main.tsv);给纯汉字词表反查读音用。
+/// 用随包 PYD4 词典给纯汉字词表反查读音。
 pub fn open_main_dict() -> Option<Dictionary> {
-    for name in ["main.pyd4", "main.pyd", "main.tsv"] {
-        let mut path = std::env::current_exe().ok()?;
-        path.set_file_name(name);
-        if !path.exists() {
-            continue;
-        }
-        if let Ok((dict, _)) = Dictionary::from_path(&path)
-            && !dict.is_empty()
-        {
-            return Some(dict);
-        }
-    }
-    None
+    let mut path = std::env::current_exe().ok()?;
+    path.set_file_name("main.pyd4");
+    Dictionary::from_pyd4_file(&path)
+        .ok()
+        .filter(|dict| !dict.is_empty())
 }
 
 /// 词表里的拼音 → 引擎学习键(`ni'hao`);读不出来就没有键。

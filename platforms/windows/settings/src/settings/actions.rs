@@ -5,7 +5,6 @@
 
 use std::io::{BufReader, Write};
 use std::path::PathBuf;
-use std::process::Command;
 
 use crate::dict_import;
 use crate::ext_install::{MAX_PACKAGE_BYTES, install_luext_bytes};
@@ -25,10 +24,9 @@ use windows::Win32::UI::Controls::Dialogs::{
     OPENFILENAMEW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IDOK,
-    IsWindowVisible, MB_DEFBUTTON2, MB_ICONQUESTION, MB_OKCANCEL, MessageBoxW,
+    EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
 };
-use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR};
+use windows::core::{BOOL, PCWSTR, PWSTR};
 
 /// 一次导入的分块大小(字节);管道单帧上限 1 MiB,留一半给协议开销。
 const IMPORT_CHUNK: usize = 512 * 1024;
@@ -55,13 +53,6 @@ pub fn send(request: &Request) -> bool {
 /// 通知常驻 Server 重读配置。
 pub fn reload() {
     let _ = send(&Request::ReloadConfig);
-}
-
-/// 让常驻 Server 退出,好让它下次启动时带上新数据(模型只在启动时装载)。
-/// 不在这里重新拉起:本进程可能随安装器提权运行,拉起来的服务会带管理员令牌,
-/// 普通应用反而连不上它。TSF 在下一次按键时按宿主自己的权限拉起服务。
-pub fn restart_server() {
-    let _ = call(&Request::Shutdown);
 }
 
 mod backup;
@@ -571,28 +562,27 @@ pub fn export_diagnostics(settings: &mut Settings) {
     }
 }
 
-/// 更新确认框;确认后由设置窗后台下载并运行安装程序。
-pub fn install_update(release: &update::Release) -> bool {
-    let text = format!(
-        "安装掠影 {}？\n\n安装包会下载到临时目录,校验后直接运行安装程序。",
-        release.version
-    );
-    unsafe {
-        MessageBoxW(
-            None,
-            &HSTRING::from(text),
-            &HSTRING::from("检查更新"),
-            MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2,
-        ) == IDOK
-    }
-}
-
-/// 后台下载安装包到临时目录,校验后直接运行安装程序;由设置窗线程调。
+/// 后台下载并验证安装包，再以 Windows 安装程序的权限启动。
 pub fn download_and_run_installer(release: &update::Release) -> Result<(), String> {
-    let path = update::download_installer(release)?;
-    Command::new(&path)
-        .spawn()
-        .map_err(|e| format!("启动安装程序: {e}"))?;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{init_sta, w};
+
+    let (dir, path) = update::download_installer(release)?;
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let _apartment = init_sta().map_err(|error| format!("连接 Windows Shell: {error}"))?;
+    let mut start = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(path.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut start) }.map_err(|error| format!("启动安装程序: {error}"))?;
+    // 安装程序还会读取安装包，启动成功后交给 Windows 临时文件清理。
+    let _ = dir.keep();
     Ok(())
 }
 

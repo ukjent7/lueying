@@ -13,7 +13,7 @@ pub use spawn::{spawn_detached, spawn_detached_args};
 pub mod version;
 
 /// 管道名(版本号入名,协议不兼容时换版本号)。
-pub const PIPE_NAME: &str = r"\\.\pipe\lueying-v2";
+pub const PIPE_NAME: &str = r"\\.\pipe\lueying-v3";
 
 /// 带每用户、每会话后缀的管道名:用户名哈希 + 登录会话号入名。
 ///
@@ -430,21 +430,14 @@ pub struct RerankLatency {
 pub struct EngineStatus {
     /// 主词典词条数;`builtin` 来源时是内置迷你词库的词条数。
     pub dict_words: usize,
-    /// 主词典来源:`pyd`、`tsv` 或 `builtin`。
+    /// 主词典来源为 pyd4 或 builtin。
     pub dict_source: String,
     /// 搭配表(`collocation.bin`)是否已加载。
     pub gram: bool,
-    /// 8M 每键同步重排是否已加载。线协议沿用旧字段名，避免新旧进程混跑时读不到。
-    #[serde(rename = "rerank4m")]
-    pub rerank8m: bool,
-    /// 25M 停顿重排是否已加载。
-    pub rerank25m: bool,
-    /// 8M 按键同步重排的本机耗时分布。
-    #[serde(default)]
-    pub rerank_sync: RerankLatency,
-    /// 25M 停顿重排的本机耗时分布。
-    #[serde(default)]
-    pub rerank_settle: RerankLatency,
+    /// 一体化重排模型是否已加载。
+    pub rerank_loaded: bool,
+    /// 按键重排耗时。
+    pub rerank_latency: RerankLatency,
     /// 常驻服务版本。
     pub server_version: String,
 }

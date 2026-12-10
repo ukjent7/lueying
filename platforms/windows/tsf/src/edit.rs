@@ -37,6 +37,7 @@ use windows::core::{BOOL, Error, Interface, Ref, Result, implement};
 
 pub(crate) mod caret;
 
+use crate::apartment::ApartmentState;
 use crate::attr;
 use crate::client::Client;
 use crate::log;
@@ -62,8 +63,12 @@ pub(crate) struct Guard {
 }
 
 /// 一次文档更新:先上屏 commit,再放 preedit(空 = 收组句)。
-#[implement(ITfEditSession)]
+#[implement(ITfEditSession, Agile = false)]
 struct UpdateSession {
+    state: ApartmentState<UpdateSessionState>,
+}
+
+struct UpdateSessionState {
     context: ITfContext,
     session: u64,
     shared: Rc<Shared>,
@@ -73,85 +78,87 @@ struct UpdateSession {
 
 impl ITfEditSession_Impl for UpdateSession_Impl {
     fn DoEditSession(&self, ec: u32) -> Result<()> {
-        // 同一线程里换输入框后,两个上下文的编辑会话执行顺序没有保证;
-        // 旧输入框的写回不能落到新输入框的组句/光标状态上。
-        let current = is_write_context(&self.shared, &self.context);
-        if !current && !self.write.allow_stale {
-            log(&format!(
-                "编辑会话跳过:上下文已切换 commit={:?} preedit={:?}",
-                self.write.commit, self.write.preedit
-            ));
-            return Ok(());
-        }
-        if !current {
-            // 失焦落定:只把已经取到的上屏文本写回旧输入框。新输入框可能
-            // 已经起了组句,不能碰共享组句状态,也不写内联拼音。
-            if let Some(text) = &self.write.commit
-                && let Err(error) = commit_text(&self.shared, &self.context, ec, text, true)
+        self.state.call(|state| {
+            // 同一线程里换输入框后,两个上下文的编辑会话执行顺序没有保证;
+            // 旧输入框的写回不能落到新输入框的组句/光标状态上。
+            let current = is_write_context(&state.shared, &state.context);
+            if !current && !state.write.allow_stale {
+                log(&format!(
+                    "编辑会话跳过:上下文已切换 commit={:?} preedit={:?}",
+                    state.write.commit, state.write.preedit
+                ));
+                return Ok(());
+            }
+            if !current {
+                // 失焦落定:只把已经取到的上屏文本写回旧输入框。新输入框可能
+                // 已经起了组句,不能碰共享组句状态,也不写内联拼音。
+                if let Some(text) = &state.write.commit
+                    && let Err(error) = commit_text(&state.shared, &state.context, ec, text, true)
+                {
+                    log(&format!("失焦落定失败: {error}"));
+                }
+                return Ok(());
+            }
+            if let Some(guard) = &state.write.guard
+                && (state.shared.revision.get() != guard.revision
+                    || state.shared.preedit.borrow().as_str() != guard.base_preedit.as_str())
             {
-                log(&format!("失焦落定失败: {error}"));
+                // 过期的是内联文本,不是已经取走的上屏文本。丢弃 commit 会把
+                // 快速点选/别的窗口切模式产生的字吞掉;编辑会话按请求顺序执行,
+                // 先落的旧 commit 不会覆盖随后按键自己的写回。
+                if let Some(text) = &state.write.commit
+                    && let Err(error) = commit_text(&state.shared, &state.context, ec, text, false)
+                {
+                    log(&format!("过期轮询上屏失败: {error}"));
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        if let Some(guard) = &self.write.guard
-            && (self.shared.revision.get() != guard.revision
-                || self.shared.preedit.borrow().as_str() != guard.base_preedit.as_str())
-        {
-            // 过期的是内联文本,不是已经取走的上屏文本。丢弃 commit 会把
-            // 快速点选/别的窗口切模式产生的字吞掉;编辑会话按请求顺序执行,
-            // 先落的旧 commit 不会覆盖随后按键自己的写回。
-            if let Some(text) = &self.write.commit
-                && let Err(error) = commit_text(&self.shared, &self.context, ec, text, false)
-            {
-                log(&format!("过期轮询上屏失败: {error}"));
-            }
-            return Ok(());
-        }
-        match catch_unwind(AssertUnwindSafe(|| {
-            if let Some(text) = &self.write.commit {
-                commit_text(&self.shared, &self.context, ec, text, false)?;
-            }
-            // commit 会结束并清空旧组句;之后即使 preedit 字符串相同,
-            // 也是一份全新的组合,必须算 Edit 而不是布局同步。
-            let preedit_changed = !self.write.preedit.is_empty()
-                && shared_preedit_differs(&self.shared, &self.write.preedit);
-            if self.write.preedit.is_empty() {
-                end_composition(&self.shared, ec)
-            } else {
-                update_preedit(
-                    &self.shared,
-                    &self.client,
-                    self.session,
-                    &self.context,
+            match catch_unwind(AssertUnwindSafe(|| {
+                if let Some(text) = &state.write.commit {
+                    commit_text(&state.shared, &state.context, ec, text, false)?;
+                }
+                // commit 会结束并清空旧组句;之后即使 preedit 字符串相同,
+                // 也是一份全新的组合,必须算 Edit 而不是布局同步。
+                let preedit_changed = !state.write.preedit.is_empty()
+                    && shared_preedit_differs(&state.shared, &state.write.preedit);
+                if state.write.preedit.is_empty() {
+                    end_composition(&state.shared, ec)
+                } else {
+                    update_preedit(
+                        &state.shared,
+                        &state.client,
+                        state.session,
+                        &state.context,
+                        ec,
+                        &state.write.preedit,
+                    )
+                }?;
+                let cause = if preedit_changed {
+                    Cause::Edit
+                } else {
+                    Cause::Layout
+                };
+                caret::report_caret(
+                    &state.shared,
+                    &state.client,
+                    state.session,
+                    &state.context,
                     ec,
-                    &self.write.preedit,
-                )
-            }?;
-            let cause = if preedit_changed {
-                Cause::Edit
-            } else {
-                Cause::Layout
-            };
-            caret::report_caret(
-                &self.shared,
-                &self.client,
-                self.session,
-                &self.context,
-                ec,
-                cause,
-            );
-            log(&format!(
-                "编辑会话完成 commit={:?} preedit={:?}",
-                self.write.commit, self.write.preedit
-            ));
-            Ok(())
-        })) {
-            Ok(result) => result,
-            Err(_) => {
-                log("编辑会话回调 panic(已兜住)");
-                Err(Error::from(E_FAIL))
+                    cause,
+                );
+                log(&format!(
+                    "编辑会话完成 commit={:?} preedit={:?}",
+                    state.write.commit, state.write.preedit
+                ));
+                Ok(())
+            })) {
+                Ok(result) => result,
+                Err(_) => {
+                    log("编辑会话回调 panic(已兜住)");
+                    Err(Error::from(E_FAIL))
+                }
             }
-        }
+        })
     }
 }
 
@@ -165,11 +172,13 @@ pub(crate) fn request_update(
     write: Write,
 ) -> Result<()> {
     let edit: ITfEditSession = UpdateSession {
-        context: context.clone(),
-        session,
-        shared,
-        client,
-        write,
+        state: ApartmentState::new(UpdateSessionState {
+            context: context.clone(),
+            session,
+            shared,
+            client,
+            write,
+        }),
     }
     .into();
     unsafe { context.RequestEditSession(client_id, &edit, TF_ES_READWRITE)? }.ok()
@@ -310,10 +319,12 @@ fn start_composition(
     let range = unsafe { insert.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, &[])? };
     let context_composition: ITfContextComposition = context.cast()?;
     let sink: ITfCompositionSink = CompositionSink {
-        shared: shared.clone(),
-        client: Rc::clone(client),
-        session,
-        context: context.clone(),
+        state: ApartmentState::new(CompositionSinkState {
+            shared: shared.clone(),
+            client: Rc::clone(client),
+            session,
+            context: context.clone(),
+        }),
     }
     .into();
     let composition = unsafe { context_composition.StartComposition(ec, &range, &sink)? };
@@ -356,8 +367,12 @@ fn end_composition(shared: &Shared, ec: u32) -> Result<()> {
 }
 
 /// 宿主滚动/改布局后重新量一次组句矩形。只读会话,不改文档。
-#[implement(ITfEditSession)]
+#[implement(ITfEditSession, Agile = false)]
 struct CaretSession {
+    state: ApartmentState<CaretSessionState>,
+}
+
+struct CaretSessionState {
     context: ITfContext,
     session: u64,
     generation: u64,
@@ -367,27 +382,29 @@ struct CaretSession {
 
 impl ITfEditSession_Impl for CaretSession_Impl {
     fn DoEditSession(&self, ec: u32) -> Result<()> {
-        let owned = self
-            .shared
-            .composition_context
-            .borrow()
-            .as_ref()
-            .is_some_and(|owner| owner.as_raw() == self.context.as_raw());
-        if !owned || self.generation != self.shared.caret_generation.get() {
-            return Ok(());
-        }
-        if self.shared.caret_pending.get() == Some(self.generation) {
-            self.shared.caret_pending.set(None);
-        }
-        caret::report_caret(
-            &self.shared,
-            &self.client,
-            self.session,
-            &self.context,
-            ec,
-            Cause::Layout,
-        );
-        Ok(())
+        self.state.call(|state| {
+            let owned = state
+                .shared
+                .composition_context
+                .borrow()
+                .as_ref()
+                .is_some_and(|owner| owner.as_raw() == state.context.as_raw());
+            if !owned || state.generation != state.shared.caret_generation.get() {
+                return Ok(());
+            }
+            if state.shared.caret_pending.get() == Some(state.generation) {
+                state.shared.caret_pending.set(None);
+            }
+            caret::report_caret(
+                &state.shared,
+                &state.client,
+                state.session,
+                &state.context,
+                ec,
+                Cause::Layout,
+            );
+            Ok(())
+        })
     }
 }
 
@@ -407,11 +424,13 @@ pub(crate) fn refresh_caret(
     let generation = shared.caret_generation.get();
     shared.caret_pending.set(Some(generation));
     let edit: ITfEditSession = CaretSession {
-        context: context.clone(),
-        session,
-        generation,
-        shared: shared.clone(),
-        client,
+        state: ApartmentState::new(CaretSessionState {
+            context: context.clone(),
+            session,
+            generation,
+            shared: shared.clone(),
+            client,
+        }),
     }
     .into();
     let queued =
@@ -687,8 +706,12 @@ fn move_selection_to_end(context: &ITfContext, ec: u32, range: &ITfRange) -> Res
 }
 
 /// 应用强行终止组句(切窗口等):清本地组句并通知 Server。
-#[implement(ITfCompositionSink)]
+#[implement(ITfCompositionSink, Agile = false)]
 struct CompositionSink {
+    state: ApartmentState<CompositionSinkState>,
+}
+
+struct CompositionSinkState {
     shared: Rc<Shared>,
     client: SharedClient,
     session: u64,
@@ -701,25 +724,27 @@ impl ITfCompositionSink_Impl for CompositionSink_Impl {
         _ecwrite: u32,
         _composition: Ref<ITfComposition>,
     ) -> Result<()> {
-        // 旧输入框的组句被终止时,当前输入框可能已经起了新组句;不能清掉新状态。
-        let ours = self
-            .shared
-            .composition_context
-            .borrow()
-            .as_ref()
-            .is_some_and(|owner| owner.as_raw() == self.context.as_raw());
-        if !ours || !is_write_context(&self.shared, &self.context) {
-            return Ok(());
-        }
-        log("组句被应用终止,清状态");
-        clear_composition(&self.shared);
-        self.shared.touch();
-        let mut guard = self.client.borrow_mut();
-        if let Some(c) = guard.as_mut() {
-            let _ = c.round_trip(&Request::CompositionTerminated {
-                session: self.session,
-            });
-        }
-        Ok(())
+        self.state.call(|state| {
+            // 旧输入框的组句被终止时,当前输入框可能已经起了新组句;不能清掉新状态。
+            let ours = state
+                .shared
+                .composition_context
+                .borrow()
+                .as_ref()
+                .is_some_and(|owner| owner.as_raw() == state.context.as_raw());
+            if !ours || !is_write_context(&state.shared, &state.context) {
+                return Ok(());
+            }
+            log("组句被应用终止,清状态");
+            clear_composition(&state.shared);
+            state.shared.touch();
+            let mut guard = state.client.borrow_mut();
+            if let Some(c) = guard.as_mut() {
+                let _ = c.round_trip(&Request::CompositionTerminated {
+                    session: state.session,
+                });
+            }
+            Ok(())
+        })
     }
 }

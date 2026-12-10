@@ -311,6 +311,11 @@ impl Host {
         let Some(current) = self.runtime.as_mut() else {
             return;
         };
+        for (extension, finished) in current.take_results() {
+            if let Err(error) = finished.result {
+                eprintln!("扩展 {extension}.{} 执行失败: {error}", finished.command);
+            }
+        }
         let removed = current.poll();
         current.idle_unload();
         let mut errors = Vec::new();

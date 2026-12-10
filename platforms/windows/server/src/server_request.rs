@@ -20,7 +20,6 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&session);
-            crate::settle::cancel(state, session);
             // 按应用覆盖:apps.toml 已经并进配置层,这里只查表。
             let app = state
                 .config
@@ -72,8 +71,6 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 private: false,
                 context_epoch: 0,
                 context_seq: 0,
-                settle_pick: None,
-                skip_25m_at: None,
             });
             state
                 .sessions
@@ -109,7 +106,7 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                             s.expanded = false;
                             refresh_view(s);
                         } else {
-                            expand_grid(s, state, session);
+                            expand_grid(s);
                         }
                     }
                     if let Some(carried) = carried {
@@ -160,7 +157,7 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                             };
                             scroll_grid(s, delta);
                         } else {
-                            expand_grid(s, state, session);
+                            expand_grid(s);
                         }
                         if let Some(carried) = carried {
                             s.ui_reply = Some(carried);
@@ -168,7 +165,7 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                         return current_reply(s);
                     }
                     if !s.expanded && engine_key == Key::Down {
-                        expand_grid(s, state, session);
+                        expand_grid(s);
                         if let Some(carried) = carried {
                             s.ui_reply = Some(carried);
                         }
@@ -260,7 +257,6 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                     s.view.expanded = false;
                 }
                 fill_view(&mut reply, &s.view);
-                crate::settle::schedule(state, session, s);
                 if s.engine.mode() != before_mode {
                     switched = Some((
                         s.engine.mode() == Mode::Chinese,
@@ -305,7 +301,6 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 }
                 refresh_view(s);
                 fill_view(&mut reply, &s.view);
-                crate::settle::schedule(state, session, s);
                 reply
             });
             set_global_mode(state, reply.chinese, caret);
@@ -313,7 +308,6 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
         }
         Request::Sync { session } => {
             let Some(reply) = state.with_session(session, |s| {
-                crate::settle::take_pick(s);
                 let mut reply = s.ui_reply.take().unwrap_or_default();
                 reply.preedit = s.view.preedit.clone();
                 reply.chinese = state.chinese.load(Ordering::Relaxed);
@@ -354,7 +348,6 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 }
             });
             if private {
-                crate::settle::cancel(state, session);
             } else if want_uia && let Some(tx) = state.uia_tx.as_ref() {
                 crate::uia::say(&format!("UIA: 回退受理 hwnd={hwnd}"));
                 // 空上下文已经先应用;UIA 结果回来再按代次/页/高亮决定
@@ -392,7 +385,6 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 }
                 refresh_view(s);
                 fill_view(&mut reply, &s.view);
-                crate::settle::schedule(state, session, s);
                 reply
             });
             set_global_mode(state, chinese, caret);
@@ -454,7 +446,6 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                         reply.commits = commits;
                     }
                     s.engine.clear_context();
-                    crate::settle::cancel(state, session);
                 } else {
                     // 回到本线程/新输入框:若上一次失焦通知丢了,残留组合
                     // 不能带进新上下文。正常失焦已由上面的 false 分支落定。
@@ -480,7 +471,6 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             let _ = state.with_session(session, |s| {
                 let _ = s.engine.process(Key::Esc);
                 // 已点选、还没写回的文本不能丢;下次按键/Sync 继续带上。
-                crate::settle::cancel(state, session);
                 refresh_view(s);
                 sync_ui_reply(s);
             });
@@ -497,7 +487,6 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             let _ = state.with_session(session, |s| {
                 s.view.caret = Some((left, top, right, bottom));
                 // 组合已经建立、上下文也可能刚上报;在这里排停顿任务最可靠。
-                crate::settle::schedule(state, session, s);
             });
             Reply::default()
         }
@@ -535,7 +524,6 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                     pending.chinese = chinese;
                     pending.fullwidth = fullwidth;
                 }
-                crate::settle::schedule(state, session, s);
             });
             Reply::default()
         }
@@ -544,7 +532,6 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             let _ = state.with_session(session, |s| {
                 s.engine.pin_in_page(slot);
                 refresh_view(s);
-                crate::settle::schedule(state, session, s);
             });
             Reply::default()
         }
@@ -553,7 +540,6 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             let _ = state.with_session(session, |s| {
                 s.engine.demote_in_page(slot);
                 refresh_view(s);
-                crate::settle::schedule(state, session, s);
             });
             Reply::default()
         }
@@ -562,7 +548,6 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             let _ = state.with_session(session, |s| {
                 s.engine.pin(gidx);
                 refresh_view(s);
-                crate::settle::schedule(state, session, s);
             });
             Reply::default()
         }
@@ -571,7 +556,6 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             let _ = state.with_session(session, |s| {
                 s.engine.demote(gidx);
                 refresh_view(s);
-                crate::settle::schedule(state, session, s);
             });
             Reply::default()
         }
@@ -614,7 +598,6 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 // 不走候选窗的 Sync 队列。
                 let mut reply = reply_from(s, &events);
                 fill_view(&mut reply, &s.view);
-                crate::settle::schedule(state, session, s);
                 reply
             }) {
                 reply = out;
@@ -639,7 +622,6 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 }
                 refresh_view(s);
                 fill_view(&mut reply, &s.view);
-                crate::settle::schedule(state, session, s);
                 reply
             }) else {
                 return neutral(state);
@@ -652,7 +634,6 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             let _ = state.with_session(session, |s| {
                 if s.engine.set_highlight(index) {
                     // 用户正在挑候选,停顿重排不能把高亮挪走。
-                    crate::settle::cancel(state, session);
                     refresh_view(s);
                     sync_ui_reply(s);
                 }
@@ -671,7 +652,6 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             let _ = state.with_session(session, |s| {
                 if s.expanded {
                     // 用户正在滚动候选,别让停顿重排回来把列表换掉。
-                    crate::settle::cancel(state, session);
                     scroll_grid(s, delta);
                     sync_ui_reply(s);
                 }
@@ -683,7 +663,6 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             let _ = state.with_session(session, |s| {
                 if s.expanded {
                     // 拖动滚动条期间同样冻结重排,列表不会在指下换词。
-                    crate::settle::cancel(state, session);
                     scroll_grid_to(s, offset);
                     sync_ui_reply(s);
                 }
@@ -705,7 +684,7 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                     s.expanded = false;
                     refresh_view(s);
                 } else {
-                    expand_grid(s, state, session);
+                    expand_grid(s);
                 }
             });
             neutral(state)
@@ -778,29 +757,19 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
         Request::FuzzyStats => group_reply(&state.user),
         Request::Status => {
             let sync_latency = state.rerank_sync_metrics.snapshot();
-            let settle_latency = state.rerank_settle_metrics.snapshot();
             Reply {
                 status: Some(EngineStatus {
                     dict_words: state.dict.len(),
                     dict_source: state.dict_source.to_string(),
                     gram: state.gram.is_some(),
-                    rerank8m: state.sync_model.is_some(),
-                    rerank25m: state.settled_resident.load(Ordering::Relaxed),
-                    rerank_sync: RerankLatency {
+                    rerank_loaded: state.sync_model.is_some(),
+                    rerank_latency: RerankLatency {
                         count: sync_latency.count,
                         p50_us: sync_latency.p50_us,
                         p95_us: sync_latency.p95_us,
                         p99_us: sync_latency.p99_us,
                         max_us: sync_latency.max_us,
                         mean_us: sync_latency.mean_us,
-                    },
-                    rerank_settle: RerankLatency {
-                        count: settle_latency.count,
-                        p50_us: settle_latency.p50_us,
-                        p95_us: settle_latency.p95_us,
-                        p99_us: settle_latency.p99_us,
-                        max_us: settle_latency.max_us,
-                        mean_us: settle_latency.mean_us,
                     },
                     server_version: env!("CARGO_PKG_VERSION").to_string(),
                 }),
@@ -856,7 +825,6 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             if state.active.load(Ordering::Relaxed) == session {
                 state.activate(0);
             }
-            crate::settle::cancel(state, session);
             touch_view(state);
             Reply::default()
         }
@@ -864,12 +832,11 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
 }
 
 /// 打开棋盘:以高亮所在行为中心取第一屏,并冻结后台重排。
-fn expand_grid(s: &mut Session, state: &State, session: u64) {
+fn expand_grid(s: &mut Session) {
     s.expanded = true;
     let len = s.view.candidates.len();
     s.view.grid_scroll = lueying_render::panel::grid_scroll_for(s.view.highlight, len);
     // 棋盘打开后列表冻结,停顿重排不能再换首选。
-    crate::settle::cancel(state, session);
     refresh_view(s);
 }
 

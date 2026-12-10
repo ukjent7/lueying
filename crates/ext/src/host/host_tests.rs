@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::host::Registry;
 
@@ -52,7 +52,7 @@ fn appearance_returns_patch() {
     let wasm = test_guest::fixture_or_skip!(test_guest::fixture(), "外观补丁");
     let worker = worker(&wasm, manifest("demo", true, &[])).expect("启动 worker");
     let patch = worker
-        .appearance(&SceneIn::default())
+        .appearance(&SceneIn::default(), Instant::now() + WAIT)
         .expect("没有被跳过")
         .expect("派发成功")
         .expect("有补丁");
@@ -129,7 +129,7 @@ fn js_guest_appearance_is_empty() {
     let wasm = test_guest::fixture_or_skip!(test_guest::js_fixture(), "JS 客人外观");
     let worker = worker(&wasm, manifest("js", true, &[])).expect("启动 worker");
     let patch = worker
-        .appearance(&SceneIn::default())
+        .appearance(&SceneIn::default(), Instant::now() + WAIT)
         .expect("没有被跳过")
         .expect("派发成功");
     assert!(patch.is_none());

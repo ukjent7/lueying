@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, mpsc};
 use std::time::Duration;
 
 use crate::context::ContextProvider;
-use assets::{dict_path, load_dict, load_model, single_instance};
+use assets::{dict_path, load_decision_head, load_dict, load_unified_model, single_instance};
 use lueying_core::features::{CustomPhrases, Prediction, ScriptModule};
 use lueying_core::module::Modules;
 use lueying_core::scheme::Scheme;
@@ -41,7 +41,7 @@ use lueying_server::ext_link::{ExtLink, Handler, Replier, Request as ExtRequest}
 use lueying_server::services::{OutputProvider, PanelProvider};
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, SetEvent};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -65,10 +65,6 @@ fn local_time() -> CivilTime {
 pub(super) struct Session {
     pub(super) engine: Engine,
     pub(super) view: SessionView,
-    /// 停顿重排算出、等下一次 `Sync` 生效的候选顺序。
-    pub(super) settle_pick: Option<crate::settle::SettlePick>,
-    /// 8M 判断无需 25M 的候选版本与上下文代次。
-    pub(super) skip_25m_at: Option<(u64, u64)>,
     /// 候选窗鼠标点选/翻页产生的待写回内容,TSF 的 `Sync` 取走。
     pub(super) ui_reply: Option<Reply>,
     /// 宿主已接管候选绘制;候选窗让位给宿主/读屏。
@@ -157,32 +153,6 @@ pub(super) struct ModeHud {
     pub(super) caret: Option<(i32, i32, i32, i32)>,
 }
 
-/// 界面线程的唤醒事件:请求线程改了候选、徽标或选择面板的数据后触发它,
-/// 界面线程的消息循环据此醒来逐个窗口检查。
-///
-/// `HANDLE` 里的裸指针不自动 Send/Sync;而 SetEvent 是线程安全的内核调用,
-/// 句柄值本身跨线程传递没有共享可变状态。
-#[derive(Clone, Copy)]
-pub(super) struct Wake(HANDLE);
-
-// SAFETY: 只按值传递句柄用于线程安全的内核调用,句柄在进程内不关闭。
-unsafe impl Send for Wake {}
-unsafe impl Sync for Wake {}
-
-impl Wake {
-    /// 建一个自动复位事件;建不出来时退化成空句柄,循环改走定时。
-    pub(super) fn create() -> Self {
-        Self(unsafe { CreateEventW(None, false, false, None) }.unwrap_or_default())
-    }
-
-    /// 触发一次,叫醒界面线程。
-    pub(super) fn set(self) {
-        unsafe {
-            let _ = SetEvent(self.0);
-        }
-    }
-}
-
 pub(super) struct State {
     pub(super) dict: Arc<Dictionary>,
     pub(super) gram: Option<Arc<Gram>>,
@@ -193,8 +163,6 @@ pub(super) struct State {
     pub(super) version: AtomicU64,
     /// 每次中英切换自增,模式徽标据此决定是否重新显示。
     pub(super) hud_serial: AtomicU64,
-    /// 界面线程的唤醒事件;候选、徽标、工具栏与选择面板的数据变了都触发它。
-    pub(super) wake_ui: Wake,
     pub(super) mode_hud: Mutex<Option<ModeHud>>,
     /// 候选窗当前贴光标的上方还是下方;模式徽标据此躲到另一侧。
     pub(super) candidate_above: AtomicBool,
@@ -207,19 +175,12 @@ pub(super) struct State {
     /// 三档降级后实际生效的主词典来源:`pyd`、`tsv` 或 `builtin`。
     pub(super) dict_source: &'static str,
     pub(super) sync_model: Option<Model>,
-    pub(super) settled_model: Option<crate::settle::ModelSource>,
-    pub(super) settled_resident: AtomicBool,
-    /// 8M 按键重排的作业通道;按键只发快照,推理在后台。
+    /// 按键重排的作业通道;按键只发快照,推理在后台。
     pub(super) sync_tx: Option<mpsc::SyncSender<crate::sync_rerank::Job>>,
-    /// 8M 按键同步重排的延迟分布;所有会话共享一份。
+    /// 按键重排的延迟分布;所有会话共享一份。
     pub(super) rerank_sync_metrics: Arc<LatencyMetrics>,
-    /// 25M 停顿重排的延迟分布;所有会话共享一份。
-    pub(super) rerank_settle_metrics: Arc<LatencyMetrics>,
-    pub(super) settle_queue: Option<crate::settle::Queue>,
-    /// 一体化零停顿引擎的 34 维决策头;`unified_rerank` 为真时才有意义。
+    /// 重排决策头。
     pub(super) decision_head: Option<Arc<lueying_rerank::decision::DecisionHead>>,
-    /// 一体化零停顿模式:同步档一次决策完成重排与剪枝,无 25M、无停顿槽。
-    pub(super) unified_rerank: bool,
     /// TSF 读不到左邻文本时交给 UIA 线程补读;队列满时丢新任务。
     pub(super) uia_tx: Option<mpsc::SyncSender<crate::uia::Work>>,
     /// 回落宿主的候选窗锚点查询;独立线程,不排在上下文读取后面。
@@ -270,21 +231,15 @@ pub(crate) fn visual_state() -> Arc<State> {
         conns: Mutex::new(HashMap::new()),
         version: AtomicU64::new(0),
         hud_serial: AtomicU64::new(0),
-        wake_ui: Wake(HANDLE::default()),
         mode_hud: Mutex::new(None),
         candidate_above: AtomicBool::new(false),
         candidate_rect: Mutex::new(None),
         candidate_drawn: rune::Live::new([0.0; 4]),
         active: AtomicU64::new(0),
         sync_model: None,
-        settled_model: None,
-        settled_resident: AtomicBool::new(false),
         sync_tx: None,
         rerank_sync_metrics: Arc::new(LatencyMetrics::default()),
-        rerank_settle_metrics: Arc::new(LatencyMetrics::default()),
-        settle_queue: None,
         decision_head: None,
-        unified_rerank: false,
         uia_tx: None,
         anchor_tx: None,
         fallback_active: Mutex::new(HashMap::new()),
@@ -379,10 +334,9 @@ impl State {
     }
 }
 
-/// 候选窗的数据变了:版本号自增并叫醒界面线程与候选窗。
+/// 候选窗的数据变了:版本号自增并叫醒候选窗。
 pub(super) fn touch_view(state: &State) {
     state.version.fetch_add(1, Ordering::Release);
-    state.wake_ui.set();
     crate::ui::kick_candidate();
     // 输入上下文跟着视图走:隐私门禁与热键的 when 判断在宿主侧用它。
     let active = state.active_published();
@@ -396,7 +350,6 @@ pub(super) fn touch_view(state: &State) {
 /// 模式徽标该刷新了。
 pub(super) fn touch_hud(state: &State) {
     state.hud_serial.fetch_add(1, Ordering::Release);
-    state.wake_ui.set();
     // 候选窗与徽标是独立 overlay,各自要叫醒。
     crate::ui::kick_hud();
 }
@@ -517,32 +470,10 @@ pub(super) fn real_main() {
         return;
     };
     let memory = crate::residency::Budget::start();
-    // 三档降级:二进制(mmap 零解析) → 文本(兼容旧数据) → 内置迷你词库。
-    // 对应 WeType 的 "safe mode, just load buildin dict":词典坏了输入法仍可用。
-    // `main.pyd4` / `main.pyd` / `main.tsv` 查询接口相同,谁在都能启动;
-    // 打包时优先放 `.pyd4`(6.62 MiB,等价性已验,同质量),`main.pyd`(21.50)
-    // 只为旧版本回滚保留。PYD3 已退役:读路径删除,回滚档要先转成 PYD4
-    // (`dict/scripts/pyd4.py`)。
-    let loaded = ["main.pyd4", "main.pyd", "main.tsv"]
-        .iter()
-        .find_map(|name| {
-            dict_path(name)
-                .and_then(load_dict)
-                .map(|dict| (dict, *name))
-        });
-    let (dict, dict_source) = match loaded {
-        Some((dict, name)) => (
-            dict,
-            if name == "main.tsv" {
-                "tsv"
-            } else if name == "main.pyd4" {
-                "pyd4"
-            } else {
-                "pyd"
-            },
-        ),
+    let (dict, dict_source) = match dict_path("main.pyd4").and_then(load_dict) {
+        Some(dict) => (dict, "pyd4"),
         None => {
-            println!("主词典缺失或损坏,退回内置迷你词库");
+            println!("主词典缺失或损坏，使用内置迷你词库");
             (Dictionary::builtin(), "builtin")
         }
     };
@@ -567,46 +498,8 @@ pub(super) fn real_main() {
     if let Some(path) = &config_path {
         println!("配置 ← {}", path.display());
     }
-    // 单模型档不读取另一组文件;缺失或损坏时保留词频候选。
-    use config::RerankModels::{Only8M, Only25M, Unified};
-    let mut unified_rerank = false;
-    let mut decision_head = None;
-    let (sync_model, settled_model) = if app_config.rerank_models == Unified {
-        match assets::load_unified_model() {
-            Some(model) => {
-                unified_rerank = true;
-                decision_head = assets::load_decision_head();
-                println!(
-                    "重排模式: 一体化零停顿 (决策头={})",
-                    decision_head.is_some()
-                );
-                (Some(model), None)
-            }
-            None => {
-                // 一体化模型未安装(如开发机只有旧档):退回双模型旧架构。
-                println!("一体化重排模型缺失,退回 8M+25M 旧架构");
-                (
-                    load_model("rerank-8m"),
-                    crate::settle::ModelSource::open(app_config.rerank_25m_idle_secs),
-                )
-            }
-        }
-    } else {
-        (
-            (app_config.rerank_models != Only25M)
-                .then(|| load_model("rerank-8m"))
-                .flatten(),
-            (app_config.rerank_models != Only8M)
-                .then(|| crate::settle::ModelSource::open(app_config.rerank_25m_idle_secs))
-                .flatten(),
-        )
-    };
-    let settled_resident = AtomicBool::new(matches!(
-        settled_model,
-        Some(crate::settle::ModelSource::Preloaded(_))
-    ));
-    // 一体化模式没有停顿槽:即使同步档在场也不建 25M 的 settle 队列。
-    let settle_available = !unified_rerank && (settled_model.is_some() || sync_model.is_some());
+    let sync_model = load_unified_model();
+    let decision_head = sync_model.as_ref().and_then(|_| load_decision_head());
     // 用户词库是可选数据:读不到就从空开始,坏行跳过。
     let user_path = crate::user_store::path();
     let user = Arc::new(RwLock::new(match &user_path {
@@ -632,13 +525,10 @@ pub(super) fn real_main() {
     let scheme = lueying_core::schemes::scheme(app_config.scheme, app_config.aux);
     let prediction = Arc::new(Prediction::with_enabled(app_config.predict));
     let script = Arc::new(ScriptModule::new(app_config.script()));
-    let settle_queue = settle_available.then(crate::settle::Queue::new);
     let (sync_tx, sync_rx) = mpsc::sync_channel(1);
     let sync_tx = sync_model.as_ref().map(|_| sync_tx);
     let (uia_tx, uia_rx) = mpsc::sync_channel::<crate::uia::Work>(4);
     let (anchor_tx, anchor_rx) = mpsc::channel();
-    // 界面线程与所有窗口共用一个唤醒事件;建不出事件时循环退化成定时轮询。
-    let wake_ui = Wake::create();
     let panel_service = Arc::new(lueying_server::services::PanelProvider::new());
     let ext = Arc::new(spawn_ext_host(
         Arc::clone(&panel_service),
@@ -658,21 +548,15 @@ pub(super) fn real_main() {
         conns: Mutex::new(HashMap::new()),
         version: AtomicU64::new(0),
         hud_serial: AtomicU64::new(0),
-        wake_ui,
         mode_hud: Mutex::new(None),
         candidate_above: AtomicBool::new(false),
         candidate_rect: Mutex::new(None),
         candidate_drawn: rune::Live::new([0.0; 4]),
         active: AtomicU64::new(0),
         sync_model,
-        settled_model,
-        settled_resident,
         decision_head,
-        unified_rerank,
         rerank_sync_metrics: Arc::new(LatencyMetrics::default()),
-        rerank_settle_metrics: Arc::new(LatencyMetrics::default()),
         sync_tx,
-        settle_queue,
         uia_tx: Some(uia_tx),
         anchor_tx: Some(anchor_tx),
         fallback_active: Mutex::new(HashMap::new()),
@@ -699,14 +583,10 @@ pub(super) fn real_main() {
         // 外观补丁到达:叫醒候选窗重绘。状态对象只弱引用,不随宿主连接成环。
         let weak = Arc::downgrade(&state);
         state.ext.on_patch(move || {
-            if let Some(state) = weak.upgrade() {
-                state.wake_ui.set();
+            if let Some(_state) = weak.upgrade() {
                 crate::ui::kick_candidate();
             }
         });
-    }
-    if state.settle_queue.is_some() {
-        crate::settle::spawn(Arc::clone(&state));
     }
     if state.sync_tx.is_some() {
         crate::sync_rerank::spawn(Arc::clone(&state), sync_rx);
@@ -851,14 +731,13 @@ fn apply_context(state: &State, session: u64, s: &mut Session, text: &str) {
     if s.engine.composition().is_none() {
         return;
     }
-    // 用户已经翻页/移动高亮时不再改变候选顺序;仍要撤掉旧停顿任务。
+    // 用户已经翻页或移动高亮时不再改变候选顺序。
     if s.engine.page() == 0 && s.engine.highlight() == 0 {
         crate::sync_rerank::schedule(state, session, s);
         refresh_view(s);
         // 在途的按键应答/点选待写回里还是重排前的内联文本。
         sync_pending(s);
     }
-    crate::settle::schedule(state, session, s);
 }
 
 /// UIA 线程读完左邻文本后调用;会话、代次或引擎上下文过期就丢弃。

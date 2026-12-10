@@ -13,11 +13,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lueying_ext::proto::candidate::CandidateState;
-use lueying_ext::proto::link::{Context, ToHost, ToServer, decode, encode};
+use lueying_ext::proto::link::{Context, PATCH_TIMEOUT, ToHost, ToServer, decode, encode};
 use lueying_ext::proto::{SceneIn, ScenePatch};
 
-/// 外观补丁的有效期:超过它还没回来的补丁对应的画面已经过时,直接丢弃。
-pub const PATCH_TIMEOUT: Duration = Duration::from_secs(1);
 /// 重拉宿主前的等待,避免宿主反复起不来时打满 CPU。
 const RESTART: Duration = Duration::from_millis(500);
 

@@ -1,9 +1,9 @@
 //! 组句内联下划线:TSF 显示属性协议(GUID → atom 写进范围的 GUID_PROP_ATTRIBUTE 属性)。
 
 use core::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::{E_INVALIDARG, S_FALSE};
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::TextServices::{
     CLSID_TF_CategoryMgr, GUID_PROP_ATTRIBUTE, IEnumTfDisplayAttributeInfo,
@@ -11,7 +11,7 @@ use windows::Win32::UI::TextServices::{
     ITfDisplayAttributeInfo_Impl, ITfRange, TF_ATTR_INPUT, TF_CT_NONE, TF_DA_COLOR,
     TF_DISPLAYATTRIBUTE, TF_LS_DOT,
 };
-use windows::core::{BSTR, Error, GUID, Result, implement};
+use windows::core::{BSTR, Error, GUID, Result, create_instance, implement};
 
 use crate::log;
 
@@ -56,8 +56,7 @@ fn guid_atom() -> Result<u32> {
     if cached != 0 {
         return Ok(cached);
     }
-    let manager: ITfCategoryMgr =
-        unsafe { CoCreateInstance(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)? };
+    let manager: ITfCategoryMgr = create_instance(&CLSID_TF_CategoryMgr)?;
     let atom = unsafe { manager.RegisterGUID(&GUID_ATTR_INPUT)? };
     ATOM.with(|a| a.set(atom));
     Ok(atom)
@@ -98,12 +97,12 @@ impl ITfDisplayAttributeInfo_Impl for AttributeInfo_Impl {
 
 #[implement(IEnumTfDisplayAttributeInfo)]
 struct AttributeEnum {
-    done: Cell<bool>,
+    done: AtomicBool,
 }
 
 pub(crate) fn enumerator() -> IEnumTfDisplayAttributeInfo {
     AttributeEnum {
-        done: Cell::new(false),
+        done: AtomicBool::new(false),
     }
     .into()
 }
@@ -111,7 +110,7 @@ pub(crate) fn enumerator() -> IEnumTfDisplayAttributeInfo {
 impl IEnumTfDisplayAttributeInfo_Impl for AttributeEnum_Impl {
     fn Clone(&self) -> Result<IEnumTfDisplayAttributeInfo> {
         Ok(AttributeEnum {
-            done: Cell::new(self.done.get()),
+            done: AtomicBool::new(self.done.load(Ordering::Relaxed)),
         }
         .into())
     }
@@ -126,9 +125,8 @@ impl IEnumTfDisplayAttributeInfo_Impl for AttributeEnum_Impl {
             return Err(E_INVALIDARG.into());
         }
         let mut fetched = 0u32;
-        if ulcount >= 1 && !self.done.get() {
-            unsafe { *rginfo = Some(info()) };
-            self.done.set(true);
+        if ulcount >= 1 && !self.done.swap(true, Ordering::Relaxed) {
+            unsafe { rginfo.write(Some(info())) };
             fetched = 1;
         }
         if !pcfetched.is_null() {
@@ -143,7 +141,7 @@ impl IEnumTfDisplayAttributeInfo_Impl for AttributeEnum_Impl {
     }
 
     fn Reset(&self) -> Result<()> {
-        self.done.set(false);
+        self.done.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -153,9 +151,8 @@ impl IEnumTfDisplayAttributeInfo_Impl for AttributeEnum_Impl {
         if ulcount == 0 {
             return Ok(());
         }
-        let remaining = usize::from(!self.done.get());
-        self.done.set(true);
-        if ulcount as usize <= remaining {
+        let remaining = u32::from(!self.done.swap(true, Ordering::Relaxed));
+        if ulcount <= remaining {
             Ok(())
         } else {
             Err(Error::from(S_FALSE))

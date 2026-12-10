@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use crate::proto::candidate::CandidateState;
 use crate::proto::{SceneIn, ScenePatch};
 
+/// 外观一帧的有效期，服务端和宿主共用。
+pub const PATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// 输入上下文:隐私门禁与热键 `when` 判断用。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Context {

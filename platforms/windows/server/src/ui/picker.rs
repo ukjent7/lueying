@@ -253,15 +253,15 @@ pub(super) fn window_spec(jobs: Receiver<PanelJob>) -> WindowSpec<Picker> {
                 }
             }),
     )
-    .options(WindowOptions {
-        transparent: true,
-        borderless: true,
-        always_on_top: true,
-        visible: false,
-        resizable: false,
-        min_size: Some((0.0, 0.0)),
-        ..Default::default()
-    })
+    .options(
+        WindowOptions::default()
+            .transparent(true)
+            .borderless(true)
+            .always_on_top(true)
+            .visible(false)
+            .resizable(false)
+            .min_size((0.0, 0.0)),
+    )
 }
 
 /// 把窗口句柄存进静态;install 的投递端靠它们叫醒与摆位。

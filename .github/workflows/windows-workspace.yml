@@ -42,18 +42,13 @@ jobs:
       - name: Build native workspace
         run: cargo build --workspace --exclude lueying-tsf --target x86_64-pc-windows-msvc --locked
       - name: Install wasm-tools
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: wasm-tools
       - name: Build Rust component test fixtures
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $manifest = 'crates/ext/tests/fixture-guest/Cargo.toml'
-          $wasm = 'target/fixture_guest.wasm'
-          python tools/cargo_artifact.py --output $wasm fixture_guest.wasm -- --release --manifest-path $manifest --target wasm32-unknown-unknown
-          wasm-tools component new $wasm -o target/fixture-a.wasm
-          python tools/cargo_artifact.py --output $wasm fixture_guest.wasm -- --release --manifest-path $manifest --target wasm32-unknown-unknown --features variant-b
-          wasm-tools component new $wasm -o target/fixture-b.wasm
+          python tools/build_wasm.py fixture-a fixture-b
           "LUEYING_FIXTURE_WASM=$PWD/target/fixture-a.wasm" >> $env:GITHUB_ENV
           "LUEYING_FIXTURE_B_WASM=$PWD/target/fixture-b.wasm" >> $env:GITHUB_ENV
       - name: Test native workspace without interactive desktop

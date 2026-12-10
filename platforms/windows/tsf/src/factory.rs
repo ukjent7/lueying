@@ -50,3 +50,23 @@ impl IClassFactory_Impl for ClassFactory_Impl {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::E_NOINTERFACE;
+    use windows::Win32::System::Com::IAgileObject;
+    use windows::Win32::UI::TextServices::{ITfKeyEventSink, ITfTextInputProcessorEx};
+    use windows::core::init_sta;
+
+    #[test]
+    fn factory_creates_an_apartment_bound_text_service() {
+        let _apartment = init_sta().unwrap();
+        let factory: IClassFactory = ClassFactory::new().into();
+        let service: ITfTextInputProcessorEx = unsafe { factory.CreateInstance(None) }.unwrap();
+
+        assert!(service.cast::<ITfKeyEventSink>().is_ok());
+        let result = service.cast::<IAgileObject>();
+        assert!(matches!(result, Err(error) if error.code() == E_NOINTERFACE));
+    }
+}

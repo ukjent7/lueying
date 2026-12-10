@@ -6,7 +6,7 @@
 
 - **解码**：全拼与主流双拼（小鹤、自然码、微软、搜狗），音节图与词图解码，支持整句输入。
 - **排序**：词频、语法搭配与语言模型重排的多层排序，并随选词自学习。
-- **界面**：Direct2D 无焦点候选窗，适配高对比度与「减少动态效果」。
+- **界面**：Rune 渲染的无焦点候选窗，适配高对比度与「减少动态效果」。
 - **扩展**：Wasm 沙箱扩展与原生扩展，权限需用户同意后生效。
 - **隐私**：词典、词库与配置默认只存本机。核心输入不联网。
 
@@ -33,6 +33,8 @@ Windows 是主要平台。
 CI 固定使用 [huacnlee/cargo](https://huacnlee.github.io/cargo/zh-CN/) 的版本，编译器仍由 `rust-toolchain.toml` 选择。本地一律用同一入口：`python tools/cargo_fork.py check --workspace --locked`。构建命令和产物都在项目范围内，入口下载并校验固定版本。确实要让默认 `cargo` 就是这一版时，去上面的官方文档按版本号安装，**不要**用 `curl … | sh`：那条路下载的脚本没有版本校验，等于把机器上的 cargo 交给一条远程管道。
 
 这个分支把构建缓存放到 Cargo 的共享目录，项目的最终产物仍在各自的 `target`。使用该分支时，实验成果和需要长期保留的产物应放在构建目录之外。CI 从 Cargo 的结构化构建消息取得 TSF DLL，静态 CRT 和 Inno Setup 注册步骤照常执行。
+
+在仓库根目录运行 `python tools/build_wasm.py official` 可构建三款官方扩展。运行 `python tools/build_wasm.py fixture-a fixture-b` 可生成宿主测试组件。这个入口与 CI 共用，需要 `PATH` 上有 Cargo 和 `wasm-tools`。
 
 ## 许可证
 
