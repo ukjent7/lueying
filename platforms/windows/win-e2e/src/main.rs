@@ -12,20 +12,39 @@ fn main() {
     {
         let mut args = std::env::args_os().skip(1);
         match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
-            None => imp::run(),
-            Some("install") => install::run(args),
+            None => {
+                imp::run();
+                finish(0);
+            }
+            Some("install") => {
+                install::run(args);
+                finish(0);
+            }
             Some("installed-typing") => {
                 if let Err(error) = imp::installed_typing() {
                     eprintln!("{error}");
-                    std::process::exit(1);
+                    finish(1);
                 }
+                finish(0);
             }
             Some(other) => {
                 eprintln!("未知测试命令：{other}");
-                std::process::exit(2);
+                finish(2);
             }
         }
     }
+}
+
+/// 测试进程退出时，TSF/COM 的后台线程可能与 Rust TLS 销毁竞态，导致报告已 PASS
+/// 却以 0xC0000409 结束。报告落盘后直接结束进程，只用于测试 harness。
+#[cfg(windows)]
+fn finish(code: i32) -> ! {
+    use std::io::Write as _;
+    let mut stdout = std::io::stdout();
+    let _ = stdout.flush();
+    let mut stderr = std::io::stderr();
+    let _ = stderr.flush();
+    std::process::exit(code);
 }
 
 #[cfg(windows)]

@@ -332,6 +332,8 @@ jobs:
       # 一项 Windows 验证就往 YAML 里加一步。
       - name: Windows 全链路 E2E
         if: (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main') && steps.build.outcome == 'success' && steps.build_e2e.outcome == 'success'
+        # 实测 8m50s–13m16s；卡住时 20 分钟兜底，不再陪跑整条 Windows job。
+        timeout-minutes: 20
         shell: pwsh
         env:
           LUEYING_NO_UIACCESS: "1"
@@ -462,6 +464,8 @@ jobs:
           ls -lh dist/lueying-*-setup.exe
       - name: 验证实际发布安装包
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+        # 全新安装和覆盖升级各跑一次，安装器内部已有单项超时；这里再兜一层。
+        timeout-minutes: 15
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
