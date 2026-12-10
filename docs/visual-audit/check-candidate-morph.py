@@ -15,7 +15,13 @@ def read_tracks(path, *, with_hits=False):
             frame = json.loads(line)
             for meta in frame.get("m", []):
                 leaf = meta["nm"].rsplit("/", 1)[-1]
-                name = "selected-cell" if leaf.startswith("cell-0-4-") else leaf
+                # 槽位 key 是 cell-0-4;旧轨迹还带正文后缀 cell-0-4-略映。
+                # 不能用 startswith("cell-0-4"),否则会误认 cell-0-40。
+                name = (
+                    "selected-cell"
+                    if leaf == "cell-0-4" or leaf.startswith("cell-0-4-")
+                    else leaf
+                )
                 if name in (*keys, "selected-cell"):
                     if name in ids:
                         raise ValueError(f"{name} remounted in frame {len(frames)}")
@@ -35,17 +41,28 @@ def center(rect):
     return x + w / 2, y + h / 2
 
 
+def check_selection(frames):
+    max_error = 0
+    for i, frame in enumerate(frames):
+        x, y, w, h = frame["face"]
+        cell_x, cell_y, cell_w, cell_h = frame["selected-cell"]
+        error = max(
+            abs(x - cell_x), abs(y - cell_y),
+            abs((x + w) - (cell_x + cell_w)), abs((y + h) - (cell_y + cell_h)),
+        )
+        if error > 1:
+            raise ValueError(f"The capsule left the selected cell's bounds in frame {i}")
+        max_error = max(max_error, error)
+    return max_error
+
+
 def check_reverse(frames, *, above=False, reduced=False):
     bodies = [f["body"] for f in frames]
     edge = bodies[0][1] + (bodies[0][3] if above else 0)
     edge_error = max(abs(y + (h if above else 0) - edge) for _, y, _, h in bodies)
-    selection_error = max(
-        abs(a - b)
-        for f in frames
-        for a, b in zip(center(f["face"]), center(f["selected-cell"]))
-    )
-    if edge_error > 1 or selection_error > 1:
-        raise ValueError("The anchored edge or the selection drifted")
+    selection_error = check_selection(frames)
+    if edge_error > 1:
+        raise ValueError("The anchored edge drifted")
     for i, frame in enumerate(frames):
         if any(abs(a - b) > 1 for a, b in zip(frame["rail-hit"], frame["chev-surface"])):
             raise ValueError(f"The rail hit target left its surface in frame {i}")
@@ -76,9 +93,7 @@ def check_reverse(frames, *, above=False, reduced=False):
 
 def check(frames):
     heights = [f["chev-surface"][3] for f in frames]
-    widths = [f["face"][2] for f in frames]
-    # The fixture opens at .25s, closes at 1s, then rests. The rail travels
-    # monotonically, while the selected fill intentionally overshoots in both directions.
+    # The fixture opens at .25s, closes at 1s, then rests.
     narrow, wide = heights[0], heights[57]
     if wide - narrow < 100 or abs(heights[-1] - narrow) > 0.5:
         raise ValueError("The rail did not grow from and return to the cap")
@@ -86,16 +101,17 @@ def check(frames):
         steps = [(b - a) * sign for a, b in zip(segment, segment[1:])]
         if min(steps) < -0.5 or max(steps) > (wide - narrow) / 2 or sum(s > 1 for s in steps) < 4:
             raise ValueError("The rail snapped or reversed before reaching its endpoint")
-    if not (max(widths[16:58]) > widths[57] + 2 and min(widths[60:]) < widths[0] - 2
-            and abs(widths[-1] - widths[0]) <= 0.5):
-        raise ValueError("The capsule lost its stretch, compression, or resting width")
+    selection_error = check_selection(frames)
     for i, f in enumerate(frames):
-        for key, target in [("face", center(f["selected-cell"])),
-                            ("chev-left", center(frames[0]["chev-left"])),
-                            ("chev-right", center(frames[0]["chev-right"]))]:
-            if any(abs(a - b) > 1 for a, b in zip(center(f[key]), target)):
+        for key in ("chev-left", "chev-right"):
+            # An upward opening moves the panel and its arrow together.
+            x, y = center(f[key])
+            start_x, start_y = center(frames[0][key])
+            dx = f["body"][0] - frames[0]["body"][0]
+            dy = f["body"][1] - frames[0]["body"][1]
+            if max(abs(x - start_x - dx), abs(y - start_y - dy)) > 1:
                 raise ValueError(f"{key} left its centre in frame {i}")
-    print(f"{len(frames)} frames: continuous rail, elastic fill, fixed arrow pivots, aligned selection")
+    print(f"{len(frames)} frames: continuous rail, fixed arrow pivots, selection drift {selection_error:.2f} pt")
 
 
 if __name__ == "__main__":

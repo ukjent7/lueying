@@ -54,8 +54,7 @@ pub(super) fn view(s: &Candidate, cx: &mut rune::Cx<Candidate>) -> El {
         .absolute(bx, by)
         .w(w)
         .h(h)
-        // key 锚定 key 路径:sel/格子的 keyed 祖先两侧一致,条↔棋盘
-        // 是同一节点——sel 才能持久化做矩形渐变拉伸。
+        // 条↔棋盘共用 keyed 祖先,选中胶囊和格子可以沿用各自的节点。
         .key("body")
         .hit()
         .drawn_rect_into(&s.state.candidate_drawn)
@@ -89,7 +88,7 @@ pub(super) fn view(s: &Candidate, cx: &mut rune::Cx<Candidate>) -> El {
             .is_some_and(|last| last.view.candidates.get(*gidx) == Some(text))
         && menu_rect(*gidx, s, geom).is_some()
     {
-        root = root.child(menu_card(s, geom, &look, *gidx, text));
+        root = root.child(menu_card(s, geom, &look, *gidx));
     }
     root
 }
@@ -98,9 +97,8 @@ pub(super) fn view(s: &Candidate, cx: &mut rune::Cx<Candidate>) -> El {
 fn content(s: &Candidate, geom: &Geom, look: &Look) -> El {
     let meas: &dyn Measure = s;
     // 条与棋盘共用同一层视口:格子与字的父路径两侧一致,key 才能跨翻转
-    // 持久——同一候选在条/棋盘间是同一条 keyed 矩形轨迹,与选中胶囊同轴
-    // 同曲线;只在棋盘出现的槽位原地进出。形态切换的提交里视口走
-    // instant_changes,控件与其它内容同帧落位,格子显式回到动画车道。
+    // 持久。选中胶囊和选中格共用一条曲线,只在棋盘出现的槽位原地进出。
+    // 形态切换时视口即时落位,格子显式启用动画。
     let expanded = geom.spec.expand && matches!(geom.spec.layout, Layout::Wrap);
     // 只有普通动效里的条→棋盘切换让新进场格子延迟淡入:持久格子立即
     // 飞行,棋盘滚动、减动效与静态快照都不等待。
@@ -145,14 +143,16 @@ fn content(s: &Candidate, geom: &Geom, look: &Look) -> El {
                 label,
             )
             .paint_order(i16::from(candidate.selected));
-            let cell = if candidate.selected {
+            let held = slot_above_capsule(s, candidate.index);
+            let cell = if candidate.selected || held {
                 // 选中格提到胶囊上方:邻居格仍垫在胶囊下,形变途中不会
-                // 出现白字压在蓝底上;选中字自身保持可读。
+                // 出现白字压在蓝底上;选中字自身保持可读。刚离开的那一格
+                // 在胶囊飞走前也留在上面,否则字会被蓝底盖没。
                 cell.raise()
             } else {
                 cell
             };
-            let cell = if reveal_new && !candidate.selected {
+            let cell = if reveal_new && !candidate.selected && !held {
                 // asymmetric 沿用插入侧的弹簧对;退出单拍改成 NONE,收起时
                 // 棋盘-only 格子当帧消失,不留全亮残影。
                 let mut transition =
@@ -214,31 +214,20 @@ fn content(s: &Candidate, geom: &Geom, look: &Look) -> El {
     // 压在胶囊上;选中格自己 raise 到胶囊上方。
     stage = stage.child(viewport);
     if let Some(rect) = s.fx.sel_rect {
-        // 中心载体沿用原 keyed 身份并与文字走同一条 SETTLE 矩形轨迹;
-        // 真实胶囊是它居中溢出的子节点,形态切换时只有尺寸走一段有意
-        // 过冲的弹簧,横向长距离飞行不被拉成果冻。
-        let local = Rect::from_xywh(
-            -rect.width() * 0.5,
-            -rect.height() * 0.5,
-            rect.width(),
-            rect.height(),
-        );
-        let elastic = s.fx.form_changed && !s.fx.reduce && !look.high_contrast && s.effects();
-        let face_motion = if elastic {
-            Spring::new(0.26, 0.42)
-        } else {
-            motion::SETTLE
-        };
-        let mut capsule = lueying_server::candidate_panel::selected_face(local, scale, look);
+        // 位置与尺寸一起走选中格的 SETTLE 曲线,让胶囊两侧贴住格子。
+        let mut capsule = lueying_server::candidate_panel::selected_face(rect, scale, look)
+            .key("face")
+            .motion(motion::SETTLE)
+            .transition(Transition::none());
         if !expanded && let Some(index) = geom.spec.items.iter().position(|item| item.selected) {
             // 序号画在胶囊自己的圆角裁剪内:换页/形变时跟随蓝底,
             // 不会像选中格里的序号那样跨到蓝边外。
-            capsule = capsule.clip_rounded(panel::capsule_radius(local.width(), local.height()));
+            capsule = capsule.clip_rounded(panel::capsule_radius(rect.width(), rect.height()));
             capsule = capsule.child(
                 text(format!("{}", index + 1))
                     .absolute(
                         panel::ITEM_PAD * scale,
-                        panel::ink_y(local.height(), geom.metrics.small),
+                        panel::ink_y(rect.height(), geom.metrics.small),
                     )
                     .w(20.0 * scale)
                     .key("sel-index")
@@ -248,32 +237,19 @@ fn content(s: &Candidate, geom: &Geom, look: &Look) -> El {
                     .a11y_hidden(),
             );
         }
-        let capsule = if elastic {
-            capsule.motion_intent(rune::MotionIntent::BOUNCE)
-        } else {
-            capsule
-        };
-        let carrier = el()
-            .key(format!("sel-{}", s.comp))
-            .absolute(rect.center_x(), rect.center_y())
-            .w(0.0)
-            .h(0.0)
-            .motion(motion::SETTLE)
-            .transition(Transition::none());
-        stage = stage.child(
-            carrier.child(
-                capsule
-                    .key("face")
-                    .frame_motion(face_motion)
-                    .transition(Transition::none()),
-            ),
-        );
+        stage = stage.child(capsule);
     }
     // 控制轨不属于页面内容,翻页时保持不动。
     let mut layer = el().w_full().h_full();
     layer = layer.child(stage);
     layer = layer.child(control_tree(s, geom, look));
     layer
+}
+
+/// 胶囊飞行途中,上一格还要画在蓝底上面。
+fn slot_above_capsule(s: &Candidate, gidx: usize) -> bool {
+    s.fx.lifted
+        .is_some_and(|(slot, until)| slot == gidx && s.fx.now < until)
 }
 
 /// 一个候选格的布局事实:矩形、页内序号、全列表序号与悬停态。
@@ -302,13 +278,16 @@ fn item_frame(s: &Candidate, look: &Look, item: &Item, at: &Cell) -> El {
         .role("button")
         .label(item.text.clone())
         // key 持久身份:无 key 的格子 id 会被回收,撞上退出中节点的
-        // id 就继承它在途的动画位置。同一 comp/全局序号/正文在条↔棋盘
-        // 是同一节点;视口即时落位时,格子显式回到 animated 车道,与
-        // 选中胶囊共用 SETTLE 矩形轨迹。transition 关闭,进出不叠淡影。
-        .key(format!("cell-{}-{gidx}-{}", s.comp, item.text))
+        // id 就继承它在途的动画位置。同一 comp/全局序号在条↔棋盘是
+        // 同一格;正文不写进 key,换字只重挂字节点。裁成胶囊,淡出的
+        // 旧字停在格子里,不会画到蓝底外面。视口即时落位时,格子显式
+        // 回到 animated 车道,与选中胶囊共用 SETTLE 矩形轨迹。
+        // transition 关闭,格子进出不叠淡影。
+        .key(format!("cell-{}-{gidx}", s.comp))
         .animated_changes()
         .motion(motion::SETTLE)
         .transition(Transition::none())
+        .clip_rounded(rect.height() * 0.5)
         .paint_order(i16::from(item.selected))
         .press_on_down()
         .on_press(move |s: &mut Candidate| s.pick_slot(index));
@@ -326,8 +305,9 @@ fn item_frame(s: &Candidate, look: &Look, item: &Item, at: &Cell) -> El {
             cell.border(1.0, Color::TRANSPARENT).hover_border(hover)
         };
     }
-    if item.selected {
+    if item.selected || slot_above_capsule(s, gidx) {
         // 与棋盘同一层序:选中字提到胶囊上方,邻居文字留在胶囊下面。
+        // 上一格在胶囊飞出它的范围之前也保持抬起。
         cell = cell.raise();
     }
     cell
@@ -588,14 +568,14 @@ fn control_tree(s: &Candidate, geom: &Geom, look: &Look) -> El {
 /// focus_highlight(NSMenu 同款)。回落回调也经 send_pointer 进 Rune
 /// 原生命中管线,悬停与点击都由元素树处理;menu_rect 只负责判断锚格
 /// 是否还在本页,菜单若已失效就整棵不挂。
-fn menu_card(s: &Candidate, geom: &Geom, look: &Look, gidx: usize, text_: &str) -> El {
+fn menu_card(s: &Candidate, geom: &Geom, look: &Look, gidx: usize) -> El {
     let scale = geom.metrics.scale();
     let w = 116.0 * scale;
     let h = panel::menu_height(&geom.metrics);
     let tint = rgb(look.palette.hover);
     let card = col()
         .anchored(
-            format!("cell-{}-{gidx}-{text_}", s.comp),
+            format!("cell-{}-{gidx}", s.comp),
             Side::Bottom,
             Align::Start,
             0.0,

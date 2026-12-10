@@ -13,8 +13,7 @@ pub mod lens;
 pub mod preview;
 pub mod preview_fx;
 
-/// 活玻璃面板内部背板的少量亮度采样:只供候选字墨色自适应,
-/// 不参与棱缘环境光,也不回读 GPU 纹理。
+/// 活玻璃面板内部背板的少量亮度采样,供箭头、滚动滑块和悬停轮廓换色。
 #[derive(Default)]
 pub struct GlassInk(u32);
 
@@ -109,11 +108,10 @@ impl Look<'_> {
         })
     }
 
-    pub fn word_ink(&self, r: Rect, selected: bool, small: bool) -> Color {
+    /// 玻璃有烟熏底,候选字直接用面板调色板。
+    pub fn word_ink(&self, selected: bool, small: bool) -> Color {
         if selected {
             self.selected_ink
-        } else if self.dark_at(r) {
-            rgb(0x141518)
         } else if small && !self.high_contrast {
             rgb(self.palette.text_tertiary)
         } else {
@@ -122,8 +120,10 @@ impl Look<'_> {
     }
 
     pub fn control_ink(&self, rect: Rect) -> Color {
-        if self.high_contrast || self.dark_at(rect) {
-            self.word_ink(rect, false, false)
+        if self.dark_at(rect) {
+            rgb(0x141518)
+        } else if self.high_contrast {
+            rgb(self.palette.text)
         } else {
             rgb(self.palette.text_secondary)
         }
@@ -269,6 +269,17 @@ pub fn ceramic_fill(face: El, palette: &Palette, stroke: f32, (width, height): (
         .border_gradient(stroke, rgb(palette.border_strong), rgb(palette.border))
 }
 
+/// 同槽换字:旧字淡出、新字淡入,并绕中心轻轻缩放,不做模糊。
+///
+/// `0.96` 与 Rune `Transition::blur_replace` 同一档,落在
+/// `Effect::kit_rules` 规定的 [0.9, 1.1] 里。弹簧用 `motion::pair::SNAP`
+/// (小控件 0.25s 进入 / 0.20s 退出),不另造时长。格子和选中胶囊仍走
+/// SETTLE,所以蓝底贴着字宽一起伸缩。减动效时 Rune 把缩放收成瞬时;
+/// 关闭特效的提交不标 animated,字就当帧换上。
+pub fn word_swap() -> Transition {
+    Transition::scale(0.96).springs(motion::pair::SNAP)
+}
+
 /// 一条带序号的候选行文字。调用方拥有外壳 key、事件与命中;这里只放
 /// 共享的序号、正文与 hint 墨迹,不复制另一套排版规则。
 pub fn indexed_cell(
@@ -285,7 +296,7 @@ pub fn indexed_cell(
     hide_selected_index: bool,
 ) -> El {
     let scale = metrics.scale();
-    let index_ink = look.word_ink(rect, item.selected, true);
+    let index_ink = look.word_ink(item.selected, true);
     let mut cell = frame
         .child(
             text(format!("{}", index + 1))
@@ -312,9 +323,9 @@ pub fn indexed_cell(
                     panel::ink_y(rect.height(), metrics.text),
                 )
                 .key(word_key)
-                .transition(Transition::none())
+                .transition(word_swap())
                 .font(TextStyle::new(metrics.text, 400.0))
-                .color(look.word_ink(rect, item.selected, false))
+                .color(look.word_ink(item.selected, false))
                 .a11y_hidden(),
         );
     if !strip && !item.hint.is_empty() {
@@ -326,7 +337,7 @@ pub fn indexed_cell(
                 .key("hint")
                 .transition(Transition::none())
                 .font(TextStyle::new(metrics.small, 400.0))
-                .color(look.word_ink(rect, item.selected, true)),
+                .color(look.word_ink(item.selected, true)),
         );
     }
     cell

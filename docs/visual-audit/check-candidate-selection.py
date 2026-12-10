@@ -1,4 +1,4 @@
-"""Check Rune traces for stationary text updates and selection across page changes."""
+"""Check Rune traces for same-slot text swaps and selection across page changes."""
 
 import json
 import math
@@ -9,6 +9,7 @@ def check(path, typing):
     live, faces, words, cells = {}, set(), set(), set()
     positions = []
     page_slide = {"left": False, "right": False}
+    saw_motion = False
     width = None
     with open(path, encoding="utf-8") as stream:
         header = json.loads(next(stream))
@@ -61,7 +62,7 @@ def check(path, typing):
                         if rect[0] + rect[2] > width:
                             page_slide["right"] = True
             if typing and frame["quality"]["animating"]:
-                raise ValueError(f"{path}: text-only update started motion at {frame['t']}")
+                saw_motion = True
     if header["hz"] != 60 or len(positions) < 120:
         raise ValueError(f"{path}: expected the complete 60 Hz fixture")
     if typing:
@@ -69,6 +70,11 @@ def check(path, typing):
             raise ValueError(f"{path}: expected seven selected-word replacements")
         if len(set(positions)) < 2:
             raise ValueError(f"{path}: replacement words never changed the selection width")
+        if not saw_motion:
+            raise ValueError(f"{path}: text replacement never animated")
+        # 单字和双字只有两个落点。弹簧途中还会经过中间宽度;直接跳变不会。
+        if len({round(position[2], 1) for position in positions}) < 4:
+            raise ValueError(f"{path}: selection width snapped instead of springing")
     elif not any(w.startswith("word-0-7-") for w in words) or len(set(positions)) <= 4:
         raise ValueError(f"{path}: expected a page change and intermediate selection positions")
     elif not all(page_slide.values()):

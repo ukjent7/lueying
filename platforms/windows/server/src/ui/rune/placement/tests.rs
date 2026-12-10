@@ -87,9 +87,27 @@ fn selection_animates_only_real_spatial_moves() {
 }
 
 #[test]
-fn selection_stays_put_when_only_text_width_changes() {
+fn selection_stays_put_when_nothing_moved() {
     let before = session(0, 1, false, 0);
     let after = session(0, 1, false, 0);
+    assert!(!selection_animates(Some(&before), &after, false));
+}
+
+#[test]
+fn selection_springs_when_the_selected_word_changes() {
+    let mut before = session(0, 1, false, 0);
+    let mut after = session(0, 1, false, 0);
+    before.candidates = vec!["掠影".into(), "我".into()];
+    after.candidates = vec!["掠影".into(), "我们".into()];
+    assert!(selection_animates(Some(&before), &after, false));
+}
+
+#[test]
+fn selection_does_not_fly_when_a_strip_page_replaces_every_word() {
+    let mut before = session(0, 0, false, 0);
+    let mut after = session(1, 0, false, 0);
+    before.candidates = vec!["我".into(), "你".into()];
+    after.candidates = vec!["他".into(), "她".into()];
     assert!(!selection_animates(Some(&before), &after, false));
 }
 

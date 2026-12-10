@@ -28,9 +28,9 @@ pub(super) fn retract(s: &mut Candidate, tx: &mut Tx) {
     publish_state(s, None);
 }
 
-/// 选中矩形变化是否值得走弹簧。换页时选中文字会换身份,横向飞行只会
-/// 让胶囊短暂盖住别的候选;同项文字变宽(我→我们)也必须当场对齐。
-/// 只有同页换选中、形态切换和棋盘滚动才是真正的空间移动。
+/// 选中矩形变化是否值得走弹簧。固定条翻页不飞:胶囊会盖住别的候选,
+/// 那一拍由页级 stage 整页推入。同页换高亮、形态切换、棋盘滚动,
+/// 以及同槽换字把胶囊撑宽或收窄(我→我们),都走弹簧。
 fn selection_animates(
     previous: Option<&SessionView>,
     current: &SessionView,
@@ -39,7 +39,7 @@ fn selection_animates(
     let Some(previous) = previous else {
         return false;
     };
-    // 固定条翻页:内容与选中同帧落位,不跨页飞。
+    // 固定条翻页:内容与选中同帧落在新页里,不跨页飞。
     if !previous.expanded && !current.expanded && previous.page != current.page {
         return false;
     }
@@ -49,11 +49,39 @@ fn selection_animates(
     if form_changed {
         return true;
     }
-    previous.expanded && current.expanded && previous.grid_scroll != current.grid_scroll
+    if previous.expanded && current.expanded && previous.grid_scroll != current.grid_scroll {
+        return true;
+    }
+    previous.candidates.get(previous.highlight) != current.candidates.get(current.highlight)
 }
 
-/// 同步选中胶囊目标。只有真实矩形变化且确实发生空间移动才请求动画;
-/// 文本替换、翻页、首轮与即时模式都同帧对齐。
+/// 当前真正画出来的那一窗候选。横排展开是棋盘滚动窗,其余是当前页。
+fn drawn_range(s: &Candidate, view: &SessionView) -> std::ops::Range<usize> {
+    let (layout, _, _) = place::ui_options(&s.state);
+    let len = view.candidates.len();
+    if view.expanded && matches!(layout, UiLayout::Horizontal) {
+        let start = panel::grid_clamp_scroll(view.grid_scroll, len);
+        start..(start + panel::GRID_MAX).min(len)
+    } else {
+        panel::page_bounds(view.page, view.page_size, len)
+    }
+}
+
+/// 同一形态里,屏幕上的词变了。翻页和条↔棋盘不算:那两拍另有舞台。
+fn visible_words_changed(s: &Candidate, previous: &SessionView, current: &SessionView) -> bool {
+    if !previous.expanded && !current.expanded && previous.page != current.page {
+        return false;
+    }
+    if previous.expanded != current.expanded {
+        return false;
+    }
+    let before = drawn_range(s, previous);
+    let after = drawn_range(s, current);
+    previous.candidates.get(before) != current.candidates.get(after)
+}
+
+/// 同步选中胶囊目标。同页换字即使宽度没变也要播字的淡入;
+/// 翻页、首轮与即时模式不在这里开启动画。
 pub(super) fn sync_selection(
     s: &mut Candidate,
     view: &SessionView,
@@ -62,20 +90,30 @@ pub(super) fn sync_selection(
     instant: bool,
     tx: &mut Tx,
 ) {
+    let previous = s.fx.last.as_ref().map(|last| &last.view);
+    let words_changed = previous.is_some_and(|prev| visible_words_changed(s, prev, view));
     if next != s.fx.sel_rect {
         let animate = !fresh
             && !instant
             && next.is_some()
             && s.fx.sel_rect.is_some()
-            && selection_animates(
-                s.fx.last.as_ref().map(|last| &last.view),
-                view,
-                s.fx.form_changed,
-            );
+            && (selection_animates(previous, view, s.fx.form_changed) || words_changed);
         if animate {
             tx.animated();
+            // 同页换高亮:上一格在胶囊飞走前继续浮在蓝底上。时长就是
+            // 胶囊自己的 SETTLE,不另定。
+            if let Some(prev) = previous
+                && prev.highlight != view.highlight
+            {
+                let hold = f64::from(rune::tok::motion::SETTLE.duration);
+                s.fx.lifted = Some((prev.highlight, s.fx.now + hold));
+                tx.wake_after(Duration::from_secs_f64(hold));
+            }
         }
         s.fx.sel_rect = next;
+    } else if words_changed && !fresh && !instant {
+        // 同宽换字(掠影→略影)胶囊不动,字本身仍要淡入。
+        tx.animated();
     }
 }
 
@@ -92,6 +130,7 @@ pub(super) fn sync_page_slide(s: &mut Candidate, view: &SessionView, tx: &mut Tx
     if changed {
         s.fx.page_epoch = s.fx.page_epoch.wrapping_add(1);
         s.fx.hover = None;
+        s.fx.lifted = None;
         tx.animated();
     }
 }
@@ -137,6 +176,7 @@ pub(super) fn place(s: &mut Candidate, tx: &mut Tx, instant_motion: bool) {
         // 新一次组合重新判断候选窗朝向;候选行数变化时不会上下翻跳。
         s.fx.above = None;
         s.fx.page_epoch = 0;
+        s.fx.lifted = None;
         s.fx.caret_hold = None;
         s.fx.glass_collapse = None;
         s.fx.menu = Menu::Closed;
@@ -256,7 +296,7 @@ pub(super) fn place(s: &mut Candidate, tx: &mut Tx, instant_motion: bool) {
         // 槽位重排后旧的悬停坐标已失效;箭头在棋盘里换了格子。
         s.fx.hover = None;
     }
-    // 同页内选中迁移由胶囊弹簧自己流;换页与文字替换同帧落位。
+    // 同页换高亮、换字由上面的同步开启动画;翻页不飞胶囊。
     // 棋盘滚动起点变化:animated 提交让滑块沿布局弹簧行进去——行进
     // 时后缘欠阻尼,撞端过冲即压缩、回弹复原。poll 引发的提交默认
     // 全部即时落地,必须显式要动画,否则滑块瞬移而原生果冻不播。
