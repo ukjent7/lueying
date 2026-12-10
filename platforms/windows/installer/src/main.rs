@@ -96,7 +96,12 @@ mod imp {
                 let result = args
                     .get(1)
                     .ok_or("缺少待更新的服务路径".to_string())
-                    .and_then(|target| request_update_shutdown(Path::new(target)));
+                    .and_then(|target| {
+                        let target = Path::new(target);
+                        let dir = target.parent().ok_or("服务路径缺少父目录")?;
+                        // 先请求正常退出；仍占用安装目录的进程按路径强制停掉。
+                        stop_installed_processes(dir)
+                    });
                 if let Err(error) = result {
                     trace(&format!("prepare_update: {error}"));
                     std::process::exit(1);
