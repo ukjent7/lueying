@@ -280,6 +280,14 @@ fn real_run(candidate: Option<&Candidate>) -> Result<String, String> {
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default();
+                // Inno 卸载器自己会留下 is-*.tmp 临时文件；不是产品残留。
+                if name.starts_with("is-") && name.ends_with(".tmp") {
+                    let _ = std::fs::remove_file(&file);
+                    if file.exists() {
+                        unexpected.push(file.display().to_string());
+                    }
+                    continue;
+                }
                 if !is_tsf_dll_leftover(&name) {
                     unexpected.push(file.display().to_string());
                     continue;
