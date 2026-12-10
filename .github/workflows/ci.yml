@@ -486,9 +486,7 @@ jobs:
           $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  lueying-$version-setup.exe" | Set-Content -Path "$setup.sha256" -Encoding ascii -NoNewline
           Get-Item $setup | Select-Object Name, Length
-      # 签名更新清单:客户端内置公钥验签后才信镜像与哈希;私钥是 64 位十六进制
-      # 的 Ed25519 种子,存在 LUEYING_SIGN_KEY secret。未配置时只上传不签名清单,
-      # 客户端退回 .sha256 流程。
+      # 配有 Ed25519 种子时发布签名清单；其余版本发布官方安装包与 SHA-256 校验文件。
       - name: 生成签名更新清单
         if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
@@ -496,7 +494,7 @@ jobs:
           LUEYING_SIGN_KEY: ${{ secrets.LUEYING_SIGN_KEY }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          if (-not $env:LUEYING_SIGN_KEY) { throw "缺少发布签名密钥 LUEYING_SIGN_KEY" }
+          if (-not $env:LUEYING_SIGN_KEY) { exit 0 }
           $version = $env:VERSION
           if (-not $version) { throw "缺少 VERSION" }
           $setup = "dist/lueying-$version-setup.exe"
@@ -522,10 +520,16 @@ jobs:
           $tag = $env:GITHUB_REF_NAME
           $setup = "dist/lueying-$version-setup.exe"
           $sha = "$setup.sha256"
-          $assets = @($setup, $sha, "dist/lueying-manifest.json", "dist/lueying-manifest.json.sig")
+          $manifest = "dist/lueying-manifest.json"
+          $signed = Test-Path -LiteralPath "$manifest.sig"
+          $assets = @($setup, $sha)
+          if ($signed) { $assets += @($manifest, "$manifest.sig") }
           # Release 说明用 GitHub 自动生成的提交列表,仓库不再维护 CHANGELOG。
-          gh release view $tag 2>$null | Out-Null
+          $published = gh release view $tag --json assets --jq '.assets[].name' 2>$null
           if ($LASTEXITCODE -eq 0) {
+            if (-not $signed -and $published -contains 'lueying-manifest.json.sig') {
+              throw "重发已签名版本需要发布签名密钥"
+            }
             gh release upload $tag @assets --clobber
           } elseif (($version -split '\+', 2)[0].Contains('-')) {
             # 预发布不能成为 releases/latest,否则稳定版用户会被升级到 beta。
