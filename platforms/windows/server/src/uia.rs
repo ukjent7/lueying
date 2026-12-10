@@ -249,11 +249,16 @@ fn anchor(
     insertion_only: bool,
 ) -> Option<(i32, i32, i32, i32)> {
     let window = HWND(hwnd as usize as *mut c_void);
-    let element = unsafe { automation.GetFocusedElement() }.ok()?;
-    if pid(&element) != Some(host_pid) {
-        return None;
-    }
-    let pattern = text_pattern(&element, host_pid)?;
+    let (element, pattern) = if insertion_only {
+        insertion_source(automation, host_pid, window)?
+    } else {
+        let element = unsafe { automation.GetFocusedElement() }.ok()?;
+        if pid(&element) != Some(host_pid) {
+            return None;
+        }
+        let pattern = text_pattern(&element, host_pid)?;
+        (element, pattern)
+    };
     let rect = if insertion_only {
         insertion_rect(&element, &pattern)?
     } else {
@@ -275,6 +280,88 @@ fn anchor(
         ),
     )?;
     Some(rect)
+}
+
+/// 徽标要的插入点。焦点常常落在文本控件里面的一层，TextPattern 在父级；
+/// 浏览器的焦点元素还可能属于渲染进程，进程号和前台窗口对不上。
+fn insertion_source(
+    automation: &IUIAutomation,
+    host_pid: u32,
+    window: HWND,
+) -> Option<(IUIAutomationElement, IUIAutomationTextPattern)> {
+    let mut window_rect = RECT::default();
+    unsafe { GetWindowRect(window, &mut window_rect) }.ok()?;
+    let window_box = (
+        window_rect.left,
+        window_rect.top,
+        window_rect.right,
+        window_rect.bottom,
+    );
+    if let Some(focused) = unsafe { automation.GetFocusedElement() }.ok() {
+        if password(&focused) {
+            return None;
+        }
+        let same_host = pid(&focused) == Some(host_pid);
+        let on_window =
+            focused_box(&focused).is_some_and(|bounds| element_meets(bounds, window_box));
+        if (same_host || on_window)
+            && let Some(found) = pattern_up(automation, focused, window_box)
+        {
+            return Some(found);
+        }
+    }
+    let element = unsafe { automation.ElementFromHandle(window) }.ok()?;
+    let pattern = text_pattern(&element, host_pid)?;
+    Some((element, pattern))
+}
+
+fn focused_box(element: &IUIAutomationElement) -> Option<(i32, i32, i32, i32)> {
+    let bounds = unsafe { element.CurrentBoundingRectangle() }.ok()?;
+    Some((bounds.left, bounds.top, bounds.right, bounds.bottom))
+}
+
+/// 元素和窗口有重叠。整页文档会比窗口大，不能要求它完全落在窗口里。
+fn element_meets(element: (i32, i32, i32, i32), window: (i32, i32, i32, i32)) -> bool {
+    element.0 < window.2 && element.2 > window.0 && element.1 < window.3 && element.3 > window.1
+}
+
+fn pattern_up(
+    automation: &IUIAutomation,
+    mut element: IUIAutomationElement,
+    window: (i32, i32, i32, i32),
+) -> Option<(IUIAutomationElement, IUIAutomationTextPattern)> {
+    let walker = unsafe { automation.ControlViewWalker() }.ok();
+    // 父链成环时停住，避免锚点线程死循环。正常控件走到文档只有几层。
+    let mut stepped_out = false;
+    for _ in 0..16 {
+        if let Ok(pattern) =
+            unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
+        {
+            if password(&element) {
+                return None;
+            }
+            return Some((element, pattern));
+        }
+        let walker = walker.as_ref()?;
+        let parent = unsafe { walker.GetParentElement(&element) }.ok()?;
+        let bounds = focused_box(&parent)?;
+        if !element_meets(bounds, window) {
+            return None;
+        }
+        // 只允许走上第一个包住整窗的父级（多半是文档），再往上就是桌面。
+        let encloses_window = bounds.0 <= window.0
+            && bounds.1 <= window.1
+            && bounds.2 >= window.2
+            && bounds.3 >= window.3
+            && (bounds.2 - bounds.0 > window.2 - window.0
+                || bounds.3 - bounds.1 > window.3 - window.1);
+        if encloses_window && stepped_out {
+            return None;
+        }
+        stepped_out |= encloses_window;
+        element = parent;
+    }
+    None
 }
 
 /// 矩形是否落在外框内;留 4px 余量给光标下缘的字体下沉。
@@ -302,16 +389,27 @@ fn insertion_rect(
     element: &IUIAutomationElement,
     text: &IUIAutomationTextPattern,
 ) -> Option<(i32, i32, i32, i32)> {
+    // GetCaretRange 在有选区时仍是插入点那一端。isActive 为假只表示它
+    // 可能和系统光标不是同一个（见 MSDN）；这条路径已经没有系统光标。
+    let mut inactive = None;
     if let Ok(pattern) =
         unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id) }
     {
         let mut active = windows::core::BOOL::default();
-        let range = unsafe { pattern.GetCaretRange(&mut active) }.ok()?;
-        if !active.as_bool() {
-            return None;
+        if let Ok(range) = unsafe { pattern.GetCaretRange(&mut active) }
+            && let Ok(array) = unsafe { range.GetBoundingRectangles() }
+            && let Some(rect) = first_rect(array)
+        {
+            if active.as_bool() {
+                return Some(rect);
+            }
+            inactive = Some(rect);
         }
-        return first_rect(unsafe { range.GetBoundingRectangles() }.ok()?);
     }
+    collapsed_selection(text).or(inactive)
+}
+
+fn collapsed_selection(text: &IUIAutomationTextPattern) -> Option<(i32, i32, i32, i32)> {
     let ranges = unsafe { text.GetSelection() }.ok()?;
     if unsafe { ranges.Length() }.ok()? != 1 {
         return None;
