@@ -54,6 +54,38 @@ struct UiEvents {
     id: u32,
 }
 
+/// 分段计时。失败时也能从报告里看出卡在哪一段；成功时用来决定哪些
+/// 兼容性检查可以移到 nightly。
+struct Timing {
+    last: Instant,
+    marks: Vec<(&'static str, Duration)>,
+}
+
+impl Timing {
+    fn new() -> Self {
+        Self {
+            last: Instant::now(),
+            marks: Vec::new(),
+        }
+    }
+
+    fn mark(&mut self, name: &'static str) {
+        let now = Instant::now();
+        self.marks.push((name, now.duration_since(self.last)));
+        self.last = now;
+    }
+
+    fn report(&self) -> String {
+        let total: Duration = self.marks.iter().map(|(_, elapsed)| *elapsed).sum();
+        let mut text = String::from("## E2E 分段耗时\n\n| 阶段 | 耗时 |\n|---|---|\n");
+        for (name, elapsed) in &self.marks {
+            text.push_str(&format!("| {name} | {:.1}s |\n", elapsed.as_secs_f64()));
+        }
+        text.push_str(&format!("| 合计 | {:.1}s |\n", total.as_secs_f64()));
+        text
+    }
+}
+
 #[implement(ITfUIElementSink)]
 struct UiSink {
     events: Arc<Mutex<UiEvents>>,
@@ -435,6 +467,7 @@ fn real_run() -> Result<(String, String), String> {
     }
 
     let result = (|| -> Result<(String, String), String> {
+        let mut timing = Timing::new();
         // 2. 先建宿主窗口并聚焦。TSF 在激活 profile 时需要有一个文档管理器,
         //    否则服务实例刚上线就会被 Deactivate,后续按键全部直通。
         let (hwnd, edit) = create_host_window()?;
@@ -450,6 +483,7 @@ fn real_run() -> Result<(String, String), String> {
         if !wait_for_tsf_focus(Duration::from_secs(3)) {
             return Err("TSF 文档管理器在 3 秒内没有就绪".into());
         }
+        timing.mark("准备（DLL / Server / 窗口 / 焦点）");
 
         // 3. 激活本输入法(本进程)
         let profiles_api: ITfInputProcessorProfiles =
@@ -546,6 +580,7 @@ fn real_run() -> Result<(String, String), String> {
         pump_for(Duration::from_millis(400));
         report_tsf_focus();
         let touch_note = check_touch_layout(&thread_mgr)?;
+        timing.mark("激活 TSF / 触摸布局");
         // SendInput 发给前台窗口;CI 里窗口即使已 Show,也可能没抢到前台。
         let mut foreground = unsafe { GetForegroundWindow() };
         if foreground != hwnd {
@@ -619,9 +654,11 @@ fn real_run() -> Result<(String, String), String> {
         {
             return Err("候选 UI 元素在组合结束后没有 EndUIElement".into());
         }
+        timing.mark("核心打字 / 候选 UI / UIA");
 
         // 4b. 保留键 Ctrl+.:切换中文标点并持久化到 Server 的 config.toml。
         check_preserved_punct(&data)?;
+        timing.mark("标点保留键");
 
         // 5. 单击 Shift 切英文,字母应原样进入 RichEdit;再切回中文验证全局模式。
         tap(0x10)?; // VK_SHIFT
@@ -650,14 +687,19 @@ fn real_run() -> Result<(String, String), String> {
         // 组合里 Ctrl+Backspace 由输入法按音节删除,不能漏给宿主去改文档。
         let segment_note = check_segment_edit(edit, &thread_mgr)?;
         let fullwidth_note = check_fullwidth(edit)?;
+        timing.mark("落定 / 分段编辑 / 全角");
         // 运行期扩展自检:Wasm guest 在 Windows 上加载、派发、隐私拦截。
         let ext_note = check_ext_selftest(&dir)?;
+        timing.mark("扩展自检");
         // 设置窗自检:Rune 组件实例化,页面模型吃得进、关键控件在位。
         let settings_note = settings_selftest(&dir)?;
+        timing.mark("设置窗自检");
         // 选择面板自检:独立进程建可获焦窗口、拼音搜索、执行与焦点归还。
         let panel_note = panel_selftest(&dir)?;
+        timing.mark("选择面板自检");
         // 管道授权门:本进程不是工具进程,特权请求被拒、只读放行。
         let gate_note = pipe_gate::check()?;
+        timing.mark("管道授权门");
         // 面板自检把前台还给了它自己的宿主;后面的按键要回到 RichEdit。
         unsafe {
             let _ = SetForegroundWindow(hwnd);
@@ -667,20 +709,25 @@ fn real_run() -> Result<(String, String), String> {
         // 每键往返与内存基线放在所有文本断言之后:延迟测试会清空编辑框,
         // 放在中间会破坏后续检查依赖的上文(原样落定靠上一轮留下的「你好」)。
         let keys = key_latency(edit, &log)?;
+        timing.mark("按键延迟");
         // 官方 shot-ocr:热键 → 截图 → 识别 → 上屏。识别是固定文本,
         // 截图与上屏走真实现;放最后,它会清空编辑框并再抢一次焦点。
         let shot_note = check_shot_ocr(edit, hwnd)?;
+        timing.mark("截图 OCR");
         // 运行指标:shot-ocr 已加载,快照里要有它的派发计数。
         let metrics_note = crate::ext_metrics::check(&data)?;
         let memory = server_memory(server.as_ref().map_or(0, std::process::Child::id))?;
+        timing.mark("扩展指标 / 内存");
         // 扩展平台验证放最后:它会抢焦点建自己的窗口,后面的检查都已完成。
         let verify = crate::verify::section();
         let _ = unsafe { ui_source.UnadviseSink(ui_cookie) };
         let verify = verify?;
+        timing.mark("扩展平台验证");
+        let timing_note = timing.report();
         Ok((
             text,
             format!(
-                "{latency}\n\n{ui_note}\n\n{touch_note}\n\n{finalize_note}\n\n{segment_note}\n\n{fullwidth_note}\n\n{ext_note}\n\n{settings_note}\n\n{panel_note}\n\n{gate_note}\n\n{keys}\n\n{shot_note}\n\n{metrics_note}\n\n{memory}\n\n{verify}"
+                "{latency}\n\n{ui_note}\n\n{touch_note}\n\n{finalize_note}\n\n{segment_note}\n\n{fullwidth_note}\n\n{ext_note}\n\n{settings_note}\n\n{panel_note}\n\n{gate_note}\n\n{keys}\n\n{shot_note}\n\n{metrics_note}\n\n{memory}\n\n{verify}\n\n{timing_note}"
             ),
         ))
     })();
