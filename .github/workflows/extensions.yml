@@ -79,8 +79,7 @@ jobs:
           test "$(jq -r .id "extensions/$id/manifest.json")" = "$id"
           test "$GITHUB_REF_NAME" = "$id-v$(jq -r .version "extensions/$id/manifest.json")"
           rustup target add wasm32-unknown-unknown
-          cargo build --release --locked -p "$id" --target wasm32-unknown-unknown
-          wasm-tools component new "target/wasm32-unknown-unknown/release/${id//-/_}.wasm" -o "extensions/$id/extension.wasm"
+          python tools/build_wasm.py "$id"
           cargo run -p lueying-cli --release --locked -- ext pack "extensions/$id" --out "$id.luext"
           echo "PACKAGE=$id.luext" >> "$GITHUB_ENV"
       - name: Publish separate extension release
