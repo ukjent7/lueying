@@ -55,7 +55,7 @@
 | 选择面板 | 外壳与裁切统一用 16 逻辑点的连续圆角，选择与悬停行各用 6 逻辑点。两种行反馈占几何不同的区域，用键盘与鼠标分别触发。 |
 | 设置窗 | 分组卡、弹窗和预览容器使用 12 逻辑点，导航行用 8。预览背景与内容一起裁切。设置窗框由窗口系统绘制，和窗内卡片分别核对。 |
 
-模式切换时优先核对当前前台输入框里的组句锚点或 Win32 插入点。自绘输入框通过既有 UI Automation 工作线程读取活跃插入点，超时或失焦结果作废。没有可用插入点时，以前台窗口所在显示器的工作区为准，徽标中心在水平中线及自上而下三分之二处。卡片放大且背景更透，字保持实色。系统关闭透明或启用高对比时，使用实底。[Win32 插入点](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-guithreadinfo)、[坐标换算](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-clienttoscreen)。
+模式切换时优先核对当前前台输入框里的组句锚点或 Win32 插入点。自绘输入框通过既有 UI Automation 工作线程读取活跃插入点，超时或失焦结果作废。没有可用插入点时，以前台窗口所在显示器的工作区为准，徽标中心在水平中线及自上而下四分之三处。卡片放大且背景更透，字保持实色。系统关闭透明或启用高对比时，使用实底。[Win32 插入点](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-guithreadinfo)、[坐标换算](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-clienttoscreen)。
 
 Rune 让卡片沿中线收窄，立起来成为一条边时才换字，再展开另一面。连按切回原模式时，牌面沿当前宽度打开。系统或项目关闭动效时直接显示新面。[翻牌动图](evidence/mode-badge-flip.png)。
 

@@ -256,16 +256,37 @@ fn native_caret(info: &GUITHREADINFO) -> Option<Rect> {
     }
 }
 
-fn usable_caret((l, t, r, b): Rect, bounds: RECT) -> bool {
+/// 光标下缘可以超出控件 4px，与 `uia::inside` 给字体下沉留的余量相同。
+const CARET_SLACK: i32 = 4;
+
+fn caret_shape((l, t, r, b): Rect) -> bool {
     let width = i64::from(r) - i64::from(l);
     let height = i64::from(b) - i64::from(t);
-    height > 0
-        && width >= 0
-        && width <= height * 2
-        && l >= bounds.left
-        && r <= bounds.right
-        && t >= bounds.top
-        && b <= bounds.bottom
+    height > 0 && width >= 0 && width <= height * 2
+}
+
+fn usable_caret(rect: Rect, bounds: RECT) -> bool {
+    let (l, t, r, b) = rect;
+    caret_shape(rect)
+        && l >= bounds.left - CARET_SLACK
+        && r <= bounds.right + CARET_SLACK
+        && t >= bounds.top - CARET_SLACK
+        && b <= bounds.bottom + CARET_SLACK
+}
+
+fn root_hwnd(focus: HWND, foreground: HWND) -> HWND {
+    if focus.is_invalid() {
+        return foreground;
+    }
+    let root = unsafe { GetAncestor(focus, GA_ROOT) };
+    if root.is_invalid() { foreground } else { root }
+}
+
+/// 前台窗口的外框。UIA 已经核对过焦点元素，这里只拒绝跑出这个窗口的矩形。
+fn host_bounds(focus: HWND, foreground: HWND) -> Option<RECT> {
+    window_rect(root_hwnd(focus, foreground))
+        .or_else(|| window_rect(foreground))
+        .or_else(|| window_rect(focus))
 }
 
 /// 校验光标确实属于当前前台输入点；跨进程自绘控件用现有 UIA 工作线程查询。
@@ -275,15 +296,23 @@ fn start_anchor(s: &mut BadgeHud, hud: ModeHud, now: f64) {
         s.resolved = Some((hud.label, None));
         return;
     };
-    let bounds = window_rect(info.hwndFocus).or_else(|| window_rect(window));
-    let valid = |rect: &Rect| bounds.is_some_and(|bounds| usable_caret(*rect, bounds));
+    let bounds = if info.hwndFocus.is_invalid() {
+        None
+    } else {
+        window_rect(info.hwndFocus)
+    };
     let session_pid = (s.state.active.load(Ordering::Relaxed) >> 32) as u32;
-    let caret = hud
+    // 组句光标就是候选窗正在用的那一份。焦点控件的窗口矩形经常包不住它，
+    // 再滤掉就会掉到屏幕中间。
+    let session_caret = hud
         .caret
         .filter(|_| session_pid == pid)
-        .filter(valid)
-        .or_else(|| native_caret(&info).filter(valid));
-    if caret.is_some() || info.hwndFocus.is_invalid() || pid == std::process::id() {
+        .filter(|rect| caret_shape(*rect));
+    let caret = session_caret.or_else(|| {
+        native_caret(&info).filter(|rect| bounds.is_some_and(|bounds| usable_caret(*rect, bounds)))
+    });
+    // 没有 Win32 光标时也要问 UIA。hwndFocus 为空不能直接当「没有光标」。
+    if caret.is_some() || pid == std::process::id() {
         s.resolved = Some((hud.label, caret));
         return;
     }
@@ -304,20 +333,32 @@ fn start_anchor(s: &mut BadgeHud, hud: ModeHud, now: f64) {
                 reply: Box::new(move |rect| {
                     if let Some(handle) = HANDLE.get() {
                         handle.update(move |s: &mut BadgeHud, _| {
-                            if s.serial != serial || s.anchor.take().is_none() {
+                            if s.serial != serial {
                                 return;
                             }
-                            if foreground() != anchor.foreground
-                                || !gui_info(hwnd(anchor.foreground)).is_some_and(|(_, info)| {
+                            let waiting = s.anchor.take().is_some();
+                            let showing = s.shown_at.is_some();
+                            if !waiting && !showing && s.resolved.is_none() {
+                                return;
+                            }
+                            if foreground() != anchor.foreground {
+                                return;
+                            }
+                            if anchor.focus != 0
+                                && !gui_info(hwnd(anchor.foreground)).is_some_and(|(_, info)| {
                                     info.hwndFocus.0 as usize == anchor.focus
                                 })
                             {
                                 return;
                             }
                             let rect = rect.filter(|rect| {
-                                window_rect(hwnd(anchor.focus))
+                                host_bounds(hwnd(anchor.focus), hwnd(anchor.foreground))
                                     .is_some_and(|bounds| usable_caret(*rect, bounds))
                             });
+                            // 已经按光标摆过就不要被迟到的空结果拉回屏幕中间。
+                            if rect.is_none() && !waiting {
+                                return;
+                            }
                             s.resolved = Some((anchor.label, rect));
                         });
                     }
@@ -347,15 +388,23 @@ fn layout_badge(
     let x = x.clamp(work.left, (work.right - w).max(work.left));
     let y = if let Some((_, top, _, bottom)) = caret {
         let gap = (place::CARET_GAP * dpi).round() as i32;
-        [bottom + gap, top - h - gap].into_iter().find(|y| {
-            *y >= work.top
-                && *y + h <= work.bottom
-                && candidate.is_none_or(|(cx, cy, cw, ch)| {
-                    x >= cx + cw || x + w <= cx || *y >= cy + ch || *y + h <= cy
-                })
-        })?
+        let below = bottom + gap;
+        let above = top - h - gap;
+        let in_work = |y: i32| y >= work.top && y + h <= work.bottom;
+        let clear = |y: i32| {
+            candidate.is_none_or(|(cx, cy, cw, ch)| {
+                x >= cx + cw || x + w <= cx || y >= cy + ch || y + h <= cy
+            })
+        };
+        // 上下都被候选窗挡住时仍留在光标旁，不要改去屏幕中间。
+        [below, above]
+            .into_iter()
+            .find(|y| in_work(*y) && clear(*y))
+            .or_else(|| [below, above].into_iter().find(|y| in_work(*y)))
+            .unwrap_or_else(|| below.clamp(work.top, (work.bottom - h).max(work.top)))
     } else {
-        work.top + (work.bottom - work.top) * 2 / 3 - h / 2
+        let y = work.top + (work.bottom - work.top) * 3 / 4 - h / 2;
+        y.clamp(work.top, (work.bottom - h).max(work.top))
     };
     Some((x, y, w, h))
 }
@@ -570,7 +619,7 @@ mod tests {
             bottom: 1120,
         };
         let (x, y, w, h) = layout_badge(work, 1.5, Style::Center, None, None).unwrap();
-        assert_eq!((x + w / 2, y + h / 2), (-960, 760));
+        assert_eq!((x + w / 2, y + h / 2), (-960, 850));
         let caret = (-960, 500, -958, 524);
         let candidate = (-1000, 530, 400, 50);
         let (_, y, _, h) =
@@ -579,6 +628,31 @@ mod tests {
         assert!(usable_caret(caret, work));
         assert!(!usable_caret((120, 500, 122, 524), work));
         assert!(!usable_caret((-960, 500, -720, 524), work));
+        let tight = RECT {
+            left: 0,
+            top: 100,
+            right: 400,
+            bottom: 200,
+        };
+        assert!(usable_caret((10, 98, 12, 122), tight));
+        assert!(!usable_caret((10, 70, 12, 122), tight));
+    }
+
+    #[test]
+    fn badge_stays_beside_the_caret_when_the_candidate_covers_both_sides() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let caret = (400, 500, 402, 524);
+        let candidate = (300, 400, 500, 300);
+        let (_, y, _, h) =
+            layout_badge(work, 1.0, Style::Caret, Some(caret), Some(candidate)).unwrap();
+        let gap = (crate::ui::place::CARET_GAP).round() as i32;
+        assert_eq!(y, caret.3 + gap);
+        assert!(y + h < 700, "fell through to the screen fallback: {y}");
     }
 
     #[test]
