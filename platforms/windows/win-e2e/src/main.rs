@@ -10,11 +10,20 @@ fn main() {
     }
     #[cfg(windows)]
     {
-        // `install` 子命令跑安装/卸载冒烟,无参数跑 TSF 全链路。
-        if std::env::args().nth(1).as_deref() == Some("install") {
-            install::run();
-        } else {
-            imp::run();
+        let mut args = std::env::args_os().skip(1);
+        match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+            None => imp::run(),
+            Some("install") => install::run(args),
+            Some("installed-typing") => {
+                if let Err(error) = imp::installed_typing() {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+            }
+            Some(other) => {
+                eprintln!("未知测试命令：{other}");
+                std::process::exit(2);
+            }
         }
     }
 }

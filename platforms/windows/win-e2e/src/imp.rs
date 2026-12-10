@@ -277,6 +277,68 @@ fn install_ui_sink(
     Ok((source, cookie, events))
 }
 
+/// 让 Windows 加载已注册的发布版 TSF，验证服务可启动且能真正写入文档。
+pub(super) fn installed_typing() -> Result<(), String> {
+    let _apartment = init_sta().map_err(|error| format!("初始化 COM：{error}"))?;
+    let thread_mgr: ITfThreadMgr = create_instance(&CLSID_TF_ThreadMgr)
+        .map_err(|error| format!("创建 TSF 线程管理器：{error}"))?;
+    unsafe { thread_mgr.Activate() }.map_err(|error| format!("激活 TSF 线程：{error}"))?;
+    let (hwnd, edit) = create_host_window()?;
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(edit));
+    }
+    if !wait_for_tsf_focus(Duration::from_secs(3)) {
+        return Err("TSF 文档没有获得焦点".into());
+    }
+    let profiles: ITfInputProcessorProfiles = create_instance(&CLSID_TF_InputProcessorProfiles)
+        .map_err(|error| format!("创建 TSF profile 管理器：{error}"))?;
+    let manager: ITfInputProcessorProfileMgr = profiles
+        .cast()
+        .map_err(|error| format!("获取 TSF profile 管理器：{error}"))?;
+    unsafe {
+        manager.ActivateProfile(
+            TF_PROFILETYPE_INPUTPROCESSOR,
+            LANGID_ZH_CN,
+            &CLSID_IME,
+            &GUID_PROFILE,
+            HKL::default(),
+            TF_IPPMF_FORPROCESS | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE,
+        )
+    }
+    .map_err(|error| format!("激活已安装的掠影输入法：{error}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let pipe = lueying_protocol::pipe_name();
+    loop {
+        pump_for(Duration::from_millis(100));
+        if std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe)
+            .is_ok()
+        {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err("已安装的输入法服务没有启动".into());
+        }
+    }
+    if unsafe { GetForegroundWindow() } != hwnd {
+        return Err("打字测试窗口没有获得前台焦点".into());
+    }
+    type_text("nihao")?;
+    pump_for(Duration::from_millis(200));
+    tap(0x20)?;
+    pump_for(Duration::from_millis(600));
+    let actual = edit_text(edit);
+    if actual != "你好" {
+        return Err(format!("输入 nihao 后应为「你好」，实际内容为 {actual:?}"));
+    }
+    Ok(())
+}
+
 fn real_run() -> Result<(String, String), String> {
     // 与本机真实安装的 Server 隔离:管道名加测试后缀,DLL 与子进程都继承。
     let suffix = format!("e2e{}", std::process::id());
