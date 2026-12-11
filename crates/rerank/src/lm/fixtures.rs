@@ -156,6 +156,24 @@ pub(crate) fn rerank_model() -> Arc<SentenceModel> {
     Arc::new(model(&Spec::indexed(8, 2, 1, 8)))
 }
 
+pub(crate) fn topic_model() -> Arc<SentenceModel> {
+    let width = 256;
+    let mut model = model(&Spec::indexed(width, 4, 1, 8));
+    let mut stream = Stream(0x28db_49d7);
+    let mut embeddings = (0..8 * width).map(|_| stream.unit()).collect::<Vec<_>>();
+    for (reference, related) in [(3, 4), (5, 6)] {
+        for i in 0..width {
+            embeddings[related * width + i] =
+                embeddings[reference * width + i] + 0.1 * embeddings[related * width + i];
+        }
+    }
+    model.token.inner = Tensor::Float(embeddings);
+    model.position.fill(0.0);
+    model.final_weight.fill(1.0);
+    model.final_bias.fill(0.0);
+    Arc::new(model)
+}
+
 /// A small deterministic stream, so fixtures are not built from arithmetic progressions whose
 /// regularity could hide an indexing mistake.
 pub(crate) struct Stream(pub(crate) u64);

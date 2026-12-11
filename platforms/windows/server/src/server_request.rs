@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::*;
 
 use super::ext::{command_run, commands_list, invoke_extension, sync_action};
+use crate::sync_rerank::page_index;
+use lueying_server::session_instance::Lease;
 
 /// Shutdown 已完成收尾。管道线程写完并刷新应答后据此退出,不再用定时器赌
 /// 应答是否写完;helper 以服务端进程句柄有信号作为完成信号。
@@ -31,11 +33,16 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             println!("会话 {session} 上线({host})");
             // 同一线程号重新上线(Server 重启、DLL 重连)必须从头开始,
             // 不能继承上一个线程留下的组合与待办。
-            let _ = state
+            let previous = state
                 .sessions
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&session);
+            if let Some(previous) = previous
+                && state.sync_tx.as_ref().is_some_and(|tx| tx.memory_enabled())
+            {
+                previous.close_memory();
+            }
             // 按应用覆盖:apps.toml 已经并进配置层,这里只查表。
             let app = state
                 .config
@@ -73,10 +80,11 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 engine.set_learning(false);
             }
             let chinese = engine.mode() == Mode::Chinese;
+            let incarnation = state.incarnations.issue();
             let handle = SessionHandle::new(Session {
                 expanded: false,
                 grid_clipped_slot: None,
-                incarnation: state.incarnations.issue(),
+                incarnation,
                 engine,
                 view: SessionView {
                     host,
@@ -87,6 +95,10 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 ui_reply: None,
                 host_draws: false,
                 private: false,
+                neural_memory: state
+                    .sync_tx
+                    .as_ref()
+                    .and_then(|tx| tx.session_memory(Lease::new(session, incarnation))),
                 context_epoch: 0,
                 context_seq: 0,
             });
@@ -236,7 +248,23 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 // 每次按键刷新本地时间,跨午夜/夏令时切换后日期仍然正确。
                 s.engine.set_now(local_time());
                 s.engine.set_typing_log(typing_on(state));
+                let confirmation = s
+                    .neural_memory
+                    .as_ref()
+                    .and_then(|memory| memory.capture_key(&s.engine, engine_key));
                 let events = s.engine.process(engine_key);
+                if let Some(memory) = &mut s.neural_memory {
+                    if matches!(engine_key, Key::Backspace | Key::SegmentBackspace)
+                        && !was_composing
+                        && carried.is_none()
+                        && events
+                            .iter()
+                            .any(|event| matches!(event, Event::Passthrough(_)))
+                    {
+                        memory.withdraw_last();
+                    }
+                    memory.confirm(confirmation, &events, engine_key == Key::Space);
+                }
                 // TSF 在写回新组句后才报光标,首帧不能沿用上一轮坐标。
                 // 回落通道起句前已量光标,必须保留。
                 if !was_composing
@@ -306,6 +334,9 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 let carried = s.ui_reply.take();
                 let before_rev = s.engine.revision();
                 let events = s.engine.process(Key::Shift);
+                if let Some(memory) = &mut s.neural_memory {
+                    memory.confirm(None, &events, false);
+                }
                 // 组合被落定时动作也随之撤销,避免下一次组合用旧触发词注入。
                 sync_action(state, s);
                 if s.engine.revision() != before_rev {
@@ -349,6 +380,18 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             let mut uia_seq = 0;
             let mut uia_incarnation = 0;
             let _ = state.with_session(session, |s| {
+                let before = if let Some(memory) = &mut s.neural_memory {
+                    if private || s.context_epoch != epoch {
+                        memory.reset();
+                    }
+                    if !private {
+                        memory.open();
+                    }
+                    (!private && (!fallback || !text.is_empty()))
+                        .then(|| s.engine.context().to_owned())
+                } else {
+                    None
+                };
                 // 输入范围每次焦点/组合开始都重报;私密字段不学、不记前文。
                 s.engine.set_learning(!private);
                 s.private = private;
@@ -361,14 +404,18 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 } else {
                     apply_context(s, &text);
                 }
+                if let Some(before) = before
+                    && let Some(memory) = &mut s.neural_memory
+                {
+                    memory.observe_context(&before, s.engine.context());
+                }
                 want_uia = !private && fallback && hwnd != 0;
                 if want_uia {
                     // UIA 回来时若这里已经因为上屏而变化,就丢弃旧文本。
                     uia_context = s.engine.context().to_string();
                 }
             });
-            if private {
-            } else if want_uia && let Some(tx) = state.uia_tx.as_ref() {
+            if want_uia && let Some(tx) = state.uia_tx.as_ref() {
                 crate::uia::say(&format!("UIA: 回退受理 hwnd={hwnd}"));
                 // 空上下文已经先应用;UIA 结果回来再按实例/代次/页/高亮
                 // 决定是否采用。队列满时直接丢新任务。
@@ -395,6 +442,9 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 let before_rev = s.engine.revision();
                 // 组合中切模式要先把拼音原样落定,不能直接清掉用户敲了一半的内容。
                 let events = switch_mode(s, chinese);
+                if let Some(memory) = &mut s.neural_memory {
+                    memory.confirm(None, &events, false);
+                }
                 if s.engine.revision() != before_rev {
                     crate::sync_rerank::apply(state, session, s);
                 }
@@ -449,6 +499,9 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             let mut reply = neutral(state);
             if let Some(handle) = state.session(session) {
                 let mut s = handle.lock();
+                if let Some(memory) = &mut s.neural_memory {
+                    memory.reset();
+                }
                 // 失焦/换输入框时作废在途的 UIA 读取;新 Context 会带来新代次。
                 // 隐私标记属于上一个输入范围,新 Context 上报前先清掉。
                 s.private = false;
@@ -491,6 +544,9 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
         }
         Request::CompositionTerminated { session } => {
             let _ = state.with_session(session, |s| {
+                if let Some(memory) = &mut s.neural_memory {
+                    memory.reset();
+                }
                 let _ = s.engine.process(Key::Esc);
                 // 已点选、还没写回的文本不能丢;下次按键/Sync 继续带上。
                 refresh_view(s);
@@ -515,7 +571,13 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             state.activate(session);
             let _ = state.with_session(session, |s| {
                 let before = s.engine.revision();
+                let confirmation = s.neural_memory.as_ref().and_then(|memory| {
+                    memory.capture_pick(&s.engine, page_index(&s.engine, slot)?)
+                });
                 let events = s.engine.pick_in_page(slot);
+                if let Some(memory) = &mut s.neural_memory {
+                    memory.confirm(confirmation, &events, true);
+                }
                 for event in &events {
                     if let Event::Action(id) = event {
                         invoke_extension(state, id);
@@ -540,6 +602,11 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
         Request::Demote { session, slot } => {
             state.activate(session);
             let _ = state.with_session(session, |s| {
+                if let Some(memory) = &mut s.neural_memory
+                    && let Some(index) = page_index(&s.engine, slot)
+                {
+                    memory.withdraw_pick(&s.engine, index);
+                }
                 s.engine.demote_in_page(slot);
                 refresh_view(s);
             });
@@ -556,6 +623,9 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
         Request::DemoteIndex { session, gidx } => {
             state.activate(session);
             let _ = state.with_session(session, |s| {
+                if let Some(memory) = &mut s.neural_memory {
+                    memory.withdraw_pick(&s.engine, gidx);
+                }
                 s.engine.demote(gidx);
                 refresh_view(s);
             });
@@ -566,7 +636,14 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             let mut reply = Reply::default();
             if let Some(out) = state.with_session(session, |s| {
                 let before = s.engine.revision();
+                let confirmation = s
+                    .neural_memory
+                    .as_ref()
+                    .and_then(|memory| memory.capture_pick(&s.engine, index));
                 let events = s.engine.pick(index);
+                if let Some(memory) = &mut s.neural_memory {
+                    memory.confirm(confirmation, &events, true);
+                }
                 for event in &events {
                     if let Event::Action(id) = event {
                         invoke_extension(state, id);
@@ -596,6 +673,9 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                     ..Reply::default()
                 };
                 if let Some(text) = s.engine.finalize_raw() {
+                    if let Some(memory) = &mut s.neural_memory {
+                        memory.forget_adjacent_commit();
+                    }
                     reply.commits.push(text);
                 }
                 if let Some(carried) = carried {
@@ -800,13 +880,15 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             Reply::default()
         }
         Request::Goodbye { session } => {
-            if state
+            let previous = state
                 .sessions
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .remove(&session)
-                .is_some()
-            {
+                .remove(&session);
+            if let Some(previous) = previous {
+                if state.sync_tx.as_ref().is_some_and(|tx| tx.memory_enabled()) {
+                    previous.close_memory();
+                }
                 println!("会话 {session} 下线");
             }
             state.active.blur(session);

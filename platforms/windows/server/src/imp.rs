@@ -79,6 +79,7 @@ pub(super) struct Session {
     pub(super) grid_clipped_slot: Option<lueying_render::panel::GridAnchor>,
     /// 当前输入范围是密码/隐私字段;运行期扩展整个跳过。
     pub(super) private: bool,
+    pub(super) neural_memory: Option<crate::sync_rerank::SessionMemory>,
     /// 最近一次 Context 的焦点代次;异步 UIA 结果据此丢弃过期文本。
     pub(super) context_epoch: u64,
     /// 每次 Context 自增;同一代次里连开两次组合也能区分旧查询。
@@ -133,6 +134,10 @@ impl SessionHandle {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    pub(super) fn close_memory(&self) {
+        self.lock().neural_memory = None;
+    }
+
     /// 独占会话跑一段逻辑;结束时发布视图,有变化就叫醒候选窗。
     pub(super) fn with<R>(&self, state: &State, f: impl FnOnce(&mut Session) -> R) -> R {
         let _started = crate::sync_rerank::request_start();
@@ -141,6 +146,7 @@ impl SessionHandle {
         let out = f(&mut s);
         if s.private
             && !was_private
+            && s.neural_memory.is_none()
             && let Some(tx) = &state.sync_tx
         {
             tx.clear_history();
@@ -718,6 +724,9 @@ pub(crate) fn apply_config(state: &State, cfg: AppConfig) {
     for (_, handle) in state.all_sessions() {
         let mut s = handle.lock();
         if let Some(scheme) = &scheme {
+            if let Some(memory) = &mut s.neural_memory {
+                memory.reset();
+            }
             s.engine.set_scheme(Arc::clone(scheme));
         }
         s.engine.set_config(engine_cfg.clone());

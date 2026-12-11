@@ -334,6 +334,7 @@ pub const SYNC_PROMOTE_MARGIN: f32 = 0.05;
 pub struct Rerank {
     inner: Reranker,
     metrics: Arc<LatencyMetrics>,
+    neural_query_key: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -451,6 +452,7 @@ impl Rerank {
         Self {
             inner: Reranker::new(Arc::clone(&model.inner)),
             metrics,
+            neural_query_key: None,
         }
     }
 
@@ -467,6 +469,32 @@ impl Rerank {
     /// Enable session memory on demand. Disabling it discards all recorded events.
     pub fn set_neural_cache_enabled(&mut self, enabled: bool) {
         self.inner.set_neural_cache_enabled(enabled);
+    }
+
+    /// Supply a key while using a caller's existing unified decision pipeline.
+    pub fn with_neural_query_key<T>(
+        &mut self,
+        key: String,
+        decide: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        struct Restore<'a>(&'a mut Rerank, Option<String>);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.neural_query_key = self.1.take();
+            }
+        }
+        let previous = self.neural_query_key.replace(key);
+        let scope = Restore(self, previous);
+        decide(scope.0)
+    }
+
+    /// Release idle inference allocations without discarding session memory.
+    pub fn release_inference_workspace(&mut self) {
+        self.inner.release_workspace();
+    }
+
+    pub fn has_neural_memory(&self) -> bool {
+        self.inner.has_neural_memory()
     }
 
     /// Record a confirmation using the left context as it stood before the commit.
@@ -1233,9 +1261,22 @@ impl Rerank {
         thresholds: MondrianThresholds,
         trie_prune: Option<TriePruneConfig>,
     ) -> UnifiedDecision {
-        self.decide_unified_realtime_keyed(
-            context, texts, facts, meta, left, budget, full, head, thresholds, trie_prune, None,
-        )
+        let key = self.neural_query_key.take();
+        let decision = self.decide_unified_realtime_keyed(
+            context,
+            texts,
+            facts,
+            meta,
+            left,
+            budget,
+            full,
+            head,
+            thresholds,
+            trie_prune,
+            key.as_deref(),
+        );
+        self.neural_query_key = key;
+        decision
     }
 
     /// Unified decision with optional session-memory fusion for a normalized input prefix.
@@ -1816,6 +1857,7 @@ impl Rerank {
         Self {
             inner,
             metrics: Arc::new(LatencyMetrics::default()),
+            neural_query_key: None,
         }
     }
 }

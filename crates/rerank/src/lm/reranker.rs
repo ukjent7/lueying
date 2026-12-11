@@ -176,6 +176,18 @@ impl Reranker {
         }
     }
 
+    pub(crate) fn has_neural_memory(&self) -> bool {
+        self.neural_cache
+            .as_ref()
+            .is_some_and(|cache| !cache.is_empty())
+    }
+
+    pub(crate) fn release_workspace(&mut self) {
+        let mut idle = Self::new(Arc::clone(&self.model));
+        idle.neural_cache = self.neural_cache.take();
+        *self = idle;
+    }
+
     /// Record a confirmation using the left context as it stood before the commit.
     pub fn record_neural_commit(
         &mut self,
@@ -232,7 +244,7 @@ impl Reranker {
         Some(cache.score_iter(&hidden.values, key_prefix, candidates, now))
     }
 
-    fn neural_context(&self, context: &str) -> Arc<HiddenState> {
+    pub(crate) fn neural_context(&self, context: &str) -> Arc<HiddenState> {
         // The window used for memory is independent of the lengths of the candidates.
         let tokens = self.model.prefix_tokens(context, 0);
         if let Some((cached, prefix)) = &self.cached

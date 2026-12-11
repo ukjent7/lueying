@@ -512,6 +512,26 @@ fn unified_reordering_applies_memory_only_to_the_matching_key() {
     assert!(rerank.record_neural_commit(1, "好", "你", "ni", std::time::Instant::now(), 1.0));
     assert_eq!(decide(&mut rerank, "ni").order, [1, 0]);
     assert_eq!(decide(&mut rerank, "wo").order, [0, 1]);
+    let unkeyed = |rerank: &mut Rerank| {
+        rerank.decide_unified_realtime_v2(
+            "好",
+            &texts,
+            &facts,
+            None,
+            None,
+            crate::UNIFIED_BUDGET,
+            &[true; 2],
+            None,
+            crate::UNIFIED_MONDRIAN_DEFAULT,
+            None,
+        )
+    };
+    rerank.release_inference_workspace();
+    assert_eq!(
+        rerank.with_neural_query_key("ni".into(), unkeyed).order,
+        [1, 0]
+    );
+    assert_eq!(unkeyed(&mut rerank).order, [0, 1]);
 }
 
 #[test]
