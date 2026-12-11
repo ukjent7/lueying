@@ -6,6 +6,8 @@
 use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
+use rayon::prelude::*;
+
 use crate::lm::math::{
     HALF_BLOCK, ROW_BLOCK, dequant4_row, dot, dot_block, gelu, gelu_tanh, layer_norm_into,
     linear_into, log_normalizer, row_blocks, split_qkv_with_suffix_into, widen,
@@ -744,12 +746,10 @@ impl SentenceModel {
             &mut scratch.hidden,
             &mut scratch.kernel,
         );
-        for value in &mut scratch.hidden {
-            *value = if self.variant.gelu_tanh {
-                gelu_tanh(*value)
-            } else {
-                gelu(*value)
-            };
+        if self.variant.gelu_tanh {
+            activate_rows(&mut scratch.hidden, 4 * n_embd, gelu_tanh);
+        } else {
+            activate_rows(&mut scratch.hidden, 4 * n_embd, gelu);
         }
         // 第一线性层已消费归一化结果，输出投影可以覆盖同一份存储。
         linear_into(
@@ -833,6 +833,24 @@ impl SentenceModel {
             }
         }
     }
+}
+
+fn activate_rows(values: &mut [f32], width: usize, activation: impl Fn(f32) -> f32 + Sync) {
+    let apply = |chunk: &mut [f32]| {
+        for value in chunk {
+            *value = activation(*value);
+        }
+    };
+    let rows = values.len() / width;
+    if rows > ROW_BLOCK && rayon::current_thread_index().is_some() {
+        let workers = rayon::current_num_threads();
+        if workers > 1 {
+            let rows_per_job = rows.div_ceil(workers);
+            values.par_chunks_mut(rows_per_job * width).for_each(apply);
+            return;
+        }
+    }
+    apply(values);
 }
 
 /// One position of a batched forward: the token at it, the batch row it follows (`None` for the

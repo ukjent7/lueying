@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::*;
+use crate::lm::math::ROW_BLOCK;
 
 // 固定 cc1d3dd 的完整前馈、线性层、归一化和前向路径，计时包含原来的申请与析构。
 fn reference_feed_forward(model: &SentenceModel, x: &mut [f32], block: &Block) {
@@ -399,6 +400,35 @@ fn complete_feed_forward_matches_legacy_bits() {
                     assert_eq!(scratch.normalized.len(), rows * width);
                     assert_eq!(scratch.hidden.len(), rows * 4 * width);
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn parallel_feed_forward_matches_serial_bits_for_both_activations() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    let width = 192;
+    for quantized in [false, true] {
+        let mut model = model(width, 1, quantized);
+        for gelu_tanh in [false, true] {
+            model.variant.gelu_tanh = gelu_tanh;
+            for rows in [ROW_BLOCK, ROW_BLOCK + 1, 4 * ROW_BLOCK + 1] {
+                let mut serial = input(width, rows);
+                let mut parallel = serial.clone();
+                let block = &model.blocks[0];
+                model.feed_forward(&mut serial, block, &mut FeedForwardScratch::default());
+                pool.install(|| {
+                    model.feed_forward(&mut parallel, block, &mut FeedForwardScratch::default());
+                });
+                assert_eq!(
+                    bits(&serial),
+                    bits(&parallel),
+                    "quantized={quantized} gelu_tanh={gelu_tanh} rows={rows}"
+                );
             }
         }
     }

@@ -4,6 +4,7 @@
 //! `linear_into` 等入口。块化内核的求和顺序与标量参考一致,由测试逐位钉住。
 
 use crate::lm::weights::Tensor;
+use rayon::prelude::*;
 
 /// 把内核编成基线与 AVX2 两份,运行时按 CPU 挑一份。
 ///
@@ -652,12 +653,12 @@ pub(crate) fn linear(
     out
 }
 
-/// Buffers `linear_into` reuses between calls: the input rows regrouped for the blocked kernel, and
-/// one weight row widened to `f32`.
+/// Reused input blocks, a widened weight row, and column-major output for parallel inference.
 #[derive(Default)]
 pub(crate) struct LinearScratch {
     transposed: Vec<f32>,
     row: Vec<f32>,
+    columns: Vec<f32>,
 }
 
 /// `out[m][o] = dot(x[m], w[o]) * scale[o] + bias[o]`, every element bit-for-bit what `dot_row`
@@ -698,50 +699,58 @@ pub(crate) fn linear_into(
             }
         }
     }
-    if blocked > 0 {
-        for index in 0..outputs {
-            let span = index * inputs..(index + 1) * inputs;
-            let (weights, scale): (&[f32], Option<f32>) = match &w.inner {
-                Tensor::Float(values) => (&values[span], None),
-                Tensor::Quantized { values, scales } => {
-                    widen(&values[span], &mut scratch.row);
-                    (&scratch.row, Some(scales[index]))
-                }
-                Tensor::Quantized4 {
-                    values,
-                    scales,
-                    zeros,
-                    group_size,
-                } => {
-                    dequant4_row(
-                        values,
-                        scales,
-                        zeros.as_deref(),
-                        index,
+    let transposed = scratch.transposed.as_slice();
+    // Only callers running inside a model pool opt in. Each worker calculates disjoint
+    // output columns with the same kernel and floating-point order as the serial path.
+    let workers = if blocked > ROW_BLOCK && rayon::current_thread_index().is_some() {
+        rayon::current_num_threads()
+    } else {
+        1
+    };
+    if workers > 1 && outputs > 0 {
+        let columns_per_job = outputs.div_ceil(workers);
+        scratch.columns.resize(blocked * outputs, 0.0);
+        scratch
+            .columns
+            .par_chunks_mut(blocked * columns_per_job)
+            .enumerate()
+            .for_each_init(Vec::new, |weights, (job, columns)| {
+                let first = job * columns_per_job;
+                for (offset, column) in columns.chunks_exact_mut(blocked).enumerate() {
+                    let index = first + offset;
+                    linear_column(
+                        w,
                         inputs,
-                        *group_size,
-                        &mut scratch.row,
+                        index,
+                        bias[index],
+                        transposed,
+                        weights,
+                        |row, value| {
+                            column[row] = value;
+                        },
                     );
-                    (&scratch.row, None)
                 }
-            };
-            for (start, size) in blocks.clone() {
-                let block = &scratch.transposed[start * inputs..(start + size) * inputs];
-                let mut dots = [0.0f32; ROW_BLOCK];
-                match size {
-                    ROW_BLOCK => dots = dot_block::<ROW_BLOCK>(block, weights),
-                    _ => {
-                        dots[..HALF_BLOCK].copy_from_slice(&dot_block::<HALF_BLOCK>(block, weights))
-                    }
-                }
-                for (row, dot) in dots[..size].iter().enumerate() {
-                    let value = match scale {
-                        Some(scale) => dot * scale,
-                        None => *dot,
-                    };
-                    out[(start + row) * outputs + index] = value + bias[index];
+            });
+        for (start, size) in blocks {
+            for (index, column) in scratch.columns.chunks_exact(blocked).enumerate() {
+                for (row, &value) in column[start..start + size].iter().enumerate() {
+                    out[(start + row) * outputs + index] = value;
                 }
             }
+        }
+    } else if blocked > 0 {
+        for (index, &bias) in bias[..outputs].iter().enumerate() {
+            linear_column(
+                w,
+                inputs,
+                index,
+                bias,
+                transposed,
+                &mut scratch.row,
+                |row, value| {
+                    out[row * outputs + index] = value;
+                },
+            );
         }
     }
     for row in blocked..rows {
@@ -749,6 +758,57 @@ pub(crate) fn linear_into(
         let target = &mut out[row * outputs..(row + 1) * outputs];
         for (index, slot) in target.iter_mut().enumerate() {
             *slot = w.dot_row(source, index, inputs) + bias[index];
+        }
+    }
+}
+
+fn linear_column(
+    w: &Matrix,
+    inputs: usize,
+    index: usize,
+    bias: f32,
+    transposed: &[f32],
+    buffer: &mut Vec<f32>,
+    mut write: impl FnMut(usize, f32),
+) {
+    let span = index * inputs..(index + 1) * inputs;
+    let (weights, scale): (&[f32], Option<f32>) = match &w.inner {
+        Tensor::Float(values) => (&values[span], None),
+        Tensor::Quantized { values, scales } => {
+            widen(&values[span], buffer);
+            (buffer, Some(scales[index]))
+        }
+        Tensor::Quantized4 {
+            values,
+            scales,
+            zeros,
+            group_size,
+        } => {
+            dequant4_row(
+                values,
+                scales,
+                zeros.as_deref(),
+                index,
+                inputs,
+                *group_size,
+                buffer,
+            );
+            (buffer, None)
+        }
+    };
+    for (start, size) in row_blocks(transposed.len() / inputs) {
+        let block = &transposed[start * inputs..(start + size) * inputs];
+        let mut dots = [0.0f32; ROW_BLOCK];
+        match size {
+            ROW_BLOCK => dots = dot_block::<ROW_BLOCK>(block, weights),
+            _ => dots[..HALF_BLOCK].copy_from_slice(&dot_block::<HALF_BLOCK>(block, weights)),
+        }
+        for (row, dot) in dots[..size].iter().enumerate() {
+            let value = match scale {
+                Some(scale) => dot * scale,
+                None => *dot,
+            };
+            write(start + row, value + bias);
         }
     }
 }

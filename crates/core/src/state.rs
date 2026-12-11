@@ -94,7 +94,7 @@ impl Engine {
         if self.learning != enabled {
             self.learning = enabled;
             // 私密/普通字段切换:前一段文本、引号配对和词序都不能带进新字段。
-            self.clear_context();
+            self.update_host_context(None);
             self.phrase = None;
         }
     }
@@ -202,6 +202,21 @@ impl Engine {
     ///
     /// TSF 在组合开始时上报左邻文本;它包含之前所有已上屏内容,因此可以整体替换。
     pub fn set_context(&mut self, text: &str) {
+        self.replace_context(text, true);
+    }
+
+    /// 宿主补报的左邻文本供下次重算使用。当前候选顺序与选词保持一致。
+    /// 私密输入用 `None` 清空上下文与学习锚点。
+    pub fn update_host_context(&mut self, text: Option<&str>) {
+        if let Some(text) = text {
+            self.replace_context(text, false);
+        } else {
+            self.reset_context();
+            self.invalidate_attested_context(false);
+        }
+    }
+
+    fn replace_context(&mut self, text: &str, refresh_candidates: bool) {
         self.context.clear();
         self.push_context(text);
         // 焦点切回后引号奇偶不能沿用上个文档;从左邻文本里未闭合的引号恢复,
@@ -219,7 +234,7 @@ impl Engine {
             .is_some_and(|anchor| !anchor.matches_tail(text))
         {
             self.last_commit = None;
-            self.invalidate_attested_context();
+            self.invalidate_attested_context(refresh_candidates);
         }
     }
 
@@ -236,6 +251,11 @@ impl Engine {
 
     /// 清空已上屏上下文(焦点切到别处时调用)。
     pub fn clear_context(&mut self) {
+        self.reset_context();
+        self.invalidate_attested_context(true);
+    }
+
+    fn reset_context(&mut self) {
         self.context.clear();
         self.break_word_context();
         self.last_pick = None;
@@ -244,7 +264,6 @@ impl Engine {
         // 句首引号打成闭引号。
         self.dq_open = false;
         self.sq_open = false;
-        self.invalidate_attested_context();
     }
 
     pub(crate) fn break_word_context(&mut self) {
@@ -252,14 +271,14 @@ impl Engine {
         self.last_commit = None;
     }
 
-    fn invalidate_attested_context(&mut self) {
+    fn invalidate_attested_context(&mut self, refresh_candidates: bool) {
         if !self.cands.iter().any(|cand| cand.attested_context) {
             return;
         }
-        if self.comp.is_some() && self.page == 0 && self.hl == 0 {
+        if refresh_candidates && self.comp.is_some() && self.page == 0 && self.hl == 0 {
             self.recompute();
         } else {
-            // 不移动已经翻页或移动高亮的候选,只撤销对旧上下文的保护。
+            // 保持已显示的顺序,只撤销对旧上下文的保护。
             for cand in &mut self.cands {
                 cand.attested_context = false;
             }

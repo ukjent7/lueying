@@ -7,6 +7,7 @@ license = "GPL-3.0-or-later AND Apache-2.0"
 description = "本地神经重排:8M 同步、25M 停顿门控与去抖;内含 Apache-2.0 的字符级语言模型推理内核"
 
 [dependencies]
+rayon.workspace = true
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.21"

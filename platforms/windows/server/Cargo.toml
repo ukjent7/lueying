@@ -30,6 +30,7 @@ toml = "1.2.3"
 winresource = "0.1.34"
 
 [target."cfg(windows)".dependencies]
+rayon.workspace = true
 rune.workspace = true
 # 液态玻璃 GPU 光学:lens 折射/色散/frost 全在上游着色器,与 rune 同 rev。
 rune-fx = { git = "https://github.com/anomalyco/rune", rev = "4ea92d0092fa1d66170972f195e9e79dc9bad460" }

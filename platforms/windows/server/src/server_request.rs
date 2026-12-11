@@ -232,7 +232,7 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 sync_action(state, s);
                 // 只有候选集合重算过才重排;翻页/移动高亮不能把用户的选择重置。
                 if s.engine.revision() != before_rev {
-                    crate::sync_rerank::schedule(state, session, s);
+                    crate::sync_rerank::apply(state, session, s);
                 }
                 // 选中动作候选:执行扩展命令,不上屏文字。
                 for event in &events {
@@ -291,7 +291,7 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 // 组合被落定时动作也随之撤销,避免下一次组合用旧触发词注入。
                 sync_action(state, s);
                 if s.engine.revision() != before_rev {
-                    crate::sync_rerank::schedule(state, session, s);
+                    crate::sync_rerank::apply(state, session, s);
                 }
                 let mut reply = reply_from(s, &events);
                 if let Some(carried) = carried {
@@ -337,9 +337,9 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 s.context_seq = s.context_seq.wrapping_add(1);
                 uia_seq = s.context_seq;
                 if private {
-                    s.engine.clear_context();
+                    s.engine.update_host_context(None);
                 } else {
-                    apply_context(state, session, s, &text);
+                    apply_context(s, &text);
                 }
                 want_uia = !private && fallback && hwnd != 0;
                 if want_uia {
@@ -375,7 +375,7 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 // 组合中切模式要先把拼音原样落定,不能直接清掉用户敲了一半的内容。
                 let events = switch_mode(s, chinese);
                 if s.engine.revision() != before_rev {
-                    crate::sync_rerank::schedule(state, session, s);
+                    crate::sync_rerank::apply(state, session, s);
                 }
                 let mut reply = reply_from(s, &events);
                 if let Some(carried) = carried {
@@ -486,7 +486,6 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             state.activate(session);
             let _ = state.with_session(session, |s| {
                 s.view.caret = Some((left, top, right, bottom));
-                // 组合已经建立、上下文也可能刚上报;在这里排停顿任务最可靠。
             });
             Reply::default()
         }
@@ -501,7 +500,7 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                     }
                 }
                 if s.engine.revision() != before {
-                    crate::sync_rerank::schedule(state, session, s);
+                    crate::sync_rerank::apply(state, session, s);
                 }
                 refresh_view(s);
                 let commits: Vec<String> = events
@@ -571,7 +570,7 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                     }
                 }
                 if s.engine.revision() != before {
-                    crate::sync_rerank::schedule(state, session, s);
+                    crate::sync_rerank::apply(state, session, s);
                 }
                 refresh_view(s);
                 let commits: Vec<String> = events
@@ -762,7 +761,7 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                     dict_words: state.dict.len(),
                     dict_source: state.dict_source.to_string(),
                     gram: state.gram.is_some(),
-                    rerank_loaded: state.sync_model.is_some(),
+                    rerank_loaded: state.sync_tx.is_some(),
                     rerank_latency: RerankLatency {
                         count: sync_latency.count,
                         p50_us: sync_latency.p50_us,
