@@ -644,6 +644,11 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          # 覆盖升级的起跑线：更老的安装包自身有缺陷（beta.4 的 --sign-server 在
+          # PowerShell 5.1 里找不到 Cert: 盘，1bc601f0 才显式加载证书 provider），
+          # 已发布的字节改不了，拿它当升级源测的是旧包的缺陷。判定与理由见
+          # xtask/src/upgrade_base.rs；下一次发版就从这条线往上升。
+          UPGRADE_MIN: 0.3.0-beta.9
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $version = (Get-Content -Raw dist/lueying/version.txt).Trim()
@@ -665,25 +670,23 @@ jobs:
           }
           Test-Installer "fresh"
           if ($env:VERSION) {
-            # 分页取全部 Release;查询失败必须红,只有确认没有历史安装包才允许首发跳过升级。
-            $pages = gh api --paginate --slurp "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" | ConvertFrom-Json
+            # 分页取全部 Release；查询失败必须红。
+            $releases = Join-Path $env:RUNNER_TEMP "lueying-releases.json"
+            gh api --paginate --slurp "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" |
+              Set-Content -Path $releases -Encoding utf8
             if ($LASTEXITCODE -ne 0) { throw "查询历史 Release 失败" }
-            $releases = @($pages | ForEach-Object { $_ })
-            # 用上一个实际发布的应用安装包做覆盖测试，预发布也算。
-            $previous = $releases | Where-Object {
-              $tag = $_.tag_name
-              $assetNames = @($_.assets | ForEach-Object { $_.name })
-              -not $_.draft -and $tag -like 'v*' -and $tag -ne $env:GITHUB_REF_NAME -and
-                $assetNames -contains "lueying-$($tag.Substring(1))-setup.exe"
-            } | Sort-Object published_at -Descending | Select-Object -First 1
+            # 起跑线之上的「上一个已发布版本」才是升级源，预发布也算。
+            $previous = & target/release/xtask.exe upgrade-base `
+              --releases $releases --min $env:UPGRADE_MIN --current $env:GITHUB_REF_NAME
+            if ($LASTEXITCODE -ne 0) { throw "挑选覆盖升级基准失败" }
             if ($previous) {
               $old = Join-Path $env:RUNNER_TEMP "lueying-previous-setup.exe"
-              gh release download $previous.tag_name --pattern "lueying-*-setup.exe" --output $old
-              if ($LASTEXITCODE -ne 0) { throw "下载上一个版本 $($previous.tag_name) 失败" }
+              gh release download $previous --pattern "lueying-*-setup.exe" --output $old
+              if ($LASTEXITCODE -ne 0) { throw "下载上一个版本 $previous 失败" }
               Remove-Item target/install-e2e-logs -Recurse -Force -ErrorAction SilentlyContinue
-              Test-Installer "upgrade-from-$($previous.tag_name)" $old
+              Test-Installer "upgrade-from-$previous" $old
             } else {
-              Write-Host "确认没有可用的历史安装包，跳过覆盖升级"
+              Write-Host "起跑线 $env:UPGRADE_MIN 之上没有已发布的安装包，跳过覆盖升级"
             }
           }
           $after = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant()
