@@ -3,6 +3,8 @@ name: debug-install-e2e
 
 on:
   workflow_dispatch:
+  push:
+    branches: [debug/install-e2e]
 
 permissions:
   contents: read
