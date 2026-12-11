@@ -1,5 +1,7 @@
 //! 候选窗摆位、背板捕获/发布与场景提交。
 
+use lueying_server::work_area;
+
 use super::*;
 
 #[cfg(test)]
@@ -156,7 +158,7 @@ pub(super) fn place(s: &mut Candidate, tx: &mut Tx, instant_motion: bool) {
         park(s);
         return;
     }
-    let active_session = s.state.active.load(Ordering::Relaxed);
+    let active_session = s.state.active.get();
     let session_changed = s.fx.session != Some(active_session);
     if session_changed {
         s.fx.caret_hold = None;
@@ -420,7 +422,7 @@ fn rect_for_caret(
     caret: Option<(i32, i32, i32, i32)>,
 ) -> Placement {
     let (layout, _, _) = place::ui_options(&s.state);
-    let host_pid = (s.state.active.load(Ordering::Relaxed) >> 32) as u32;
+    let host_pid = (s.state.active.get() >> 32) as u32;
     let Some((l, t, r, b)) = caret else {
         s.fx.above = None;
         s.state.candidate_above.store(false, Ordering::Relaxed);
@@ -429,7 +431,7 @@ fn rect_for_caret(
     let left = l.min(r);
     let s_factor = geom.metrics.scale();
     if geom.fit != view.page_size {
-        let session = s.state.active.load(Ordering::Relaxed);
+        let session = s.state.active.get();
         let _ = imp::handle(
             &s.state,
             Request::SetPageSize {
@@ -438,10 +440,11 @@ fn rect_for_caret(
             },
         );
     }
-    let mut w = geom.width as i32;
-    let h = geom.height as i32;
+    // 窗口宽高都夹进光标所在屏的工作区;只夹宽时,比工作区更高的窗口
+    // (横排恒高棋盘、大字号、竖屏缩放)会从下缘溢出屏幕。
     let work = place::work_area_at(left, b);
-    w = w.min((work.right - work.left).max(1));
+    let work = work_area::Rect::new(work.left, work.top, work.right, work.bottom);
+    let (w, h) = work_area::clamp_size(geom.width as i32, geom.height as i32, work);
     let gap = (place::CARET_GAP * s_factor) as i32;
     // 独占全屏/无边框全屏里不弹候选窗,否则会盖在游戏画面上。
     let hidden = place::foreground_fullscreen_at(left, b, host_pid);
@@ -451,7 +454,9 @@ fn rect_for_caret(
     let horizontal = matches!(layout, UiLayout::Horizontal);
     if horizontal {
         // 横排:窗口恒为棋盘高度;条贴光标侧,展开向上/向下长满整窗。
-        let h_win = (WRAP_WINDOW_H * s_factor) as i32;
+        let (w, h_win) = work_area::clamp_size(w, (WRAP_WINDOW_H * s_factor) as i32, work);
+        // 面板不能比窗口高:收起时窗口小、面板高会画出窗口外。
+        let h = h.min(h_win);
         let below = b + gap;
         let above = t - gap - h_win;
         // 同一次组合内优先留在已选的一侧;只有这一侧放不下才翻边。
@@ -468,9 +473,12 @@ fn rect_for_caret(
         s.state
             .candidate_above
             .store(prefer_above, Ordering::Relaxed);
-        let y = (if prefer_above { above } else { below })
-            .clamp(work.top, (work.bottom - h_win).max(work.top));
-        let x = left.clamp(work.left, (work.right - w).max(work.left));
+        let (x, y) = work_area::clamp_origin(
+            left,
+            if prefer_above { above } else { below },
+            (w, h_win),
+            work,
+        );
         let body_y = if prefer_above { y + h_win - h } else { y };
         Placement {
             window: (x, y, w, h_win),
@@ -491,10 +499,8 @@ fn rect_for_caret(
         s.state
             .candidate_above
             .store(prefer_above, Ordering::Relaxed);
-        let y = (if prefer_above { over } else { below })
-            .clamp(work.top, (work.bottom - h).max(work.top));
-        let x = left.clamp(work.left, (work.right - w).max(work.left));
-        let rect = (x, y, w, h);
+        let rect = work_area::contain(left, if prefer_above { over } else { below }, w, h, work);
+        let rect = (rect.left, rect.top, rect.width(), rect.height());
         Placement {
             window: rect,
             panel: rect,

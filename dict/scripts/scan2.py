@@ -27,7 +27,6 @@ from __future__ import annotations
 import argparse
 import collections
 import gzip
-import heapq
 import io
 import itertools
 import json
@@ -40,29 +39,15 @@ import re
 import sys
 import time
 import traceback
-import urllib.request
-import zlib
 
-HANZI_RUN = re.compile(r"[一-鿿]+")
-HANZI_CHAR = re.compile(r"[\u4e00-\u9fff]")
-SENTENCE_END = re.compile(r"[，。！？；]")
-TRAD = re.compile("[這們個為來時國會對於說過還學發經應樣開從點當間現長見關與頭將實體問話給後裡讓]")
-SPAM = re.compile("博彩|彩票|百家乐|时时彩|澳门|娱乐城|棋牌|赌场|开户|av|AV|成人|裸聊|一夜情|人妻|无码|三级片|代孕|发票|私服|外围")
+from scan_common import (
+    BATCH, HANZI_CHAR, HANZI_RUN, MAX_DOC, MAX_WORD, MIN_YIELD, ONE,
+    SITE_CAP, SPAM, STALL, TRAD,
+    Dedup, clean_page, fetch, fineweb2, lccc, lossy, ultra,
+)
+
 # 网页模板行：每条都带，但不是语言。只在与「短行」同时成立时丢弃，避免误伤正文。
 TEMPLATE = re.compile("上一篇|下一篇|当前位置|原标题|发布时间|责任编辑|来源：|点击量|浏览量|相关阅读|版权所有")
-
-ONE = 1 << 32
-LIMIT = 4_500_000
-MAX_DOC = 4000
-BATCH = 64
-MAX_WORD = 6
-STALL = 1800
-MIN_YIELD = 0.5
-SITE_CAP = 30
-SHINGLE = 5
-SKETCH = 8
-DUP_HITS = 6
-SKETCH_CAP = 6_000_000
 
 # 每多切一个词要付的代价（nats）。必须远大于任何词的概率差：
 # 常用词与罕见词的 log p 差约 20 nats，而这里一次付 1000。
@@ -75,8 +60,6 @@ FUNCTION_CHARS = set("的了着过是在有个么就都也很不没我你他她�
                      "和与把被给对从到说要做会能可以还又才再之其所以为于而且或但如若因")
 # GBK/UTF-8 混错的标志串。它们会在乱码页里高频出现，没有任何语言意义。
 MOJIBAKE = ("锟斤拷", "烫烫烫", "屯屯屯", "锘", "鎴", "鐨", "浣", "涓")
-
-SEEN_LINES: set[int] = set()
 
 
 def load_dict_words(paths: list[str], agree: bool = False) -> tuple[set[str], set[str], set[str]]:
@@ -207,41 +190,6 @@ class Segmenter:
             else:
                 word_counts[run[start:end]] += 1
             end = start
-
-
-def lossy(table: dict, floor: int) -> tuple[dict, int]:
-    if len(table) <= LIMIT:
-        return table, floor
-    while True:
-        floor += 1
-        kept = {k: v for k, v in table.items() if (v >> 32) >= floor}
-        if len(kept) <= LIMIT // 2:
-            return kept, floor
-
-
-class Dedup:
-    def __init__(self) -> None:
-        self.seen: set[int] = set()
-        self.dropped = 0
-        self.capped = False
-
-    def duplicate(self, text: str) -> bool:
-        if self.capped or len(text) < 200:
-            return False
-        hashes = [zlib.crc32(text[i:i + SHINGLE].encode()) for i in range(0, len(text) - SHINGLE, 2)]
-        if len(hashes) < SKETCH * 2:
-            return False
-        sketch = heapq.nsmallest(SKETCH, hashes)
-        hits = sum(h in self.seen for h in sketch)
-        if len(self.seen) < SKETCH_CAP:
-            self.seen.update(sketch)
-        else:
-            self.capped = True
-            print("[dedup] sketch cap reached, dedup off", flush=True)
-        if hits >= DUP_HITS:
-            self.dropped += 1
-            return True
-        return False
 
 
 def worker(queue, path: str, dict_paths: list[str], agree: bool = False,
@@ -402,33 +350,6 @@ def dump(path: str, tables: list, chargrams: list, docs: int, chars: int, tokens
     os.replace(tmp, path)
 
 
-def ultra():
-    from datasets import load_dataset
-    for row in load_dataset("openbmb/Ultra-FineWeb", split="zh", streaming=True):
-        yield row.get("content") or row.get("text") or ""
-
-
-def fineweb2(since: str = "2021"):
-    from datasets import load_dataset
-    for row in load_dataset("HuggingFaceFW/fineweb-2", name="cmn_Hani", split="train",
-                            streaming=True).shuffle(seed=7, buffer_size=2000):
-        if row["date"] >= since:
-            yield row["text"]
-
-
-def lccc():
-    url = "https://huggingface.co/datasets/silver/lccc/resolve/main/lccc_base_train.jsonl.gz"
-    req = urllib.request.Request(url, headers={"User-Agent": "lueying-dict"})
-    try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            for raw in io.TextIOWrapper(gzip.GzipFile(fileobj=resp), encoding="utf-8"):
-                row = json.loads(raw)
-                dialog = row if isinstance(row, list) else row["dialog"]
-                yield "，".join(s.replace(" ", "") for s in dialog)
-    except (EOFError, OSError) as exc:
-        print(f"[warn] lccc stopped: {exc}", flush=True)
-
-
 def is_mojibake(text: str) -> bool:
     """乱码页检测。GBK 与 UTF-8 混错时会出现固定串，整页都不可用。"""
     return any(mark in text for mark in MOJIBAKE)
@@ -468,7 +389,7 @@ def local_corpus(path: str, lccc_json: bool = False, tagged: bool = False):
                 try:
                     row = json.loads(line)
                 except json.JSONDecodeError:
-                    page = clean_page(line)
+                    page = clean_page(line, TEMPLATE)
                     if page and not SPAM.search(page) and not is_mojibake(page):
                         yield emit(page)
                     continue
@@ -480,46 +401,9 @@ def local_corpus(path: str, lccc_json: bool = False, tagged: bool = False):
                     continue
                 text = row.get("content") or row.get("text") or ""
             else:
-                text = clean_page(line)
+                text = clean_page(line, TEMPLATE)
             if text and not SPAM.search(text) and not is_mojibake(text):
                 yield emit(text)
-
-
-def fetch(url: str):
-    req = urllib.request.Request(url, headers={"User-Agent": "lueying-dict"})
-    for wait in (30, 60, 120, 300, 600):
-        try:
-            return urllib.request.urlopen(req, timeout=120)
-        except OSError as exc:
-            if getattr(exc, "code", None) == 404:
-                raise
-            print(f"[retry] {url}: {exc}", flush=True)
-            time.sleep(wait)
-    return urllib.request.urlopen(req, timeout=120)
-
-
-def clean_page(body: str) -> str:
-    """行级清洗：留下成句的中文，导航、标题列表和重复模板行都不是语言样本。
-
-    模板行（`上一篇`/`当前位置`/`发布时间`/`原标题`）会在每个页面出现一次，
-    累起来能进高频段，但它们不是语言。这类行有个稳定特征：包含固定短语，
-    且长度短、没有句末标点。
-    """
-    kept = []
-    for line in body.split("\n"):
-        han = len(HANZI_CHAR.findall(line))
-        if han < 12 or han / len(line) < 0.5 or not SENTENCE_END.search(line):
-            continue
-        if TEMPLATE.search(line) and han < 40:
-            continue
-        digest = hash(line)
-        if digest in SEEN_LINES:
-            continue
-        SEEN_LINES.add(digest)
-        kept.append(line)
-    if len(SEEN_LINES) > 8_000_000:
-        SEEN_LINES.clear()
-    return "\n".join(kept)
 
 
 def commoncrawl(seed: int = 0, per_crawl: int = 400):
@@ -553,7 +437,7 @@ def commoncrawl(seed: int = 0, per_crawl: int = 400):
             host = match.group(1).decode("ascii", "ignore")
             if sites.get(host, 0) >= SITE_CAP or SPAM.search(text):
                 continue
-            page = clean_page(text)
+            page = clean_page(text, TEMPLATE)
             if len(page) >= 200:
                 sites[host] = sites.get(host, 0) + 1
                 yield page

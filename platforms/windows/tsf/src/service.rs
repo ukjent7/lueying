@@ -23,8 +23,8 @@ use crate::apartment::ApartmentState;
 use crate::attr;
 use crate::client::Client;
 use crate::edit;
-use crate::keys::{self, KeyTap};
 use crate::log;
+use lueying_win_keys::{self as keys, KeyTap};
 
 /// 保留键 Ctrl+.：切换中文标点。GUID 只在本 DLL 内解释,取值稳定即可。
 const GUID_PRESERVED_PUNCT: GUID = GUID::from_u128(0x5c7a4b0e_2f61_4a6b_9c1d_7e8f0a1b2c3d);
@@ -307,7 +307,7 @@ impl TextServiceState {
     }
 
     /// 把应答写进文档(异步编辑会话,会话里量光标报给 Server 摆候选窗)。
-    fn apply(&self, context: &ITfContext, reply: &Reply) {
+    fn apply(&self, context: &ITfContext, reply: &Reply, key: Option<u32>) {
         crate::ui_element::sync(&self.shared, &self.client, reply);
         // 新按键让任何在途的停顿写回失效。
         self.shared.touch();
@@ -327,6 +327,7 @@ impl TextServiceState {
             edit::Write {
                 commit: (!commit.is_empty()).then_some(commit),
                 preedit: reply.preedit.clone(),
+                key,
                 guard: None,
                 allow_stale: false,
             },
@@ -351,6 +352,7 @@ impl TextServiceState {
             edit::Write {
                 commit: Some(commit),
                 preedit: String::new(),
+                key: None,
                 guard: None,
                 allow_stale: true,
             },
@@ -455,6 +457,7 @@ pub(crate) fn apply_reply(shared: &Rc<Shared>, client: &SharedClient, reply: &Re
         edit::Write {
             commit: (!commit.is_empty()).then_some(commit),
             preedit: reply.preedit.clone(),
+            key: None,
             guard: None,
             allow_stale: false,
         },
@@ -582,9 +585,9 @@ impl TextServiceState {
         }
         // 激活时 Caps 已经亮着:记下当前模式,灭灯时恢复到它而不是默认中文。
         let caps = keys::caps_on();
-        self.caps_seen.set(Some(caps));
-        self.caps_restore
-            .set(caps.then(|| self.shared.chinese.get()));
+        let caps_state = crate::caps::activate(caps, self.shared.chinese.get());
+        self.caps_seen.set(caps_state.seen);
+        self.caps_restore.set(caps_state.restore);
         if caps {
             // 大写锁定期间字母直通,实际是英文;语言栏先对齐,灭灯后再恢复。
             self.shared.set_chinese(false);
@@ -630,25 +633,23 @@ impl TextServiceState {
             // CapsLock:大写锁定 = 临时英文;灭灯后回到亮灯前的模式。
             if keys::is_caps(vk) {
                 let caps = keys::caps_on();
-                // TestKeyUp 与 KeyUp 都会到达;同一 Caps 状态只处理一次。
-                if self.caps_seen.replace(Some(caps)) == Some(caps) {
-                    return Ok(FALSE);
-                }
-                self.shared.touch();
-                let chinese = if caps {
-                    let previous = self
-                        .caps_restore
-                        .get()
-                        .unwrap_or_else(|| self.shared.chinese.get());
-                    self.caps_restore.set(Some(previous));
-                    false
-                } else {
-                    self.caps_restore.take().unwrap_or(true)
+                let state = crate::caps::CapsState {
+                    seen: self.caps_seen.get(),
+                    restore: self.caps_restore.get(),
                 };
+                // TestKeyUp 与 KeyUp 都会到达;同一 Caps 状态只处理一次。
+                // 关键:只有 SetMode 成功才消费这次状态,失败留待下一次抬键重试。
+                let Some(plan) = crate::caps::plan(state, self.shared.chinese.get(), caps) else {
+                    return Ok(FALSE);
+                };
+                self.shared.touch();
                 if let Some(reply) = self.request(Request::SetMode {
                     session: self.shared.session,
-                    chinese,
+                    chinese: plan.chinese,
                 }) {
+                    let after = crate::caps::settle(state, plan, true);
+                    self.caps_seen.set(after.seen);
+                    self.caps_restore.set(after.restore);
                     // 组合中切大写要先把拼音原样落定。
                     if (!reply.commits.is_empty()
                         || !reply.preedit.is_empty()
@@ -657,7 +658,7 @@ impl TextServiceState {
                         && !crate::context::keyboard_disabled(context)
                     {
                         *self.shared.last_context.borrow_mut() = Some(context.clone());
-                        self.apply(context, &reply);
+                        self.apply(context, &reply, Some(vk));
                     } else {
                         self.shared.set_chinese(reply.chinese);
                         self.shared.set_fullwidth(reply.fullwidth);
@@ -681,7 +682,7 @@ impl TextServiceState {
             {
                 log(&format!("Shift 单击 -> 中文={}", reply.chinese));
                 *self.shared.last_context.borrow_mut() = Some(context.clone());
-                self.apply(context, &reply);
+                self.apply(context, &reply, Some(vk));
             }
             Ok(FALSE)
         })) {
@@ -721,7 +722,7 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
                     focused: false,
                 })
             {
-                state.apply(&context, &reply);
+                state.apply(&context, &reply, None);
             }
             if let Some(key) = state.preserved.take()
                 && let Some(thread_mgr) = state.thread_mgr.borrow().clone()

@@ -515,10 +515,16 @@ impl ComponentGuest {
     /// 命令成功且失败槽有值 → 判失败;命令本身 Err → 原样透传。
     fn harvest_failure<T>(&mut self, result: Result<T, String>) -> Result<T, String> {
         let failure = self.store.data().failure.lock().expect("失败槽锁").take();
-        match result {
-            Ok(_value) if failure.is_some() => Err(failure.unwrap()),
-            other => other,
-        }
+        settle(result, failure)
+    }
+}
+
+/// 失败槽结算:guest 自己的错误优先,其次才是被 guest 吞掉的服务失败。
+pub(crate) fn settle<T>(result: Result<T, String>, failure: Option<String>) -> Result<T, String> {
+    match (result, failure) {
+        (Err(error), _) => Err(error),
+        (Ok(_), Some(failure)) => Err(failure),
+        (Ok(value), None) => Ok(value),
     }
 }
 

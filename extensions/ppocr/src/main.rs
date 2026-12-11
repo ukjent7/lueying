@@ -21,6 +21,9 @@ mod image;
 mod model;
 mod rec;
 
+#[cfg(test)]
+mod test_support;
+
 pub use bmp::{RgbImage, decode_bmp, load_bmp};
 pub use db::TextBox;
 

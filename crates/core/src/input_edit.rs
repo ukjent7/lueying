@@ -16,7 +16,8 @@ impl Engine {
                 false
             } else {
                 comp.raw.insert(comp.cursor, c);
-                comp.cursor += 1;
+                // 光标是字节偏移;方案符号可能是多字节标点,不能只加 1。
+                comp.cursor += c.len_utf8();
                 true
             }
         };
@@ -56,26 +57,20 @@ impl Engine {
             return;
         };
         if left {
-            if comp.cursor == 0 {
+            let Some((at, _)) = comp.raw[..comp.cursor].char_indices().next_back() else {
                 return;
-            }
-            let at = comp.cursor - 1;
+            };
             comp.raw.remove(at);
             comp.cursor = at;
         } else {
-            if comp.cursor >= comp.raw.len() {
+            let Some(c) = comp.raw[comp.cursor..].chars().next() else {
                 return;
-            }
-            comp.raw.remove(comp.cursor);
+            };
+            let end = comp.cursor + c.len_utf8();
+            comp.raw.replace_range(comp.cursor..end, "");
         }
         if comp.raw.is_empty() {
-            drop(self.take_finished_composition());
-            self.comp_committed = false;
-            self.phrase = None;
-            self.cands.clear();
-            self.hl = 0;
-            self.page = 0;
-            self.rev = self.rev.wrapping_add(1);
+            self.end_composition();
         } else {
             self.recompute();
         }
@@ -87,9 +82,15 @@ impl Engine {
             return;
         };
         comp.cursor = if dir < 0 {
-            comp.cursor.saturating_sub(1)
+            comp.raw[..comp.cursor]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(at, _)| at)
         } else {
-            (comp.cursor + 1).min(comp.raw.len())
+            comp.raw[comp.cursor..]
+                .chars()
+                .next()
+                .map_or(comp.raw.len(), |c| comp.cursor + c.len_utf8())
         };
     }
 
@@ -189,13 +190,18 @@ impl Engine {
         Some(comp)
     }
 
-    pub(crate) fn clear_comp(&mut self) {
+    /// 组合结束后的统一收尾:丢掉图表、分段造词状态与候选,并推进版本号。
+    pub(crate) fn end_composition(&mut self) {
         drop(self.take_finished_composition());
         self.comp_committed = false;
         self.phrase = None;
         self.cands.clear();
         self.hl = 0;
         self.page = 0;
-        self.rev = self.rev.wrapping_add(1);
+        self.bump_revision();
+    }
+
+    pub(crate) fn clear_comp(&mut self) {
+        self.end_composition();
     }
 }

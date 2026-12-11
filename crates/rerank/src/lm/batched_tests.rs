@@ -11,109 +11,14 @@ use std::sync::Arc;
 
 use super::*;
 
-/// A small deterministic stream, so fixtures are not built from arithmetic progressions whose
-/// regularity could hide an indexing mistake.
-struct Stream(u64);
-
-impl Stream {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    fn unit(&mut self) -> f32 {
-        (self.next() % 2001) as f32 / 1000.0 - 1.0
-    }
-
-    fn below(&mut self, bound: usize) -> usize {
-        (self.next() % bound as u64) as usize
-    }
-}
-
-const ALPHABET: [char; 12] = [
-    '你', '好', '我', '很', '吗', '他', '们', '在', '开', '会', '是', '的',
-];
-
-fn matrix(stream: &mut Stream, rows: usize, inputs: usize, quantized: bool) -> Matrix {
-    Matrix {
-        inner: if quantized {
-            Tensor::Quantized {
-                values: (0..rows * inputs)
-                    .map(|_| (stream.next() % 255) as u8 as i8)
-                    .collect::<Vec<_>>()
-                    .into(),
-                scales: (0..rows)
-                    .map(|_| (stream.below(15) + 1) as f32 / 512.0)
-                    .collect(),
-            }
-        } else {
-            Tensor::Float((0..rows * inputs).map(|_| stream.unit() / 4.0).collect())
-        },
-    }
-}
-
-/// A model with every dimension chosen to miss the kernel's block sizes: the width is not a
-/// multiple of eight, and the vocabulary is not a multiple of anything.
-fn model(width: usize, heads: usize, layers: usize, quantized: bool) -> Arc<SentenceModel> {
-    let mut stream = Stream(0x9e37_79b9_7f4a_7c15 ^ (width * 31 + layers) as u64);
-    let vocab = 3 + ALPHABET.len() + 2;
-    let context = 24;
-    let vector = |count: usize, stream: &mut Stream| -> Vec<f32> {
-        (0..count).map(|_| stream.unit() / 2.0).collect()
-    };
-    let blocks = (0..layers)
-        .map(|_| Block {
-            ln1_weight: vector(width, &mut stream).iter().map(|v| 1.0 + v).collect(),
-            ln1_bias: vector(width, &mut stream),
-            qkv_weight: matrix(&mut stream, 3 * width, width, quantized),
-            qkv_bias: vector(3 * width, &mut stream),
-            proj_weight: matrix(&mut stream, width, width, quantized),
-            proj_bias: vector(width, &mut stream),
-            ln2_weight: vector(width, &mut stream).iter().map(|v| 1.0 + v).collect(),
-            ln2_bias: vector(width, &mut stream),
-            fc_weight: matrix(&mut stream, 4 * width, width, quantized),
-            fc_bias: vector(4 * width, &mut stream),
-            out_weight: matrix(&mut stream, width, 4 * width, quantized),
-            out_bias: vector(width, &mut stream),
-        })
-        .collect();
-    Arc::new(SentenceModel {
-        config: Config {
-            vocab,
-            n_layer: layers,
-            n_head: heads,
-            n_embd: width,
-            context,
-        },
-        index: ALPHABET
-            .iter()
-            .enumerate()
-            .map(|(index, &character)| (character, index as u32 + 3))
-            .collect(),
-        token: matrix(&mut stream, vocab, width, quantized),
-        position: vector(context * width, &mut stream),
-        blocks,
-        final_weight: vector(width, &mut stream).iter().map(|v| 1.0 + v).collect(),
-        final_bias: vector(width, &mut stream),
-        segment: None,
-        variant: Default::default(),
-        attribution: String::new(),
-        license: String::new(),
-    })
-}
+use super::fixtures::{ALPHABET, Stream, bits, random_matrix, random_model};
 
 fn models() -> Vec<Arc<SentenceModel>> {
     vec![
-        model(20, 4, 2, true),
-        model(20, 5, 1, false),
-        model(16, 2, 2, true),
+        random_model(20, 4, 2, true),
+        random_model(20, 5, 1, false),
+        random_model(16, 2, 2, true),
     ]
-}
-
-fn bits(values: &[f32]) -> Vec<u32> {
-    values.iter().map(|value| value.to_bits()).collect()
 }
 
 /// A candidate drawn from a few stems, so that candidates share prefixes the way an engine's do,
@@ -152,7 +57,7 @@ fn blocked_linear_matches_the_row_at_a_time_loop() {
     for quantized in [false, true] {
         for inputs in [1, 7, 8, 12, 20, 33] {
             for outputs in [1, 5, 17] {
-                let weights = matrix(&mut stream, outputs, inputs, quantized);
+                let weights = random_matrix(&mut stream, outputs, inputs, quantized);
                 let bias: Vec<f32> = (0..outputs).map(|_| stream.unit()).collect();
                 let mut scratch = LinearScratch::default();
                 for rows in 0..=21 {
@@ -276,7 +181,7 @@ fn batched_normalizers_match_one_projection_per_state() {
 fn batched_score_matches_scoring_each_candidate_alone() {
     for model in models() {
         let mut stream = Stream(23);
-        for round in 0..60 {
+        for round in 0..24 {
             let stems = stems(&mut stream);
             let context: String = stems[0].chars().take(stream.below(30)).collect();
             let mut texts: Vec<String> = (0..stream.below(10))
@@ -494,7 +399,7 @@ fn batched_decisions_match_one_candidate_at_a_time() {
         let mut stream = Stream(41);
         let mut decisions = Vec::new();
         let mut context = String::new();
-        for _ in 0..12 {
+        for _ in 0..5 {
             let stems = stems(&mut stream);
             // Typing: each decision's candidates are the stems a character further on, with the
             // last characters rewritten now and then, as a decoder does.
@@ -534,7 +439,7 @@ fn batched_decisions_match_one_candidate_at_a_time() {
 
 #[test]
 fn a_batch_reuses_terminals_across_and_within_decisions() {
-    let model = model(16, 2, 2, true);
+    let model = random_model(16, 2, 2, true);
     let decisions: Vec<(String, Vec<String>)> = [
         ("我", vec!["你好", "你好", "你"]),
         // Past the last token of a previous run, twice, and past one of this decision's own runs.

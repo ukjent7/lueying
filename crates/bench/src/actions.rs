@@ -7,14 +7,9 @@
 //! 3. 字面原文候选被英文/快捷路径跳过 → 用户没有要字母的退路。
 //! 4. 负反馈没记到触发词上 → 用户反复选字面后动作候选仍出现。
 
-use std::sync::Arc;
+use lueying_core::{Action, Engine, Event, Key};
 
-use lueying_core::{Action, Config, Engine, Event, Key};
-use lueying_dict::Dictionary;
-
-fn engine() -> Engine {
-    Engine::new(Arc::new(Dictionary::builtin()), Config::default()).with_modules(crate::builtins())
-}
+use crate::harness::mini as engine;
 
 fn action(trigger: &str, title: &str) -> Action {
     Action {
@@ -25,9 +20,7 @@ fn action(trigger: &str, title: &str) -> Action {
 }
 
 fn type_text(engine: &mut Engine, text: &str) {
-    for c in text.chars() {
-        engine.process(Key::Letter(c));
-    }
+    crate::typing::type_input(engine, text);
 }
 
 fn commit_text(events: Vec<Event>) -> Option<String> {
@@ -43,7 +36,7 @@ fn check(
     ok: bool,
     note: String,
 ) {
-    checks.push((name, ok, note));
+    check! {checks, name, ok, note}
 }
 
 /// 点选页尾的字面原文候选;动作候选出现时总会补一条。

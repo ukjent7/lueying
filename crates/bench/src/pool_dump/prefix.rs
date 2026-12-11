@@ -133,19 +133,7 @@ impl Module for RootPage {
 }
 
 fn type_key(engine: &mut Engine, case: &shared::Case) {
-    engine.set_context(case.context);
-    for c in case.input.chars() {
-        let key = if c == '\'' {
-            Key::Punct(c)
-        } else {
-            Key::Letter(c)
-        };
-        assert!(
-            engine.process(key).is_empty(),
-            "unexpected commit typing {}",
-            case.input
-        );
-    }
+    crate::typing::type_with_context(engine, case.context, case.input);
     assert_eq!(engine.composition().unwrap().raw, case.input);
     assert_eq!(engine.page_size(), PAGE);
 }
@@ -179,7 +167,16 @@ struct Runner<'a> {
     five: Rerank,
 }
 
-impl Runner<'_> {
+impl<'a> Runner<'a> {
+    fn new(ctx: &'a Ctx, case: &'a shared::Case<'a>) -> Self {
+        Self {
+            ctx,
+            case,
+            four: Rerank::new(&ctx.models.four),
+            five: Rerank::new(&ctx.models.five),
+        }
+    }
+
     fn settle(&mut self, engine: &mut Engine) {
         shared::apply_rerank(engine, &mut self.four, &mut self.five, "");
     }
@@ -316,12 +313,7 @@ impl Runner<'_> {
 pub(super) fn capture(ctx: &Ctx, case: &shared::Case) -> Value {
     let mut engine = ctx.engine();
     type_key(&mut engine, case);
-    let mut runner = Runner {
-        ctx,
-        case,
-        four: Rerank::new(&ctx.models.four),
-        five: Rerank::new(&ctx.models.five),
-    };
+    let mut runner = Runner::new(ctx, case);
     let immediate = runner.stage(engine.candidates_detailed(), false);
     runner.settle(&mut engine);
     let settled = runner.stage(engine.candidates_detailed(), true);
@@ -333,12 +325,7 @@ pub(super) fn capture(ctx: &Ctx, case: &shared::Case) -> Value {
 // raw physical rank: protected/ASCII results still cost a slot even when ineligible.
 pub(super) fn endings(ctx: &Ctx, case: &shared::Case) -> Value {
     assert!(case.context.is_empty());
-    let mut runner = Runner {
-        ctx,
-        case,
-        four: Rerank::new(&ctx.models.four),
-        five: Rerank::new(&ctx.models.five),
-    };
+    let mut runner = Runner::new(ctx, case);
     let mut root = ctx.engine();
     type_key(&mut root, case);
     let mut results = Vec::new();

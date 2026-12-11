@@ -157,22 +157,9 @@ pub fn pack(args: &PackArgs) -> Result<PathBuf, String> {
 }
 
 /// 让常驻服务重读配置;扩展启停、绑定与设置改动都会被拾起。
+/// 与其它命令同一条请求/应答路径,只是应答内容不需要。
 pub fn reload() -> Result<(), String> {
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(pipe_name())
-        .map_err(|_| "常驻服务未运行;启动输入法后再试".to_string())?;
-    let frame = lueying_protocol::encode(&Request::ReloadConfig).map_err(|e| e.to_string())?;
-    file.write_all(&frame)
-        .and_then(|()| file.flush())
-        .map_err(|e| format!("写管道: {e}"))?;
-    match lueying_protocol::read_frame(&mut BufReader::new(file)) {
-        Ok(body) => lueying_protocol::decode::<lueying_protocol::Reply>(&body)
-            .map(|_| ())
-            .map_err(|e| format!("解析应答: {e}")),
-        Err(_) => Err("服务没有应答 ReloadConfig".into()),
-    }
+    pipe_call(&Request::ReloadConfig, "ReloadConfig").map(|_reply| ())
 }
 
 /// 发一条请求收一条应答;`what` 只用于空应答的报错。

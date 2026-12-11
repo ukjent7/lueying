@@ -305,6 +305,30 @@ def is_spiky(path: str) -> bool:
     return os.path.basename(path).startswith("fineweb")
 
 
+def load_blocklist(path: str) -> re.Pattern:
+    """读粗俗/灰产子串表，忽略注释行；词按空白切分。
+
+    每个词都按字面量匹配：表里写的是子串，不是正则。空表返回一个永不匹配的
+    模式——`re.compile("")` 会匹配所有词，等于把整个候选池清空。
+    """
+    with open(path, encoding="utf-8") as f:
+        words = [w for line in f if not line.startswith("#") for w in line.split()]
+    return re.compile("|".join(map(re.escape, words))) if words else re.compile(r"(?!x)x")
+
+
+def apply_blocklist(candidates: dict, common: set[str], p: dict[str, float],
+                    spam: re.Pattern, cap: float = SPAM_CAP) -> list[str]:
+    """词表收录的脏词只封顶词频，词表外的直接踢出候选池。"""
+    blocked = [w for w in candidates if spam.search(w)]
+    for word in blocked:
+        if word in common:
+            # p 是 defaultdict；用 get 让独立调用也不会因缺键崩溃。
+            p[word] = min(p.get(word, 0.0), cap)
+        else:
+            del candidates[word]
+    return blocked
+
+
 class Lexicon:
     """混合语料概率：各来源先归一到词次比例，再按学到的权重线性插值。
 
@@ -608,14 +632,7 @@ def main() -> int:
                 p[word] = seed_prior(seed_weight[word]) if word in seed_weight else floor
                 unseen_words.add(word)
     # 网页语料里垃圾站的刷词清不干净：词表收录的词频封顶（别压过 自卫），别的直接不收。
-    with open(args.blocked, encoding="utf-8") as f:
-        spam = re.compile("|".join(w for line in f if not line.startswith("#") for w in line.split()))
-    blocked = [w for w in candidates if spam.search(w)]
-    for word in blocked:
-        if word in common:
-            p[word] = min(p[word], SPAM_CAP)
-        else:
-            del candidates[word]
+    blocked = apply_blocklist(candidates, common, p, load_blocklist(args.blocked))
     print(f"[select] candidates={len(candidates)} blocked={len(blocked)} charset_gated={gated} "
           f"unseen={len(unseen_words)}", flush=True)
 

@@ -293,6 +293,7 @@ pub enum When {
 /// 宿主服务。扩展声明需要什么,宿主按需链接;没声明就加载失败。
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "kebab-case")]
+#[repr(usize)]
 pub enum Service {
     /// 截取屏幕区域或窗口。
     Capture,
@@ -320,6 +321,103 @@ pub enum Service {
     Asr,
 }
 
+/// 一个服务的全部静态元数据:名字、授权页文案、权限与开放方法。
+struct ServiceMeta {
+    service: Service,
+    key: &'static str,
+    title: &'static str,
+    permission: Option<Permission>,
+    methods: &'static [&'static str],
+}
+
+/// 服务元数据的唯一来源;顺序必须与 [`Service`] 的声明顺序一致。
+const SERVICE_META: [ServiceMeta; 12] = [
+    ServiceMeta {
+        service: Service::Capture,
+        key: "capture",
+        title: "截取屏幕(高敏感)",
+        permission: Some(Permission::ScreenCapture),
+        methods: &["shot"],
+    },
+    ServiceMeta {
+        service: Service::Ocr,
+        key: "ocr",
+        title: "识别文字",
+        permission: Some(Permission::Ocr),
+        methods: &["recognize"],
+    },
+    ServiceMeta {
+        service: Service::Clipboard,
+        key: "clipboard",
+        title: "读写剪贴板(高敏感)",
+        permission: Some(Permission::Clipboard),
+        methods: &["read", "write", "history", "remember", "clear"],
+    },
+    ServiceMeta {
+        service: Service::Panel,
+        key: "panel",
+        title: "显示扩展面板",
+        permission: None,
+        methods: &["show"],
+    },
+    ServiceMeta {
+        service: Service::Output,
+        key: "output",
+        title: "写入当前输入框",
+        permission: None,
+        methods: &["deliver"],
+    },
+    ServiceMeta {
+        service: Service::Hotkey,
+        key: "hotkey",
+        title: "注册全局热键",
+        permission: None,
+        methods: &["register", "unregister", "press"],
+    },
+    ServiceMeta {
+        service: Service::Store,
+        key: "store",
+        title: "读写扩展存储",
+        permission: None,
+        methods: &["get", "set", "remove", "list"],
+    },
+    ServiceMeta {
+        service: Service::Notify,
+        key: "notify",
+        title: "系统通知",
+        permission: None,
+        methods: &["show"],
+    },
+    ServiceMeta {
+        service: Service::Network,
+        key: "network",
+        title: "访问外部网络(高敏感)",
+        permission: None,
+        methods: &["fetch"],
+    },
+    ServiceMeta {
+        service: Service::Context,
+        key: "context",
+        title: "读取窗口上下文(高敏感)",
+        permission: Some(Permission::SelectedText),
+        methods: &["selection"],
+    },
+    ServiceMeta {
+        service: Service::Audio,
+        key: "audio",
+        title: "录制麦克风(高敏感)",
+        permission: Some(Permission::Audio),
+        methods: &["record"],
+    },
+    ServiceMeta {
+        service: Service::Asr,
+        key: "asr",
+        title: "离线语音识别",
+        permission: None,
+        methods: &["recognize"],
+    },
+];
+
 impl Service {
     /// 全部服务;设置页与诊断按这个顺序列。
     pub const ALL: [Self; 12] = [
@@ -337,58 +435,30 @@ impl Service {
         Self::Asr,
     ];
 
+    fn meta(self) -> &'static ServiceMeta {
+        let meta = &SERVICE_META[self as usize];
+        debug_assert_eq!(meta.service, self, "服务元数据表顺序与枚举不一致");
+        meta
+    }
+
     /// 清单里的服务名;宿主导入的函数名是 `lueying_<服务名>`。
     pub fn key(self) -> &'static str {
-        match self {
-            Self::Capture => "capture",
-            Self::Ocr => "ocr",
-            Self::Clipboard => "clipboard",
-            Self::Panel => "panel",
-            Self::Output => "output",
-            Self::Hotkey => "hotkey",
-            Self::Store => "store",
-            Self::Notify => "notify",
-            Self::Network => "network",
-            Self::Context => "context",
-            Self::Audio => "audio",
-            Self::Asr => "asr",
-        }
+        self.meta().key
     }
 
     /// 授权页上的人话;与能力名重复的由 [`Service::permission`] 合并。
     pub fn title(self) -> &'static str {
-        match self {
-            Self::Capture => "截取屏幕(高敏感)",
-            Self::Ocr => "识别文字",
-            Self::Clipboard => "读写剪贴板(高敏感)",
-            Self::Panel => "显示扩展面板",
-            Self::Output => "写入当前输入框",
-            Self::Hotkey => "注册全局热键",
-            Self::Store => "读写扩展存储",
-            Self::Notify => "系统通知",
-            Self::Network => "访问外部网络(高敏感)",
-            Self::Context => "读取窗口上下文(高敏感)",
-            Self::Audio => "录制麦克风(高敏感)",
-            Self::Asr => "离线语音识别",
-        }
+        self.meta().title
     }
 
     /// 这个服务对应的权限;没有对应权限的服务单独列进授权说明。
     pub fn permission(self) -> Option<Permission> {
-        match self {
-            Self::Capture => Some(Permission::ScreenCapture),
-            Self::Ocr => Some(Permission::Ocr),
-            Self::Clipboard => Some(Permission::Clipboard),
-            Self::Panel
-            | Self::Output
-            | Self::Hotkey
-            | Self::Store
-            | Self::Notify
-            | Self::Network => None,
-            Self::Context => Some(Permission::SelectedText),
-            Self::Audio => Some(Permission::Audio),
-            Self::Asr => None,
-        }
+        self.meta().permission
+    }
+
+    /// 这个服务开放的方法;以 `lueying.wit` 为准。
+    pub fn methods(self) -> &'static [&'static str] {
+        self.meta().methods
     }
 }
 

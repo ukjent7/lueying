@@ -14,18 +14,14 @@
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::path::Path;
-use std::sync::Arc;
 
-use lueying_core::{Engine, Fuzzy, Key, set_sim_now};
-use lueying_dict::Dictionary;
-use lueying_dict::gram::Gram;
+use lueying_core::{Engine, Key, set_sim_now};
 use lueying_dict::syllables::is_syllable;
 use lueying_rerank::Rerank;
 
 use crate::bench;
-use crate::rerank::{self, Models};
-use crate::shared::{self, Case};
+use crate::shared::{self, Case, Inputs};
+use crate::typing;
 
 const DEV: &str = include_str!("../../../dicts/eval-dev-v4.tsv");
 const BASE_SECS: u64 = 1_800_000_000;
@@ -34,35 +30,10 @@ const IDLE_DAYS: f64 = 90.0;
 /// 快速版每项的条数上限;完整版不设上限。
 const FAST_LIMIT: usize = 100;
 
-struct Ctx {
-    dict: Arc<Dictionary>,
-    gram: Option<Arc<Gram>>,
-    models: Models,
-}
-
-impl Ctx {
-    fn engine(&self, learning: bool) -> Engine {
-        let mut engine = bench::make_engine(&self.dict, &self.gram, Fuzzy::auto());
-        engine.set_learning(learning);
-        engine
-    }
-}
+type Ctx = Inputs;
 
 fn secs(day: f64) -> u64 {
     BASE_SECS + (day * DAY) as u64
-}
-
-fn pct(part: usize, total: usize) -> f64 {
-    100.0 * part as f64 / total.max(1) as f64
-}
-
-/// 上文为空也用 `set_context("")`:不清除未完成的误选记录(焦点切换才清)。
-fn type_key(engine: &mut Engine, context: &str, input: &str) {
-    engine.process(Key::Esc);
-    engine.set_context(context);
-    for c in input.chars() {
-        engine.process(Key::Letter(c));
-    }
 }
 
 fn index_of(engine: &Engine, expected: &str) -> Option<usize> {
@@ -84,6 +55,11 @@ fn pick(engine: &mut Engine, index: usize) {
     }
 }
 
+/// 一条用例的键入回放(空上文也走 `set_context`),用于学习链路的诊断输出。
+fn type_key(engine: &mut Engine, context: &str, input: &str) {
+    typing::type_with_context(engine, context, input);
+}
+
 fn rank(engine: &Engine, word: &str) -> i64 {
     shared::rank_of(engine, &bench::normalize(word))
 }
@@ -96,16 +72,57 @@ fn settled(engine: &mut Engine, case: &Case, four: &mut Rerank, five: &mut Reran
     shared::rank_of(engine, &expected)
 }
 
+/// 按间隔重复 `times` 次「键入 → 选中期望词」;中途选不到就返回 false。
+fn rehearse(
+    engine: &mut Engine,
+    context: &str,
+    key: &str,
+    word: &str,
+    times: usize,
+    spacing: f64,
+) -> bool {
+    for k in 0..times {
+        set_sim_now(secs(k as f64 * spacing));
+        type_key(engine, context, key);
+        let Some(index) = index_of(engine, word) else {
+            return false;
+        };
+        pick(engine, index);
+    }
+    true
+}
+
+/// 诊断:模型比选里的首位差与期望差(8M/25M 各打一次,单位是同一套分数)。
+fn margin_dump(
+    out: &mut String,
+    tag: &str,
+    scored: &[(usize, f32)],
+    texts: &[&str],
+    facts: &[lueying_rerank::Fact],
+    expected: &str,
+) {
+    if scored.is_empty() {
+        return;
+    }
+    let leader = scored.iter().find(|(i, _)| *i == 0);
+    let gold = scored.iter().position(|(i, _)| texts[*i] == expected);
+    let _ = writeln!(
+        out,
+        "  {tag}比选 win=[{}]{} 首位差={:.3} gold序={gold:?} gold差={:.3} win_ch={:.3}",
+        scored[0].0,
+        texts[scored[0].0],
+        leader.map_or(f32::NAN, |l| scored[0].1 - l.1),
+        gold.map_or(f32::NAN, |g| scored[g].1 - leader.map_or(f32::NAN, |l| l.1)),
+        facts[scored[0].0].channel,
+    );
+}
+
 /// 用一句的正确选择学习:按最长前缀逐段上屏。返回选词次数。
 pub(crate) fn learn_sentence(engine: &mut Engine, sentence: &Case) -> usize {
-    engine.process(Key::Esc);
-    engine.set_context("");
-    for c in sentence.input.chars() {
-        engine.process(Key::Letter(c));
-    }
+    typing::type_with_context(engine, "", sentence.input);
     let mut rest = bench::normalize(sentence.expected);
     let mut picks = 0;
-    for _ in 0..16 {
+    for _ in 0..typing::MAX_PICKS {
         let best = engine
             .candidates_detailed()
             .iter()
@@ -149,15 +166,10 @@ fn has_abbreviation(input: &str) -> bool {
 
 /// 用户整句语料(四份合并);只在内存里用,不输出。
 fn user_sentences(dir: &str) -> Vec<Case<'static>> {
-    let mut out = Vec::new();
-    for n in 1..=4 {
-        let Ok(text) = std::fs::read_to_string(format!("{dir}/eval-user-v{n}.tsv")) else {
-            continue;
-        };
-        let text: &'static str = Box::leak(text.into_boxed_str());
-        out.extend(shared::cases(text).0);
-    }
-    out
+    (1..=4)
+        .filter_map(|n| shared::load_cases(&format!("{dir}/eval-user-v{n}.tsv")).ok())
+        .flat_map(|(cases, _)| cases)
+        .collect()
 }
 
 /// 用户整句训练 `reps` 遍,第 r 遍在第 r 天;句与句之间隔两分钟。返回导出的档案与选词次数。
@@ -175,39 +187,24 @@ fn train_users(ctx: &Ctx, sentences: &[Case], reps: usize) -> (String, usize) {
 
 /// 验收集的产品链路名次与首选文本,按用例分片并行;每条用例一个新引擎,可选导入档案。
 fn dev_ranks(ctx: &Ctx, cases: &[Case], saved: Option<&str>, day: f64) -> Vec<(i64, String)> {
-    let threads = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .max(1);
-    let chunk = cases.len().div_ceil(threads).max(1);
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = cases
-            .chunks(chunk)
-            .map(|part| {
-                scope.spawn(move || {
-                    let mut four = Rerank::new(&ctx.models.four);
-                    let mut five = Rerank::new(&ctx.models.five);
-                    part.iter()
-                        .map(|case| {
-                            set_sim_now(secs(day));
-                            let mut engine = ctx.engine(false);
-                            if let Some(user) = saved {
-                                engine.import_user(user);
-                            }
-                            let rank = settled(&mut engine, case, &mut four, &mut five);
-                            let top = engine
-                                .candidates_detailed()
-                                .first()
-                                .map(|cand| cand.text.clone())
-                                .unwrap_or_default();
-                            (rank, top)
-                        })
-                        .collect::<Vec<_>>()
-                })
+    shared::parallel(cases, shared::cores(), |part| {
+        let mut four = Rerank::new(&ctx.pair().four);
+        let mut five = Rerank::new(&ctx.pair().five);
+        part.iter()
+            .map(|case| {
+                set_sim_now(secs(day));
+                let mut engine = ctx.engine(false);
+                if let Some(user) = saved {
+                    engine.import_user(user);
+                }
+                let rank = settled(&mut engine, case, &mut four, &mut five);
+                let top = engine
+                    .candidates_detailed()
+                    .first()
+                    .map(|cand| cand.text.clone())
+                    .unwrap_or_default();
+                (rank, top)
             })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|handle| handle.join().expect("学习模拟分片线程"))
             .collect()
     })
 }
@@ -297,13 +294,13 @@ fn part_new_word(ctx: &Ctx, limit: usize, out: &mut String) {
             out,
             "| {spacing:.0} 天 | {n}/{} | {:.1}% | {:.1}% | {:.1}% | {:.1}% | {:.1}% | {:.1}% | {:.1}% |",
             rows.len(),
-            pct(count(|run| run.natural_first), n),
-            pct(count(|run| run.first[0]), n),
-            pct(count(|run| run.first[1]), n),
-            pct(count(|run| run.first[2]), n),
-            pct(count(|run| run.in_top3_after_third), n),
-            pct(count(|run| run.idle_rank < 0), n),
-            pct(count(|run| run.idle_rank == 0), n),
+            shared::percent(count(|run| run.natural_first), n),
+            shared::percent(count(|run| run.first[0]), n),
+            shared::percent(count(|run| run.first[1]), n),
+            shared::percent(count(|run| run.first[2]), n),
+            shared::percent(count(|run| run.in_top3_after_third), n),
+            shared::percent(count(|run| run.idle_rank < 0), n),
+            shared::percent(count(|run| run.idle_rank == 0), n),
         );
     }
     out.push('\n');
@@ -372,8 +369,8 @@ fn part_mistake(ctx: &Ctx, limit: usize, out: &mut String) {
     let _ = writeln!(
         out,
         "| {:.1}% | {:.1}% |\n",
-        pct(today, total),
-        pct(next, total)
+        shared::percent(today, total),
+        shared::percent(next, total)
     );
 }
 
@@ -392,19 +389,7 @@ fn part_decay(ctx: &Ctx, limit: usize, out: &mut String) {
         let natural_top3 = (0..3).contains(&rank(&natural, word));
         for (spacing, acc) in [(0.0, &mut back), (30.0, &mut spaced)] {
             let mut engine = ctx.engine(true);
-            let mut present = true;
-            for k in 0..3usize {
-                set_sim_now(secs(k as f64 * spacing));
-                type_key(&mut engine, context, key);
-                match index_of(&engine, word) {
-                    Some(index) => pick(&mut engine, index),
-                    None => {
-                        present = false;
-                        break;
-                    }
-                }
-            }
-            if !present || natural_top3 {
+            if !rehearse(&mut engine, context, key, word, 3, spacing) || natural_top3 {
                 continue;
             }
             set_sim_now(secs(2.0 * spacing + IDLE_DAYS));
@@ -415,19 +400,7 @@ fn part_decay(ctx: &Ctx, limit: usize, out: &mut String) {
             acc.1 += usize::from(r >= 0);
         }
         let mut engine = ctx.engine(true);
-        let mut present = true;
-        for k in 0..20usize {
-            set_sim_now(secs(k as f64 * 9.0));
-            type_key(&mut engine, context, key);
-            match index_of(&engine, word) {
-                Some(index) => pick(&mut engine, index),
-                None => {
-                    present = false;
-                    break;
-                }
-            }
-        }
-        if present {
+        if rehearse(&mut engine, context, key, word, 20, 9.0) {
             set_sim_now(secs(19.0 * 9.0 + IDLE_DAYS));
             type_key(&mut engine, context, key);
             long.1 += 1;
@@ -443,21 +416,21 @@ fn part_decay(ctx: &Ctx, limit: usize, out: &mut String) {
         out,
         "| 3 次背靠背后闲置 90 天 | {} | {:.1}% | {:.1}% |",
         back.2,
-        pct(back.0, back.2),
-        pct(back.1, back.2)
+        shared::percent(back.0, back.2),
+        shared::percent(back.1, back.2)
     );
     let _ = writeln!(
         out,
         "| 3 次每隔 30 天后闲置 90 天 | {} | {:.1}% | {:.1}% |",
         spaced.2,
-        pct(spaced.0, spaced.2),
-        pct(spaced.1, spaced.2)
+        shared::percent(spaced.0, spaced.2),
+        shared::percent(spaced.1, spaced.2)
     );
     let _ = writeln!(
         out,
         "| 20 次跨 6 个月后闲置 90 天:首选率 | {} | {:.1}% | - |\n",
         long.1,
-        pct(long.0, long.1)
+        shared::percent(long.0, long.1)
     );
 }
 
@@ -466,7 +439,7 @@ fn part_decay(ctx: &Ctx, limit: usize, out: &mut String) {
 /// `--side-corpus <文件>` 与 `--side-profile <文件>` 是诊断入口:前者只看一份子集(快),
 /// 后者直接导入给定的用户档案而不重训(拿到基线档案后可以反复做削枝对比)。
 fn part_side_effect(ctx: &Ctx, sentences: &[Case], out: &mut String, args: &[String]) {
-    let body: &'static str = match value(args, "--side-corpus") {
+    let body: &'static str = match shared::value(args, "--side-corpus") {
         Some(path) => match std::fs::read_to_string(path) {
             Ok(text) => Box::leak(text.into_boxed_str()),
             Err(error) => {
@@ -478,7 +451,7 @@ fn part_side_effect(ctx: &Ctx, sentences: &[Case], out: &mut String, args: &[Str
     };
     let cases = shared::cases(body).0;
     // 无学习那一臂只跟语料有关,跟档案无关:允许缓存起来,否则每次削枝都要重算一遍。
-    let cache = value(args, "--side-base-cache");
+    let cache = shared::value(args, "--side-base-cache");
     let cached: Option<Vec<i64>> = cache
         .and_then(|path| std::fs::read_to_string(path).ok())
         .and_then(|text| {
@@ -503,7 +476,7 @@ fn part_side_effect(ctx: &Ctx, sentences: &[Case], out: &mut String, args: &[Str
         }
     };
     let injected =
-        value(args, "--side-profile").and_then(|path| std::fs::read_to_string(path).ok());
+        shared::value(args, "--side-profile").and_then(|path| std::fs::read_to_string(path).ok());
     let (saved, picks) = match injected {
         Some(text) => (text, 0),
         None => train_users(ctx, sentences, 3),
@@ -521,8 +494,8 @@ fn part_side_effect(ctx: &Ctx, sentences: &[Case], out: &mut String, args: &[Str
         .filter(|((b, _), (l, _))| *b != 0 && *l == 0)
         .count();
     let (before, after) = (
-        pct(top1(&base), base.len()),
-        pct(top1(&learned), learned.len()),
+        shared::percent(top1(&base), base.len()),
+        shared::percent(top1(&learned), learned.len()),
     );
     let _ = writeln!(
         out,
@@ -567,8 +540,8 @@ fn part_user_gain(ctx: &Ctx, sentences: &[Case], out: &mut String) {
         .map(|s| has_abbreviation(s.input))
         .collect();
     let mut engine = ctx.engine(true);
-    let mut four = Rerank::new(&ctx.models.four);
-    let mut five = Rerank::new(&ctx.models.five);
+    let mut four = Rerank::new(&ctx.pair().four);
+    let mut five = Rerank::new(&ctx.pair().five);
     let _ = writeln!(
         out,
         "### 用户整句收益(n={},每遍先测后学)\n",
@@ -592,8 +565,8 @@ fn part_user_gain(ctx: &Ctx, sentences: &[Case], out: &mut String) {
             out,
             "| 第 {} 遍 | {:.1}% | {:.1}% | {abbrev_total} |",
             pass + 1,
-            pct(ok, sentences.len()),
-            pct(ok_abbrev, abbrev_total)
+            shared::percent(ok, sentences.len()),
+            shared::percent(ok_abbrev, abbrev_total)
         );
     }
     out.push('\n');
@@ -602,15 +575,17 @@ fn part_user_gain(ctx: &Ctx, sentences: &[Case], out: &mut String) {
 /// 诊断:对 `--side-corpus` 里每条用例打印解码池内部字段与两档重排的决定,
 /// 用来定位学习副作用具体发生在哪一层(束内 / 引擎序 / 8M / 25M / promote 拒因)。
 fn part_explain(ctx: &Ctx, out: &mut String, args: &[String]) {
-    let body: &'static str =
-        match value(args, "--side-corpus").and_then(|path| std::fs::read_to_string(path).ok()) {
-            Some(text) => Box::leak(text.into_boxed_str()),
-            None => return,
-        };
+    let body: &'static str = match shared::value(args, "--side-corpus")
+        .and_then(|path| std::fs::read_to_string(path).ok())
+    {
+        Some(text) => Box::leak(text.into_boxed_str()),
+        None => return,
+    };
     let cases = shared::cases(body).0;
-    let saved = value(args, "--side-profile").and_then(|path| std::fs::read_to_string(path).ok());
-    let mut four = Rerank::new(&ctx.models.four);
-    let mut five = Rerank::new(&ctx.models.five);
+    let saved =
+        shared::value(args, "--side-profile").and_then(|path| std::fs::read_to_string(path).ok());
+    let mut four = Rerank::new(&ctx.pair().four);
+    let mut five = Rerank::new(&ctx.pair().five);
     for case in &cases {
         set_sim_now(secs(3.0));
         let mut engine = ctx.engine(false);
@@ -668,31 +643,16 @@ fn part_explain(ctx: &Ctx, out: &mut String, args: &[String]) {
         if !snap.context.is_empty() && !snap.texts.is_empty() {
             let texts: Vec<&str> = snap.texts.iter().map(String::as_str).collect();
             let scored = four.context_scored(&snap.context, &texts, &snap.facts);
-            let margin_dump = |out: &mut String| {
-                if scored.is_empty() {
-                    return;
+            match four.decide(&snap.context, &texts, &snap.facts) {
+                Some(index) => {
+                    let ok = engine.promote(index);
+                    let _ = writeln!(out, "8M → [{index}] {} promote={}", texts[index], ok);
                 }
-                let leader = scored.iter().find(|(i, _)| *i == 0);
-                let gold = scored.iter().position(|(i, _)| texts[*i] == expected);
-                let _ = writeln!(
-                    out,
-                    "  8M比选 win=[{}]{} 首位差={:.3} gold序={:?} gold差={:.3} win_ch={:.3}",
-                    scored[0].0,
-                    texts[scored[0].0],
-                    leader.map_or(f32::NAN, |l| scored[0].1 - l.1),
-                    gold,
-                    gold.map_or(f32::NAN, |g| scored[g].1 - leader.map_or(f32::NAN, |l| l.1)),
-                    snap.facts[scored[0].0].channel,
-                );
-            };
-            if let Some(index) = four.decide(&snap.context, &texts, &snap.facts) {
-                let ok = engine.promote(index);
-                let _ = writeln!(out, "8M → [{index}] {} promote={}", texts[index], ok);
-                margin_dump(out);
-            } else {
-                let _ = writeln!(out, "8M → 无决定");
-                margin_dump(out);
+                None => {
+                    let _ = writeln!(out, "8M → 无决定");
+                }
             }
+            margin_dump(out, "8M", &scored, &texts, &snap.facts, &expected);
         }
         let snap = crate::rerank::snapshot(&engine);
         let texts: Vec<&str> = snap.texts.iter().map(String::as_str).collect();
@@ -710,20 +670,7 @@ fn part_explain(ctx: &Ctx, out: &mut String, args: &[String]) {
         }
         if !snap.context.is_empty() {
             let scored = five.context_scored(&snap.context, &texts, &snap.facts);
-            if !scored.is_empty() {
-                let leader = scored.iter().find(|(i, _)| *i == 0);
-                let gold = scored.iter().position(|(i, _)| texts[*i] == expected);
-                let _ = writeln!(
-                    out,
-                    "  25M比选 win=[{}]{} 首位差={:.3} gold序={:?} gold差={:.3} win_ch={:.3}",
-                    scored[0].0,
-                    texts[scored[0].0],
-                    leader.map_or(f32::NAN, |l| scored[0].1 - l.1),
-                    gold,
-                    gold.map_or(f32::NAN, |g| scored[g].1 - leader.map_or(f32::NAN, |l| l.1)),
-                    snap.facts[scored[0].0].channel,
-                );
-            }
+            margin_dump(out, "25M", &scored, &texts, &snap.facts, &expected);
         }
         let _ = writeln!(
             out,
@@ -738,22 +685,21 @@ fn part_explain(ctx: &Ctx, out: &mut String, args: &[String]) {
     }
 }
 
-fn value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    args.iter()
-        .position(|a| a == flag)
-        .and_then(|at| args.get(at + 1))
-        .map(String::as_str)
-}
-
 /// 子命令入口;返回进程退出码。
 pub fn run(args: &[String]) -> i32 {
-    let (Some(dict_path), Some(rerank_dir)) = (value(args, "--dict"), value(args, "--rerank-dir"))
-    else {
+    if shared::value(args, "--dict").is_none() || shared::value(args, "--rerank-dir").is_none() {
         eprintln!("learn-sim 需要 --dict 与 --rerank-dir(可选 --gram)");
         return 2;
+    }
+    let ctx = match shared::Inputs::load(args) {
+        Ok(inputs) => inputs,
+        Err(error) => {
+            eprintln!("{error}");
+            return 2;
+        }
     };
     let full = args.iter().any(|a| a == "--full");
-    let parts: Option<Vec<String>> = value(args, "--parts").map(|text| {
+    let parts: Option<Vec<String>> = shared::value(args, "--parts").map(|text| {
         text.split(',')
             .map(|part| part.trim().to_string())
             .filter(|part| !part.is_empty())
@@ -765,31 +711,10 @@ pub fn run(args: &[String]) -> i32 {
             .as_ref()
             .is_none_or(|list| list.iter().any(|part| part == name))
     };
-    let limit = value(args, "--limit")
+    let limit = shared::value(args, "--limit")
         .and_then(|v| v.parse().ok())
         .unwrap_or(if full { usize::MAX } else { FAST_LIMIT });
-    let (dict, _) = match Dictionary::from_path(Path::new(dict_path)) {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            eprintln!("词典加载失败 {dict_path}: {error}");
-            return 2;
-        }
-    };
-    let gram =
-        value(args, "--gram").and_then(|path| Gram::open(Path::new(path)).ok().map(Arc::new));
-    let models = match rerank::load(Path::new(rerank_dir)) {
-        Ok(models) => models,
-        Err(error) => {
-            eprintln!("模型加载失败: {error}");
-            return 2;
-        }
-    };
-    let ctx = Ctx {
-        dict: Arc::new(dict),
-        gram,
-        models,
-    };
-    let data = value(args, "--dicts").unwrap_or("dicts");
+    let data = shared::value(args, "--dicts").unwrap_or("dicts");
     let sentences = user_sentences(data);
     if sentences.is_empty() {
         eprintln!("没有找到用户语料 {data}/eval-user-v*.tsv");

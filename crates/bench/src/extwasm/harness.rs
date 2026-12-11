@@ -6,7 +6,6 @@
 
 use std::path::Path;
 
-use crate::harness::push;
 use lueying_ext::host::Pack;
 
 /// 测试客人 A 的主题色。
@@ -63,7 +62,7 @@ pub(crate) fn load_or_fail(
     match Pack::load(dir) {
         Ok(pack) => Some(pack),
         Err(e) => {
-            push(checks, name, false, e);
+            check! {checks, name, false, e}
             None
         }
     }

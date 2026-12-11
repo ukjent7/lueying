@@ -1,36 +1,16 @@
-use std::sync::Arc;
-use std::time::Duration;
 use std::time::Instant;
 
-use crate::host::Registry;
-
 use super::*;
-use crate::host::test_guest::{self, FIXTURE_ACCENT, FIXTURE_B_ACCENT, Temp};
-
-const WAIT: Duration = Duration::from_secs(5);
-
-fn runtime(temp: &Temp, order: &[&str]) -> (Runtime, Vec<String>) {
-    let ids: Vec<String> = order.iter().map(|id| (*id).to_string()).collect();
-    Runtime::open_with(temp.root(), &ids, Arc::new(Registry::new()))
-}
-
-fn write_command_pack(temp: &Temp, id: &str, wasm: &[u8]) {
-    test_guest::write_pack(
-        &temp.pack(id),
-        &test_guest::command_manifest(id, &[("run", "运行")]),
-        wasm,
-    );
-}
-
-fn write_appearance_pack(temp: &Temp, id: &str, wasm: &[u8]) {
-    test_guest::write_pack(&temp.pack(id), &test_guest::appearance_manifest(id), wasm);
-}
+use crate::host::test_guest::{
+    self, FIXTURE_ACCENT, FIXTURE_B_ACCENT, Temp, WAIT, runtime, write_appearance_pack,
+    write_command_pack,
+};
 
 #[test]
 fn lists_commands_without_loading() {
     let wasm = test_guest::fixture_or_skip!(test_guest::fixture(), "命令列表");
     let temp = Temp::new("runtime-list");
-    write_command_pack(&temp, "demo", &wasm);
+    write_command_pack(&temp.pack("demo"), "demo", &wasm);
     let (runtime, errors) = runtime(&temp, &["demo"]);
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(runtime.loaded_count(), 0);
@@ -45,7 +25,7 @@ fn lists_commands_without_loading() {
 fn invoke_loads_and_runs() {
     let wasm = test_guest::fixture_or_skip!(test_guest::fixture(), "按需加载");
     let temp = Temp::new("runtime-invoke");
-    write_command_pack(&temp, "demo", &wasm);
+    write_command_pack(&temp.pack("demo"), "demo", &wasm);
     let (mut runtime, _) = runtime(&temp, &["demo"]);
     assert_eq!(
         runtime.invoke_wait("demo.run", "ping", WAIT),
@@ -59,7 +39,7 @@ fn invoke_loads_and_runs() {
 fn unknown_command_is_rejected() {
     let wasm = test_guest::fixture_or_skip!(test_guest::fixture(), "未知命令");
     let temp = Temp::new("runtime-unknown");
-    write_command_pack(&temp, "demo", &wasm);
+    write_command_pack(&temp.pack("demo"), "demo", &wasm);
     let (mut runtime, _) = runtime(&temp, &["demo"]);
     assert!(runtime.invoke_wait("demo.other", "{}", WAIT).is_err());
     assert!(runtime.invoke_wait("missing.run", "{}", WAIT).is_err());
@@ -70,7 +50,7 @@ fn unknown_command_is_rejected() {
 fn idle_unload_drops_command_pack() {
     let wasm = test_guest::fixture_or_skip!(test_guest::fixture(), "空闲卸载");
     let temp = Temp::new("runtime-idle");
-    write_command_pack(&temp, "demo", &wasm);
+    write_command_pack(&temp.pack("demo"), "demo", &wasm);
     let (mut runtime, _) = runtime(&temp, &["demo"]);
     runtime.activate("demo").expect("激活");
     assert!(runtime.loaded("demo"));
@@ -168,7 +148,7 @@ fn private_recipients_skip_unapproved_network_packs() {
 fn poll_removes_deleted_manifest() {
     let wasm = test_guest::fixture_or_skip!(test_guest::fixture(), "清单删除卸载");
     let temp = Temp::new("runtime-poll");
-    write_command_pack(&temp, "demo", &wasm);
+    write_command_pack(&temp.pack("demo"), "demo", &wasm);
     let (mut runtime, _) = runtime(&temp, &["demo"]);
     runtime.activate("demo").expect("激活");
     std::fs::remove_file(temp.pack("demo").join("manifest.json")).expect("删清单");
@@ -180,7 +160,7 @@ fn poll_removes_deleted_manifest() {
 fn duplicate_ids_keep_one_slot() {
     let wasm = test_guest::fixture_or_skip!(test_guest::fixture(), "重名去重");
     let temp = Temp::new("runtime-duplicate");
-    write_command_pack(&temp, "demo", &wasm);
+    write_command_pack(&temp.pack("demo"), "demo", &wasm);
     let (runtime, _) = runtime(&temp, &["demo", "demo"]);
     assert_eq!(runtime.commands().len(), 1);
 }

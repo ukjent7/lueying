@@ -22,7 +22,8 @@ impl Extension for VoiceAsr {
         let result = match asr_recognize(&recording.file) {
             Ok(text) => text,
             Err(error) => {
-                notify_show("离线语音输入", &format!("识别失败：{error}"))?;
+                // 错误提示只是尽力而为:通知失败不能盖掉真正的识别错误。
+                let _ = notify_show("离线语音输入", &format!("识别失败：{error}"));
                 return Err(error);
             }
         };

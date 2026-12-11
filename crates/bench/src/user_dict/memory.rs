@@ -9,54 +9,66 @@ use lueying_core::{Key, UserDict, set_sim_now};
 
 use super::*;
 
+/// 一份新的用户词库 + 会话;返回会话与词库句柄,跨会话检查用后者再开一个引擎。
+fn session(shared: &Arc<Dictionary>) -> (Engine, SharedUser) {
+    let user: SharedUser = Arc::new(RwLock::new(UserDict::new()));
+    let engine = engine(shared, &user);
+    (engine, user)
+}
+
+/// 一份只学了一个「键 → 词」三次的档案,与一份空档案对照。
+fn learned_profile(
+    shared: &Arc<Dictionary>,
+    key: &str,
+    word: &str,
+) -> (Arc<Dictionary>, SharedUser, SharedUser) {
+    let dict = Arc::clone(shared);
+    let fresh: SharedUser = Arc::new(RwLock::new(UserDict::new()));
+    let learned: SharedUser = Arc::new(RwLock::new(UserDict::new()));
+    learn_thrice(&learned, key, word);
+    (dict, fresh, learned)
+}
+
+/// 连续学三次:产品的纠正证据要三次才稳定提频。
+fn learn_thrice(user: &SharedUser, key: &str, word: &str) {
+    let mut guard = user.write().unwrap_or_else(|p| p.into_inner());
+    for _ in 0..3 {
+        guard.learn(key, word);
+    }
+}
+
 const DAY: u64 = 86_400;
 const T0: u64 = 1_800_000_000;
 
 /// 同一个用户词库上的两个会话:一个学习,另一个看结果。
 pub(super) fn shared_sessions(shared: &Arc<Dictionary>, checks: &mut Checks) {
-    let dict = Arc::clone(shared);
-    let user = Arc::new(RwLock::new(UserDict::new()));
-    let mut a = engine(&dict, &user);
+    let (mut a, user) = session(shared);
     type_keys(&mut a, "xian");
     let second = a.candidates().get(1).cloned().unwrap_or_default();
     for _ in 0..2 {
         type_keys(&mut a, "xian");
         pick_word(&mut a, &second);
     }
-    let mut b = engine(&dict, &user);
+    let mut b = engine(&Arc::clone(shared), &user);
     type_keys(&mut b, "xian");
     let top = b.candidates().first().cloned().unwrap_or_default();
-    push(
-        checks,
-        "跨会话共享用户词库",
-        !second.is_empty() && top == second,
-        format!("学过 {second:?},另一会话首位 {top:?}"),
-    );
+    check! {checks, "跨会话共享用户词库", !second.is_empty() && top == second, format!("学过 {second:?},另一会话首位 {top:?}")}
 }
 
 /// 新词在非首选位置被主动选中一次,下一次就回到首位。
 pub(super) fn one_correction_promotes(shared: &Arc<Dictionary>, checks: &mut Checks) {
-    let dict = Arc::clone(shared);
-    let user = Arc::new(RwLock::new(UserDict::new()));
-    let mut e = engine(&dict, &user);
+    let (mut e, _user) = session(shared);
     type_keys(&mut e, "tianqi");
     let word = e.candidates().get(1).cloned().unwrap_or_default();
     pick_word(&mut e, &word);
     type_keys(&mut e, "tianqi");
     let after_one = e.candidates().first().cloned().unwrap_or_default();
-    push(
-        checks,
-        "新词一次纠正后首位",
-        !word.is_empty() && after_one == word,
-        format!("{word:?}:一次纠正后首位 {after_one:?}"),
-    );
+    check! {checks, "新词一次纠正后首位", !word.is_empty() && after_one == word, format!("{word:?}:一次纠正后首位 {after_one:?}")}
 }
 
 /// 上屏后立刻删掉重打并改选别的词:误选的词不再占首位。
 pub(super) fn mispick_demotes(shared: &Arc<Dictionary>, checks: &mut Checks) {
-    let dict = Arc::clone(shared);
-    let user = Arc::new(RwLock::new(UserDict::new()));
-    let mut e = engine(&dict, &user);
+    let (mut e, _user) = session(shared);
     type_keys(&mut e, "tianqi");
     let wrong = e.candidates().get(1).cloned().unwrap_or_default();
     for _ in 0..2 {
@@ -77,19 +89,12 @@ pub(super) fn mispick_demotes(shared: &Arc<Dictionary>, checks: &mut Checks) {
     pick_word(&mut e, &other);
     type_keys(&mut e, "tianqi");
     let top = e.candidates().first().cloned().unwrap_or_default();
-    push(
-        checks,
-        "误选的词不再占首位",
-        !before.is_empty() && top != before,
-        format!("误选 {before:?},改选 {other:?},之后首位 {top:?}"),
-    );
+    check! {checks, "误选的词不再占首位", !before.is_empty() && top != before, format!("误选 {before:?},改选 {other:?},之后首位 {top:?}")}
 }
 
 /// 同键下反复越过学过的词去选别的词,它的记忆被减弱,最终不再首位。
 pub(super) fn skip_weakens(shared: &Arc<Dictionary>, checks: &mut Checks) {
-    let dict = Arc::clone(shared);
-    let user = Arc::new(RwLock::new(UserDict::new()));
-    let mut e = engine(&dict, &user);
+    let (mut e, _user) = session(shared);
     type_keys(&mut e, "tianqi");
     let learned = e.candidates().get(1).cloned().unwrap_or_default();
     for _ in 0..2 {
@@ -108,19 +113,12 @@ pub(super) fn skip_weakens(shared: &Arc<Dictionary>, checks: &mut Checks) {
     }
     type_keys(&mut e, "tianqi");
     let top = e.candidates().first().cloned().unwrap_or_default();
-    push(
-        checks,
-        "反复越过的词被压下去",
-        !learned.is_empty() && top != learned,
-        format!("学过 {learned:?},越过两次后首位 {top:?}"),
-    );
+    check! {checks, "反复越过的词被压下去", !learned.is_empty() && top != learned, format!("学过 {learned:?},越过两次后首位 {top:?}")}
 }
 
 /// 导出再导入逐字相等;坏行整行跳过,不影响好行。
 pub(super) fn round_trip_and_bad_lines(shared: &Arc<Dictionary>, checks: &mut Checks) {
-    let dict = Arc::clone(shared);
-    let user = Arc::new(RwLock::new(UserDict::new()));
-    let mut e = engine(&dict, &user);
+    let (mut e, _user) = session(shared);
     type_keys(&mut e, "tianqi");
     let word = e.candidates().get(1).cloned().unwrap_or_default();
     pick_word(&mut e, &word);
@@ -128,31 +126,14 @@ pub(super) fn round_trip_and_bad_lines(shared: &Arc<Dictionary>, checks: &mut Ch
     let mut fresh = UserDict::new();
     fresh.import(&format!("garbage\n{exported}old\t行\t3\t10\n"));
     let again = fresh.export();
-    push(
-        checks,
-        "导出导入往返逐字相等",
-        !exported.is_empty() && again == exported,
-        format!(
-            "导出 {} 行,导入后 {} 行",
-            exported.lines().count(),
-            again.lines().count()
-        ),
-    );
+    check! {checks, "导出导入往返逐字相等", !exported.is_empty() && again == exported, format!("导出 {} 行,导入后 {} 行", exported.lines().count(), again.lines().count())}
 }
 
 /// 学过「很多」(hen'duo),敲 hneduo(手误)时,学习加分不能顶上来:手误纠正后的音节与档案键相同,
 /// 但用户实际打出的是 hne,学习只认精确读音。整张候选表与完全不学习时逐项相同。
 /// 对照:同一档案敲精确全拼 hen'duo,「很多」应当升到首位,证明这份档案确实生效。
 pub(super) fn typo_gets_no_bonus(shared: &Arc<Dictionary>, checks: &mut Checks) {
-    let dict = Arc::clone(shared);
-    let fresh = Arc::new(RwLock::new(UserDict::new()));
-    let learned = Arc::new(RwLock::new(UserDict::new()));
-    for _ in 0..3 {
-        learned
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .learn("hen'duo", "很多");
-    }
+    let (dict, fresh, learned) = learned_profile(shared, "hen'duo", "很多");
     let without = typed_scores(&dict, &fresh, "hneduo");
     let with = typed_scores(&dict, &learned, "hneduo");
     let exact = typed_scores(&dict, &learned, "hen'duo");
@@ -162,29 +143,13 @@ pub(super) fn typo_gets_no_bonus(shared: &Arc<Dictionary>, checks: &mut Checks) 
         .take(5)
         .map(|(text, _)| text.as_str())
         .collect();
-    push(
-        checks,
-        "手误不加学习分",
-        without == with && exact_top == Some("很多"),
-        format!(
-            "hneduo 候选表与不学习相同: {}; 精确全拼 hen'duo 前五 {top5:?}",
-            without == with,
-        ),
-    );
+    check! {checks, "手误不加学习分", without == with && exact_top == Some("很多"), format!("hneduo 候选表与不学习相同: {}; 精确全拼 hen'duo 前五 {top5:?}", without == with,)}
 }
 
 /// 学过单字母简拼「t」→「他」,敲 ting 时「他」只吃掉 t、切进了完整音节 ting 内部,不给学习加分:
 /// 整张候选表(文字与分数)与完全不学习时逐项相同。对照:单敲 t 时「他」排首位,档案确实生效。
 pub(super) fn abbrev_inside_syllable_no_bonus(shared: &Arc<Dictionary>, checks: &mut Checks) {
-    let dict = Arc::clone(shared);
-    let fresh = Arc::new(RwLock::new(UserDict::new()));
-    let learned = Arc::new(RwLock::new(UserDict::new()));
-    for _ in 0..3 {
-        learned
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .learn("t", "他");
-    }
+    let (dict, fresh, learned) = learned_profile(shared, "t", "他");
     let without = typed_scores(&dict, &fresh, "ting");
     let with = typed_scores(&dict, &learned, "ting");
     let single = typed_scores(&dict, &learned, "t");
@@ -194,34 +159,13 @@ pub(super) fn abbrev_inside_syllable_no_bonus(shared: &Arc<Dictionary>, checks: 
         .zip(&with)
         .position(|(a, b)| a != b)
         .unwrap_or(without.len().min(with.len()));
-    push(
-        checks,
-        "简拼切进完整音节不加学习分",
-        without == with && single_top == Some("他"),
-        format!(
-            "ting 候选表与不学习相同: {}(长度 {} / {};首个不同位置 {diff}: {:?} / {:?}); 单敲 t 首选 {:?}",
-            without == with,
-            without.len(),
-            with.len(),
-            without.get(diff),
-            with.get(diff),
-            single_top
-        ),
-    );
+    check! {checks, "简拼切进完整音节不加学习分", without == with && single_top == Some("他"), format!("ting 候选表与不学习相同: {}(长度 {} / {};首个不同位置 {diff}: {:?} / {:?}); 单敲 t 首选 {:?}", without == with, without.len(), with.len(), without.get(diff), with.get(diff), single_top)}
 }
 
 /// 「这不」在 zh'b 下学过。zhebu 是词典确认的读音(zhe'bu),应当提频;zhibu 不是这个词的读音,
 /// 互认不能凭空加词:整张候选表(文字与分数)与完全不学习时逐位相同。
 pub(super) fn mutual_key_needs_dictionary(shared: &Arc<Dictionary>, checks: &mut Checks) {
-    let dict = Arc::clone(shared);
-    let fresh = Arc::new(RwLock::new(UserDict::new()));
-    let learned = Arc::new(RwLock::new(UserDict::new()));
-    for _ in 0..3 {
-        learned
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .learn("zh'b", "这不");
-    }
+    let (dict, fresh, learned) = learned_profile(shared, "zh'b", "这不");
     let without = typed_scores(&dict, &fresh, "zhibu");
     let with = typed_scores(&dict, &learned, "zhibu");
     let zhebu = typed_scores(&dict, &learned, "zhebu");
@@ -232,16 +176,7 @@ pub(super) fn mutual_key_needs_dictionary(shared: &Arc<Dictionary>, checks: &mut
         .map(|(text, _)| text.as_str())
         .collect();
     let at = zhebu.iter().position(|(text, _)| text == "这不");
-    push(
-        checks,
-        "互认不凭空加词",
-        without == with && zhebu_top == Some("这不"),
-        format!(
-            "zhibu 候选表与不学习相同: {}; zhebu 首选 {:?},这不 位置 {at:?},前六 {head:?}",
-            without == with,
-            zhebu_top
-        ),
-    );
+    check! {checks, "互认不凭空加词", without == with && zhebu_top == Some("这不"), format!("zhibu 候选表与不学习相同: {}; zhebu 首选 {:?},这不 位置 {at:?},前六 {head:?}", without == with, zhebu_top)}
 }
 
 /// 前缀图复用不能跨过简拼边界的变化:有学习档时,逐键敲入的候选与整串重敲逐位相同。
@@ -278,21 +213,14 @@ pub(super) fn abbrev_prefix_reuse_matches_fresh(shared: &Arc<Dictionary>, checks
         }
     }
     set_sim_now(0);
-    push(
-        checks,
-        "前缀复用与整串重敲一致",
-        mismatch.is_none(),
-        format!("首个不一致的前缀: {mismatch:?}"),
-    );
+    check! {checks, "前缀复用与整串重敲一致", mismatch.is_none(), format!("首个不一致的前缀: {mismatch:?}")}
 }
 
 /// 原样输入记忆:手误击键串 `hneduo` 上屏的词选两次后升首位。手误不吃读音学习分,
 /// 所以升首位只能来自按击键串的记忆。同一档案下,击键串不同的 `hneduos` 候选表与不学习时逐项相同。
 pub(super) fn raw_input_memory(shared: &Arc<Dictionary>, checks: &mut Checks) {
-    let dict = Arc::clone(shared);
-    let user = Arc::new(RwLock::new(UserDict::new()));
     set_sim_now(T0);
-    let mut e = engine(&dict, &user);
+    let (mut e, user) = session(shared);
     type_keys(&mut e, "hneduo");
     let first = e.candidates().first().cloned().unwrap_or_default();
     let word = e
@@ -308,36 +236,19 @@ pub(super) fn raw_input_memory(shared: &Arc<Dictionary>, checks: &mut Checks) {
     type_keys(&mut e, "hneduo");
     let top = e.candidates().first().cloned().unwrap_or_default();
     let fresh = Arc::new(RwLock::new(UserDict::new()));
+    let dict = Arc::clone(shared);
     let same_other =
         typed_scores(&dict, &user, "hneduos") == typed_scores(&dict, &fresh, "hneduos");
     set_sim_now(0);
-    push(
-        checks,
-        "原样输入记忆",
-        !word.is_empty() && top == word && same_other,
-        format!("手误 hneduo 选 {word:?} 两次,首位 {top:?};hneduos 候选与不学习相同: {same_other}"),
-    );
+    check! {checks, "原样输入记忆", !word.is_empty() && top == word && same_other, format!("手误 hneduo 选 {word:?} 两次,首位 {top:?};hneduos 候选与不学习相同: {same_other}")}
 }
 
 /// 全拼学过「点」(dian)以后,单敲字母 `d` 与不学习时逐位相同:单个字母太模糊,不吃跨形式的学习加分。
 pub(super) fn lone_letter_no_cross_bonus(shared: &Arc<Dictionary>, checks: &mut Checks) {
-    let dict = Arc::clone(shared);
-    let fresh = Arc::new(RwLock::new(UserDict::new()));
-    let learned = Arc::new(RwLock::new(UserDict::new()));
-    for _ in 0..3 {
-        learned
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .learn("dian", "点");
-    }
+    let (dict, fresh, learned) = learned_profile(shared, "dian", "点");
     let without = typed_scores(&dict, &fresh, "d");
     let with = typed_scores(&dict, &learned, "d");
-    push(
-        checks,
-        "单字母不吃全拼学习分",
-        without == with,
-        format!("全拼学过「点」后,d 候选表与不学习相同: {}", without == with),
-    );
+    check! {checks, "单字母不吃全拼学习分", without == with, format!("全拼学过「点」后,d 候选表与不学习相同: {}", without == with)}
 }
 
 /// 候选表的文字与分数(按位比较),用于确认学习没有改动排序。
@@ -352,10 +263,8 @@ fn typed_scores(dict: &Arc<Dictionary>, user: &SharedUser, keys: &str) -> Vec<(S
 
 /// 久不用的词只淡化、不删除:闲置很久后仍在候选里。
 pub(super) fn decay_keeps_words(shared: &Arc<Dictionary>, checks: &mut Checks) {
-    let dict = Arc::clone(shared);
-    let user = Arc::new(RwLock::new(UserDict::new()));
     set_sim_now(T0);
-    let mut e = engine(&dict, &user);
+    let (mut e, _user) = session(shared);
     type_keys(&mut e, "tianqi");
     let word = e.candidates().get(1).cloned().unwrap_or_default();
     for _ in 0..2 {
@@ -366,12 +275,7 @@ pub(super) fn decay_keeps_words(shared: &Arc<Dictionary>, checks: &mut Checks) {
     type_keys(&mut e, "tianqi");
     let listed = e.candidates().contains(&word);
     set_sim_now(0);
-    push(
-        checks,
-        "闲置很久的词不删除",
-        !word.is_empty() && listed,
-        format!("{word:?} 闲置 1000 天后仍在候选中: {listed}"),
-    );
+    check! {checks, "闲置很久的词不删除", !word.is_empty() && listed, format!("{word:?} 闲置 1000 天后仍在候选中: {listed}")}
 }
 
 /// 一条现成的词记忆(导入用):使用次数 `uses`,刚刚使用过。
@@ -406,9 +310,7 @@ pub(super) fn learning_keys(shared: &Arc<Dictionary>, checks: &mut Checks) {
     let mut learn = engine(&dict, &learned);
     let mut promoted = false;
     for _ in 0..8 {
-        for c in "tianqi".chars() {
-            learn.process(Key::Letter(c));
-        }
+        crate::typing::type_input(&mut learn, "tianqi");
         if learn
             .candidates()
             .first()
@@ -422,17 +324,9 @@ pub(super) fn learning_keys(shared: &Arc<Dictionary>, checks: &mut Checks) {
         }
     }
     let mut replay = engine(&dict, &learned);
-    for c in "tianqi".chars() {
-        replay.process(Key::Letter(c));
-    }
+    crate::typing::type_input(&mut replay, "tianqi");
     let top = replay.candidates().first().cloned().unwrap_or_default();
-    push(
-        checks,
-        "多音节学习键跨会话提频",
-        promoted && top == "田七",
-        format!("学习后首选 {top}"),
-    );
-
+    check! {checks, "多音节学习键跨会话提频", promoted && top == "田七", format!("学习后首选 {top}")}
     // 学习时的输入形态与查询形态可以不同:简拼学过换全拼、全拼学过换简拼,
     // 同一个词都要继续提频,否则混用全拼/简拼的用户会觉得「学了没用」。
     for (name, learn_key, typed) in [
@@ -442,16 +336,9 @@ pub(super) fn learning_keys(shared: &Arc<Dictionary>, checks: &mut Checks) {
         let cross = Arc::new(RwLock::new(UserDict::new()));
         engine(&dict, &cross).import_user(&record(learn_key, "田七", 3));
         let mut reader = engine(&dict, &cross);
-        for c in typed.chars() {
-            reader.process(Key::Letter(c));
-        }
+        crate::typing::type_input(&mut reader, typed);
         let top = reader.candidates().first().cloned().unwrap_or_default();
-        push(
-            checks,
-            name,
-            top == "田七",
-            format!("{learn_key} → {typed}:首选 {top}"),
-        );
+        check! {checks, name, top == "田七", format!("{learn_key} → {typed}:首选 {top}")}
     }
 
     // 坏行、空键、坏频次都跳过,其余词条照常导入。
@@ -461,13 +348,7 @@ pub(super) fn learning_keys(shared: &Arc<Dictionary>, checks: &mut Checks) {
     );
     let exported = f.export_user();
     let lines: Vec<_> = exported.lines().collect();
-    push(
-        checks,
-        "坏行跳过",
-        lines.len() == 1 && lines[0].starts_with("w\tshi\t十\t4\t"),
-        format!("{} 条", lines.len()),
-    );
-
+    check! {checks, "坏行跳过", lines.len() == 1 && lines[0].starts_with("w\tshi\t十\t4\t"), format!("{} 条", lines.len())}
     // 分段上屏:选「你」只吃 ni,学习键也应是 ni。
     let mut g = Engine::new(Arc::clone(&dict), Config::default()).with_modules(crate::builtins());
     for ch in "nihao".chars() {
@@ -476,16 +357,7 @@ pub(super) fn learning_keys(shared: &Arc<Dictionary>, checks: &mut Checks) {
     let committed = pick_word(&mut g, "你");
     let remaining = g.composition().is_some();
     let exported = g.export_user();
-    push(
-        checks,
-        "分段上屏只学吃掉的音节",
-        committed
-            && remaining
-            && exported.contains("w\tni\t你\t")
-            && !exported.contains("w\tni'hao\t你\t"),
-        format!("选中「你」上屏: {committed}, 留有下一段: {remaining}"),
-    );
-
+    check! {checks, "分段上屏只学吃掉的音节", committed && remaining && exported.contains("w\tni\t你\t") && !exported.contains("w\tni'hao\t你\t"), format!("选中「你」上屏: {committed}, 留有下一段: {remaining}")}
     // 连续分段上屏只为词典未收录的连写造词,所以夹具只收两个组成字。
     let (phrase_dict, _) = Dictionary::from_text("你\t3000000\tni\n好\t2000000\thao\n");
     let mut phrase =
@@ -495,24 +367,12 @@ pub(super) fn learning_keys(shared: &Arc<Dictionary>, checks: &mut Checks) {
     }
     let picked = pick_word(&mut phrase, "你") && pick_word(&mut phrase, "好");
     let exported = phrase.export_user();
-    push(
-        checks,
-        "连续分段上屏自动造词",
-        picked && exported.contains("w\tni'hao\t你好\t"),
-        exported
-            .lines()
-            .filter(|l| l.starts_with("w\tni'hao\t"))
-            .collect::<Vec<_>>()
-            .join(","),
-    );
-
+    check! {checks, "连续分段上屏自动造词", picked && exported.contains("w\tni'hao\t你好\t"), exported.lines().filter(|l| l.starts_with("w\tni'hao\t")).collect::<Vec<_>>().join(",")}
     // 组级适应:连续选两次模糊词后计数应随导出/导入保留。
     let mut group =
         Engine::new(Arc::clone(&dict), Config::default()).with_modules(crate::builtins());
     for _ in 0..2 {
-        for c in "zongguo".chars() {
-            group.process(Key::Letter(c));
-        }
+        crate::typing::type_input(&mut group, "zongguo");
         group.process(Key::Space);
     }
     let saved = group.export_user();
@@ -524,13 +384,7 @@ pub(super) fn learning_keys(shared: &Arc<Dictionary>, checks: &mut Checks) {
         .into_iter()
         .find_map(|(name, count)| (name == "zcs").then_some(count))
         .unwrap_or(0);
-    push(
-        checks,
-        "组级学习随用户词库持久化",
-        count == 2,
-        format!("zcs={count}"),
-    );
-
+    check! {checks, "组级学习随用户词库持久化", count == 2, format!("zcs={count}")}
     // 词条永不删除:导入 20100 条后全部保留。
     let mut h = Engine::new(Arc::clone(&dict), Config::default()).with_modules(crate::builtins());
     let bulk: String = (0..20_100)
@@ -539,36 +393,17 @@ pub(super) fn learning_keys(shared: &Arc<Dictionary>, checks: &mut Checks) {
     h.import_user(&bulk);
     let exported = h.export_user();
     let kept = exported.lines().count();
-    push(
-        checks,
-        "词条永不删除",
-        kept == 20_100 && exported.contains("w\tk0\tw0\t1\t"),
-        format!("保留 {kept} 条"),
-    );
-
+    check! {checks, "词条永不删除", kept == 20_100 && exported.contains("w\tk0\tw0\t1\t"), format!("保留 {kept} 条")}
     // 私密输入范围:关闭学习后上屏不得写入词库;切回普通字段恢复学习。
     let mut private =
         Engine::new(Arc::clone(&dict), Config::default()).with_modules(crate::builtins());
     private.set_learning(false);
-    for c in "nihao".chars() {
-        private.process(Key::Letter(c));
-    }
+    crate::typing::type_input(&mut private, "nihao");
     private.process(Key::Space);
     let private_export = private.export_user();
     private.set_learning(true);
-    for c in "nihao".chars() {
-        private.process(Key::Letter(c));
-    }
+    crate::typing::type_input(&mut private, "nihao");
     private.process(Key::Space);
     let public_export = private.export_user();
-    push(
-        checks,
-        "私密字段关闭学习",
-        private_export.is_empty() && public_export.contains("w\tni'hao\t你好\t"),
-        format!(
-            "私密 {} 行,恢复 {} 行",
-            private_export.lines().count(),
-            public_export.lines().count()
-        ),
-    );
+    check! {checks, "私密字段关闭学习", private_export.is_empty() && public_export.contains("w\tni'hao\t你好\t"), format!("私密 {} 行,恢复 {} 行", private_export.lines().count(), public_export.lines().count())}
 }

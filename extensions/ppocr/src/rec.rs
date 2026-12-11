@@ -24,28 +24,15 @@ pub(crate) fn prepare(
     if right <= left || bottom <= top {
         return Err("文字框为空".to_string());
     }
-    let crop = image
-        .crop(left, top, right, bottom)
+    let region = image::Region::new(image, left, top, right, bottom)
         .ok_or_else(|| "文字框越界".to_string())?;
-    let scaled_width = ((48.0 * crop.width as f32 / crop.height as f32).ceil() as usize)
+    let scaled_width = ((48.0 * region.width as f32 / region.height as f32).ceil() as usize)
         .clamp(8, max_width.max(8));
-    let resized = image::resize(&crop, scaled_width, 48);
     // 与训练一致:短行补到 320,长行保留实际宽度。
     let width = scaled_width.max(320).min(max_width.max(8));
-    let plane = 48 * width;
-    let mut data = vec![0.0f32; plane * 3];
-    for y in 0..48 {
-        for x in 0..scaled_width {
-            let source = (y * scaled_width + x) * 3;
-            let target = y * width + x;
-            let red = resized[source] as f32 / 127.5 - 1.0;
-            let green = resized[source + 1] as f32 / 127.5 - 1.0;
-            let blue = resized[source + 2] as f32 / 127.5 - 1.0;
-            data[target] = blue;
-            data[plane + target] = green;
-            data[plane * 2 + target] = red;
-        }
-    }
+    let data = image::prepare_chw(image, region, scaled_width, 48, width, 48, |_, value| {
+        value as f32 / 127.5 - 1.0
+    });
     Ok(RecInput { data, width })
 }
 
@@ -154,5 +141,87 @@ mod tests {
     fn dict_mismatch_is_reported() {
         let dict = vec!["a".to_string()];
         assert!(decode(&[0.0; 8], 2, 5, &dict).is_err());
+    }
+
+    fn reference_decode(
+        probs: &[f32],
+        steps: usize,
+        classes: usize,
+        dict: &[String],
+    ) -> (String, f32) {
+        let mut text = String::new();
+        let mut score = 0.0f32;
+        let mut emitted = 0usize;
+        let mut previous = usize::MAX;
+        for step in 0..steps {
+            let row = &probs[step * classes..(step + 1) * classes];
+            let mut best = 0usize;
+            for index in 1..classes {
+                if row[index] > row[best] {
+                    best = index;
+                }
+            }
+            if best != 0 && best != previous {
+                if best == dict.len() + 1 {
+                    text.push(' ');
+                } else {
+                    text.push_str(&dict[best - 1]);
+                }
+                score += row[best];
+                emitted += 1;
+            }
+            previous = best;
+        }
+        (
+            text,
+            if emitted == 0 {
+                0.0
+            } else {
+                score / emitted as f32
+            },
+        )
+    }
+
+    #[test]
+    fn generated_ctc_tensors_collapse_blanks_repeats_and_spaces() {
+        let tokens = ["a", "b", "中", "c", "d"];
+        for seed in 0..40u64 {
+            let mut rng = crate::test_support::Rng::new(0x47_0000 ^ seed.wrapping_mul(0x9e37_79b9));
+            let dict_len = 1 + rng.below(tokens.len());
+            let dict: Vec<String> = tokens[..dict_len]
+                .iter()
+                .map(|token| (*token).to_string())
+                .collect();
+            let classes = dict.len() + 2;
+            let steps = 1 + rng.below(24);
+            let probs: Vec<f32> = (0..steps * classes)
+                .map(|_| rng.below(5) as f32 / 4.0)
+                .collect();
+            let (text, score) = decode(&probs, steps, classes, &dict).unwrap();
+            let (expected_text, expected_score) = reference_decode(&probs, steps, classes, &dict);
+            assert_eq!(text, expected_text, "seed {seed}");
+            assert!((score - expected_score).abs() < 1e-6, "seed {seed}");
+            // 空白 0 永远不进文本;最后一类固定写成空格。
+            assert!(!text.contains('\0'));
+        }
+    }
+
+    #[test]
+    fn greedy_ties_choose_lower_class_and_keep_blank_resets() {
+        let dict = vec!["a".to_string(), "b".to_string()];
+        let classes = dict.len() + 2;
+        let rows = [
+            [0.1, 0.8, 0.8, 0.1],  // 类 1/2 同分:严格 `>` 选类 1。
+            [0.0, 0.9, 0.0, 0.0],  // 连续重复类 1 合并。
+            [0.0, 0.0, 0.95, 0.0], // 类 2 -> b。
+            [0.0, 0.0, 0.0, 0.99], // 最后一类 -> 空格。
+            [0.0, 0.0, 0.0, 0.99], // 连续空格合并。
+            [0.99, 0.0, 0.0, 0.0], // 空白重置前驱。
+            [0.0, 0.0, 0.0, 0.98], // 空白后的空格可以再次输出。
+        ];
+        let probs: Vec<f32> = rows.iter().flatten().copied().collect();
+        let (text, score) = decode(&probs, rows.len(), classes, &dict).unwrap();
+        assert_eq!(text, "ab  ");
+        assert!((score - (0.8 + 0.95 + 0.99 + 0.98) / 4.0).abs() < 1e-6);
     }
 }

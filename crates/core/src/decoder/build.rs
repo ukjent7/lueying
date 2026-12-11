@@ -2,6 +2,73 @@
 
 use super::*;
 
+/// 从开头词节点构造前缀候选;字段口径与整句候选一致,只是 `full` 看是否吃完。
+fn word_candidate(
+    raw_len: usize,
+    end: usize,
+    node: &Node,
+    gain: f64,
+    penalized: bool,
+) -> Candidate {
+    let keys = node.reading.keys.as_str();
+    let mut cand = Candidate::whole(raw_len, node.word.to_string(), node.score + gain);
+    cand.consume = node.reading.spans.len();
+    cand.spans = node.reading.spans.clone();
+    cand.channel = node.channel;
+    cand.personal = node.personal;
+    cand.full = end == raw_len;
+    cand.lexical_evidence = cand.full && node.backed_reading();
+    cand.trusted = node.trusted;
+    cand.exact = node.exact;
+    cand.edits = node.edits;
+    cand.freq = node.freq;
+    cand.level = node.level;
+    cand.learned = node.learned;
+    cand.groups = node.groups;
+    cand.relief = node.relief;
+    cand.hint = hint_of(node.corrected, keys, node.accent.as_deref());
+    cand.learn_key = Some(keys.to_string());
+    cand.correction = node.corrected;
+    cand.rejected = penalized;
+    cand
+}
+
+/// 同文本整句去重:保留先出现的高分路径,把另一条路径的词典/学习证据并进来。
+pub(crate) fn dedup_full(full: Vec<Candidate>) -> Vec<Candidate> {
+    let mut at: HashMap<String, usize> = HashMap::new();
+    let mut unique: Vec<Candidate> = Vec::with_capacity(full.len());
+    for cand in full {
+        if let Some(&index) = at.get(&cand.text) {
+            let kept = &mut unique[index];
+            // 手误读法碰巧读出同一个词,不说明用户把末音节打完了。
+            kept.completion &= cand.completion || cand.correction;
+            kept.absorb_evidence(&cand);
+            continue;
+        }
+        at.insert(cand.text.clone(), unique.len());
+        unique.push(cand);
+    }
+    unique
+}
+
+/// 同文本且吃完同一段输入:上屏内容与剩余输入都相同,只保留先出现的高分条,
+/// 但把它丢掉的词典/用户证据取并集。
+pub(crate) fn dedup_equivalent(cands: &mut Vec<Candidate>) {
+    let mut at: HashMap<(String, usize), usize> = HashMap::new();
+    let mut unique: Vec<Candidate> = Vec::with_capacity(cands.len());
+    for cand in cands.drain(..) {
+        let cut = cand.spans.last().map_or(0, |span| span.1);
+        let key = (cand.text.clone(), cut);
+        if let Some(&index) = at.get(&key) {
+            unique[index].absorb_evidence(&cand);
+            continue;
+        }
+        at.insert(key, unique.len());
+        unique.push(cand);
+    }
+    *cands = unique;
+}
+
 pub(crate) fn decode(args: BuildArgs<'_>) -> Built {
     let BuildArgs {
         dict,
@@ -168,23 +235,7 @@ pub(crate) fn decode(args: BuildArgs<'_>) -> Built {
     full.sort_by(|a, b| b.score.total_cmp(&a.score));
     // 同一句话可能由多种切分拼出,上屏文本完全相同;先按文本去重再占首页
     // 名额,否则重复整句会把前缀词挤进第一页,逐段上屏入口的位置忽前忽后。
-    // 文本相同即用户可见结果相同,信任与学习标记取并集,别让去重丢掉整词证据。
-    let mut at: HashMap<String, usize> = HashMap::new();
-    let mut unique: Vec<Candidate> = Vec::with_capacity(full.len());
-    for cand in full {
-        if let Some(&index) = at.get(&cand.text) {
-            let kept = &mut unique[index];
-            kept.trusted |= cand.trusted;
-            kept.learned |= cand.learned;
-            // 手误读法碰巧读出同一个词,不说明用户把末音节打完了。
-            kept.completion &= cand.completion || cand.correction;
-            kept.freq = kept.freq.max(cand.freq);
-            kept.level = kept.level.max(cand.level);
-            continue;
-        }
-        at.insert(cand.text.clone(), unique.len());
-        unique.push(cand);
-    }
+    let unique = dedup_full(full);
     // 整串本身读得通时,纠错只作后备:首页先放字面读法,也不占分段入口的位置。
     let complete = channel::is_complete(raw);
     let mut full: Vec<Candidate> = Vec::with_capacity(unique.len());
@@ -215,26 +266,7 @@ pub(crate) fn decode(args: BuildArgs<'_>) -> Built {
             let gain = gram.map_or(0.0, |gram| {
                 gram.score(&before, &node.word, end == raw.len())
             });
-            let mut cand = Candidate::whole(raw.len(), node.word.to_string(), node.score + gain);
-            cand.consume = node.reading.spans.len();
-            cand.spans = node.reading.spans.clone();
-            cand.channel = node.channel;
-            cand.personal = node.personal;
-            cand.full = end == raw.len();
-            cand.lexical_evidence = cand.full && node.backed_reading();
-            cand.trusted = node.trusted;
-            cand.exact = node.exact;
-            cand.edits = node.edits;
-            cand.freq = node.freq;
-            cand.level = node.level;
-            cand.learned = node.learned;
-            cand.groups = node.groups;
-            cand.relief = node.relief;
-            cand.hint = hint_of(node.corrected, keys, node.accent.as_deref());
-            cand.learn_key = Some(keys.to_string());
-            cand.correction = node.corrected;
-            cand.rejected = penalized;
-            words.push(cand);
+            words.push(word_candidate(raw.len(), end, node, gain, penalized));
         }
     }
     // 前缀词也吃同一份个人上下文,逐段上屏时第一段就能按习惯排序。
@@ -268,11 +300,7 @@ pub(crate) fn decode(args: BuildArgs<'_>) -> Built {
     // 同一文本、同样吃完当前输入的候选对用户完全等价:上屏文字与剩余输入
     // 都相同,只是切分方式不同。保留分数最高的一条;吃完长度不同的前缀词
     // 仍然各自保留(例如「今天」既可能是整句也可能只吃掉前半段)。
-    let mut seen: HashSet<(String, usize)> = HashSet::new();
-    cands.retain(|c| {
-        let cut = c.spans.last().map_or(0, |s| s.1);
-        seen.insert((c.text.clone(), cut))
-    });
+    dedup_equivalent(&mut cands);
     if !clause_start {
         for cand in &mut cands {
             if cand.full && cand.trusted && !anchors.contains(cand.text.as_str()) {

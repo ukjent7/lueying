@@ -65,6 +65,7 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             let handle = SessionHandle::new(Session {
                 expanded: false,
                 grid_clipped_slot: None,
+                incarnation: state.incarnations.issue(),
                 engine,
                 view: SessionView {
                     host,
@@ -335,6 +336,7 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             let mut want_uia = false;
             let mut uia_context = String::new();
             let mut uia_seq = 0;
+            let mut uia_incarnation = 0;
             let _ = state.with_session(session, |s| {
                 // 输入范围每次焦点/组合开始都重报;私密字段不学、不记前文。
                 s.engine.set_learning(!private);
@@ -342,6 +344,7 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 s.context_epoch = epoch;
                 s.context_seq = s.context_seq.wrapping_add(1);
                 uia_seq = s.context_seq;
+                uia_incarnation = s.incarnation;
                 if private {
                     s.engine.update_host_context(None);
                 } else {
@@ -356,10 +359,11 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             if private {
             } else if want_uia && let Some(tx) = state.uia_tx.as_ref() {
                 crate::uia::say(&format!("UIA: 回退受理 hwnd={hwnd}"));
-                // 空上下文已经先应用;UIA 结果回来再按代次/页/高亮决定
-                // 是否采用。队列满时直接丢新任务。
+                // 空上下文已经先应用;UIA 结果回来再按实例/代次/页/高亮
+                // 决定是否采用。队列满时直接丢新任务。
                 let _ = tx.try_send(crate::uia::Work::Caret(crate::uia::Job {
                     session,
+                    incarnation: uia_incarnation,
                     hwnd,
                     epoch,
                     seq: uia_seq,
@@ -427,8 +431,9 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             // 失焦只清理自己,避免候选窗跟到已经切走的旧输入框。
             if focused {
                 state.activate(session);
-            } else if state.active.load(Ordering::Relaxed) == session {
-                state.activate(0);
+            } else {
+                // 失焦通知可能晚于新窗口的聚焦:只清自己,不清别人。
+                state.active.blur(session);
             }
             let mut reply = neutral(state);
             if let Some(handle) = state.session(session) {
@@ -509,26 +514,7 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                     crate::sync_rerank::apply(state, session, s);
                 }
                 refresh_view(s);
-                let commits: Vec<String> = events
-                    .iter()
-                    .filter_map(|e| match e {
-                        Event::Commit(t) => Some(t.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                if !commits.is_empty() {
-                    let chinese = s.view.chinese;
-                    let fullwidth = s.view.fullwidth;
-                    let pending = s.ui_reply.get_or_insert_with(|| Reply {
-                        chinese,
-                        fullwidth,
-                        ..Reply::default()
-                    });
-                    pending.commits.extend(commits);
-                    pending.preedit = s.view.preedit.clone();
-                    pending.chinese = chinese;
-                    pending.fullwidth = fullwidth;
-                }
+                queue_pick(s, &events);
             });
             Reply::default()
         }
@@ -579,26 +565,7 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                     crate::sync_rerank::apply(state, session, s);
                 }
                 refresh_view(s);
-                let commits: Vec<String> = events
-                    .iter()
-                    .filter_map(|e| match e {
-                        Event::Commit(t) => Some(t.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                if !commits.is_empty() {
-                    let chinese = s.view.chinese;
-                    let fullwidth = s.view.fullwidth;
-                    let pending = s.ui_reply.get_or_insert_with(|| Reply {
-                        chinese,
-                        fullwidth,
-                        ..Reply::default()
-                    });
-                    pending.commits.extend(commits);
-                    pending.preedit = s.view.preedit.clone();
-                    pending.chinese = chinese;
-                    pending.fullwidth = fullwidth;
-                }
+                queue_pick(s, &events);
                 // 宿主自绘候选时由 TSF 直接收走上屏文本并写进文档,
                 // 不走候选窗的 Sync 队列。
                 let mut reply = reply_from(s, &events);
@@ -831,13 +798,19 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             {
                 println!("会话 {session} 下线");
             }
-            if state.active.load(Ordering::Relaxed) == session {
-                state.activate(0);
-            }
+            state.active.blur(session);
             touch_view(state);
             Reply::default()
         }
     }
+}
+
+/// 点选把上屏文本排进会话的待写回队列。
+///
+/// 固定条点选(`Pick`)与展开棋盘点选(`PickIndex`)走同一条路径;UI 发起的
+/// 请求返回值会被丢掉,所以上屏文本必须进队列等 TSF 的 `Sync` 取走。
+fn queue_pick(s: &mut Session, events: &[Event]) {
+    lueying_server::pending::queue_commits(&mut s.ui_reply, events, &s.view);
 }
 
 /// 打开棋盘:以高亮所在行为中心取第一屏,并冻结后台重排。

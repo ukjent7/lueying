@@ -11,22 +11,18 @@
 //!
 //! 用法:
 //! `lueying-bench personal --dict <主词典> [--gram <搭配表>] [--rerank-dir <模型目录>]
-//!  [--passes 1] [--side-effect]`
+//!  [--passes N] [--side-effect]`
 
 use std::fmt::Write as _;
-use std::path::Path;
-use std::sync::Arc;
 use std::time::Instant;
 
-use lueying_core::{Engine, Fuzzy, Key, set_sim_now};
-use lueying_dict::Dictionary;
-use lueying_dict::gram::Gram;
+use lueying_core::{Engine, set_sim_now};
 use lueying_rerank::Rerank;
 
 use crate::bench;
 use crate::learn_sim::learn_sentence;
-use crate::rerank::{self, Models};
 use crate::shared::{self, Case};
+use crate::typing::{self, PageSize};
 
 const DAY: u64 = 86_400;
 const BASE_SECS: u64 = 1_800_000_000;
@@ -34,19 +30,7 @@ const TRAIN_DIR: &str = "dicts";
 const TEST: &str = "dicts/eval-user-v4.tsv";
 const DEV: &str = "dicts/eval-dev-v4.tsv";
 
-struct Ctx {
-    dict: Arc<Dictionary>,
-    gram: Option<Arc<Gram>>,
-    models: Option<Models>,
-}
-
-impl Ctx {
-    fn engine(&self, learning: bool) -> Engine {
-        let mut engine = bench::make_engine(&self.dict, &self.gram, Fuzzy::auto());
-        engine.set_learning(learning);
-        engine
-    }
-}
+type Ctx = shared::Inputs;
 
 #[derive(Default)]
 struct Row {
@@ -60,123 +44,50 @@ struct Row {
     ms: Vec<f64>,
 }
 
+/// 一组逐条结果的汇总;比率口径与其它子命令一致(`shared::percent`)。
 #[derive(Default)]
 struct Total {
     rows: Vec<Row>,
 }
 
 impl Total {
-    fn push(&mut self, row: Row) {
-        self.rows.push(row);
-    }
-
-    fn top1(&self) -> f64 {
-        pct(
-            self.rows.iter().filter(|r| r.rank == 0).count(),
+    fn share(&self, hit: impl Fn(&Row) -> bool) -> f64 {
+        shared::percent(
+            self.rows.iter().filter(|row| hit(row)).count(),
             self.rows.len(),
         )
     }
 
-    fn top5(&self) -> f64 {
-        pct(
-            self.rows
-                .iter()
-                .filter(|r| (0..5).contains(&r.rank))
-                .count(),
-            self.rows.len(),
-        )
+    /// 打不出来的句子不参与成功成本的平均。
+    fn done(&self) -> impl Iterator<Item = &Row> {
+        self.rows.iter().filter(|row| !row.stuck)
     }
 
-    fn settled_top1(&self) -> f64 {
-        pct(
-            self.rows.iter().filter(|r| r.rank_settled == 0).count(),
-            self.rows.len(),
-        )
-    }
-
-    fn settled_top5(&self) -> f64 {
-        pct(
-            self.rows
-                .iter()
-                .filter(|r| (0..5).contains(&r.rank_settled))
-                .count(),
-            self.rows.len(),
-        )
+    fn avg(&self, cost: impl Fn(&Row) -> f64) -> f64 {
+        let (sum, count) = self
+            .done()
+            .fold((0.0, 0usize), |(sum, n), row| (sum + cost(row), n + 1));
+        if count == 0 { 0.0 } else { sum / count as f64 }
     }
 
     fn keys_per_char(&self) -> f64 {
-        let done: Vec<&Row> = self.rows.iter().filter(|r| !r.stuck).collect();
-        let keys: f64 = done.iter().map(|r| r.keys).sum();
-        let chars: f64 = done.iter().map(|r| r.chars).sum();
+        let (keys, chars) = self.done().fold((0.0, 0.0), |(keys, chars), row| {
+            (keys + row.keys, chars + row.chars)
+        });
         if chars <= 0.0 { 0.0 } else { keys / chars }
     }
-
-    fn picks_per_sentence(&self) -> f64 {
-        let done: Vec<&Row> = self.rows.iter().filter(|r| !r.stuck).collect();
-        if done.is_empty() {
-            0.0
-        } else {
-            done.iter().map(|r| r.picks as f64).sum::<f64>() / done.len() as f64
-        }
-    }
-
-    fn pages_per_sentence(&self) -> f64 {
-        let done: Vec<&Row> = self.rows.iter().filter(|r| !r.stuck).collect();
-        if done.is_empty() {
-            0.0
-        } else {
-            done.iter().map(|r| r.pages as f64).sum::<f64>() / done.len() as f64
-        }
-    }
-
-    fn stuck_pct(&self) -> f64 {
-        pct(
-            self.rows.iter().filter(|r| r.stuck).count(),
-            self.rows.len(),
-        )
-    }
-
-    fn latency(&self) -> (f64, f64, f64) {
-        let mut values: Vec<f64> = self
-            .rows
-            .iter()
-            .flat_map(|r| r.ms.iter().copied())
-            .collect();
-        (
-            shared::pct(&mut values, 50.0),
-            shared::pct(&mut values, 95.0),
-            shared::pct(&mut values, 99.0),
-        )
-    }
 }
 
-fn pct(part: usize, total: usize) -> f64 {
-    100.0 * part as f64 / total.max(1) as f64
+fn read_cases(path: &str) -> Vec<Case<'static>> {
+    shared::load_cases(path).map_or_else(|_| Vec::new(), |(cases, _)| cases)
 }
 
-fn value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    args.iter()
-        .position(|a| a == flag)
-        .and_then(|at| args.get(at + 1))
-        .map(String::as_str)
-}
-
-fn read_cases(path: &Path) -> Vec<Case<'static>> {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    let body: &'static str = Box::leak(text.into_boxed_str());
-    shared::cases(body).0
-}
-
-fn user_sentences(dir: &str, test: bool) -> Vec<Case<'static>> {
-    if test {
-        return read_cases(Path::new(TEST));
-    }
-    let mut out = Vec::new();
+fn user_sentences(dir: &str) -> (Vec<Case<'static>>, Vec<Case<'static>>) {
+    let mut train = Vec::new();
     for n in 1..=3 {
-        let path = format!("{dir}/eval-user-v{n}.tsv");
-        out.extend(read_cases(Path::new(&path)));
+        train.extend(read_cases(&format!("{dir}/eval-user-v{n}.tsv")));
     }
-    out
+    (train, read_cases(TEST))
 }
 
 /// 走产品按键路径上屏整句:选能接上剩余文字的最长候选,必要时翻页。
@@ -187,17 +98,12 @@ fn eval_case(
     four: &mut Option<Rerank>,
     five: &mut Option<Rerank>,
 ) -> Row {
-    engine.process(Key::Esc);
-    if case.context.is_empty() {
-        engine.clear_context();
-    } else {
-        engine.set_context(case.context);
-    }
+    typing::enter_context_fresh(engine, case.context);
     let mut ms = Vec::new();
     let letters = case.input.chars().filter(char::is_ascii_alphabetic).count() as f64;
     for c in case.input.chars() {
         let started = Instant::now();
-        engine.process(Key::Letter(c));
+        engine.process(typing::key_of(c));
         ms.push(started.elapsed().as_secs_f64() * 1000.0);
     }
     let expected = bench::normalize(case.expected);
@@ -209,7 +115,7 @@ fn eval_case(
         }
         _ => rank,
     };
-    let (picks, pages) = shared::input_cost(engine, &expected);
+    let (picks, pages) = typing::input_cost(engine, &expected, PageSize::Fixed);
     let stuck = picks < 0;
     let keys = if stuck {
         letters
@@ -248,38 +154,27 @@ fn train(ctx: &Ctx, sentences: &[Case], passes: usize) -> (String, usize, f64, f
 }
 
 pub fn run(args: &[String]) -> i32 {
-    let Some(dict_path) = value(args, "--dict") else {
+    let Some(dict_path) = shared::value(args, "--dict") else {
         eprintln!("personal 需要 --dict(可选 --gram、--rerank-dir、--passes、--side-effect)");
         return 2;
     };
-    let passes = value(args, "--passes")
+    let passes = shared::value(args, "--passes")
         .and_then(|text| text.parse().ok())
         .unwrap_or(1usize)
         .max(1);
-    let (dict, _) = match Dictionary::from_path(Path::new(dict_path)) {
-        Ok(value) => value,
-        Err(error) => {
-            eprintln!("词典加载失败 {dict_path}: {error}");
-            return 2;
-        }
+    let Some(dict) = shared::dict_or_exit(args) else {
+        eprintln!("词典加载失败 {dict_path}");
+        return 2;
     };
-    let gram =
-        value(args, "--gram").and_then(|path| Gram::open(Path::new(path)).ok().map(Arc::new));
-    let models = value(args, "--rerank-dir").and_then(|dir| match rerank::load(Path::new(dir)) {
-        Ok(models) => Some(models),
-        Err(error) => {
-            eprintln!("模型加载失败 {dir}: {error}");
-            None
-        }
-    });
-    let ctx = Ctx {
-        dict: Arc::new(dict),
-        gram,
+    // 个性化没有模型也能跑(引擎原序);模型加载失败只提示,不退出。
+    let models = shared::models_or_warn(args);
+    let ctx = shared::Inputs {
+        dict,
+        gram: shared::gram_of(args),
         models,
     };
-    let dir = value(args, "--dicts").unwrap_or(TRAIN_DIR);
-    let train_cases = user_sentences(dir, false);
-    let test_cases = user_sentences(dir, true);
+    let dir = shared::value(args, "--dicts").unwrap_or(TRAIN_DIR);
+    let (train_cases, test_cases) = user_sentences(dir);
     if train_cases.is_empty() || test_cases.is_empty() {
         eprintln!("缺少用户语料 {dir}/eval-user-v1..v4");
         return 2;
@@ -292,19 +187,19 @@ pub fn run(args: &[String]) -> i32 {
     primed.import_user(&saved);
     let mut four = ctx.models.as_ref().map(|models| Rerank::new(&models.four));
     let mut five = ctx.models.as_ref().map(|models| Rerank::new(&models.five));
-    let mut flat_total = Total::default();
-    let mut primed_total = Total::default();
-    for case in &test_cases {
-        flat_total.push(eval_case(&mut flat, case, &mut four, &mut five));
-        primed_total.push(eval_case(&mut primed, case, &mut four, &mut five));
-    }
+    let mut totals = [Total::default(), Total::default()];
     // 预热后重按一遍,延迟只报第二轮,不受首次页表与图表缓存影响。
-    flat_total.rows.clear();
-    primed_total.rows.clear();
-    for case in &test_cases {
-        flat_total.push(eval_case(&mut flat, case, &mut four, &mut five));
-        primed_total.push(eval_case(&mut primed, case, &mut four, &mut five));
+    for warmup in [true, false] {
+        for case in &test_cases {
+            let flat_row = eval_case(&mut flat, case, &mut four, &mut five);
+            let primed_row = eval_case(&mut primed, case, &mut four, &mut five);
+            if !warmup {
+                totals[0].rows.push(flat_row);
+                totals[1].rows.push(primed_row);
+            }
+        }
     }
+    let [flat_total, primed_total] = &totals;
 
     let mut out = String::from("## 个性化留出评估\n\n");
     let _ = writeln!(
@@ -328,27 +223,35 @@ pub fn run(args: &[String]) -> i32 {
         "| 方案{rerank} | P@1 | P@5 | 定稿 P@1 | 定稿 P@5 | 键/字 | 选词/句 | 翻页/句 | 打不出 |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|"
     );
     for (name, total) in [
-        ("无个性化(flat)", &flat_total),
-        ("导入用户词表(primed)", &primed_total),
+        ("无个性化(flat)", flat_total),
+        ("导入用户词表(primed)", primed_total),
     ] {
         let _ = writeln!(
             out,
             "| {name} | {:.1}% | {:.1}% | {:.1}% | {:.1}% | {:.3} | {:.2} | {:.2} | {:.1}% |",
-            total.top1(),
-            total.top5(),
-            total.settled_top1(),
-            total.settled_top5(),
+            total.share(|row| row.rank == 0),
+            total.share(|row| (0..5).contains(&row.rank)),
+            total.share(|row| row.rank_settled == 0),
+            total.share(|row| (0..5).contains(&row.rank_settled)),
             total.keys_per_char(),
-            total.picks_per_sentence(),
-            total.pages_per_sentence(),
-            total.stuck_pct(),
+            total.avg(|row| row.picks as f64),
+            total.avg(|row| row.pages as f64),
+            total.share(|row| row.stuck),
         );
     }
     let saved_keys = (flat_total.keys_per_char() - primed_total.keys_per_char())
         / flat_total.keys_per_char().max(1e-9)
         * 100.0;
-    let (fp50, fp95, fp99) = flat_total.latency();
-    let (pp50, pp95, pp99) = primed_total.latency();
+    let latency = |total: &Total| {
+        let values: Vec<f64> = total
+            .rows
+            .iter()
+            .flat_map(|r| r.ms.iter().copied())
+            .collect();
+        shared::triptych(&values)
+    };
+    let (fp50, fp95, fp99) = latency(flat_total);
+    let (pp50, pp95, pp99) = latency(primed_total);
     let _ = writeln!(
         out,
         "\n留出会话的按键节省(primed 相对 flat): **{saved_keys:+.2}%**。\n"
@@ -359,38 +262,34 @@ pub fn run(args: &[String]) -> i32 {
     );
 
     if args.iter().any(|a| a == "--side-effect") {
-        let dev = read_cases(Path::new(DEV));
+        let dev = read_cases(DEV);
         let mut no_user = ctx.engine(false);
         let mut user = ctx.engine(false);
         user.import_user(&saved);
         // 副作用只看引擎原序:重排对两侧相同,跑 7200 次 25M 只增加噪声与时间。
-        let mut none_a: Option<Rerank> = None;
-        let mut none_b: Option<Rerank> = None;
+        let mut none = (None, None);
         let mut base = Vec::with_capacity(dev.len());
         let mut after = Vec::with_capacity(dev.len());
         for case in &dev {
-            let row = eval_case(&mut no_user, case, &mut none_a, &mut none_b);
-            base.push(row.rank);
-            let row = eval_case(&mut user, case, &mut none_a, &mut none_b);
-            after.push(row.rank);
+            base.push(eval_case(&mut no_user, case, &mut none.0, &mut none.1).rank);
+            after.push(eval_case(&mut user, case, &mut none.0, &mut none.1).rank);
         }
-        let top1 = |rows: &[i64]| pct(rows.iter().filter(|&&r| r == 0).count(), rows.len());
-        let losses = base
-            .iter()
-            .zip(&after)
-            .filter(|(b, a)| **b == 0 && **a != 0)
-            .count();
-        let wins = base
-            .iter()
-            .zip(&after)
-            .filter(|(b, a)| **b != 0 && **a == 0)
-            .count();
+        let top1 =
+            |rows: &[i64]| shared::percent(rows.iter().filter(|&&r| r == 0).count(), rows.len());
+        let count = |want: (bool, bool)| {
+            base.iter()
+                .zip(&after)
+                .filter(|(b, a)| (**b == 0) == want.0 && (**a == 0) == want.1)
+                .count()
+        };
         let _ = writeln!(
             out,
-            "### 副作用(通用验收集 `{DEV}`,n={},引擎原序)\n\n| 方案 | P@1 | 退步 | 进步 |\n|---|---:|---:|---:|\n| 无个性化 | {:.2}% | 0 | 0 |\n| 导入用户词表 | {:.2}% | {losses} | {wins} |\n",
+            "### 副作用(通用验收集 `{DEV}`,n={},引擎原序)\n\n| 方案 | P@1 | 退步 | 进步 |\n|---|---:|---:|---:|\n| 无个性化 | {:.2}% | 0 | 0 |\n| 导入用户词表 | {:.2}% | {} | {} |\n",
             dev.len(),
             top1(&base),
             top1(&after),
+            count((true, false)),
+            count((false, true)),
         );
     }
 

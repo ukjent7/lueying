@@ -1,7 +1,8 @@
 """Check presented geometry in the 60 Hz Rune candidate morph fixtures."""
 
-import json
 import sys
+
+from trace_common import apply_frame, center, leaf, read_trace
 
 
 def read_tracks(path, *, with_hits=False):
@@ -9,36 +10,26 @@ def read_tracks(path, *, with_hits=False):
     if with_hits:
         keys += ("chev", "rail-hit")
     ids, current, frames = {}, {}, []
-    with open(path, encoding="utf-8") as stream:
-        next(stream)  # Trace header.
-        for line in stream:
-            frame = json.loads(line)
-            for meta in frame.get("m", []):
-                leaf = meta["nm"].rsplit("/", 1)[-1]
-                # 槽位 key 是 cell-0-4;旧轨迹还带正文后缀 cell-0-4-略映。
-                # 不能用 startswith("cell-0-4"),否则会误认 cell-0-40。
-                name = (
-                    "selected-cell"
-                    if leaf == "cell-0-4" or leaf.startswith("cell-0-4-")
-                    else leaf
-                )
-                if name in (*keys, "selected-cell"):
-                    if name in ids:
-                        raise ValueError(f"{name} remounted in frame {len(frames)}")
-                    ids[name] = meta["id"]
-            for row in frame.get("e", []):
-                current[row[0]] = row[1:5]
-            for gone in frame.get("g", []):
-                current.pop(gone, None)
-            frames.append({name: current[id_] for name, id_ in ids.items()})
+    _, lines = read_trace(path)
+    for frame in lines:
+        for meta in frame.get("m", []):
+            name = leaf(meta["nm"])
+            # 槽位 key 是 cell-0-4;旧轨迹还带正文后缀 cell-0-4-略映。
+            # 不能用 startswith("cell-0-4"),否则会误认 cell-0-40。
+            name = (
+                "selected-cell"
+                if name == "cell-0-4" or name.startswith("cell-0-4-")
+                else name
+            )
+            if name in (*keys, "selected-cell"):
+                if name in ids:
+                    raise ValueError(f"{name} remounted in frame {len(frames)}")
+                ids[name] = meta["id"]
+        apply_frame(frame, current)
+        frames.append({name: current[id_][:4] for name, id_ in ids.items()})
     if len(frames) < 100 or len(ids) != len(keys) + 1:
         raise ValueError("Expected the complete strip and board fixture")
     return frames
-
-
-def center(rect):
-    x, y, w, h = rect
-    return x + w / 2, y + h / 2
 
 
 def check_selection(frames):

@@ -22,11 +22,7 @@ fn engine(dict: &Arc<Dictionary>, gram: Option<&Arc<Gram>>) -> Engine {
 }
 
 fn type_input(engine: &mut Engine, input: &str) {
-    engine.process(Key::Esc);
-    engine.clear_context();
-    for c in input.chars() {
-        engine.process(Key::Letter(c));
-    }
+    crate::typing::type_fresh(engine, "", input);
 }
 
 fn rank(engine: &Engine, expected: &str) -> Option<usize> {
@@ -110,9 +106,7 @@ fn dir_context(
     hinted.process(Key::Esc);
     hinted.clear_context();
     hinted.set_context(context);
-    for c in input.chars() {
-        hinted.process(Key::Letter(c));
-    }
+    crate::typing::type_input(&mut hinted, input);
     let after = rank(&hinted, expected);
     let ok = after.is_some_and(|new| before.is_none_or(|old| new < old));
     report.push_str(&format!(

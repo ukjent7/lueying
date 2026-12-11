@@ -23,24 +23,18 @@ pub(crate) fn prepare(image: &RgbImage) -> DetInput {
     let ratio = (SIDE as f32 / source_width.max(source_height) as f32).min(1.0);
     let width = ((source_width as f32 * ratio).round() as usize).clamp(1, SIDE);
     let height = ((source_height as f32 * ratio).round() as usize).clamp(1, SIDE);
-    let resized = image::resize(image, width, height);
-    let plane = SIDE * SIDE;
-    let mut data = vec![0.0f32; plane * 3];
     // PaddleOCR 的 DecodeImage 用 BGR,归一化均值按 B/G/R 顺序套用。
     let mean = [0.485f32, 0.456, 0.406];
     let std = [0.229f32, 0.224, 0.225];
-    for y in 0..height {
-        for x in 0..width {
-            let source = (y * width + x) * 3;
-            let target = y * SIDE + x;
-            let red = resized[source] as f32 / 255.0;
-            let green = resized[source + 1] as f32 / 255.0;
-            let blue = resized[source + 2] as f32 / 255.0;
-            data[target] = (blue - mean[0]) / std[0];
-            data[plane + target] = (green - mean[1]) / std[1];
-            data[plane * 2 + target] = (red - mean[2]) / std[2];
-        }
-    }
+    let data = image::prepare_chw(
+        image,
+        image::Region::full(image),
+        width,
+        height,
+        SIDE,
+        SIDE,
+        |channel, value| (value as f32 / 255.0 - mean[channel]) / std[channel],
+    );
     DetInput {
         data,
         scale_x: width as f32 / source_width as f32,
@@ -92,5 +86,129 @@ mod tests {
         assert!((input.data[0] + 2.1179).abs() < 1e-3);
         assert!((input.data[plane] + 2.0357).abs() < 1e-3);
         assert!((input.data[plane * 2] + 1.8044).abs() < 1e-3);
+    }
+
+    fn solid(width: usize, height: usize, rgb: [u8; 3]) -> RgbImage {
+        RgbImage {
+            width,
+            height,
+            pixels: rgb.repeat(width * height),
+        }
+    }
+
+    fn expected_content(source_width: usize, source_height: usize) -> (usize, usize) {
+        let ratio = (SIDE as f32 / source_width.max(source_height) as f32).min(1.0);
+        (
+            ((source_width as f32 * ratio).round() as usize).clamp(1, SIDE),
+            ((source_height as f32 * ratio).round() as usize).clamp(1, SIDE),
+        )
+    }
+
+    fn generated_dimensions() -> Vec<(usize, usize)> {
+        let mut rng = crate::test_support::Rng::new(0x1987_0dea);
+        let mut dimensions = vec![
+            (1, 1),
+            (1, SIDE),
+            (SIDE, 1),
+            (SIDE - 1, SIDE),
+            (SIDE, SIDE - 1),
+            (SIDE, SIDE),
+            (SIDE + 1, 1),
+            (1, SIDE + 1),
+            (SIDE + 1, SIDE - 1),
+            (SIDE - 1, SIDE + 1),
+            (SIDE * 2, SIDE + 1),
+            (SIDE + 1, SIDE * 2),
+        ];
+        for _ in 0..6 {
+            dimensions.push((1 + rng.below(SIDE * 2), 1 + rng.below(SIDE * 2)));
+        }
+        dimensions
+    }
+
+    fn assert_close(actual: f32, expected: f32, context: &str) {
+        let tolerance = expected.abs().max(1.0) * 1e-6;
+        assert!(
+            (actual - expected).abs() < tolerance,
+            "{context}: {actual} != {expected}"
+        );
+    }
+
+    #[test]
+    fn generated_dimensions_keep_fixed_canvas_and_upper_left_padding() {
+        let mut rng = crate::test_support::Rng::new(0x4e0c_913e);
+        let mean = [0.485f32, 0.456, 0.406];
+        let std = [0.229f32, 0.224, 0.225];
+        for (source_width, source_height) in generated_dimensions() {
+            let rgb = [rng.byte(), rng.byte(), rng.byte()];
+            let input = prepare(&solid(source_width, source_height, rgb));
+            let (content_width, content_height) = expected_content(source_width, source_height);
+            let plane = SIDE * SIDE;
+            assert_eq!((input.width, input.height), (SIDE, SIDE));
+            assert_eq!(input.data.len(), plane * 3);
+            let expected = [
+                (rgb[2] as f32 / 255.0 - mean[0]) / std[0],
+                (rgb[1] as f32 / 255.0 - mean[1]) / std[1],
+                (rgb[0] as f32 / 255.0 - mean[2]) / std[2],
+            ];
+            // 内容从左上角开始,三个平面都按 B/G/R 放入。
+            assert_close(input.data[0], expected[0], "top-left B");
+            assert_close(input.data[plane], expected[1], "top-left G");
+            assert_close(input.data[plane * 2], expected[2], "top-left R");
+            let last = (content_height - 1) * SIDE + content_width - 1;
+            assert_close(input.data[last], expected[0], "last content B");
+            assert_close(input.data[plane + last], expected[1], "last content G");
+            assert_close(input.data[plane * 2 + last], expected[2], "last content R");
+            // 内容区之外必须是归一化零值,不能把右/下列挤进画布。
+            for y in 0..SIDE {
+                let start = if y < content_height { content_width } else { 0 };
+                for x in start..SIDE {
+                    let target = y * SIDE + x;
+                    assert_eq!(input.data[target], 0.0, "B padding at {x},{y}");
+                    assert_eq!(input.data[plane + target], 0.0, "G padding at {x},{y}");
+                    assert_eq!(input.data[plane * 2 + target], 0.0, "R padding at {x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn generated_dimensions_map_canvas_coordinates_back_to_source() {
+        for (source_width, source_height) in generated_dimensions() {
+            let input = prepare(&solid(source_width, source_height, [17, 34, 51]));
+            let (content_width, content_height) = expected_content(source_width, source_height);
+            assert_close(
+                input.scale_x,
+                content_width as f32 / source_width as f32,
+                "scale_x",
+            );
+            assert_close(
+                input.scale_y,
+                content_height as f32 / source_height as f32,
+                "scale_y",
+            );
+            for fraction in [0.25f32, 0.5, 0.75] {
+                let mapped_x = (content_width as f32 * fraction) / input.scale_x;
+                let mapped_y = (content_height as f32 * fraction) / input.scale_y;
+                assert!(
+                    (mapped_x - source_width as f32 * fraction).abs() <= 0.51,
+                    "{source_width}x{source_height} x {fraction}: {mapped_x}"
+                );
+                assert!(
+                    (mapped_y - source_height as f32 * fraction).abs() <= 0.51,
+                    "{source_width}x{source_height} y {fraction}: {mapped_y}"
+                );
+            }
+            assert_close(
+                content_width as f32 / input.scale_x,
+                source_width as f32,
+                "right edge",
+            );
+            assert_close(
+                content_height as f32 / input.scale_y,
+                source_height as f32,
+                "bottom edge",
+            );
+        }
     }
 }

@@ -6,9 +6,10 @@
 `target/workflow-baseline.json`;任何提速或瘦身提交都拿它做前后对照。
 
 口径:
-  - 每项跑 --runs 次,报中位数与首轮值(首轮含冷启动)。
-  - 需要「改一行再重编译」的项先 touch 一只叶子源文件,保证量的是重编译而不是空转;
+  - 需要「改一行再重编译」的项先 touch 一只叶子源文件,单独量一次脏构建;
     touch 只动 mtime,不改内容。
+  - 脏构建之后,再跑 --runs 次热检查,只报这组热检查的首轮、中位数和最好值。
+    两类数字不混在一起:脏构建回答「改一行要等多久」,热检查回答「已编译后再跑多快」。
 
 用法: python3 tools/workflow_bench.py [--runs 3] [--only NAME ...] [--json PATH]
 """
@@ -70,25 +71,38 @@ def toolchain_channel() -> str:
     return ""
 
 
+def timed(cmd: list[str], cwd: str) -> tuple[float, int]:
+    started = time.perf_counter()
+    proc = subprocess.run(cmd, cwd=ROOT / cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return (time.perf_counter() - started) * 1000, proc.returncode
+
+
 def measure(cmd: list[str], cwd: str, dirty: str | None, runs: int) -> dict:
+    row: dict = {"cmd": " ".join(cmd), "ok": True}
     if dirty:
         path = ROOT / dirty
         if path.exists():
+            # 只动 mtime,保证这一次量的确实是重编译,而不是 cargo 的空转缓存。
             os.utime(path, None)
-    times = []
+            dirty_ms, code = timed(cmd, cwd)
+            if code:
+                return {**row, "ok": False, "phase": "dirty", "code": code}
+            row["dirty_ms"] = round(dirty_ms, 1)
+    warm: list[float] = []
     for _ in range(runs):
-        started = time.perf_counter()
-        proc = subprocess.run(cmd, cwd=ROOT / cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        times.append((time.perf_counter() - started) * 1000)
-        if proc.returncode != 0:
-            return {"cmd": " ".join(cmd), "ok": False, "code": proc.returncode}
-    return {
-        "cmd": " ".join(cmd),
-        "ok": True,
-        "first_ms": round(times[0], 1),
-        "median_ms": round(statistics.median(times), 1),
-        "best_ms": round(min(times), 1),
-    }
+        warm_ms, code = timed(cmd, cwd)
+        if code:
+            return {**row, "ok": False, "phase": "warm", "code": code,
+                    "warm_ms": [round(value, 1) for value in warm]}
+        warm.append(warm_ms)
+    row.update({
+        "warm_runs": len(warm),
+        "warm_first_ms": round(warm[0], 1),
+        "warm_median_ms": round(statistics.median(warm), 1),
+        "warm_best_ms": round(min(warm), 1),
+        "warm_ms": [round(value, 1) for value in warm],
+    })
+    return row
 
 
 def main() -> int:
@@ -97,10 +111,12 @@ def main() -> int:
     parser.add_argument("--only", nargs="*", default=None)
     parser.add_argument("--json", default="target/workflow-baseline.json")
     args = parser.parse_args()
+    if args.runs < 1:
+        parser.error("--runs must be >= 1")
 
     names = [n for n in WORKFLOWS if not args.only or n in args.only]
     result = {}
-    print(f"{'工作流':<22} {'中位数 ms':>10} {'首轮 ms':>10} {'最好 ms':>10}  状态")
+    print(f"{'工作流':<22} {'脏构建 ms':>10} {'热检查中位':>10} {'热检查最好':>10}  状态")
     py = dict_python()
     for name in names:
         cmd, cwd, dirty = WORKFLOWS[name]
@@ -118,9 +134,12 @@ def main() -> int:
         row = measure(cmd, cwd, dirty, args.runs)
         result[name] = row
         if row["ok"]:
-            print(f"{name:<22} {row['median_ms']:>10.1f} {row['first_ms']:>10.1f} {row['best_ms']:>10.1f}  ok")
+            dirty_ms = f"{row['dirty_ms']:>10.1f}" if "dirty_ms" in row else f"{'-':>10}"
+            print(f"{name:<22} {dirty_ms} {row['warm_median_ms']:>10.1f} "
+                  f"{row['warm_best_ms']:>10.1f}  ok")
         else:
-            print(f"{name:<22} {'-':>10} {'-':>10} {'-':>10}  FAIL code={row['code']}")
+            print(f"{name:<22} {'-':>10} {'-':>10} {'-':>10}  "
+                  f"FAIL {row.get('phase', 'run')} code={row['code']}")
 
     out = ROOT / args.json
     out.parent.mkdir(parents=True, exist_ok=True)

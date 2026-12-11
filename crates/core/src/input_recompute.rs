@@ -12,7 +12,7 @@ const ACTION_SUPPRESS: u32 = 2;
 impl Engine {
     /// 重算候选与音节切分。任何组合变化后必须调用。
     pub(crate) fn recompute(&mut self) {
-        self.rev = self.rev.wrapping_add(1);
+        self.bump_revision();
         self.hl = 0;
         self.page = 0;
         let Some(comp) = self.comp.as_mut() else {

@@ -5,6 +5,8 @@
 //! 触发词按服务端同一条路径注入动作候选,输出每步的上屏、组合与候选。
 //! 回放是确定性的:全新用户词库,联想关闭,不读任何系统状态。
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -50,6 +52,7 @@ pub fn replay_with(args: &ReplayArgs, ext_root: Option<&Path>) -> Result<String,
     };
     let triggers = load_triggers(args)?;
     let titles = load_titles(ext_root);
+    let lookups = Lookups::new(&triggers, &titles);
     let user: SharedUser = Arc::new(RwLock::new(UserDict::new()));
     let mut engine = Engine::new(Arc::new(Dictionary::builtin()), Config::default())
         .with_user(user)
@@ -63,12 +66,14 @@ pub fn replay_with(args: &ReplayArgs, ext_root: Option<&Path>) -> Result<String,
             continue;
         }
         let keys = parse_line(line).map_err(|e| format!("第 {} 行:{e}", index + 1))?;
-        out.push_str(&format!("> {line}\n"));
+        out.push_str("> ");
+        out.push_str(line);
+        out.push('\n');
         for key in keys {
-            sync_action(&mut engine, &triggers, &titles);
+            sync_action(&mut engine, &lookups);
             record(&mut out, &engine.process(key));
             // 最后一个键可能才凑满触发词;再同步一次让动作候选进入本行末的候选快照。
-            sync_action(&mut engine, &triggers, &titles);
+            sync_action(&mut engine, &lookups);
         }
         describe(&mut out, &engine);
     }
@@ -157,25 +162,55 @@ fn load_titles(ext_root: Option<&Path>) -> Vec<(String, String)> {
     out
 }
 
+/// 触发词 → 命令、命令 → 标题的索引:回放前建一次。
+/// 旧实现每个按键把两张表各扫一遍,长脚本就是 O(键数 × 触发词数);
+/// 查表还把动作候选的构造省到真正命中时才做。
+struct Lookups<'a> {
+    triggers: HashMap<&'a str, &'a str>,
+    titles: HashMap<&'a str, &'a str>,
+}
+
+impl<'a> Lookups<'a> {
+    fn new(triggers: &'a [(String, String)], titles: &'a [(String, String)]) -> Self {
+        Self {
+            triggers: first_wins(triggers),
+            titles: first_wins(titles),
+        }
+    }
+
+    /// 整串输入(去隔音符)命中的动作;命令没有在线标题就算没命中。
+    fn action(&self, raw: &str) -> Option<Action> {
+        // 隔音符不参与匹配;没有隔音符时借用原串,不必每键复制一份。
+        let key: Cow<'_, str> = if raw.contains('\'') {
+            Cow::Owned(raw.replace('\'', ""))
+        } else {
+            Cow::Borrowed(raw)
+        };
+        let command = *self.triggers.get(key.as_ref())?;
+        let title = *self.titles.get(command)?;
+        Some(Action {
+            trigger: key.into_owned(),
+            id: command.to_string(),
+            title: title.to_string(),
+        })
+    }
+}
+
+/// 同名时保留第一条:与旧实现的 `iter().find()` 同义。
+fn first_wins(pairs: &[(String, String)]) -> HashMap<&str, &str> {
+    let mut map = HashMap::with_capacity(pairs.len());
+    for (key, value) in pairs {
+        map.entry(key.as_str()).or_insert(value.as_str());
+    }
+    map
+}
+
 /// 与服务端 `sync_action` 同一条路径:整串输入(去隔音符)命中触发表,
 /// 且命令标题在线,才注入动作候选。
-fn sync_action(engine: &mut Engine, triggers: &[(String, String)], titles: &[(String, String)]) {
-    let action = engine.composition().and_then(|comp| {
-        let raw = comp.raw.replace('\'', "");
-        let command = triggers
-            .iter()
-            .find(|(trigger, _)| *trigger == raw)
-            .map(|(_, command)| command.clone())?;
-        let title = titles
-            .iter()
-            .find(|(id, _)| *id == command)
-            .map(|(_, title)| title.clone())?;
-        Some(Action {
-            trigger: raw,
-            id: command,
-            title,
-        })
-    });
+fn sync_action(engine: &mut Engine, lookups: &Lookups<'_>) {
+    let action = engine
+        .composition()
+        .and_then(|comp| lookups.action(&comp.raw));
     engine.set_action(action);
 }
 
@@ -183,30 +218,44 @@ fn sync_action(engine: &mut Engine, triggers: &[(String, String)], titles: &[(St
 fn record(out: &mut String, events: &[Event]) {
     for event in events {
         match event {
-            Event::Commit(text) => out.push_str(&format!("  上屏 {text}\n")),
-            Event::Action(id) => out.push_str(&format!("  动作 {id}\n")),
+            Event::Commit(text) => {
+                out.push_str("  上屏 ");
+                out.push_str(text);
+                out.push('\n');
+            }
+            Event::Action(id) => {
+                out.push_str("  动作 ");
+                out.push_str(id);
+                out.push('\n');
+            }
             _ => {}
         }
     }
 }
 
 /// 每个阶段末的状态行:组合原文与候选列表。
+///
+/// 候选直接借用引擎里的文本追加,不先 `join` 出一整串,也不逐条克隆。
 fn describe(out: &mut String, engine: &Engine) {
-    match engine.composition() {
-        Some(comp) => {
-            let candidates = engine.candidates();
-            if candidates.is_empty() {
-                out.push_str(&format!("  组合 {} · 无候选\n", comp.raw));
-            } else {
-                out.push_str(&format!(
-                    "  组合 {} · 候选 {}\n",
-                    comp.raw,
-                    candidates.join(" / ")
-                ));
-            }
-        }
-        None => out.push_str("  组合 (无)\n"),
+    let Some(comp) = engine.composition() else {
+        out.push_str("  组合 (无)\n");
+        return;
+    };
+    let candidates = engine.candidates_detailed();
+    out.push_str("  组合 ");
+    out.push_str(&comp.raw);
+    if candidates.is_empty() {
+        out.push_str(" · 无候选\n");
+        return;
     }
+    out.push_str(" · 候选 ");
+    for (index, candidate) in candidates.iter().enumerate() {
+        if index > 0 {
+            out.push_str(" / ");
+        }
+        out.push_str(&candidate.text);
+    }
+    out.push('\n');
 }
 
 /// 一行按键:字母数字逐键进;`<名字>` 是功能键;分号、引号与常用标点作标点键。
@@ -229,7 +278,9 @@ fn parse_line(line: &str) -> Result<Vec<Key>, String> {
                 }
                 keys.extend(special(&name)?);
             }
-            'a'..='z' | 'A'..='Z' => keys.push(Key::Letter(c.to_ascii_lowercase())),
+            // Shift+字母也原样进:真实引擎收到大写字母时先按回车语义原样
+            // 落定拼音、再上屏大写,回放要能坐到同一条路径。
+            'a'..='z' | 'A'..='Z' => keys.push(Key::Letter(c)),
             '0'..='9' => keys.push(Key::Digit(c as u8 - b'0')),
             ';' | '\'' | ',' | '.' | '/' | '`' => keys.push(Key::Punct(c)),
             other => {

@@ -146,7 +146,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                         "应用 vk={vk} 上屏={:?} 内联={:?}",
                         pending.reply.commits, pending.reply.preedit
                     ));
-                    state.apply(&pending.context, &pending.reply);
+                    state.apply(&pending.context, &pending.reply, Some(pending.vk));
                     return Ok(true.into());
                 }
                 Ok(FALSE)

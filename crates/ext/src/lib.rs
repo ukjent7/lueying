@@ -17,3 +17,6 @@ pub mod proxy;
 pub mod guest;
 #[cfg(feature = "host")]
 pub mod host;
+
+#[cfg(test)]
+mod test_support;

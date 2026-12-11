@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import argparse
 import gzip
-import heapq
 import io
 import json
 import multiprocessing as mp
@@ -21,78 +20,17 @@ import pickle
 import random
 import queue as queues
 import re
-
 import sys
 import time
 import traceback
-import urllib.request
-import zlib
 
-ONE = 1 << 32
-LIMIT = 4_500_000
-MAX_DOC = 4000
-BATCH = 64
-MAX_WORD = 6
-STALL = 1800
-MIN_YIELD = 0.5
-HANZI_RUN = re.compile(r"[一-鿿]+")
-# 只有出现这些高频繁体字才走较慢的繁简转换。
-HANZI_CHAR = re.compile(r"[\u4e00-\u9fff]")
-SENTENCE_END = re.compile(r"[，。！？；]")
+from scan_common import (
+    BATCH, HANZI_CHAR, HANZI_RUN, MAX_DOC, MAX_WORD, MIN_YIELD, ONE, SITE_CAP,
+    SPAM, STALL, TRAD,
+    Dedup, clean_page, fetch, fineweb2, lccc, lossy, ultra,
+)
+
 WARC_HOST = re.compile(rb"WARC-Target-URI: https?://(?:www\.)?([^/\s:]+)")
-# 采样站点里占比最大的两类垃圾：博彩和色情，词频会被它们的固定话术污染。
-SPAM = re.compile("博彩|彩票|百家乐|时时彩|澳门|娱乐城|棋牌|赌场|开户|av|AV|成人|裸聊|一夜情|人妻|无码|三级片|代孕|发票|私服|外围")
-SITE_CAP = 30
-# 跨站转载挡不住：SITE_CAP 让每站各算一次，同一篇通稿被 200 个站转就拿到 200 份词频。
-# 文档级近重复检测用 5 字 shingle 的 bottom-k 草图：近重复稿共享大部分最小哈希，
-# 与已见草图重合 6/8 以上就整篇丢掉。
-SHINGLE = 5
-SKETCH = 8
-DUP_HITS = 6
-SKETCH_CAP = 6_000_000
-SEEN_LINES: set[int] = set()
-TRAD = re.compile("[這們個為來時國會對於說過還學發經應樣開從點當間現長見關與頭將實體問話給後裡讓]")
-
-
-def lossy(table: dict, floor: int) -> tuple[dict, int]:
-    if len(table) <= LIMIT:
-        return table, floor
-    while True:
-        floor += 1
-        kept = {k: v for k, v in table.items() if (v >> 32) >= floor}
-        if len(kept) <= LIMIT // 2:
-            return kept, floor
-
-
-class Dedup:
-    """文档级近重复检测：bottom-k 草图命中数达标即判重复。
-
-    只存 32 位草图值（每篇 8 个），比存整篇签名省一个量级；近重复稿共享 6 个以上
-    最小 shingle 哈希，随机稿件共享 0 个，所以不会误伤。
-    """
-
-    def __init__(self) -> None:
-        self.seen: set[int] = set()
-        self.dropped = 0
-        self.capped = False
-
-    def duplicate(self, text: str) -> bool:
-        if self.capped or len(text) < 200:
-            return False
-        hashes = [zlib.crc32(text[i:i + SHINGLE].encode()) for i in range(0, len(text) - SHINGLE, 2)]
-        if len(hashes) < SKETCH * 2:
-            return False
-        sketch = heapq.nsmallest(SKETCH, hashes)
-        hits = sum(h in self.seen for h in sketch)
-        if len(self.seen) < SKETCH_CAP:
-            self.seen.update(sketch)
-        else:
-            self.capped = True
-            print("[dedup] sketch cap reached, dedup off", flush=True)
-        if hits >= DUP_HITS:
-            self.dropped += 1
-            return True
-        return False
 
 
 def worker(queue, path: str) -> None:
@@ -143,35 +81,6 @@ def dump(path: str, tables: list, docs: int, chars: int, tokens: int) -> None:
     os.replace(tmp, path)
 
 
-def ultra():
-    from datasets import load_dataset
-
-    for row in load_dataset("openbmb/Ultra-FineWeb", split="zh", streaming=True):
-        yield row.get("content") or row.get("text") or ""
-
-
-def fineweb2(since: str = "2021"):
-    from datasets import load_dataset
-
-    for row in load_dataset("HuggingFaceFW/fineweb-2", name="cmn_Hani", split="train", streaming=True).shuffle(seed=7, buffer_size=2000):
-        if row["date"] >= since:
-            yield row["text"]
-
-
-def lccc():
-    url = "https://huggingface.co/datasets/silver/lccc/resolve/main/lccc_base_train.jsonl.gz"
-    req = urllib.request.Request(url, headers={"User-Agent": "lueying-dict"})
-    # 远端连接可能中途断开；读到多少算多少，调用方换别的来源继续。
-    try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            for raw in io.TextIOWrapper(gzip.GzipFile(fileobj=resp), encoding="utf-8"):
-                row = json.loads(raw)
-                dialog = row if isinstance(row, list) else row["dialog"]
-                yield "，".join(s.replace(" ", "") for s in dialog)
-    except (EOFError, OSError) as exc:
-        print(f"[warn] lccc stopped: {exc}", flush=True)
-
-
 def local_corpus(path: str, lccc_json: bool = False):
     """读本地已经落盘的语料，离线复算用。
 
@@ -210,37 +119,6 @@ def local_corpus(path: str, lccc_json: bool = False):
                 page = clean_page(line)
                 if page:
                     yield page
-
-
-def fetch(url: str):
-    """Common Crawl 限流时返回 503，退避几次通常就能过。"""
-    req = urllib.request.Request(url, headers={"User-Agent": "lueying-dict"})
-    for wait in (30, 60, 120, 300, 600):
-        try:
-            return urllib.request.urlopen(req, timeout=120)
-        except OSError as exc:
-            if getattr(exc, "code", None) == 404:
-                raise
-            print(f"[retry] {url}: {exc}", flush=True)
-            time.sleep(wait)
-    return urllib.request.urlopen(req, timeout=120)
-
-
-def clean_page(body: str) -> str:
-    """行级清洗：留下成句的中文，导航、标题列表和重复模板行都不是语言样本。"""
-    kept = []
-    for line in body.split("\n"):
-        han = len(HANZI_CHAR.findall(line))
-        if han < 12 or han / len(line) < 0.5 or not SENTENCE_END.search(line):
-            continue
-        digest = hash(line)
-        if digest in SEEN_LINES:
-            continue
-        SEEN_LINES.add(digest)
-        kept.append(line)
-    if len(SEEN_LINES) > 8_000_000:
-        SEEN_LINES.clear()
-    return "\n".join(kept)
 
 
 def commoncrawl(seed: int = 0, per_crawl: int = 400):

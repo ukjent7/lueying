@@ -772,6 +772,8 @@ fn finishable(raw: &str, edges: &[Vec<Unit>]) -> Vec<bool> {
 mod build;
 
 pub(crate) use build::decode;
+#[cfg(test)]
+pub(crate) use build::dedup_equivalent;
 
 #[cfg(test)]
 #[path = "decoder_finish_tests.rs"]

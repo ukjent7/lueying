@@ -32,6 +32,26 @@ PYD3_HEAD = 48
 FREQ_BITS = 8
 STRIDE = 3
 WIDE = 0xFF
+# 宽字词池偏移存在槽位第 2/3 字节，桶内记录数存在 u16；两者都不能静默截断。
+U16_MAX = (1 << 16) - 1
+
+
+def quantize_ratio(ratio: float, steps: int = (1 << FREQ_BITS) - 1) -> int:
+    """把 [0, 1] 的归一化对数频率映射到码点。
+
+    用 Python 内建 `round()`，也就是 half-to-even（与 `f64::round_ties_even`
+    同一规则）。这里刻意不写 `int(x + 0.5)`：那会把 0.5 / 1.5 / 2.5 全部推高，
+    编码和校验就会对不上同一份词频，读取端的码点也跟着错一档。
+    """
+    return min(steps, max(0, round(ratio * steps)))
+
+
+def quantize(freq: int, freq_max: int) -> int:
+    """词频 → 8 位对数码点。`freq_max` 必须是全词典最大词频。"""
+    if freq <= 1:
+        return 0
+    hi = math.log2(max(freq_max, 2))
+    return quantize_ratio(math.log2(freq) / hi)
 
 
 def read_pyd3(blob: bytes) -> dict:
@@ -95,13 +115,9 @@ def read_pyd3(blob: bytes) -> dict:
 
 def build(lay: dict) -> tuple[bytes, dict]:
     freq_max = max(f for b in lay["buckets"] for _, f, _ in b["rows"])
-    hi = math.log2(max(freq_max, 2))
-    steps = (1 << FREQ_BITS) - 1
 
     def q(freq: int) -> int:
-        if freq <= 1:
-            return 0
-        return min(steps, max(0, round(math.log2(freq) / hi * steps)))
+        return quantize(freq, freq_max)
 
     syllables = sorted({s for b in lay["buckets"] for s in b["prefix"]})
     sid = {s: i for i, s in enumerate(syllables)}
@@ -131,7 +147,11 @@ def build(lay: dict) -> tuple[bytes, dict]:
         bitmap[cell // 8] |= 1 << (cell % 8)
 
         rows = sorted(b["rows"], key=lambda r: (-q(r[1]), r[0]))
+        if len(rows) > U16_MAX:
+            raise ValueError(f"桶 {b['prefix']} 记录数 {len(rows)} 超出 u16")
         sizes += struct.pack("<H", len(rows))
+        if b["length"] > 0xFF:
+            raise ValueError(f"词长 {b['length']} 超出 u8")
         stride = STRIDE * b["length"]
         for word, freq, variants in rows:
             records.append(q(freq))
@@ -141,6 +161,10 @@ def build(lay: dict) -> tuple[bytes, dict]:
                 off = wide_at.get(word)
                 if off is None:
                     off = len(wide)
+                    if off > U16_MAX:
+                        raise ValueError(
+                            f"宽字词池偏移 {off} 超出 u16（词 {word!r}）；"
+                            "PYD4 槽位只有 2 字节偏移")
                     wide += word.encode() + b"\x00"
                     wide_at[word] = off
                 slot = bytearray([WIDE] * stride)
@@ -309,7 +333,7 @@ def verify(lay: dict, blob4: bytes) -> None:
     r = Reader(blob4)
     if r.end != len(blob4):
         raise ValueError(f"分段和 {r.end} != 文件 {len(blob4)}")
-    q = None
+    freq_max = max(f for b in lay["buckets"] for _, f, _ in b["rows"])
     bad = 0
     pairs = 0
     for i, b in enumerate(lay["buckets"]):
@@ -319,11 +343,7 @@ def verify(lay: dict, blob4: bytes) -> None:
         if len(b["prefix"]) > 1 and second != b["prefix"][1]:
             raise ValueError(f"桶 {i} 次音节不符")
         rows = b["rows"]
-        if q is None:
-            hi = math.log2(max(max(f for bb in lay["buckets"] for _, f, _ in bb["rows"]), 2))
-            steps = (1 << FREQ_BITS) - 1
-            q = lambda f: 0 if f <= 1 else min(steps, max(0, round(math.log2(f) / hi * steps)))
-        want = sorted(rows, key=lambda x: (-q(x[1]), x[0]))
+        want = sorted(rows, key=lambda x: (-quantize(x[1], freq_max), x[0]))
         for k, (word, _freq, variants) in enumerate(want):
             if r.word(i, k) != word:
                 bad += 1

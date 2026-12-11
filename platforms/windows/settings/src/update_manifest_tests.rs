@@ -126,3 +126,109 @@ fn parse_rejects_oversize() {
 fn manifest_name_matches_release_asset() {
     assert_eq!(MANIFEST_NAME, "lueying-manifest.json");
 }
+
+/// 与 `xtask::manifest::MAX_MIRRORS` 同一个数;生成器与客户端要一起改。
+const MAX_MIRRORS: usize = 8;
+
+fn manifest_with_mirrors(mirrors: &[String]) -> Vec<u8> {
+    serde_json::json!({
+        "version": 1,
+        "release": "0.2.0",
+        "files": [{
+            "name": "lueying-0.2.0-setup.exe",
+            "size": 12345,
+            "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+            "mirrors": mirrors,
+        }],
+    })
+    .to_string()
+    .into_bytes()
+}
+
+fn https_mirrors(count: usize) -> Vec<String> {
+    (0..count)
+        .map(|index| format!("https://mirror-{index}.example.com/lueying-setup.exe"))
+        .collect()
+}
+
+/// 穷举 0..=12:1..=8 条 https 镜像接受,0 与 >8 拒绝,边界与 xtask 一致。
+#[test]
+fn mirror_count_boundary_matches_xtask() {
+    for count in 0..=12 {
+        let mirrors = https_mirrors(count);
+        let parsed = parse(&manifest_with_mirrors(&mirrors));
+        if (1..=MAX_MIRRORS).contains(&count) {
+            let manifest = parsed.unwrap_or_else(|error| panic!("{count} 条镜像应接受: {error}"));
+            assert_eq!(manifest.files[0].mirrors, mirrors);
+            assert_eq!(manifest.files[0].mirror().unwrap(), mirrors[0]);
+        } else {
+            let error = parsed.expect_err("越界镜像数量必须被拒绝");
+            if count == 0 {
+                assert!(error.contains("没有镜像"), "{error}");
+            } else {
+                assert!(error.contains("最多 8 条"), "{error}");
+                assert!(error.contains(&count.to_string()), "{error}");
+            }
+        }
+    }
+}
+
+/// 1..=8 条里混进一条非 https 就整份拒绝;数量合法不代表地址合法。
+#[test]
+fn every_https_entry_is_checked() {
+    for count in 1..=MAX_MIRRORS {
+        for bad in 0..count {
+            let mut mirrors = https_mirrors(count);
+            mirrors[bad] = format!("http://mirror-{bad}.example.com/lueying-setup.exe");
+            let error =
+                parse(&manifest_with_mirrors(&mirrors)).expect_err("非 https 镜像必须整份拒绝");
+            assert!(error.contains("https"), "{error}");
+        }
+    }
+}
+
+/// 小步确定性伪随机数;不引第三方依赖。
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed | 1)
+    }
+
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, bound: usize) -> usize {
+        (self.next() % bound as u64) as usize
+    }
+}
+
+/// 随机镜像条数与随机 https 路径:接受与否只由 1..=8 决定。
+#[test]
+fn randomized_mirror_lists_follow_the_boundary() {
+    let mut rng = Rng::new(0xfeed_face_cafe_0001);
+    for _ in 0..400 {
+        let count = rng.below(13);
+        let mirrors: Vec<String> = (0..count)
+            .map(|index| {
+                let token: String = (0..rng.below(10) + 1)
+                    .map(|_| char::from(b'a' + rng.below(26) as u8))
+                    .collect();
+                format!("https://cdn.example.com/{index}/{token}/setup.exe")
+            })
+            .collect();
+        let parsed = parse(&manifest_with_mirrors(&mirrors));
+        assert_eq!(
+            parsed.is_ok(),
+            (1..=MAX_MIRRORS).contains(&count),
+            "{count} 条镜像的接受结果不对"
+        );
+        if let Ok(manifest) = parsed {
+            assert_eq!(manifest.files[0].mirrors, mirrors);
+        }
+    }
+}

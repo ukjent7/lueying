@@ -67,7 +67,7 @@ fn current_session() -> u32 {
 pub const MAX_FRAME: usize = 1024 * 1024;
 
 /// 编解码失败的人话原因。
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum CodecError {
     /// 帧体超过 [`MAX_FRAME`]。
     TooLarge(usize),
@@ -91,14 +91,24 @@ impl std::error::Error for CodecError {}
 
 /// 编码一条消息为帧:4 字节小端长度 + postcard 体。
 pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, CodecError> {
-    let body = postcard::to_allocvec(value).map_err(CodecError::Format)?;
-    if body.len() > MAX_FRAME {
-        return Err(CodecError::TooLarge(body.len()));
+    // 先在 4 字节占位头后面直接编码:省掉「先编到独立 Vec 再整帧拷一遍」。
+    let mut frame = postcard::to_extend(value, vec![0u8; 4]).map_err(CodecError::Format)?;
+    let len = frame.len() - 4;
+    if len > MAX_FRAME {
+        return Err(CodecError::TooLarge(len));
     }
-    let mut frame = Vec::with_capacity(4 + body.len());
-    frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    frame.extend_from_slice(&body);
+    frame[..4].copy_from_slice(&(len as u32).to_le_bytes());
     Ok(frame)
+}
+
+/// 帧头声明的帧体长度;超过 [`MAX_FRAME`] 是坏对端,调用方应断线。
+/// `take_frame` 与 `read_frame` 共用这一份校验,两条读路径不会各写一条上限。
+fn frame_len(header: [u8; 4]) -> Result<usize, CodecError> {
+    let len = u32::from_le_bytes(header) as usize;
+    if len > MAX_FRAME {
+        return Err(CodecError::TooLarge(len));
+    }
+    Ok(len)
 }
 
 /// 解码一条帧体(不含长度头)。
@@ -109,18 +119,18 @@ pub fn decode<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, CodecErr
 /// 从字节流缓冲里取一条完整帧,返回帧体;不完整返回 `None`。
 /// 头部声明的长度超过 [`MAX_FRAME`] 视为对端损坏,调用方应断线。
 pub fn take_frame(pending: &mut Vec<u8>) -> Result<Option<Vec<u8>>, CodecError> {
-    if pending.len() < 4 {
+    let Some(&header) = pending.first_chunk::<4>() else {
         return Ok(None);
-    }
-    let len = u32::from_le_bytes([pending[0], pending[1], pending[2], pending[3]]) as usize;
-    if len > MAX_FRAME {
-        return Err(CodecError::TooLarge(len));
-    }
+    };
+    let len = frame_len(header)?;
     let end = 4 + len;
     if pending.len() < end {
         return Ok(None);
     }
-    Ok(Some(pending.drain(..end).skip(4).collect()))
+    // 帧体只拷一次(旧实现经 Drain + collect 拷两遍),再把缓冲整体前移。
+    let body = pending[4..end].to_vec();
+    pending.drain(..end);
+    Ok(Some(body))
 }
 
 /// 阻塞读一条完整帧(4 字节头 + 体)。对端关闭或截断时报 [`CodecError::Truncated`]。
@@ -129,14 +139,17 @@ pub fn read_frame(reader: &mut impl Read) -> Result<Vec<u8>, CodecError> {
     reader
         .read_exact(&mut header)
         .map_err(|_| CodecError::Truncated)?;
-    let len = u32::from_le_bytes(header) as usize;
-    if len > MAX_FRAME {
-        return Err(CodecError::TooLarge(len));
-    }
-    let mut body = vec![0u8; len];
+    let len = frame_len(header)?;
+    // `take` + `read_to_end` 直接读进已分配容量的 Vec,省掉先清零再覆盖一遍。
+    let mut body = Vec::with_capacity(len);
     reader
-        .read_exact(&mut body)
+        .by_ref()
+        .take(len as u64)
+        .read_to_end(&mut body)
         .map_err(|_| CodecError::Truncated)?;
+    if body.len() != len {
+        return Err(CodecError::Truncated);
+    }
     Ok(body)
 }
 
@@ -466,3 +479,7 @@ pub struct SessionView {
     pub caret: Option<(i32, i32, i32, i32)>,
     pub host: String,
 }
+
+#[cfg(test)]
+#[path = "frame_tests.rs"]
+mod frame_tests;

@@ -396,18 +396,24 @@ pub fn item_width(item: &Item, metrics: &Metrics, measure: &dyn Measure) -> f32 
     item_row_width(&item.text, &item.hint, metrics, measure)
 }
 
+/// 注音/来源小字的宽度,已含与正文之间那 4px;空注音为 0。
+/// 估宽、截断预算与绘制共用这一份,三处不会各算一个宽度。
+fn hint_budget(hint: &str, metrics: &Metrics, measure: &dyn Measure) -> f32 {
+    if hint.is_empty() {
+        return 0.0;
+    }
+    let s = metrics.scale();
+    4.0 * s + measure.width(hint, metrics.small).min(100.0 * s)
+}
+
 /// `item_width` 的文本形参版:不必为估宽克隆整条候选。
 pub fn item_row_width(text: &str, hint: &str, metrics: &Metrics, measure: &dyn Measure) -> f32 {
-    let s = scale_of(metrics);
-    let text_width = measure.width(text, metrics.text);
-    let hint_width = if hint.is_empty() {
-        0.0
-    } else {
-        4.0 * s + measure.width(hint, metrics.small).min(100.0 * s)
-    };
+    let s = metrics.scale();
+    let hint_width = hint_budget(hint, metrics, measure);
+    // 正文与注音之间再让一段间距,注音为空时不留。
     let hint_gap = if hint_width > 0.0 { 4.0 * s } else { 0.0 };
     // 左留白(10)+序号(12)+间距(4)+候选文字+注音+右留白(10)。
-    TEXT_X * s + text_width + hint_gap + hint_width + ITEM_PAD * s
+    TEXT_X * s + measure.width(text, metrics.text) + hint_gap + hint_width + ITEM_PAD * s
 }
 
 /// 候选正文在当前行矩形里的可用宽度;固定条、竖排与展开前的行共用
@@ -420,12 +426,22 @@ pub fn item_text_budget(
     measure: &dyn Measure,
 ) -> f32 {
     let s = metrics.scale();
-    let hint = if !spec.is_strip() && !item.hint.is_empty() {
-        4.0 * s + measure.width(&item.hint, metrics.small).min(100.0 * s)
-    } else {
+    // 固定条不画注音,注音也就不占正文的预算。
+    let hint = if spec.is_strip() {
         0.0
+    } else {
+        hint_budget(&item.hint, metrics, measure)
     };
-    let room = (rect.width() - (TEXT_X + ITEM_PAD) * s - hint).max(0.0);
+    let chrome = (TEXT_X + ITEM_PAD) * s;
+    let room = (rect.width() - chrome - hint).max(0.0);
+    if spec.is_strip() {
+        // 排槽时用的是屏幕坐标的右缘。沿用同一比较,避免减回局部宽度
+        // 时的浮点舍入把刚好装下的短词误判为需要省略。
+        let text = measure.width(&item.text, metrics.text);
+        if text <= strip_text_max(metrics) && rect.left + (chrome + text) <= rect.right {
+            return text;
+        }
+    }
     if !spec.is_strip() && spec.max_text_width > 0.0 {
         room.min(spec.max_text_width)
     } else {
@@ -449,6 +465,13 @@ pub fn ink_y(h: f32, size: f32) -> f32 {
 /// 超宽截断:按 grapheme cluster 保留头尾,中间补省略号。
 /// 不能按 `char` 切:emoji ZWJ、组合附加符号会被切成半个字。
 /// 布局与绘制共用同一份输出。
+///
+/// 取舍规则:头尾各留一个簇起步,哪边少就往哪边添。因为宽度随内容
+/// 单调(多一个簇不会变窄),能走到平衡态 `(k, k)` 当且仅当 `(k, k)`
+/// 与 `(k, k-1)` 都放得下,两者都随 `k` 单调,所以平衡点可以直接二分;
+/// 一旦某一侧先放不下,另一侧再增加已证明会失败,剩下的只是那个方向
+/// 上的最远边界。整个函数只需 `O(log g)` 次测宽,旧实现逐个簇试,
+/// 每次还要把整串重新排版,是 `O(g²)`。
 pub fn ellipsize(text: &str, max_width: f32, size: f32, measure: &dyn Measure) -> String {
     if measure.width(text, size) <= max_width {
         return text.to_string();
@@ -457,43 +480,73 @@ pub fn ellipsize(text: &str, max_width: f32, size: f32, measure: &dyn Measure) -
     if measure.width(MARKER, size) > max_width {
         return String::new();
     }
-    let ends: Vec<_> = text
+    let ends: Vec<usize> = text
         .grapheme_indices(true)
         .map(|(i, _)| i)
         .chain([text.len()])
         .collect();
     let count = ends.len() - 1;
-    let mut shown = MARKER.to_string();
-    let mut trial = String::new();
+    // 省略号至少要替掉一个簇,所以头尾合计最多 count - 1 个。
+    let cap = count.saturating_sub(1);
+    // 试宽共用一块缓冲:每个候选都只是「头 + … + 尾」的切片拼接。
+    let mut trial = String::with_capacity(text.len() + MARKER.len());
     let mut fits = |head: usize, tail: usize| {
         trial.clear();
         trial.push_str(&text[..ends[head]]);
         trial.push_str(MARKER);
         trial.push_str(&text[ends[count - tail]..]);
-        if measure.width(&trial, size) > max_width {
-            return false;
-        }
-        std::mem::swap(&mut shown, &mut trial);
-        true
+        measure.width(&trial, size) <= max_width
     };
+    // `(0, 0)` 表示只留省略号;其余都是最终保留的头尾簇数。
+    let mut shown = (0, 0);
     if count > 2 && fits(1, 1) {
-        let (mut head, mut tail) = (1, 1);
-        while head + tail + 1 < count {
-            let prefer_head = head <= tail;
-            if prefer_head && fits(head + 1, tail) {
-                head += 1;
-            } else if fits(head, tail + 1) {
-                tail += 1;
-            } else if !prefer_head && fits(head + 1, tail) {
-                head += 1;
-            } else {
-                break;
+        // 最大的可达平衡态:能走到 `(k, k)`,`2k` 也不能超过上限。
+        let balanced = farthest(1, cap / 2, |k| fits(k, k) && (k == 1 || fits(k, k - 1)));
+        shown = (balanced, balanced);
+        if 2 * balanced < cap {
+            // 平衡后先试补头,不成再试补尾;补上后另一侧每步都放不下,
+            // 于是只剩那一个坐标在长,对它的最远边界二分。
+            let limit = cap - balanced;
+            if fits(balanced + 1, balanced) {
+                let head = farthest(balanced + 1, limit, |head| fits(head, balanced));
+                shown = (head, balanced);
+            } else if fits(balanced, balanced + 1) {
+                let tail = farthest(balanced + 1, limit, |tail| fits(balanced, tail));
+                shown = (balanced, tail);
             }
         }
-    } else if count > 1 && !fits(1, 0) {
-        fits(0, 1);
+    } else if count > 1 {
+        // 头尾各一个放不下(或只有两个簇):先保头,再保尾,否则只留省略号。
+        if fits(1, 0) {
+            shown = (1, 0);
+        } else if fits(0, 1) {
+            shown = (0, 1);
+        }
     }
-    shown
+    let (head, tail) = shown;
+    let mut out = String::with_capacity(text.len() + MARKER.len());
+    out.push_str(&text[..ends[head]]);
+    out.push_str(MARKER);
+    out.push_str(&text[ends[count - tail]..]);
+    out
+}
+
+/// 单调谓词下最大的可行值:已知 `start` 可行,在 `[start, limit]` 里二分。
+/// 可行/不可行只翻转一次,二分才是对的;`ellipsize` 的两处搜索
+/// (最大的平衡态、偏向一侧后那一侧的最远边界)都是这种形状。
+fn farthest(start: usize, limit: usize, mut feasible: impl FnMut(usize) -> bool) -> usize {
+    let (mut low, mut high) = (start + 1, limit);
+    let mut far = start;
+    while low <= high {
+        let middle = (low + high) / 2;
+        if feasible(middle) {
+            far = middle;
+            low = middle + 1;
+        } else {
+            high = middle - 1;
+        }
+    }
+    far
 }
 
 /// 当前页在候选列表里的下标区间;页号越界时收进最后一页。
@@ -504,7 +557,9 @@ pub fn page_bounds(page: usize, page_size: usize, len: usize) -> std::ops::Range
     let ps = page_size.max(1);
     let pages = len.div_ceil(ps).max(1);
     let start = page.min(pages - 1) * ps;
-    start..(start + ps).min(len)
+    // 最后一页的 `start + ps` 可能越过 usize 上限(例如 len = usize::MAX、
+    // page_size = usize::MAX - 1):饱和加法先夹住,再按长度收尾。
+    start..start.saturating_add(ps).min(len)
 }
 
 /// 展开棋盘的滚动条:轨道与滑块;候选不足一屏时返回 None。
@@ -610,7 +665,7 @@ fn strip_text_max(metrics: &Metrics) -> f32 {
 /// 数字键最多选到 9,条数也就到 9;单字输入时窄候选多,自然能排上七八条。
 pub fn strip_capacity(widths: impl Iterator<Item = f32>, metrics: &Metrics) -> usize {
     let s = scale_of(metrics);
-    let usable = STRIP_W * s - (PAD_X + CHEVRON_INSET + CHEVRON + 6.0) * s;
+    let usable = STRIP_W * s - PAD_X * s - chevron_zone(s);
     // 单条候选的固定开销:左右留白、序号与间距。
     let chrome = (TEXT_X + ITEM_PAD) * s;
     let text_max = strip_text_max(metrics);
@@ -630,6 +685,12 @@ pub fn strip_capacity(widths: impl Iterator<Item = f32>, metrics: &Metrics) -> u
     count.max(1)
 }
 
+/// 一行候选的顶边:列表从 `PAD_Y` 起,每行推进一个 `metrics.row`。
+/// 固定条、竖排与棋盘共用这一份行距公式。
+fn row_top(row: usize, metrics: &Metrics) -> f32 {
+    PAD_Y * metrics.scale() + row as f32 * metrics.row
+}
+
 /// 固定条的槽矩形:自然宽度单行从左排,放不下的候选属于下一页。
 fn strip_rects(
     spec: &PanelSpec,
@@ -638,8 +699,7 @@ fn strip_rects(
     width: f32,
 ) -> Vec<Rect> {
     let s = scale_of(metrics);
-    let row_h = metrics.visual_row();
-    let right = width - (CHEVRON_INSET + CHEVRON + 6.0) * s;
+    let right = width - chevron_zone(s);
     let mut x = PAD_X * s;
     let mut rects = Vec::with_capacity(spec.items.len());
     let item_max = strip_text_max(metrics) + (TEXT_X + ITEM_PAD) * s;
@@ -650,9 +710,9 @@ fn strip_rects(
         }
         rects.push(Rect::from_xywh(
             x,
-            PAD_Y * s,
+            row_top(0, metrics),
             item_w.min((right - x).max(0.0)),
-            row_h,
+            metrics.visual_row(),
         ));
         x += item_w + GAP * s;
     }
@@ -671,10 +731,22 @@ fn rail_center(width: f32, s: f32) -> f32 {
     rail_left(width, s) + CHEVRON * 0.5 * s
 }
 
+/// 条尾(⌄ 按钮 + 右留白)占掉的宽度;候选可容纳区到此为止,
+/// 容量估算与槽矩形共用这一份。
+fn chevron_zone(s: f32) -> f32 {
+    (CHEVRON_INSET + CHEVRON + 6.0) * s
+}
+
+/// 条尾按钮的顶边:行内竖直居中。收起钮与滚动条轨道都从这里算。
+fn chevron_top(metrics: &Metrics) -> f32 {
+    let s = metrics.scale();
+    PAD_Y * s + (metrics.visual_row() - CHEVRON * s) * 0.5
+}
+
 /// 滚动条轨道顶部:从收起钮下缘再留 2px。
 fn rail_top(metrics: &Metrics) -> f32 {
-    let s = scale_of(metrics);
-    PAD_Y * s + (metrics.visual_row() - CHEVRON * s) * 0.5 + (CHEVRON + RAIL_GAP) * s
+    let s = metrics.scale();
+    chevron_top(metrics) + (CHEVRON + RAIL_GAP) * s
 }
 
 /// 棋盘单元的基准宽度:右侧给控制轨让位,余量先按四列均分。
@@ -696,10 +768,20 @@ pub fn grid_cells(spec: &PanelSpec, metrics: &Metrics, _measure: &dyn Measure) -
     grid_layout(spec).rects(metrics)
 }
 
+/// 棋盘一格里文字的矩形:左右各让出 [`GRID_TEXT_PAD`],纵向占满格。
+/// 绘制与截断共用这一份,格子里的字不会一处按 8px、一处按常量算。
+fn grid_text_rect(rect: Rect, s: f32) -> Rect {
+    Rect::from_xywh(
+        rect.left + GRID_TEXT_PAD * s,
+        rect.top,
+        (rect.width() - 2.0 * GRID_TEXT_PAD * s).max(1.0),
+        rect.height(),
+    )
+}
+
 /// 竖排一行一条的矩形。
 fn column_rects(spec: &PanelSpec, metrics: &Metrics, width: f32) -> Vec<Rect> {
     let s = scale_of(metrics);
-    let row_h = metrics.visual_row();
     let box_width = width - COL_PAD_X * 2.0 * s;
     spec.items
         .iter()
@@ -707,9 +789,9 @@ fn column_rects(spec: &PanelSpec, metrics: &Metrics, width: f32) -> Vec<Rect> {
         .map(|(index, _)| {
             Rect::from_xywh(
                 COL_PAD_X * s,
-                PAD_Y * s + index as f32 * metrics.row,
+                row_top(index, metrics),
                 box_width,
-                row_h,
+                metrics.visual_row(),
             )
         })
         .collect()
@@ -767,20 +849,23 @@ pub fn chevron_rect(spec: &PanelSpec, metrics: &Metrics, measure: &dyn Measure) 
     let width = panel_width(spec, metrics, measure);
     let s = scale_of(metrics);
     let size = CHEVRON * s;
-    let x = if spec.expand && matches!(spec.layout, Layout::Wrap) {
-        rail_left(width, s)
-    } else {
-        width - (CHEVRON_INSET + CHEVRON) * s
-    };
-    let y = PAD_Y * s + (metrics.visual_row() - size) * 0.5;
+    // 收起态的条尾按钮与展开态的控制轨共用同一条竖线(见 [`rail_left`]),
+    // 形变时圆心不动。
+    let x = rail_left(width, s);
+    let y = chevron_top(metrics);
     Some(Rect::from_xywh(x, y, size, size))
+}
+
+/// 展开箭头相对收起箭头的转角:⌄ (0)↔ ⌃ (π)。`chevron_points` 与
+/// 逐帧形变的绘制都用这一份,不各自写一遍。
+pub fn chevron_turn(expand: bool) -> f32 {
+    if expand { std::f32::consts::PI } else { 0.0 }
 }
 
 /// 条尾箭头的矢量折线(三点);几何居中在按钮矩形里,不依赖字体字形
 /// 墨迹在行盒里的位置(⌄ 字形天然偏低)。`expand` 时换成 ⌃。
 pub fn chevron_points(rect: Rect, expand: bool, s: f32) -> [Point; 3] {
-    let turn = if expand { std::f32::consts::PI } else { 0.0 };
-    chevron_points_turn(rect, turn, s)
+    chevron_points_turn(rect, chevron_turn(expand), s)
 }
 
 /// 按角度旋转的箭头;展开形变时由 ⌄ 连续转到 ⌃,不跳帧。
@@ -807,14 +892,30 @@ pub fn panel_width(spec: &PanelSpec, metrics: &Metrics, measure: &dyn Measure) -
     if !matches!(spec.layout, Layout::Column) {
         return STRIP_W * s;
     }
-    let widest = spec
-        .items
-        .iter()
-        .map(|item| item_row_width(&item.text, &item.hint, metrics, measure))
-        .fold(0.0, f32::max);
-    (widest + 18.0 * s)
-        .max(spec.width)
-        .clamp(360.0 * s, 680.0 * s)
+    let widest = widest_row(
+        spec.items
+            .iter()
+            .map(|item| (item.text.as_str(), item.hint.as_str())),
+        metrics,
+        measure,
+    );
+    clamp_column_width((widest + 18.0 * s).max(spec.width), s)
+}
+
+/// 竖排里最宽一条候选的自然宽。
+fn widest_row<'a>(
+    items: impl Iterator<Item = (&'a str, &'a str)>,
+    metrics: &Metrics,
+    measure: &dyn Measure,
+) -> f32 {
+    items
+        .map(|(text, hint)| item_row_width(text, hint, metrics, measure))
+        .fold(0.0, f32::max)
+}
+
+/// 竖排宽度的上下限:再窄序号与文字挤不开,再宽会横跨半个屏。
+fn clamp_column_width(width: f32, s: f32) -> f32 {
+    width.clamp(360.0 * s, 680.0 * s)
 }
 
 /// 窗口高度;公式:`PAD_Y + 行距 ×(行数−1) + 行高 + PAD_Y`。
@@ -836,10 +937,7 @@ pub fn measure_items_width<'a>(
     measure: &dyn Measure,
 ) -> f32 {
     let s = scale_of(metrics);
-    let widest = items
-        .map(|(text, hint)| item_row_width(text, hint, metrics, measure))
-        .fold(0.0, f32::max);
-    (widest + 18.0 * s).clamp(360.0 * s, 680.0 * s)
+    clamp_column_width(widest_row(items, metrics, measure) + 18.0 * s, s)
 }
 
 /// 候选占几行。固定条恒为一行,竖排一行一条,棋盘按跨格后的实际行数。
@@ -898,6 +996,8 @@ pub fn menu_hit(x: f32, y: f32, metrics: &Metrics, mx: f32, my: f32) -> Option<u
 }
 
 mod draw;
+#[cfg(test)]
+mod property_tests;
 #[cfg(test)]
 mod tests;
 

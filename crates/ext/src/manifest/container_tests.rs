@@ -101,3 +101,118 @@ fn rejects_non_utf8_text_and_broken_binary_block() {
     packed.extend_from_slice(b"x\n### end: b.txt\n");
     assert!(decode(&packed).is_err());
 }
+
+/// 历史 bug `8e64d8b6` 的属性网:0 文件容器必须拒绝;任意非空文件集
+/// (含空文件、二进制任意字节、空行与多级目录)编码再解码逐字节相同。
+mod roundtrip_properties {
+    use crate::test_support::Rng;
+
+    use super::*;
+
+    const TEXT_EXTS: [&str; 4] = ["json", "txt", "md", "toml"];
+    const STEMS: [&str; 6] = ["note", "data", "说明", "file-1", "x", "素材"];
+    const DIRS: [&str; 5] = ["a", "b", "docs", "素材", "sub"];
+
+    fn text(rng: &mut Rng) -> String {
+        let lines = rng.below(5);
+        let mut out = String::new();
+        for _ in 0..lines {
+            let len = rng.below(12);
+            for _ in 0..len {
+                let token = *rng.pick(&["a", "Z", "0", " ", "中", "文", "-", "。"]);
+                out.push_str(token);
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn name(rng: &mut Rng, used: &mut Vec<String>, binary: bool) -> String {
+        loop {
+            let mut parts: Vec<String> = Vec::new();
+            for _ in 0..rng.below(3) {
+                parts.push((*rng.pick(&DIRS)).to_string());
+            }
+            let stem = *rng.pick(&STEMS);
+            let ext = if binary {
+                *rng.pick(BINARY_EXTS)
+            } else {
+                *rng.pick(&TEXT_EXTS)
+            };
+            parts.push(format!("{stem}-{}.{ext}", rng.below(1000)));
+            let name = parts.join("/");
+            if !used.contains(&name) {
+                used.push(name.clone());
+                return name;
+            }
+        }
+    }
+
+    fn container(rng: &mut Rng) -> Files {
+        let count = 1 + rng.below(8);
+        let mut used = Vec::new();
+        let mut files = Files::new();
+        for _ in 0..count {
+            let binary = rng.bool();
+            let name = name(rng, &mut used, binary);
+            let bytes = if binary {
+                rng.bytes(300)
+            } else {
+                text(rng).into_bytes()
+            };
+            files.push((name, bytes));
+        }
+        files
+    }
+
+    #[test]
+    fn arbitrary_nonempty_containers_round_trip_identically() {
+        for seed in 0..256 {
+            let mut rng = Rng::new(seed);
+            let files = container(&mut rng);
+            let packed = encode(&files).unwrap_or_else(|error| panic!("seed {seed}: {error}"));
+            assert_eq!(
+                decode(&packed).unwrap_or_else(|error| panic!("seed {seed}: {error}")),
+                files,
+                "seed {seed}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_entry_containers_are_rejected() {
+        assert!(encode(&Files::new()).is_err());
+        assert!(decode(format!("{PACK_HEADER}\n").as_bytes()).is_err());
+        assert!(decode(format!("{PACK_HEADER}\n\n").as_bytes()).is_err());
+    }
+
+    #[test]
+    fn arbitrary_and_truncated_bytes_never_panic() {
+        for seed in 0..256 {
+            let mut rng = Rng::new(seed ^ 0x8e64_d8b6);
+            let mut data = PACK_HEADER.as_bytes().to_vec();
+            data.push(b'\n');
+            data.extend_from_slice(&rng.bytes(80));
+            let _ = decode(&data);
+            let _ = decode(&rng.bytes(80));
+        }
+        let packed = encode(&sample()).expect("样例包");
+        // 截在块边界上可以是一个合法的前缀包,只要求不 panic;
+        // 截掉最后一个换行则一定破坏最后一个块。
+        for cut in 0..packed.len() {
+            let _ = decode(&packed[..cut]);
+        }
+        assert!(decode(&packed[..packed.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn duplicate_names_are_rejected() {
+        for seed in 0..32 {
+            let mut rng = Rng::new(seed);
+            let mut files = container(&mut rng);
+            let (name, bytes) = files[rng.below(files.len())].clone();
+            files.push((name, bytes));
+            assert!(encode(&files).is_err());
+        }
+    }
+}

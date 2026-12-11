@@ -14,7 +14,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use lueying_dict::readings;
 use lueying_dict::syllables;
-use lueying_dict::{Backing, Dictionary3, Unit};
+use lueying_dict::{Backing, Dictionary, Dictionary3, Unit};
 
 // ---------------------------------------------------------------------------
 // 骨架:确定性 PRNG + 记录级收缩
@@ -92,7 +92,6 @@ fn generate(rng: &mut Rng) -> Vec<Record> {
     }
     // 三条针对性注入:同一词的多读音(桶内去重)、完全重复的记录、同词同键不同频。
     if let Some((word, _, _)) = out.first().cloned() {
-        let len = word.chars().count();
         let mut alts: Vec<String> = Vec::new();
         for (idx, ch) in word.chars().enumerate() {
             let pool = valid_readings(ch);
@@ -108,7 +107,6 @@ fn generate(rng: &mut Rng) -> Vec<Record> {
                 .unwrap_or_else(|| pool[0]);
             alts.push(pick.to_string());
         }
-        let _ = len;
         out.push((word.clone(), 7, alts.join("'")));
     }
     if rng.chance(2)
@@ -452,6 +450,33 @@ fn queries_are_deterministic() {
     });
 }
 
+/// `lookup_prefix` 的返回条数永远不超过 `max_visits`。
+///
+/// 反例形态:上限检查放在桶循环外,而一个桶可能一次命中多条,
+/// `m=1` 时返回整桶。
+#[test]
+fn lookup_prefix_respects_the_limit() {
+    property("lookup_prefix_respects_the_limit", 250, |case| {
+        let dict = build(case);
+        for (_, _, key) in case {
+            let parts: Vec<&str> = key.split('\'').collect();
+            for cut in 1..=parts.len() {
+                let prefix = parts[..cut].join("'");
+                for max in [0usize, 1, 2, 5, 64] {
+                    let hits = dict.lookup_prefix(&prefix, max);
+                    if hits.len() > max {
+                        return Err(format!(
+                            "lookup_prefix({prefix:?}, {max}) 返回 {} 条",
+                            hits.len()
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+}
+
 /// 任意垃圾输入都不许 panic,也不许返回超过输入字数的命中。
 ///
 /// 反例形态:空单元、超过 `MAX_SYL` 的单元串、非音节串、孤立隔音符,
@@ -505,4 +530,24 @@ fn hostile_input_never_panics() {
     // 单元数超过上限直接空,不是 panic,也不是截断。
     let too_long = [Unit::full("ni"); 9];
     assert!(dict.lookup(&too_long).is_empty());
+}
+
+/// PYD2 的文本/二进制读路径在本次重构后仍原样工作。
+#[test]
+fn legacy_pyd2_text_and_binary_still_work() {
+    let (dict, bad) =
+        Dictionary::from_text("你好\t100\tni'hao\n还回去\t50\thai'hui'qu\n掠\t30\tlue\n");
+    assert_eq!(bad, 0);
+    assert!(!dict.is_modern());
+    let hits = dict.lookup(&[Unit::full("ni"), Unit::full("hao")]);
+    assert!(hits.iter().any(|hit| hit.word == "你好"));
+    // 文本入口把 lue 规范成 lve，规范形查询必须命中。
+    let hits = dict.lookup(&[Unit::full("lve")]);
+    assert!(hits.iter().any(|hit| hit.word == "掠"));
+
+    let bytes = dict.to_binary();
+    let again = Dictionary::from_binary(&bytes).expect("PYD2 二进制必须能读回");
+    assert!(!again.is_modern());
+    let hits = again.lookup(&[Unit::full("hai"), Unit::full("hui"), Unit::full("qu")]);
+    assert!(hits.iter().any(|hit| hit.word == "还回去"));
 }

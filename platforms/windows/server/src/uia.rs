@@ -30,6 +30,8 @@ use crate::imp::State;
 
 pub(super) struct Job {
     pub(super) session: u64,
+    /// 发起查询时的会话实例;同线程号重连后旧结果不能落到新会话上。
+    pub(super) incarnation: u64,
     pub(super) hwnd: u64,
     pub(super) epoch: u64,
     /// 发起查询时的 Context 序号;同一焦点代次里的新 Context 也会作废旧查询。

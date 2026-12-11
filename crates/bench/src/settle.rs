@@ -16,11 +16,10 @@
 //!  [--breadth 3] [--depth 2] [--margin 0.05]`
 
 use std::fmt::Write as _;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use lueying_core::{Fuzzy, Key};
+use lueying_core::Fuzzy;
 use lueying_dict::Dictionary;
 use lueying_dict::gram::Gram;
 use lueying_rerank::Rerank;
@@ -28,14 +27,8 @@ use lueying_rerank::Rerank;
 use crate::bench;
 use crate::latency::thread_cpu_ms;
 use crate::rerank;
-use crate::shared;
-
-fn value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    args.iter()
-        .position(|a| a == flag)
-        .and_then(|at| args.get(at + 1))
-        .map(String::as_str)
-}
+use crate::shared::{self, value};
+use crate::typing;
 
 fn number<T: std::str::FromStr>(args: &[String], flag: &str, fallback: T) -> T {
     value(args, flag)
@@ -58,9 +51,7 @@ fn branch(
 ) -> Vec<(String, usize, bool)> {
     let mut engine = bench::make_engine(dict, gram, Fuzzy::auto());
     engine.set_learning(false);
-    for c in raw.chars() {
-        engine.process(Key::Letter(c));
-    }
+    crate::typing::type_input(&mut engine, raw);
     for pick in picks {
         let index = engine
             .candidates_detailed()
@@ -118,8 +109,7 @@ fn compose(
 
 /// 停顿位组句:跑一版语料,对照现状定稿(8M + 25M 重排)。
 pub fn run(args: &[String]) -> i32 {
-    let (Some(dict_path), Some(rerank_dir)) = (value(args, "--dict"), value(args, "--rerank-dir"))
-    else {
+    let (Some(dict_path), Some(_)) = (value(args, "--dict"), value(args, "--rerank-dir")) else {
         eprintln!("settle 需要 --dict 与 --rerank-dir(可选 --gram、--corpus、--cases)");
         return 2;
     };
@@ -128,23 +118,17 @@ pub fn run(args: &[String]) -> i32 {
     let breadth = number(args, "--breadth", 3usize).max(1);
     let depth = number(args, "--depth", 2usize).max(1);
     let margin = number(args, "--margin", 0.05f64);
-    let Ok((dict, _)) = Dictionary::from_path(Path::new(dict_path)) else {
-        eprintln!("词典加载失败 {dict_path}");
+    let ctx = match shared::Inputs::load(args) {
+        Ok(inputs) => inputs,
+        Err(error) => {
+            eprintln!("词典加载失败 {dict_path}: {error}");
+            return 2;
+        }
+    };
+    let Some((cases, malformed)) = shared::cases_or_exit(corpus_path) else {
         return 2;
     };
-    let gram =
-        value(args, "--gram").and_then(|path| Gram::open(Path::new(path)).ok().map(Arc::new));
-    let Ok(models) = rerank::load(Path::new(rerank_dir)) else {
-        eprintln!("模型加载失败 {rerank_dir}");
-        return 2;
-    };
-    let Ok(body) = std::fs::read_to_string(corpus_path) else {
-        eprintln!("读语料失败 {corpus_path}");
-        return 2;
-    };
-    let leaked: &'static str = Box::leak(body.into_boxed_str());
-    let (cases, malformed) = shared::cases(leaked);
-    let dict = Arc::new(dict);
+    let (dict, gram, models) = (&ctx.dict, &ctx.gram, ctx.pair());
     let mut four = Rerank::new(&models.four);
     let mut five = Rerank::new(&models.five);
 
@@ -164,37 +148,16 @@ pub fn run(args: &[String]) -> i32 {
     for case in cases.iter().take(limit) {
         let expected = bench::normalize(case.expected);
         let fresh = || {
-            let mut engine = bench::make_engine(&dict, &gram, Fuzzy::auto());
+            let mut engine = bench::make_engine(dict, gram, Fuzzy::auto());
             engine.set_learning(false);
-            engine.set_context(case.context);
-            for c in case.input.chars() {
-                engine.process(Key::Letter(c));
-            }
+            typing::type_with_context(&mut engine, case.context, case.input);
             engine
         };
         // 对照臂:现状的 8M 同步 + 25M 停顿重排。
         let mut engine = fresh();
         let started = Instant::now();
-        let snap = rerank::snapshot(&engine);
-        if !snap.context.is_empty() && !snap.texts.is_empty() {
-            let texts: Vec<&str> = snap.texts.iter().map(String::as_str).collect();
-            if let Some(index) = four.decide(&snap.context, &texts, &snap.facts) {
-                engine.promote(index);
-            }
-        }
-        let snap = rerank::snapshot(&engine);
-        if !snap.context.is_empty() && !snap.texts.is_empty() {
-            let texts: Vec<&str> = snap.texts.iter().map(String::as_str).collect();
-            if let Some(index) = five.decide_settled_prefiltered(
-                &snap.context,
-                &texts,
-                &snap.facts,
-                None,
-                Some(&mut four),
-            ) {
-                engine.promote(index);
-            }
-        }
+        shared::apply_sync(&mut engine, &mut four);
+        shared::apply_settled(&mut engine, &mut five, Some(&mut four));
         let settle = started.elapsed().as_secs_f64() * 1000.0;
         let base_top1 = engine
             .candidates_detailed()
@@ -224,7 +187,7 @@ pub fn run(args: &[String]) -> i32 {
             .collect();
         let mut best: Option<(f64, Composed)> = None;
         let mut novel = 0usize;
-        for composed in compose(&dict, &gram, case.input, breadth, depth) {
+        for composed in compose(dict, gram, case.input, breadth, depth) {
             let score = four
                 .scores(&snap.context, &[composed.text.as_str()])
                 .first()
@@ -275,16 +238,7 @@ pub fn run(args: &[String]) -> i32 {
         let compose_cpu_now = thread_cpu_ms().unwrap_or(cpu0) - cpu0;
         let snap = rerank::snapshot(&engine);
         if !snap.context.is_empty() && !snap.texts.is_empty() {
-            let texts: Vec<&str> = snap.texts.iter().map(String::as_str).collect();
-            if let Some(index) = five.decide_settled_prefiltered(
-                &snap.context,
-                &texts,
-                &snap.facts,
-                None,
-                Some(&mut four),
-            ) {
-                engine.promote(index);
-            }
+            shared::apply_settled(&mut engine, &mut five, Some(&mut four));
         }
         let compose_top1 = engine
             .candidates_detailed()
@@ -322,9 +276,9 @@ pub fn run(args: &[String]) -> i32 {
         out,
         "| 首选正确 | {} ({:.2}%) | {} ({:.2}%) |",
         base_ok,
-        100.0 * base_ok as f64 / total.max(1) as f64,
+        shared::percent(base_ok, total),
         compose_ok,
-        100.0 * compose_ok as f64 / total.max(1) as f64
+        shared::percent(compose_ok, total)
     );
     let _ = writeln!(
         out,
@@ -333,16 +287,16 @@ pub fn run(args: &[String]) -> i32 {
     let _ = writeln!(
         out,
         "| 停顿耗时 | p50 {:.2} ms / p95 {:.2} ms | p50 {:.2} ms / p95 {:.2} ms |\n",
-        shared::pct(&mut settle_ms.clone(), 50.0),
-        shared::pct(&mut settle_ms.clone(), 95.0),
-        shared::pct(&mut compose_ms.clone(), 50.0),
-        shared::pct(&mut compose_ms.clone(), 95.0)
+        shared::triptych(&settle_ms).0,
+        shared::triptych(&settle_ms).1,
+        shared::triptych(&compose_ms).0,
+        shared::triptych(&compose_ms).1
     );
     let _ = writeln!(
         out,
         "| 停顿线程 CPU | - | p50 {:.2} ms / p95 {:.2} ms |\n",
-        shared::pct(&mut compose_cpu.clone(), 50.0),
-        shared::pct(&mut compose_cpu.clone(), 95.0)
+        shared::triptych(&compose_cpu).0,
+        shared::triptych(&compose_cpu).1
     );
     let _ = writeln!(
         out,

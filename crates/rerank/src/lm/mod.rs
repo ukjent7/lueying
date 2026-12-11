@@ -45,6 +45,9 @@ pub use reranker::{Reranker, should_rerank};
 mod tests;
 
 #[cfg(test)]
+pub(crate) mod fixtures;
+
+#[cfg(test)]
 use forward::{HiddenState, Prefix, TailRun, TailStates, TerminalState};
 #[cfg(test)]
 use math::{

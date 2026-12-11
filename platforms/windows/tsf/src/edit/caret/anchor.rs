@@ -5,7 +5,6 @@ pub type Bounds = (i32, i32, i32, i32);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Source {
-    View,
     Line,
     Caret,
     TerminalCell,
@@ -32,7 +31,7 @@ pub struct Sample {
     pub rect: Bounds,
     pub source: Source,
     pub viewport: Option<Bounds>,
-    /// 显式 IMM 候选位置允许在布局回调里升级弱 View 锚点;终端输出光标不允许。
+    /// 显式 IMM 候选位置允许在布局回调里确定锚点;终端输出光标不允许。
     pub layout_seed: bool,
 }
 
@@ -195,77 +194,19 @@ impl Anchor {
         // 绝对 precise caret 不受这个守卫影响——窗口移动同一帧里的真实
         // range-aware 光标仍然立即生效。
         let mut viewport_move = None;
-        if sample.source != Source::Caret
-            && let Some(accepted) = self.accepted
-            && accepted.source == Source::TerminalCell
-            && let (Some(old_view), Some(new_view)) = (accepted.viewport, sample.viewport)
-            && valid_viewport(old_view)
-            && valid_viewport(new_view)
-        {
-            let old_shape = (width(old_view), height(old_view));
-            let new_shape = (width(new_view), height(new_view));
-            if old_shape == new_shape && old_view != new_view {
-                let dx = i64::from(new_view.0) - i64::from(old_view.0);
-                let dy = i64::from(new_view.1) - i64::from(old_view.1);
-                if let Some(rect) = translate(accepted.rect, dx, dy)
-                    && inside_viewport(rect, new_view)
-                {
-                    self.accepted = Some(Sample {
-                        rect,
-                        viewport: Some(new_view),
-                        ..accepted
-                    });
-                    self.pending = None;
-                    viewport_move = Some(rect);
-                } else {
-                    self.accepted = None;
-                    self.pending = None;
-                    self.guard_invalidated = true;
-                    return None;
-                }
-            } else if old_shape != new_shape {
-                // 尺寸或 DPI 变了,旧 cell 宽高的含义已经失效。这里不能继续
-                // 走弱视口左下 fallback,否则 resize 一帧会把 pin 错换成 View。
-                self.accepted = None;
-                self.pending = None;
-                self.guard_invalidated = true;
-                return None;
-            }
+        if sample.source != Source::Caret {
+            viewport_move = self.track_terminal_viewport(sample.viewport);
         }
 
-        if self.guard_invalidated && matches!(sample.source, Source::View | Source::Line) {
+        if self.guard_invalidated && sample.source == Source::Line {
             return None;
         }
         let result = match sample.source {
-            Source::View => match self.accepted.map(|accepted| accepted.source) {
-                None => {
-                    self.accepted = Some(sample);
-                    Some(sample.rect)
-                }
-                // View 本身没有文本几何;视口平移/尺寸变化时只能跟着视口左下
-                // 重新估算。更好的 Line/Caret/TerminalCell 一旦出现就不再被它覆盖。
-                Some(Source::View)
-                    if self
-                        .accepted
-                        .is_some_and(|accepted| sample.rect != accepted.rect) =>
-                {
-                    self.accepted = Some(sample);
-                    Some(sample.rect)
-                }
-                _ => None,
-            },
             Source::Line => match self.accepted.map(|accepted| accepted.source) {
-                None | Some(Source::View) => {
+                None | Some(Source::Line) => {
+                    let moved = self.accepted_rect() != Some(sample.rect);
                     self.accepted = Some(sample);
-                    Some(sample.rect)
-                }
-                Some(Source::Line) => {
-                    if sample.rect == self.accepted?.rect {
-                        None
-                    } else {
-                        self.accepted = Some(sample);
-                        Some(sample.rect)
-                    }
+                    moved.then_some(sample.rect)
                 }
                 _ => None,
             },
@@ -291,11 +232,55 @@ impl Anchor {
         result.or(viewport_move)
     }
 
+    /// 没拿到文本坐标时，视口只用来校验旧锚点或跟随终端窗口的平移。
+    pub fn observe_missing(&mut self, viewport: Option<Bounds>, clipped: bool) {
+        let Some(accepted) = self.accepted else {
+            return;
+        };
+        if accepted.source == Source::TerminalCell {
+            self.track_terminal_viewport(viewport);
+        } else if clipped
+            || viewport.is_some_and(|viewport| {
+                !inside_viewport(accepted.rect, viewport)
+                    || accepted.viewport.is_some_and(|old| old != viewport)
+            })
+        {
+            self.accepted = None;
+        }
+    }
+
+    fn track_terminal_viewport(&mut self, viewport: Option<Bounds>) -> Option<Bounds> {
+        let accepted = self
+            .accepted
+            .filter(|sample| sample.source == Source::TerminalCell)?;
+        let (old, new) = (accepted.viewport?, viewport?);
+        if old == new || !valid_viewport(old) || !valid_viewport(new) {
+            return None;
+        }
+        self.pending = None;
+        if (width(old), height(old)) == (width(new), height(new)) {
+            let dx = i64::from(new.0) - i64::from(old.0);
+            let dy = i64::from(new.1) - i64::from(old.1);
+            if let Some(rect) = translate(accepted.rect, dx, dy)
+                && inside_viewport(rect, new)
+            {
+                self.accepted = Some(Sample {
+                    rect,
+                    viewport: Some(new),
+                    ..accepted
+                });
+                return Some(rect);
+            }
+        }
+        self.accepted = None;
+        self.guard_invalidated = true;
+        None
+    }
+
     fn observe_cell(&mut self, cause: Cause, sample: Sample) -> Option<Bounds> {
         let Some(accepted) = self.accepted else {
-            // 滚动/重绘的布局事件不能播种新 pin;显式 IMM 的 layout_seed 只
-            // 允许升级已有弱锚点,不能凭空认定第一处输出光标。
-            if cause == Cause::Edit {
+            // 宿主可在编辑会话结束后才经 IMM 回报坐标；普通输出重绘仍不能播种。
+            if cause == Cause::Edit || sample.layout_seed {
                 self.accepted = Some(sample);
                 self.pending = None;
                 return Some(sample.rect);
@@ -304,7 +289,7 @@ impl Anchor {
         };
 
         match accepted.source {
-            Source::View | Source::Line => {
+            Source::Line => {
                 if cause == Cause::Edit || sample.layout_seed {
                     self.accepted = Some(sample);
                     self.pending = None;
@@ -507,16 +492,8 @@ pub fn select_sample(
                 Some(terminal(rect, true))
             } else if !guarded && let Some(rect) = native {
                 Some(Sample::new(rect, Source::Caret, viewport))
-            } else if let Some(rect) = line {
-                Some(Sample::new(rect, Source::Line, viewport))
             } else {
-                viewport.map(|viewport| {
-                    Sample::new(
-                        (viewport.0, viewport.3, viewport.0, viewport.3),
-                        Source::View,
-                        Some(viewport),
-                    )
-                })
+                line.map(|rect| Sample::new(rect, Source::Line, viewport))
             }
         }
     }
@@ -524,6 +501,9 @@ pub fn select_sample(
 
 /// accepted 与成功送达分别记账。首次发送失败时,下一份实际测量即便被
 /// 守卫拒绝,也要重试同一个 accepted 坐标。
-pub fn delivery_target(accepted: Option<Bounds>, delivered: Option<Bounds>) -> Option<Bounds> {
-    accepted.filter(|rect| Some(*rect) != delivered)
+pub fn delivery_target(
+    accepted: Option<Bounds>,
+    delivered: Option<Bounds>,
+) -> Option<Option<Bounds>> {
+    (accepted != delivered).then_some(accepted)
 }

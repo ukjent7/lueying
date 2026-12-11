@@ -237,3 +237,7 @@ fn write_request(stdin: &mut impl Write, request: &str) -> Result<(), String> {
         .and_then(|()| stdin.flush())
         .map_err(|error| format!("写原生扩展请求失败: {error}"))
 }
+
+#[cfg(test)]
+#[path = "../native_tests.rs"]
+mod tests;

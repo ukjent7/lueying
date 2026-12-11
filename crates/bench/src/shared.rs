@@ -2,20 +2,26 @@
 //!
 //! 结果写到 `target/bench/<语料>.<分片>.tsv`;指标、门限与显著性都由
 //! `tools/bench_shared.py` 从这份数据算,这里不做汇总,这样分片和跨引擎结果走同一条路。
+//!
+//! 其它子命令也复用这里的语料读取、并行分片、按键回放与选词成本,避免每处手写一份
+//! 之后走偏(隔音符曾经就被写成 `Key::Letter('\'')`)。
 
 use std::fmt::Write as _;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use lueying_core::{Engine, Fuzzy, Key};
+use lueying_core::{Engine, Fuzzy};
 use lueying_dict::Dictionary;
 use lueying_dict::gram::Gram;
-use lueying_render::panel::{self, Estimate, Measure, Metrics};
 use lueying_rerank::Rerank;
 
+pub(crate) use crate::typing::{Score, percent, triptych};
+
 use crate::bench;
-use crate::rerank::Models;
+use crate::rerank::{self, Models};
+use crate::typing::{self, PageSize};
 
 const CORPUS: &str = include_str!("../../../dicts/eval-shared-v1.tsv");
 const CORPUS_NAME: &str = "eval-shared-v1";
@@ -23,8 +29,7 @@ const SCHEMA: &str = "lueying-bench-v2";
 const COLUMNS: &str = "category\tinput\texpected\trank\ttop1\tms\t\
     rank_8m\trank_settled\ttop1_settled\tpool_rank\tpool_len\tms_8m\tms_25m\tpicks\tpages\t\
     case_ref\tstrict_rank\tstrict_rank_8m\tstrict_rank_settled\terror_pos";
-/// 逐段选词的上限,足够覆盖语料里最长的句子。
-const MAX_PICKS: usize = 16;
+
 pub(crate) struct Case<'a> {
     pub(crate) category: &'a str,
     pub(crate) input: &'a str,
@@ -33,6 +38,16 @@ pub(crate) struct Case<'a> {
     source: &'a str,
     row: &'a str,
     settle: bool,
+}
+
+/// 固定条按当前候选自然宽度能放几条(1..=9),与产品 UI 的 `strip_capacity` 同口径。
+pub(crate) fn strip_page_size(engine: &Engine) -> usize {
+    typing::strip_page_size(engine)
+}
+
+/// 按候选条自适应页大小模拟选词成本;返回 `(选词次数, 翻页次数)`。
+pub(crate) fn input_cost_strip(engine: &mut Engine, expected: &str) -> (i64, i64) {
+    typing::input_cost(engine, expected, PageSize::Strip)
 }
 
 pub(crate) fn cases(corpus: &'static str) -> (Vec<Case<'static>>, usize) {
@@ -83,12 +98,161 @@ fn escape(text: &str) -> String {
     text.replace(['\t', '\n', '\r'], " ")
 }
 
-/// 与 `bench::eval_texts` 同口径的候选排名:快捷项与固定项不占名额。
+/// 子命令里最常见的 `--flag 值` 读取。
+pub(crate) fn value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|arg| arg == flag)
+        .and_then(|at| args.get(at + 1))
+        .map(String::as_str)
+}
+
+/// 读一份语料到进程结束:泄漏成 `'static`,省得 `Case` 带生命周期穿过线程。
+pub(crate) fn read_corpus(path: &str) -> Result<&'static str, String> {
+    let body = std::fs::read_to_string(path).map_err(|err| format!("{path}: {err}"))?;
+    Ok(Box::leak(body.into_boxed_str()))
+}
+
+/// 读一份语料并解析用例;坏行数一起返回。
+pub(crate) fn load_cases(path: &str) -> Result<(Vec<Case<'static>>, usize), String> {
+    Ok(parse_cases(read_corpus(path)?, false))
+}
+
+/// 可用核数,至少 1。
+pub(crate) fn cores() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .max(1)
+}
+
+/// 按核数切块并行,按原顺序拼回结果;每块自带引擎与模型句柄,块间无共享可变状态。
+pub(crate) fn parallel<T: Sync, R: Send>(
+    items: &[T],
+    workers: usize,
+    run: impl Fn(&[T]) -> Vec<R> + Sync,
+) -> Vec<R> {
+    let chunk = items.len().div_ceil(workers.max(1)).max(1);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .chunks(chunk)
+            .map(|part| scope.spawn(|| run(part)))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().expect("分片线程"))
+            .collect()
+    })
+}
+
+/// 子命令共用的一次性输入:主词典、可选搭配表与可选两档模型。
+pub(crate) struct Inputs {
+    pub(crate) dict: Arc<Dictionary>,
+    pub(crate) gram: Option<Arc<Gram>>,
+    pub(crate) models: Option<Models>,
+}
+
+impl Inputs {
+    /// 按 `--dict` / `--gram` / `--rerank-dir` 加载;词典缺失或读不动都报错。
+    pub(crate) fn load(args: &[String]) -> Result<Self, String> {
+        Ok(Self {
+            dict: load_dict(args)?,
+            gram: gram_of(args),
+            models: models_of(args)?,
+        })
+    }
+
+    /// 新建引擎:可选搭配表、默认模糊档,学习开关由调用方定。
+    pub(crate) fn engine(&self, learning: bool) -> Engine {
+        let mut engine = bench::make_engine(&self.dict, &self.gram, Fuzzy::auto());
+        engine.set_learning(learning);
+        engine
+    }
+
+    /// 入口已经校验过模型时直接取,省得每条路径都 `?`。
+    pub(crate) fn pair(&self) -> &Models {
+        self.models.as_ref().expect("子命令入口已校验模型")
+    }
+}
+
+/// `--dict` 的主词典;缺失或读不动都返回可读错误。
+pub(crate) fn load_dict(args: &[String]) -> Result<Arc<Dictionary>, String> {
+    let path = value(args, "--dict").ok_or("需要 --dict 主词典")?;
+    let (dict, _) =
+        Dictionary::from_path(Path::new(path)).map_err(|err| format!("{path}: {err}"))?;
+    Ok(Arc::new(dict))
+}
+
+/// 子命令入口:读主词典,失败打印并返回 `None`(调用方 `return 2`)。
+pub(crate) fn dict_or_exit(args: &[String]) -> Option<Arc<Dictionary>> {
+    match load_dict(args) {
+        Ok(dict) => Some(dict),
+        Err(error) => {
+            eprintln!("{error}");
+            None
+        }
+    }
+}
+
+/// 可选模型:给了但读不动只提示,不中断(个性化/转换/噪声都能无模型跑)。
+pub(crate) fn models_or_warn(args: &[String]) -> Option<Models> {
+    match models_of(args) {
+        Ok(models) => models,
+        Err(error) => {
+            eprintln!("模型加载失败: {error}");
+            None
+        }
+    }
+}
+
+/// 子命令入口:读语料,失败打印(带调用方给的上下文)并返回 `None`。
+pub(crate) fn cases_or_exit(path: &str) -> Option<(Vec<Case<'static>>, usize)> {
+    match load_cases(path) {
+        Ok(cases) => Some(cases),
+        Err(error) => {
+            eprintln!("读语料失败 {path}: {error}");
+            None
+        }
+    }
+}
+
+/// `--gram` / `--collocation`;打不开就当没有搭配表。
+pub(crate) fn gram_of(args: &[String]) -> Option<Arc<Gram>> {
+    value(args, "--gram")
+        .or_else(|| value(args, "--collocation"))
+        .and_then(|path| Gram::open(Path::new(path)).ok().map(Arc::new))
+}
+
+/// `--rerank-dir`;给了但加载失败要报错,不给就是 `None`。
+pub(crate) fn models_of(args: &[String]) -> Result<Option<Models>, String> {
+    value(args, "--rerank-dir")
+        .map(|dir| rerank::load(Path::new(dir)))
+        .transpose()
+}
+
+/// 候选排名:归一化命中位置。与 `bench::eval_texts` 同口径:快捷项与固定项不占名额。
 pub(crate) fn rank_of(engine: &Engine, expected: &str) -> i64 {
-    bench::eval_texts(engine)
-        .into_iter()
+    typing::scored(engine)
         .position(|text| bench::matches_normalized(text, expected))
         .map_or(-1, |rank| rank as i64)
+}
+
+/// 候选排名的三项一次算完:归一化命中、严格命中与首选文本。
+///
+/// `expected` 传原文:归一化只在这里做一次,严格命中仍按原文比。
+pub(crate) fn ranks(engine: &Engine, expected: &str) -> (i64, i64, String) {
+    let gold = bench::normalize(expected);
+    let mut out = (-1, -1, String::new());
+    for (at, text) in typing::scored(engine).enumerate() {
+        if at == 0 {
+            out.2 = text.to_owned();
+        }
+        if out.0 < 0 && bench::matches_normalized(text, &gold) {
+            out.0 = at as i64;
+        }
+        if out.1 < 0 && text == expected {
+            out.1 = at as i64;
+        }
+    }
+    out
 }
 
 pub(crate) fn pct(values: &mut [f64], p: f64) -> f64 {
@@ -97,98 +261,6 @@ pub(crate) fn pct(values: &mut [f64], p: f64) -> f64 {
     }
     values.sort_by(f64::total_cmp);
     values[((p / 100.0) * (values.len() - 1) as f64).round() as usize]
-}
-
-/// 模拟用户把句子打出来的成本:每次选能接上剩余文字的最长候选,需要时翻页。
-/// 返回选词次数与翻页次数;打不出来时选词次数为 -1。
-pub(crate) fn input_cost(engine: &mut Engine, expected: &str) -> (i64, i64) {
-    let size = engine.page_size();
-    let mut rest = expected.to_string();
-    let (mut picks, mut pages) = (0, 0);
-    for _ in 0..MAX_PICKS {
-        let best = engine
-            .candidates()
-            .iter()
-            .enumerate()
-            .map(|(at, text)| (at, bench::normalize(text)))
-            .filter(|(_, text)| !text.is_empty() && rest.starts_with(text.as_str()))
-            .max_by_key(|(at, text)| (text.chars().count(), std::cmp::Reverse(*at)));
-        let Some((at, text)) = best else {
-            return (-1, pages);
-        };
-        for _ in 0..at / size {
-            engine.process(Key::PageDown);
-        }
-        pages += (at / size) as i64;
-        let Ok(digit) = u8::try_from(at % size + 1) else {
-            return (-1, pages);
-        };
-        engine.process(Key::Digit(digit));
-        picks += 1;
-        rest = rest[text.len()..].to_string();
-        if rest.is_empty() {
-            return (picks, pages);
-        }
-        if engine.composition().is_none() {
-            return (-1, pages);
-        }
-    }
-    (-1, pages)
-}
-
-/// 固定条按 10 字上限截断后的宽度能放几条(1..=9),与产品 UI 的 `strip_capacity` 同口径。
-pub(crate) fn strip_page_size(engine: &Engine) -> usize {
-    let metrics = Metrics::standard();
-    let estimate = Estimate;
-    panel::strip_capacity(
-        engine
-            .candidates()
-            .iter()
-            .map(|text| estimate.width(text, metrics.text)),
-        &metrics,
-    )
-    .max(1)
-}
-
-/// 候选条真实分页成本:每次选词前按当前候选截断后的宽度重算每页条数。
-///
-/// 固定 `page_size` 只适合竖排/引擎内部模拟;横排候选条会由 UI
-/// 覆盖成 1..=9 条。这里用与 UI 相同的 strip_capacity,避免把长句
-/// 当成固定 5 条一页而低估翻页。
-pub(crate) fn input_cost_strip(engine: &mut Engine, expected: &str) -> (i64, i64) {
-    let mut rest = expected.to_string();
-    let (mut picks, mut pages) = (0, 0);
-    for _ in 0..MAX_PICKS {
-        let size = strip_page_size(engine);
-        engine.set_page_size(size);
-        let best = engine
-            .candidates()
-            .iter()
-            .enumerate()
-            .map(|(at, text)| (at, bench::normalize(text)))
-            .filter(|(_, text)| !text.is_empty() && rest.starts_with(text.as_str()))
-            .max_by_key(|(at, text)| (text.chars().count(), std::cmp::Reverse(*at)));
-        let Some((at, text)) = best else {
-            return (-1, pages);
-        };
-        for _ in 0..at / size {
-            engine.process(Key::PageDown);
-        }
-        pages += (at / size) as i64;
-        let Ok(digit) = u8::try_from(at % size + 1) else {
-            return (-1, pages);
-        };
-        engine.process(Key::Digit(digit));
-        picks += 1;
-        rest = rest[text.len()..].to_string();
-        if rest.is_empty() {
-            return (picks, pages);
-        }
-        if engine.composition().is_none() {
-            return (-1, pages);
-        }
-    }
-    (-1, pages)
 }
 
 /// 一条用例的逐条结果,列序同 `COLUMNS`。
@@ -234,7 +306,7 @@ fn skip_rerank(engine: &Engine) -> bool {
         .any(|cand| cand.quick || cand.pinned)
 }
 
-fn apply_sync(engine: &mut Engine, four: &mut Rerank) -> f64 {
+pub(crate) fn apply_sync(engine: &mut Engine, four: &mut Rerank) -> f64 {
     let snap = crate::rerank::snapshot(engine);
     let texts: Vec<&str> = snap.texts.iter().map(String::as_str).collect();
     let started = Instant::now();
@@ -249,7 +321,11 @@ fn apply_sync(engine: &mut Engine, four: &mut Rerank) -> f64 {
     ms_8m
 }
 
-fn apply_settled(engine: &mut Engine, five: &mut Rerank, filter: Option<&mut Rerank>) -> f64 {
+pub(crate) fn apply_settled(
+    engine: &mut Engine,
+    five: &mut Rerank,
+    filter: Option<&mut Rerank>,
+) -> f64 {
     let snap = crate::rerank::snapshot(engine);
     let texts: Vec<&str> = snap.texts.iter().map(String::as_str).collect();
     let started = Instant::now();
@@ -259,13 +335,6 @@ fn apply_settled(engine: &mut Engine, five: &mut Rerank, filter: Option<&mut Rer
         engine.promote(index);
     }
     ms_25m
-}
-
-fn strict_rank_of(engine: &Engine, expected: &str) -> i64 {
-    bench::eval_texts(engine)
-        .into_iter()
-        .position(|text| text == expected)
-        .map_or(-1, |rank| rank as i64)
 }
 
 /// top-1 的首个错字位置；-1 表示一致，0 表示第一个字就错。
@@ -298,42 +367,29 @@ fn run_chunk(
     let mut five = models.map(|m| Rerank::new(&m.five));
     let mut out = Vec::with_capacity(chunk.len());
     for case in chunk {
-        engine.process(Key::Esc);
-        if case.context.is_empty() {
-            engine.clear_context();
-        } else {
-            engine.set_context(case.context);
-        }
+        typing::enter_context_fresh(&mut engine, case.context);
         let started = Instant::now();
-        for c in case.input.chars() {
-            engine.process(Key::Letter(c));
-        }
+        typing::type_input(&mut engine, case.input);
         let ms = started.elapsed().as_secs_f64() * 1000.0;
+        let (rank, strict_rank, top1) = ranks(&engine, case.expected);
         let expected = bench::normalize(case.expected);
-        let rank = rank_of(&engine, &expected);
-        let strict_rank = strict_rank_of(&engine, case.expected);
-        let top1 = bench::eval_texts(&engine)
-            .first()
-            .map_or(String::new(), |text| (*text).to_string());
         // 重排池:只留整键候选,即重排真正能比较的那部分。
-        let pool: Vec<&str> = engine
-            .candidates_detailed()
-            .iter()
-            .filter(|cand| !cand.no_learn && !cand.quick && cand.full)
-            .map(|cand| cand.text.as_str())
-            .collect();
-        let pool_rank = pool
-            .iter()
-            .position(|text| bench::matches_normalized(text, &expected))
-            .map_or(-1, |at| at as i64);
-        let pool_len = pool.len();
+        let (mut pool_len, mut pool_rank) = (0usize, -1i64);
+        for cand in engine.candidates_detailed() {
+            if cand.no_learn || cand.quick || !cand.full {
+                continue;
+            }
+            if pool_rank < 0 && bench::matches_normalized(&cand.text, &expected) {
+                pool_rank = pool_len as i64;
+            }
+            pool_len += 1;
+        }
         let skip = skip_rerank(&engine);
         let ms_8m = match four.as_mut() {
             Some(four) if !skip => apply_sync(&mut engine, four),
             _ => 0.0,
         };
-        let rank_8m = rank_of(&engine, &expected);
-        let strict_rank_8m = strict_rank_of(&engine, case.expected);
+        let (rank_8m, strict_rank_8m, _) = ranks(&engine, case.expected);
         let ms_25m = match (five.as_mut(), four.as_mut()) {
             (Some(five), Some(four)) if case.settle && !skip => {
                 apply_settled(&mut engine, five, Some(four))
@@ -341,20 +397,18 @@ fn run_chunk(
             (Some(five), _) if case.settle && !skip => apply_settled(&mut engine, five, None),
             _ => 0.0,
         };
-        let top1_settled = bench::eval_texts(&engine)
-            .first()
-            .map_or(String::new(), |text| (*text).to_string());
+        let top1_settled = typing::scored(&engine)
+            .next()
+            .map_or(String::new(), ToString::to_string);
         let final_top = if case.settle { &top1_settled } else { &top1 };
         let error_pos = first_error_position(final_top, &expected);
         let (rank_settled, strict_rank_settled) = if case.settle {
-            (
-                rank_of(&engine, &expected),
-                strict_rank_of(&engine, case.expected),
-            )
+            let (rank, strict, _) = ranks(&engine, case.expected);
+            (rank, strict)
         } else {
             (-2, -2)
         };
-        let (picks, pages) = input_cost_strip(&mut engine, &expected);
+        let (picks, pages) = typing::input_cost(&mut engine, &expected, PageSize::Strip);
         out.push(Outcome {
             rank,
             strict_rank,
@@ -391,15 +445,12 @@ pub fn run(
     shard: (usize, usize),
     accuracy: bool,
 ) -> usize {
-    // 换用的语料只活到进程结束,泄漏掉省得 Case 带生命周期穿过线程。
     let (body, name) = match corpus {
         Some(path) => {
-            let body = std::fs::read_to_string(path).expect("读语料");
-            let name = std::path::Path::new(path)
+            let name = Path::new(path)
                 .file_stem()
                 .map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
-            let body: &'static str = Box::leak(body.into_boxed_str());
-            (body, name)
+            (read_corpus(path).expect("读语料"), name)
         }
         None => (CORPUS, CORPUS_NAME.to_string()),
     };
@@ -408,21 +459,8 @@ pub fn run(
     let picked: Vec<&Case> = cases.iter().skip(at).step_by(total.max(1)).collect();
 
     // 用例互不依赖,按核数分片并行。模型权重在 Arc 后共享,每线程只多一份轻量句柄。
-    let threads = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .max(1);
-    let chunk_size = picked.len().div_ceil(threads).max(1);
-    let dict_ref = &dict;
-    let gram_ref = &gram;
-    let outcomes: Vec<Vec<Outcome>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = picked
-            .chunks(chunk_size)
-            .map(|chunk| scope.spawn(move || run_chunk(chunk, dict_ref, gram_ref, models)))
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("共享语料基准分片线程"))
-            .collect()
+    let outcomes = parallel(&picked, cores(), |chunk| {
+        run_chunk(chunk, &dict, &gram, models)
     });
 
     let mut tsv = String::new();
@@ -430,11 +468,7 @@ pub fn run(
     let _ = writeln!(tsv, "# engine=lueying {}", env!("CARGO_PKG_VERSION"));
     let _ = writeln!(tsv, "# corpus={name}");
     let _ = writeln!(tsv, "# kind=items\n{COLUMNS}");
-    for (index, (case, item)) in picked
-        .iter()
-        .zip(outcomes.into_iter().flatten())
-        .enumerate()
-    {
+    for (index, (case, item)) in picked.iter().zip(outcomes).enumerate() {
         let case_ref = if accuracy {
             case.source.to_string()
         } else {

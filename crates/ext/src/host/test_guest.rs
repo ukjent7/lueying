@@ -6,9 +6,14 @@
 //! 本机没有产物时行为测试跳过(CI 是门禁)。
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use serde_json::json;
+
+use crate::host::worker::Worker;
+use crate::host::{Manifest, Pack, Registry, Runtime};
 
 /// 测试客人外观补丁的固定主题色(fixture A)。
 pub(crate) const FIXTURE_ACCENT: u32 = 0x10_20_30;
@@ -53,6 +58,45 @@ pub(crate) fn write_pack(dir: &Path, manifest: &str, wasm: impl AsRef<[u8]>) {
     std::fs::create_dir_all(dir).expect("建包目录");
     std::fs::write(dir.join("manifest.json"), manifest).expect("写清单");
     std::fs::write(dir.join("extension.wasm"), wasm.as_ref()).expect("写 Wasm");
+}
+
+/// 测试里等一次 worker 调用的统一预算。
+pub(crate) const WAIT: Duration = Duration::from_secs(5);
+
+/// 建一份测试清单;`appearance` 与命令二选一。
+pub(crate) fn manifest(id: &str, appearance: bool, commands: &[(&str, &str)]) -> Arc<Manifest> {
+    let text = if appearance && commands.is_empty() {
+        appearance_manifest(id)
+    } else {
+        command_manifest(id, commands)
+    };
+    Arc::new(Manifest::parse(text.as_bytes()).expect("清单"))
+}
+
+/// 起一个测试 worker;失败给可读错误。
+pub(crate) fn worker(wasm: &[u8], manifest: Arc<Manifest>) -> Result<Worker, String> {
+    Worker::spawn(wasm.to_vec(), manifest, Arc::new(Registry::new()))
+}
+
+/// 加载一个测试包目录。
+pub(crate) fn load_pack(dir: &Path) -> Pack {
+    Pack::load(dir).expect("加载扩展")
+}
+
+/// 写一个命令包。
+pub(crate) fn write_command_pack(dir: &Path, id: &str, wasm: &[u8]) {
+    write_pack(dir, &command_manifest(id, &[("run", "运行")]), wasm);
+}
+
+/// 写一个外观包。
+pub(crate) fn write_appearance_pack(temp: &Temp, id: &str, wasm: &[u8]) {
+    write_pack(&temp.pack(id), &appearance_manifest(id), wasm);
+}
+
+/// 按顺序打开测试运行期。
+pub(crate) fn runtime(temp: &Temp, order: &[&str]) -> (Runtime, Vec<String>) {
+    let ids: Vec<String> = order.iter().map(|id| (*id).to_string()).collect();
+    Runtime::open_with(temp.root(), &ids, Arc::new(Registry::new()))
 }
 
 /// 一份带命令的清单;测试客人可用 notify,清单相应声明。
@@ -156,3 +200,33 @@ macro_rules! fixture_or_skip {
 }
 
 pub(crate) use fixture_or_skip;
+
+/// 死循环命令客人:命令入口永不返回,init/外观正常。
+///
+/// `fixtures/*.wasm` 是内联组件 WAT 用 wasmtime 的 `wat` 解析器编出的
+/// 二进制;测试只读产物,运行时不再解析文本。
+pub(crate) fn spinning_guest() -> &'static [u8] {
+    include_bytes!("fixtures/spinning.wasm")
+}
+
+/// [`spinning_guest`] 的字节变体;热重载测试用不同模块。
+pub(crate) fn spinning_guest_b() -> &'static [u8] {
+    include_bytes!("fixtures/spinning_b.wasm")
+}
+
+/// 调 `notify.show` 的组件:服务失败时 guest 仍按开关返回 Ok 或自己的 Err。
+///
+/// `*_ERR` 为 true 时该入口返回 `Err("guest")`,验证 guest 错误优先于
+/// 失败槽里的服务错误。
+pub(crate) fn notify_guest(
+    init_err: bool,
+    command_err: bool,
+    appearance_err: bool,
+) -> &'static [u8] {
+    match (init_err, command_err, appearance_err) {
+        (false, false, false) => include_bytes!("fixtures/notify_ok.wasm"),
+        (false, true, true) => include_bytes!("fixtures/notify_guest_err.wasm"),
+        (true, false, false) => include_bytes!("fixtures/notify_init_err.wasm"),
+        other => panic!("没有预编好的组合: {other:?}"),
+    }
+}

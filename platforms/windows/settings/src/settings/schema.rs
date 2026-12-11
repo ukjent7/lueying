@@ -94,6 +94,13 @@ pub struct Choice {
     pub label: &'static str,
 }
 
+/// 选项表的紧凑写法:每项 `["配置值", "显示名"]`。
+macro_rules! choices {
+    ([$([$value:literal, $label:literal]),* $(,)?]) => {
+        &[$(Choice { value: $value, label: $label }),*]
+    };
+}
+
 /// 设置行的控件类型;读写直接落在 [`AppConfig`] 上。
 pub enum ControlDef {
     Toggle {
@@ -248,61 +255,26 @@ fn default_json(default: DefaultValue) -> Value {
 
 // ---- 配置读写函数:界面控件与 schema 共用 ----
 
-fn aux_get(cfg: &AppConfig) -> bool {
-    cfg.aux
+/// 布尔配置的读写函数;界面只关心字段名。
+macro_rules! flag {
+    ($get:ident, $set:ident, $field:ident) => {
+        fn $get(cfg: &AppConfig) -> bool {
+            cfg.$field
+        }
+
+        fn $set(cfg: &mut AppConfig, value: bool) {
+            cfg.$field = value;
+        }
+    };
 }
 
-fn aux_set(cfg: &mut AppConfig, value: bool) {
-    cfg.aux = value;
-}
-
-fn punct_get(cfg: &AppConfig) -> bool {
-    cfg.chinese_punct
-}
-
-fn punct_set(cfg: &mut AppConfig, value: bool) {
-    cfg.chinese_punct = value;
-}
-
-fn typing_get(cfg: &AppConfig) -> bool {
-    cfg.typing_log
-}
-
-fn typing_set(cfg: &mut AppConfig, value: bool) {
-    cfg.typing_log = value;
-}
-
-fn shift_get(cfg: &AppConfig) -> bool {
-    cfg.shift_toggle
-}
-
-fn shift_set(cfg: &mut AppConfig, value: bool) {
-    cfg.shift_toggle = value;
-}
-
-fn traditional_get(cfg: &AppConfig) -> bool {
-    cfg.traditional
-}
-
-fn traditional_set(cfg: &mut AppConfig, value: bool) {
-    cfg.traditional = value;
-}
-
-fn effects_get(cfg: &AppConfig) -> bool {
-    cfg.effects
-}
-
-fn effects_set(cfg: &mut AppConfig, value: bool) {
-    cfg.effects = value;
-}
-
-fn predict_get(cfg: &AppConfig) -> bool {
-    cfg.predict
-}
-
-fn predict_set(cfg: &mut AppConfig, value: bool) {
-    cfg.predict = value;
-}
+flag!(aux_get, aux_set, aux);
+flag!(punct_get, punct_set, chinese_punct);
+flag!(typing_get, typing_set, typing_log);
+flag!(shift_get, shift_set, shift_toggle);
+flag!(traditional_get, traditional_set, traditional);
+flag!(effects_get, effects_set, effects);
+flag!(predict_get, predict_set, predict);
 
 fn scheme_get(cfg: &AppConfig) -> usize {
     SchemeId::ALL
@@ -462,138 +434,30 @@ fn when_traditional(cfg: &AppConfig) -> bool {
 
 // ---- 选项表 ----
 
-const SCHEME_CHOICES: &[Choice] = &[
-    Choice {
-        value: "full",
-        label: "全拼",
-    },
-    Choice {
-        value: "xiaohe",
-        label: "小鹤",
-    },
-    Choice {
-        value: "ziranma",
-        label: "自然码",
-    },
-    Choice {
-        value: "mspy",
-        label: "微软",
-    },
-    Choice {
-        value: "sogou",
-        label: "搜狗",
-    },
-];
-const REGION_CHOICES: &[Choice] = &[
-    Choice {
-        value: "general",
-        label: "通用",
-    },
-    Choice {
-        value: "tw",
-        label: "台湾",
-    },
-    Choice {
-        value: "hk",
-        label: "香港",
-    },
-];
+const SCHEME_CHOICES: &[Choice] = choices!([
+    ["full", "全拼"],
+    ["xiaohe", "小鹤"],
+    ["ziranma", "自然码"],
+    ["mspy", "微软"],
+    ["sogou", "搜狗"],
+]);
+const REGION_CHOICES: &[Choice] = choices!([["general", "通用"], ["tw", "台湾"], ["hk", "香港"],]);
 const PAGE_SIZE_VALUES: [usize; 3] = [3, 5, 9];
-const PAGE_SIZE_CHOICES: &[Choice] = &[
-    Choice {
-        value: "3",
-        label: "3",
-    },
-    Choice {
-        value: "5",
-        label: "5",
-    },
-    Choice {
-        value: "9",
-        label: "9",
-    },
-];
-const LAYOUT_CHOICES: &[Choice] = &[
-    Choice {
-        value: "horizontal",
-        label: "横排",
-    },
-    Choice {
-        value: "vertical",
-        label: "竖排",
-    },
-];
-const MATERIAL_CHOICES: &[Choice] = &[
-    Choice {
-        value: "glass",
-        label: "液态玻璃",
-    },
-    Choice {
-        value: "ceramic",
-        label: "黑瓷",
-    },
-];
+const PAGE_SIZE_CHOICES: &[Choice] = choices!([["3", "3"], ["5", "5"], ["9", "9"]]);
+const LAYOUT_CHOICES: &[Choice] = choices!([["horizontal", "横排"], ["vertical", "竖排"]]);
+const MATERIAL_CHOICES: &[Choice] = choices!([["glass", "液态玻璃"], ["ceramic", "黑瓷"]]);
 const FONT_VALUES: [UiFont; 3] = [UiFont::Small, UiFont::Standard, UiFont::Large];
-const FONT_CHOICES: &[Choice] = &[
-    Choice {
-        value: "small",
-        label: "小",
-    },
-    Choice {
-        value: "standard",
-        label: "标准",
-    },
-    Choice {
-        value: "large",
-        label: "大",
-    },
-];
-const ACCENT_CHOICES: &[Choice] = &[
-    Choice {
-        value: "0",
-        label: "蓝",
-    },
-    Choice {
-        value: "1",
-        label: "青",
-    },
-    Choice {
-        value: "2",
-        label: "绿",
-    },
-    Choice {
-        value: "3",
-        label: "紫",
-    },
-    Choice {
-        value: "4",
-        label: "红",
-    },
-    Choice {
-        value: "5",
-        label: "橙",
-    },
-];
-const OCR_CHOICES: &[Choice] = &[
-    Choice {
-        value: "system",
-        label: "系统",
-    },
-    Choice {
-        value: "ppocr",
-        label: "PP-OCRv6",
-    },
-];
-const CHANNEL_CHOICES: &[Choice] = &[
-    Choice {
-        value: "stable",
-        label: "稳定",
-    },
-    Choice {
-        value: "beta",
-        label: "测试",
-    },
-];
+const FONT_CHOICES: &[Choice] = choices!([["small", "小"], ["standard", "标准"], ["large", "大"],]);
+const ACCENT_CHOICES: &[Choice] = choices!([
+    ["0", "蓝"],
+    ["1", "青"],
+    ["2", "绿"],
+    ["3", "紫"],
+    ["4", "红"],
+    ["5", "橙"],
+]);
+const OCR_CHOICES: &[Choice] = choices!([["system", "系统"], ["ppocr", "PP-OCRv6"]]);
+const CHANNEL_CHOICES: &[Choice] = choices!([["stable", "稳定"], ["beta", "测试"]]);
 
 const fn toggle(
     id: &'static str,

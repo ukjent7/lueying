@@ -22,7 +22,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use lueying_dict::{Dictionary3, Unit};
+use lueying_dict::{Backing, Dictionary3, Unit};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -60,7 +60,7 @@ fn units(key: &str) -> Vec<Unit<'_>> {
 /// 而不是等线上两份词典行为不一致。
 #[test]
 fn rust_writer_reproduces_the_python_encoder() {
-    let words: Vec<(String, u64, String)> = source().into_iter().collect();
+    let words: Vec<(String, u64, String)> = source();
     let ours = Dictionary3::pack(&words);
     let theirs = std::fs::read(fixture("tiny.pyd4")).expect("读不到 tiny.pyd4");
     if ours != theirs {
@@ -242,4 +242,15 @@ fn extension_means_a_longer_word_exists() {
         "你好/泥好 都没有更长的词,不该报扩展"
     );
     assert!(!dict.has_extension(&units("")));
+}
+
+/// 完整校验路径也必须接受 Python 编码器产出的发布格式。
+#[test]
+fn checked_loader_accepts_the_python_fixture() {
+    let bytes = std::fs::read(fixture("tiny.pyd4")).expect("读不到 tiny.pyd4");
+    let checked = Dictionary3::try_from_bytes(Backing::Owned(bytes.clone()))
+        .expect("Python 编码器的文件必须通过完整校验");
+    let fast = Dictionary3::from_bytes(Backing::Owned(bytes)).expect("快速路径必须能读");
+    assert_eq!(checked.len(), fast.len());
+    assert_eq!(checked.total_weight(), fast.total_weight());
 }

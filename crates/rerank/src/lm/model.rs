@@ -163,23 +163,15 @@ impl SentenceModel {
             blocks.push(Block {
                 ln1_weight: weights.take(&name("ln1.weight"))?,
                 ln1_bias: weights.take(&name("ln1.bias"))?,
-                qkv_weight: Matrix {
-                    inner: weights.take_tensor(&name("qkv.weight"))?,
-                },
+                qkv_weight: weights.take_matrix(&name("qkv.weight"))?,
                 qkv_bias: weights.take(&name("qkv.bias"))?,
-                proj_weight: Matrix {
-                    inner: weights.take_tensor(&name("proj.weight"))?,
-                },
+                proj_weight: weights.take_matrix(&name("proj.weight"))?,
                 proj_bias: weights.take(&name("proj.bias"))?,
                 ln2_weight: weights.take(&name("ln2.weight"))?,
                 ln2_bias: weights.take(&name("ln2.bias"))?,
-                fc_weight: Matrix {
-                    inner: weights.take_tensor(&name("fc.weight"))?,
-                },
+                fc_weight: weights.take_matrix(&name("fc.weight"))?,
                 fc_bias: weights.take(&name("fc.bias"))?,
-                out_weight: Matrix {
-                    inner: weights.take_tensor(&name("out.weight"))?,
-                },
+                out_weight: weights.take_matrix(&name("out.weight"))?,
                 out_bias: weights.take(&name("out.bias"))?,
             });
         }
@@ -187,9 +179,7 @@ impl SentenceModel {
         let model = Self {
             config,
             index,
-            token: Matrix {
-                inner: weights.take_tensor("tok.weight")?,
-            },
+            token: weights.take_matrix("tok.weight")?,
             position: weights.take("pos.weight")?,
             blocks,
             final_weight: weights.take("ln_f.weight")?,
@@ -268,57 +258,65 @@ impl SentenceModel {
             context,
             ..
         } = self.config;
-        let expect = |name: &str, actual: usize, wanted: usize| {
-            (actual == wanted).then_some(()).ok_or_else(|| {
-                ModelError::Geometry(format!("{name} holds {actual}, wanted {wanted}"))
-            })
-        };
         if context == 0 || vocab == 0 || self.variant.window > context {
             return Err(ModelError::Geometry(
                 "invalid vocabulary or context window".into(),
             ));
         }
+        // One table for every parameter vector, so a new tensor cannot be added to the struct and
+        // silently skipped here.
+        let mut vectors: Vec<(String, usize, usize)> = vec![
+            ("pos.weight".into(), self.position.len(), context * n_embd),
+            ("ln_f.weight".into(), self.final_weight.len(), n_embd),
+            ("ln_f.bias".into(), self.final_bias.len(), n_embd),
+        ];
         if let Some(segment) = &self.segment {
-            expect("segment.weight", segment.len(), n_embd)?;
+            vectors.push(("segment.weight".into(), segment.len(), n_embd));
         }
-        let expect_matrix = |name: &str, matrix: &Matrix, rows: usize, columns: usize| {
-            expect(name, matrix.len(), rows * columns)?;
-            if let Tensor::Quantized { scales, .. } = &matrix.inner {
-                expect(&format!("{name}.scale"), scales.len(), rows)?;
-            }
-            Ok(())
-        };
-        expect_matrix("tok.weight", &self.token, vocab, n_embd)?;
-        expect("pos.weight", self.position.len(), context * n_embd)?;
-        expect("ln_f.weight", self.final_weight.len(), n_embd)?;
-        if let Some(segment) = &self.segment {
-            expect("segment", segment.len(), n_embd)?;
-        }
+        let mut matrices: Vec<(String, &Matrix, usize, usize)> =
+            vec![("tok.weight".into(), &self.token, vocab, n_embd)];
         for (layer, block) in self.blocks.iter().enumerate() {
-            expect_matrix(
-                &format!("blocks.{layer}.qkv"),
-                &block.qkv_weight,
-                3 * n_embd,
-                n_embd,
-            )?;
-            expect_matrix(
-                &format!("blocks.{layer}.proj"),
-                &block.proj_weight,
-                n_embd,
-                n_embd,
-            )?;
-            expect_matrix(
-                &format!("blocks.{layer}.fc"),
-                &block.fc_weight,
-                4 * n_embd,
-                n_embd,
-            )?;
-            expect_matrix(
-                &format!("blocks.{layer}.out"),
-                &block.out_weight,
-                n_embd,
-                4 * n_embd,
-            )?;
+            let name = |suffix: &str| format!("blocks.{layer}.{suffix}");
+            vectors.extend([
+                (name("ln1.weight"), block.ln1_weight.len(), n_embd),
+                (name("ln1.bias"), block.ln1_bias.len(), n_embd),
+                (name("ln2.weight"), block.ln2_weight.len(), n_embd),
+                (name("ln2.bias"), block.ln2_bias.len(), n_embd),
+                (name("qkv.bias"), block.qkv_bias.len(), 3 * n_embd),
+                (name("proj.bias"), block.proj_bias.len(), n_embd),
+                (name("fc.bias"), block.fc_bias.len(), 4 * n_embd),
+                (name("out.bias"), block.out_bias.len(), n_embd),
+            ]);
+            matrices.extend([
+                (name("qkv.weight"), &block.qkv_weight, 3 * n_embd, n_embd),
+                (name("proj.weight"), &block.proj_weight, n_embd, n_embd),
+                (name("fc.weight"), &block.fc_weight, 4 * n_embd, n_embd),
+                (name("out.weight"), &block.out_weight, n_embd, 4 * n_embd),
+            ]);
+        }
+        for (name, actual, wanted) in vectors {
+            if actual != wanted {
+                return Err(ModelError::Geometry(format!(
+                    "{name} holds {actual}, wanted {wanted}"
+                )));
+            }
+        }
+        for (name, matrix, rows, columns) in matrices {
+            if matrix.len() != rows * columns {
+                return Err(ModelError::Geometry(format!(
+                    "{name} holds {}, wanted {}",
+                    matrix.len(),
+                    rows * columns
+                )));
+            }
+            if let Tensor::Quantized { scales, .. } = &matrix.inner
+                && scales.len() != rows
+            {
+                return Err(ModelError::Geometry(format!(
+                    "{name}.scale holds {} values, wanted {rows}",
+                    scales.len()
+                )));
+            }
         }
         Ok(())
     }

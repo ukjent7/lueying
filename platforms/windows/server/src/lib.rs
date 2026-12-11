@@ -11,6 +11,8 @@ static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 pub mod accents;
 
+pub mod active_session;
+
 #[cfg(windows)]
 pub mod capsule;
 
@@ -21,6 +23,14 @@ pub mod typing_store;
 mod config_file;
 
 pub mod host_panel;
+
+pub mod pending;
+
+pub mod session_instance;
+
+pub mod uia_text;
+
+pub mod work_area;
 
 #[cfg(windows)]
 pub mod candidate_panel;

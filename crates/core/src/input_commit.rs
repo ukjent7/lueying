@@ -16,10 +16,32 @@ impl Engine {
     }
 
     /// 逐段落定整个组合;没有候选时上屏原文。返回按序的上屏事件。
+    ///
+    /// 每轮都要求剩余输入严格变短:模块给出 `consume == 0` 或零长度切分时,
+    /// 不能被当成「已上屏」而原地打转。
     pub(crate) fn commit_all(&mut self) -> Vec<Event> {
         let mut events = Vec::new();
-        while let Some(text) = self.commit_highlighted() {
-            events.push(Event::Commit(text));
+        while let Some(before) = self.comp.as_ref().map(|comp| comp.raw.len()) {
+            let Some(text) = self.commit_highlighted() else {
+                break;
+            };
+            let after = self.comp.as_ref().map_or(0, |comp| comp.raw.len());
+            if after < before {
+                events.push(Event::Commit(text));
+            } else {
+                // 零进度候选不可用:丢弃它的文字,整段原文兜底。
+                if let Some(raw) = self.commit_raw() {
+                    events.push(Event::Commit(raw));
+                }
+                break;
+            }
+        }
+        // `commit_highlighted` 可能因坏候选返回 None 却没清组合;原文收尾,
+        // 调用方拿到的组合永远为空。
+        if self.comp.is_some()
+            && let Some(raw) = self.commit_raw()
+        {
+            events.push(Event::Commit(raw));
         }
         events
     }
@@ -62,8 +84,14 @@ impl Engine {
     /// 应用第 idx 个候选:上屏文本,吃掉 consume 个音节,剩余留作组合并学习。
     pub(crate) fn apply_consume(&mut self, idx: usize) -> Option<String> {
         let cand = self.cands.get(idx)?.clone();
+        if cand.consume == 0 {
+            return None;
+        }
         let cut = cand.spans.get(cand.consume - 1).map(|s| s.1)?;
         let raw = self.comp.as_ref()?.raw.clone();
+        if cut == 0 || cut > raw.len() || !raw.is_char_boundary(cut) {
+            return None;
+        }
         // 用户明确选了字面原文而没有选动作候选:对触发词记一次同键记录;
         // 选够多次后不再注入动作候选,说明用户要的就是这段字母。
         if self.learning
@@ -81,11 +109,7 @@ impl Engine {
             }
         }
         // 学习与上下文用规范字形:繁体显示时仍写简体,切回简体不召回繁体词。
-        let learn_text = cand
-            .learn_text
-            .as_deref()
-            .unwrap_or(cand.text.as_str())
-            .to_string();
+        let learn_text = cand.learning_text().to_string();
         let fixed = cand.quick || cand.no_learn;
         // 快捷/固定候选不是词:不写用户词库,也不把日期/金额当作用词接进词序。
         // 它们也不参与同一次组合的自动造词。
@@ -129,11 +153,7 @@ impl Engine {
                     continue;
                 }
                 let key = skipped.learn_key.clone().unwrap_or(scheme_key);
-                let text = skipped
-                    .learn_text
-                    .as_deref()
-                    .unwrap_or(skipped.text.as_str());
-                user.skip(&key, text);
+                user.skip(&key, skipped.learning_text());
             }
             // 误选:上一次上屏的词在同一串击键下立刻被改选成别的词,那次选择不算数。
             if let Some(pick) = self.last_pick.take()
@@ -226,12 +246,7 @@ impl Engine {
                 // `note_events` 据此跳过这条提交,不再把繁体显示写进上下文。
                 self.context_handled += 1;
             }
-            drop(self.take_finished_composition());
-            self.comp_committed = false;
-            self.cands.clear();
-            self.hl = 0;
-            self.page = 0;
-            self.rev = self.rev.wrapping_add(1);
+            self.end_composition();
         } else {
             // 剩余拼音马上要重算:先把刚上屏的片段并入左邻上下文,下一段的
             // 候选才能看到刚形成的搭配。`note_events` 会跳过这次重复处理。

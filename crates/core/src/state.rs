@@ -5,6 +5,76 @@
 
 use super::*;
 
+/// 一次单阶段决策实际落地的两半:摘掉几条、是否重排。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Applied {
+    pub removed: usize,
+    pub reordered: bool,
+}
+
+/// 把 `order` 落到它点名的槽位上:`sorted(order)[i]` 最终装 `order[i]`。
+///
+/// 先建逆置换再按环搬移,每个槽位只碰一次;旧实现的 `position` 扫描在
+/// 候选多、排列长时是平方级。
+fn apply_permutation(cands: &mut [Candidate], order: &[usize]) {
+    let mut slots = order.to_vec();
+    slots.sort_unstable();
+    let mut local = std::collections::HashMap::with_capacity(slots.len());
+    for (at, &slot) in slots.iter().enumerate() {
+        local.insert(slot, at);
+    }
+    let mut dest_of = vec![usize::MAX; slots.len()];
+    for (dest, &source) in order.iter().enumerate() {
+        if let Some(&from) = local.get(&source) {
+            dest_of[from] = dest;
+        }
+    }
+    let mut seen = vec![false; slots.len()];
+    let mut cycle = Vec::with_capacity(slots.len());
+    for start in 0..slots.len() {
+        if seen[start] {
+            continue;
+        }
+        cycle.clear();
+        let mut at = start;
+        while !seen[at] {
+            seen[at] = true;
+            cycle.push(at);
+            at = dest_of[at];
+        }
+        // 环上的值依次搬向 dest;倒序相邻交换等价于一次旋转,不需要临时 Candidate。
+        for pair in cycle.windows(2).rev() {
+            cands.swap(slots[pair[0]], slots[pair[1]]);
+        }
+    }
+}
+
+/// 把稀疏 `order` 与删掉 `removed` 后的紧凑候选表对齐。
+///
+/// 对表目标固定为「先重排、再按身份删除」:原序搬移只影响 `order` 点名的槽位,
+/// 未点名的候选原位不动;删掉的是被点名的候选本身,不是它重排后所在的槽位。
+fn decision_order(count: usize, order: &[usize], removed: &[usize]) -> Vec<usize> {
+    let mut slots = order.to_vec();
+    slots.sort_unstable();
+    let mut source: Vec<usize> = (0..count).collect();
+    for (&slot, &original) in slots.iter().zip(order) {
+        source[slot] = original;
+    }
+    let mut compact = Vec::with_capacity(order.len());
+    let mut at = 0;
+    for &element in &source {
+        if removed.binary_search(&element).is_ok() {
+            continue;
+        }
+        let source = element - removed.partition_point(|&index| index < element);
+        if source != at {
+            compact.push(source);
+        }
+        at += 1;
+    }
+    compact
+}
+
 impl Engine {
     pub fn new(dict: std::sync::Arc<Dictionary>, cfg: Config) -> Self {
         Self {
@@ -143,6 +213,11 @@ impl Engine {
     /// 候选集合版本号。异步结果只在版本号未变时落地。
     pub fn revision(&self) -> u64 {
         self.rev
+    }
+
+    /// 候选集合发生变化:统一在这里推版本号,调用方只表达「变了」。
+    pub(crate) fn bump_revision(&mut self) {
+        self.rev = self.rev.wrapping_add(1);
     }
 
     /// 当前组合里是否已经上屏过分段词。
@@ -346,6 +421,14 @@ impl Engine {
 
     /// Reorder only the listed slots. Reject stale/invalid permutations before moving anything.
     pub fn reorder_candidates(&mut self, order: &[usize]) -> bool {
+        if !self.reorderable(order) {
+            return false;
+        }
+        self.reorder_slots(order)
+    }
+
+    /// 重排前先校验:形状、页号、受保护候选与重复槽位一次看完。
+    fn reorderable(&self, order: &[usize]) -> bool {
         if order.len() < 2 || order.is_sorted() || self.page != 0 || self.hl != 0 {
             return false;
         }
@@ -366,20 +449,20 @@ impl Engine {
         }
         let mut slots = order.to_vec();
         slots.sort_unstable();
-        if slots.windows(2).any(|pair| pair[0] == pair[1]) {
+        !slots.windows(2).any(|pair| pair[0] == pair[1])
+    }
+
+    /// 已通过 [`Self::reorderable`] 的搬移;这里只做逆置换定位与一次收尾。
+    fn reorder_slots(&mut self, order: &[usize]) -> bool {
+        if order.len() < 2 || order.is_sorted() {
             return false;
         }
-        let mut current = slots.clone();
-        for (dest, &original) in order.iter().enumerate() {
-            let source = current[dest..].iter().position(|&i| i == original).unwrap() + dest;
-            self.cands.swap(slots[dest], slots[source]);
-            current.swap(dest, source);
-        }
+        apply_permutation(&mut self.cands, order);
         // 摘要只清理当前页；页大小为 1 时不把变体推到下一页之后。
         let summary_window = self.sentence_summary_window.min(self.cfg.page_size.max(1));
         crate::sentence_summary::arrange(&mut self.cands, summary_window);
         self.sync_spans();
-        self.rev = self.rev.wrapping_add(1);
+        self.bump_revision();
         true
     }
 
@@ -421,13 +504,7 @@ impl Engine {
             }
             let reordered = !order.is_sorted();
             if reordered {
-                let mut current = slots.clone();
-                for (dest, &original) in order.iter().enumerate() {
-                    let source =
-                        current[dest..].iter().position(|&i| i == original).unwrap() + dest;
-                    self.cands.swap(slots[dest], slots[source]);
-                    current.swap(dest, source);
-                }
+                apply_permutation(&mut self.cands, order);
             }
             // `order` reads "post-reorder slot <- pre-reorder index", so the post-reorder
             // position of an original candidate is its rank inside `order`.
@@ -445,21 +522,52 @@ impl Engine {
             if !reordered && removals.is_empty() {
                 return false;
             }
-            removals.sort_unstable_by(|a, b| b.cmp(a));
+            removals.sort_unstable();
             removals.dedup();
-            for pos in removals {
-                self.cands.remove(pos);
+            if removals.is_empty() {
+                self.bump_revision();
+            } else {
+                // `remove_positions` also advances the revision once.
+                self.remove_positions(&mut removals);
             }
             let summary_window = self.sentence_summary_window.min(self.cfg.page_size.max(1));
             crate::sentence_summary::arrange(&mut self.cands, summary_window);
             self.sync_spans();
-            self.rev = self.rev.wrapping_add(1);
             return true;
         }
         if let Some(index) = promote {
             return self.promote(index);
         }
         false
+    }
+
+    /// 单阶段决策的落地:先摘掉模型判为不可能的候选,再把剩下的按决策顺序排好。
+    ///
+    /// 目标结果固定为「先重排、再按候选身份摘」:`order` 的位置是重排前的显示位置,
+    /// 删除的却是候选本身,不能简单把序号往前收 —— 稀疏 order 只点名部分槽位时,
+    /// 收序号会让目标槽位错位。这里先在原表上算出重排后的身份排列,再映射到摘完的
+    /// 紧凑表上执行一次等价重排(有稀疏排列属性测试逐条对表)。
+    ///
+    /// 两件事各改一次版本号;调用方在同一个临界区里先比对快照版本,再调这里。
+    pub fn apply_decision(&mut self, order: &[usize], pruned: &[usize]) -> Applied {
+        let removed = self.validated_pruned(pruned);
+        if removed.is_empty() {
+            return Applied {
+                removed: 0,
+                reordered: self.reorder_candidates(order),
+            };
+        }
+        // 先按原序号算出「重排后再按身份摘」的同一结果,再落到摘完的紧凑表上。
+        // 稀疏 order(只点了几条)不能被当成整表排列,否则删掉中间项后目标槽位会错位。
+        let reorder = self
+            .reorderable(order)
+            .then(|| decision_order(self.cands.len(), order, &removed));
+        let mut slots = removed.clone();
+        self.remove_positions(&mut slots);
+        Applied {
+            removed: removed.len(),
+            reordered: reorder.is_some_and(|order| self.reorder_slots(&order)),
+        }
     }
 
     /// Benchmark-only replay of a scorer-supplied candidate permutation.
@@ -478,20 +586,7 @@ impl Engine {
         if slots.windows(2).any(|pair| pair[0] == pair[1]) {
             return false;
         }
-        let mut current = slots.clone();
-        for (dest, &original) in order.iter().enumerate() {
-            let Some(relative) = current[dest..].iter().position(|&i| i == original) else {
-                return false;
-            };
-            let source = relative + dest;
-            self.cands.swap(slots[dest], slots[source]);
-            current.swap(dest, source);
-        }
-        let summary_window = self.sentence_summary_window.min(self.cfg.page_size.max(1));
-        crate::sentence_summary::arrange(&mut self.cands, summary_window);
-        self.sync_spans();
-        self.rev = self.rev.wrapping_add(1);
-        true
+        self.reorder_slots(order)
     }
 
     /// 单阶段接线的删除半边:按**当前显示位置**移除模型判为不可能的候选。
@@ -520,12 +615,25 @@ impl Engine {
     /// 返回实际摘除的条数;成功时版本号恰好加一,调用方的「异步结果过期」检查
     /// 才有依据。
     pub fn remove_candidates(&mut self, expected_rev: u64, indices: &[usize]) -> usize {
-        if indices.is_empty() || self.page != 0 || self.hl != 0 {
-            return 0;
-        }
         // 版本对不上说明这批位置属于另一版候选,整批作废。
         if self.rev != expected_rev {
             return 0;
+        }
+        let mut slots = self.validated_pruned(indices);
+        let removed = slots.len();
+        if removed > 0 {
+            self.remove_positions(&mut slots);
+            // 摘要只清理当前页;剪完之后同一族仍要留一个代表,和重排、提升走同一条路。
+            let summary_window = self.sentence_summary_window.min(self.cfg.page_size.max(1));
+            crate::sentence_summary::arrange(&mut self.cands, summary_window);
+        }
+        removed
+    }
+
+    /// 校验剪枝位置;返回真正可摘的位置(升序),不修改候选。
+    fn validated_pruned(&self, indices: &[usize]) -> Vec<usize> {
+        if indices.is_empty() || self.page != 0 || self.hl != 0 {
+            return Vec::new();
         }
         let mut slots = indices.to_vec();
         slots.sort_unstable();
@@ -533,17 +641,10 @@ impl Engine {
             || slots.last().is_some_and(|&last| last >= self.cands.len())
             || slots.windows(2).any(|pair| pair[0] == pair[1])
         {
-            return 0;
+            return Vec::new();
         }
         slots.retain(|&index| self.prunable(index));
-        if slots.is_empty() {
-            return 0;
-        }
-        self.remove_positions(&mut slots);
-        // 摘要只清理当前页;剪完之后同一族仍要留一个代表,和重排、提升走同一条路。
-        let summary_window = self.sentence_summary_window.min(self.cfg.page_size.max(1));
-        crate::sentence_summary::arrange(&mut self.cands, summary_window);
-        slots.len()
+        slots
     }
 
     /// 引擎自己允许剪掉的位置:普通整串候选,且没有任何一方已经为它背书。
@@ -572,19 +673,24 @@ impl Engine {
             && !cand.learned_enough()
     }
 
-    /// 已校验过的位置集合:降序摘除,再把版本号推一格。
+    /// 已校验过的位置集合:单趟压实,再把版本号推一格。
     ///
     /// 首位不在集合里,内联切分本该原样有效;仍然重钉一遍,护栏将来放宽时
     /// 这里才是真正的修复点。
     fn remove_positions(&mut self, slots: &mut [usize]) {
-        slots.sort_unstable_by(|a, b| b.cmp(a));
-        for &index in slots.iter() {
-            self.cands.remove(index);
-        }
+        slots.sort_unstable();
+        let mut at = 0;
+        let mut next = 0;
+        self.cands.retain(|_| {
+            let remove = next < slots.len() && at == slots[next];
+            next += usize::from(remove);
+            at += 1;
+            !remove
+        });
         self.hl = 0;
         self.page = 0;
         self.sync_spans();
-        self.rev = self.rev.wrapping_add(1);
+        self.bump_revision();
     }
 
     /// Benchmark-only removal of candidates by current display position.
@@ -645,12 +751,13 @@ impl Engine {
         if pages <= 1 {
             return false;
         }
-        let next = (self.page as i32 + delta).clamp(0, pages as i32 - 1) as usize;
+        // 用 i64 再夹紧:`page + i32::MAX` 在 i32 上会溢出。
+        let next = (self.page as i64 + i64::from(delta)).clamp(0, pages as i64 - 1) as usize;
         if next == self.page {
             return false;
         }
         self.page = next;
-        self.hl = next * ps;
+        self.hl = next.saturating_mul(ps);
         self.sync_spans();
         true
     }
@@ -679,17 +786,25 @@ impl Engine {
         }
     }
 
+    /// 当前页第 `slot` 条的全局序号;`slot` 越出页大小时返回 `None`。
+    /// 页大小为 1 时 `slot=1` 必须被拒,不能悄悄落到下一页。
+    fn page_slot(&self, slot: usize) -> Option<usize> {
+        let ps = self.cfg.page_size.max(1);
+        (slot < ps).then(|| self.page.saturating_mul(ps).saturating_add(slot))
+    }
+
     /// 候选窗点选当前页第 `slot` 条(0 基);返回上屏事件。
     pub fn pick_in_page(&mut self, slot: usize) -> Vec<Event> {
-        let ps = self.cfg.page_size.max(1);
-        self.pick(self.page * ps + slot)
+        match self.page_slot(slot) {
+            Some(index) => self.pick(index),
+            None => Vec::new(),
+        }
     }
 
     /// 置顶当前页第 `slot` 条:整个组合键下记住该词,此后直接放首位。
     /// 只收覆盖整串的普通候选或完整英文输出;返回是否置顶成功。
     pub fn pin_in_page(&mut self, slot: usize) -> bool {
-        let ps = self.cfg.page_size.max(1);
-        self.pin(self.page * ps + slot)
+        self.page_slot(slot).is_some_and(|index| self.pin(index))
     }
 
     pub fn pin(&mut self, index: usize) -> bool {
@@ -723,11 +838,11 @@ impl Engine {
             }
             return true;
         }
-        let text = cand.learn_text.clone().unwrap_or_else(|| cand.text.clone());
+        let text = cand.learning_text();
         self.user
             .write()
             .unwrap_or_else(|p| p.into_inner())
-            .pin(&key, &text);
+            .pin(&key, text);
         self.recompute();
         // 置顶词保持高亮,后续按键接着补全。
         if let Some(pos) = self.cands.iter().position(|cand| cand.pinned) {
@@ -740,8 +855,7 @@ impl Engine {
 
     /// 降权当前页第 `slot` 条:同键减弱一次记忆,让位给相邻候选。
     pub fn demote_in_page(&mut self, slot: usize) -> bool {
-        let ps = self.cfg.page_size.max(1);
-        self.demote(self.page * ps + slot)
+        self.page_slot(slot).is_some_and(|index| self.demote(index))
     }
 
     pub fn demote(&mut self, index: usize) -> bool {
@@ -758,11 +872,11 @@ impl Engine {
             .learn_key
             .clone()
             .unwrap_or_else(|| self.scheme.key_for_spans(&comp.raw, &cand.spans));
-        let text = cand.learn_text.clone().unwrap_or_else(|| cand.text.clone());
+        let text = cand.learning_text();
         self.user
             .write()
             .unwrap_or_else(|p| p.into_inner())
-            .skip(&key, &text);
+            .skip(&key, text);
         self.recompute();
         true
     }

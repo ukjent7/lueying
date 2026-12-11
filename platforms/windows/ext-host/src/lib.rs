@@ -11,6 +11,8 @@ mod selftest;
 #[cfg(windows)]
 mod services;
 mod state;
+#[cfg(any(windows, test))]
+mod store_cache;
 mod worker;
 
 use std::sync::Arc;
@@ -33,13 +35,7 @@ pub fn run(paths: Paths) -> i32 {
                 channel::read_lines(|message| match message {
                     // 应答直接回填给等待的调用;其余消息交给主循环。
                     lueying_ext::proto::link::ToHost::Reply { id, result } => {
-                        let done = pending
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .remove(&id);
-                        if let Some(done) = done {
-                            done.complete(result);
-                        }
+                        pending.reply(id, result);
                     }
                     other => {
                         let _ = inbox_tx.send(other);

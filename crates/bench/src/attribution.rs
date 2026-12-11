@@ -12,24 +12,14 @@
 //!  [--gram <搭配表>] [--corpus <语料>] [--cases N] [--by-category]`
 
 use std::fmt::Write as _;
-use std::path::Path;
-use std::sync::Arc;
 
-use lueying_core::{Fuzzy, Key};
-use lueying_dict::Dictionary;
-use lueying_dict::gram::Gram;
+use lueying_core::Fuzzy;
 use lueying_rerank::Rerank;
 
 use crate::bench;
 use crate::rerank;
-use crate::shared;
-
-fn value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    args.iter()
-        .position(|a| a == flag)
-        .and_then(|at| args.get(at + 1))
-        .map(String::as_str)
-}
+use crate::shared::{self, value};
+use crate::typing;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Stage {
@@ -69,8 +59,7 @@ fn pool_stage(pool: &[String], expected: &str) -> (Stage, i64) {
 }
 
 pub fn run(args: &[String]) -> i32 {
-    let (Some(dict_path), Some(rerank_dir)) = (value(args, "--dict"), value(args, "--rerank-dir"))
-    else {
+    let (Some(dict_path), Some(_)) = (value(args, "--dict"), value(args, "--rerank-dir")) else {
         eprintln!("attribution 需要 --dict 与 --rerank-dir(可选 --gram、--corpus、--cases)");
         return 2;
     };
@@ -83,23 +72,17 @@ pub fn run(args: &[String]) -> i32 {
     let only = value(args, "--only").unwrap_or("both").to_string();
     let use_sync = only != "25m";
     let use_settle = only != "8m";
-    let Ok((dict, _)) = Dictionary::from_path(Path::new(dict_path)) else {
-        eprintln!("词典加载失败 {dict_path}");
+    let ctx = match shared::Inputs::load(args) {
+        Ok(inputs) => inputs,
+        Err(error) => {
+            eprintln!("词典加载失败 {dict_path}: {error}");
+            return 2;
+        }
+    };
+    let Some((cases, malformed)) = shared::cases_or_exit(corpus_path) else {
         return 2;
     };
-    let gram =
-        value(args, "--gram").and_then(|path| Gram::open(Path::new(path)).ok().map(Arc::new));
-    let Ok(models) = rerank::load(Path::new(rerank_dir)) else {
-        eprintln!("模型加载失败 {rerank_dir}");
-        return 2;
-    };
-    let Ok(body) = std::fs::read_to_string(corpus_path) else {
-        eprintln!("读语料失败 {corpus_path}");
-        return 2;
-    };
-    let leaked: &'static str = Box::leak(body.into_boxed_str());
-    let (cases, malformed) = shared::cases(leaked);
-    let dict = Arc::new(dict);
+    let (dict, gram, models) = (&ctx.dict, &ctx.gram, ctx.pair());
     let mut four = Rerank::new(&models.four);
     let mut five = Rerank::new(&models.five);
 
@@ -112,12 +95,9 @@ pub fn run(args: &[String]) -> i32 {
     let mut counted = 0usize;
     for case in cases.iter().take(limit) {
         let expected = bench::normalize(case.expected);
-        let mut engine = bench::make_engine(&dict, &gram, Fuzzy::auto());
+        let mut engine = bench::make_engine(dict, gram, Fuzzy::auto());
         engine.set_learning(false);
-        engine.set_context(case.context);
-        for c in case.input.chars() {
-            engine.process(Key::Letter(c));
-        }
+        typing::type_with_context(&mut engine, case.context, case.input);
         let pool: Vec<String> = engine
             .candidates_detailed()
             .iter()
@@ -231,7 +211,7 @@ pub fn run(args: &[String]) -> i32 {
     let share = |list: &[(Stage, usize)], stage: Stage, total: usize| {
         list.iter()
             .find(|(seen, _)| *seen == stage)
-            .map_or(0.0, |(_, n)| 100.0 * *n as f64 / total.max(1) as f64)
+            .map_or(0.0, |(_, n)| shared::percent(*n, total))
     };
     let mut out = format!(
         "# 失败归因({corpus_path},--only {only})\n\n{counted} 句(坏行 {malformed}),学习关闭。\n\n| 阶段 | 句数 | 占比 |\n|---|---:|---:|\n"

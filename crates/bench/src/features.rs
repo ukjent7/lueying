@@ -22,8 +22,6 @@ use std::sync::Arc;
 use lueying_core::{Config, Engine, Event, Key, Script};
 use lueying_dict::Dictionary;
 
-use crate::harness::push;
-
 const TEST_DICT: &str = "\
 微笑\t1000000\twei'xiao
 头发\t1000000\ttou'fa
@@ -72,9 +70,7 @@ fn mini() -> Engine {
 }
 
 fn letters(engine: &mut Engine, text: &str) {
-    for c in text.chars() {
-        engine.process(Key::Letter(c));
-    }
+    crate::typing::type_input(engine, text);
 }
 
 /// `v` + 分类代码;`slash` 为真时走 `v/代码` 写法。
@@ -83,14 +79,10 @@ fn symbols(engine: &mut Engine, code: &str, slash: bool) {
     if slash {
         engine.process(Key::Punct('/'));
     }
-    for c in code.chars() {
-        engine.process(Key::Letter(c));
-    }
+    crate::typing::type_input(engine, code);
 }
 
-fn top(engine: &Engine) -> String {
-    engine.candidates().first().cloned().unwrap_or_default()
-}
+use crate::harness::first as top;
 
 fn inline(engine: &Engine) -> String {
     engine
@@ -110,65 +102,29 @@ pub fn run(report: &mut String) -> usize {
         .candidates_detailed()
         .first()
         .and_then(|cand| cand.hint.as_deref());
-    push(
-        &mut checks,
-        "v/符号代码",
-        top(&slash) == "↑" && list.iter().any(|text| text == "→") && hint == Some("箭头"),
-        format!("{list:?} 提示 {hint:?}"),
-    );
-
+    check! {checks, "v/符号代码", top(&slash) == "↑" && list.iter().any(|text| text == "→") && hint == Some("箭头"), format!("{list:?} 提示 {hint:?}")}
     let mut direct = mini();
     symbols(&mut direct, "bd", false);
     let list = direct.candidates();
-    push(
-        &mut checks,
-        "v 直接符号代码",
-        top(&direct) == "、"
-            && list.iter().any(|text| text == "。")
-            && direct.composition().map(|comp| comp.raw.as_str()) == Some("vbd"),
-        format!("{list:?}"),
-    );
-
+    check! {checks, "v 直接符号代码", top(&direct) == "、" && list.iter().any(|text| text == "。") && direct.composition().map(|comp| comp.raw.as_str()) == Some("vbd"), format!("{list:?}")}
     // 原有 v 数字/算式不能被符号模式抢走。
     let mut number = mini();
     number.process(Key::Letter('v'));
     for d in [1, 2, 3] {
         number.process(Key::Digit(d));
     }
-    push(
-        &mut checks,
-        "符号不抢 v 数字",
-        top(&number) == "一百二十三",
-        format!("{:?}", number.candidates()),
-    );
-
+    check! {checks, "符号不抢 v 数字", top(&number) == "一百二十三", format!("{:?}", number.candidates())}
     let mut expression = mini();
     expression.process(Key::Letter('v'));
     expression.process(Key::Digit(1));
     expression.process(Key::Punct('+'));
     expression.process(Key::Digit(2));
-    push(
-        &mut checks,
-        "符号不抢 v 算式",
-        top(&expression) == "3",
-        format!("{:?}", expression.candidates()),
-    );
-
+    check! {checks, "符号不抢 v 算式", top(&expression) == "3", format!("{:?}", expression.candidates())}
     let mut symbol_flow = mini();
     symbols(&mut symbol_flow, "bd", false);
     let events = symbol_flow.process(Key::Space);
     let exported = symbol_flow.export_user();
-    push(
-        &mut checks,
-        "符号上屏不学习",
-        events
-            .iter()
-            .any(|event| matches!(event, Event::Commit(text) if text == "、"))
-            && symbol_flow.composition().is_none()
-            && exported.is_empty(),
-        format!("{events:?} 词库 {} 行", exported.lines().count()),
-    );
-
+    check! {checks, "符号上屏不学习", events.iter().any(|event| matches!(event, Event::Commit(text) if text == "、")) && symbol_flow.composition().is_none() && exported.is_empty(), format!("{events:?} 词库 {} 行", exported.lines().count())}
     // 表情:词候选后紧跟表情,不抢词本身的首选;选中表情不写词库。
     let (mut emoji, _) = custom(Script::Simplified);
     letters(&mut emoji, "weixiao");
@@ -177,12 +133,7 @@ pub fn run(report: &mut String) -> usize {
     let emoji_hint = emoji_at
         .and_then(|index| emoji.candidates_detailed().get(index))
         .and_then(|cand| cand.hint.as_deref());
-    push(
-        &mut checks,
-        "词后表情候选",
-        top(&emoji) == "微笑" && emoji_at == Some(1) && emoji_hint == Some("表情"),
-        format!("{list:?} 提示 {emoji_hint:?}"),
-    );
+    check! {checks, "词后表情候选", top(&emoji) == "微笑" && emoji_at == Some(1) && emoji_hint == Some("表情"), format!("{list:?} 提示 {emoji_hint:?}")}
     // 表情不能挡分段入口:「你好」后的 👋 必须排在「你」之后,下移一格
     // 仍然是选前缀词。
     let mut follow = mini();
@@ -190,35 +141,14 @@ pub fn run(report: &mut String) -> usize {
     let list = follow.candidates();
     let prefix_at = list.iter().position(|text| text == "你");
     let emoji_at = list.iter().position(|text| text == "👋");
-    push(
-        &mut checks,
-        "表情不挡分段入口",
-        prefix_at.is_some_and(|prefix| emoji_at.is_some_and(|at| at > prefix)),
-        format!("{list:?} 前缀 {prefix_at:?} 表情 {emoji_at:?}"),
-    );
-
+    check! {checks, "表情不挡分段入口", prefix_at.is_some_and(|prefix| emoji_at.is_some_and(|at| at > prefix)), format!("{list:?} 前缀 {prefix_at:?} 表情 {emoji_at:?}")}
     let events = emoji.process(Key::Digit(2));
     let exported = emoji.export_user();
-    push(
-        &mut checks,
-        "表情上屏不学习",
-        events
-            .iter()
-            .any(|event| matches!(event, Event::Commit(text) if text == "😊"))
-            && exported.is_empty(),
-        format!("{events:?} 词库 {} 行", exported.lines().count()),
-    );
-
+    check! {checks, "表情上屏不学习", events.iter().any(|event| matches!(event, Event::Commit(text) if text == "😊")) && exported.is_empty(), format!("{events:?} 词库 {} 行", exported.lines().count())}
     let (mut promoted, _) = custom(Script::Simplified);
     letters(&mut promoted, "weixiao");
     let emoji_at = promoted.candidates().iter().position(|text| text == "😊");
-    push(
-        &mut checks,
-        "表情不参与重排",
-        emoji_at.is_some_and(|index| !promoted.promote(index)),
-        format!("表情下标 {emoji_at:?}"),
-    );
-
+    check! {checks, "表情不参与重排", emoji_at.is_some_and(|index| !promoted.promote(index)), format!("表情下标 {emoji_at:?}")}
     // 单字候选后不插表情,数字选同音字的序号保持不变。
     let mut single = mini();
     let mut plain = Engine::new(Arc::new(Dictionary::builtin()), Config::default());
@@ -226,13 +156,7 @@ pub fn run(report: &mut String) -> usize {
     letters(&mut plain, "si");
     let single_list = single.candidates();
     let plain_list = plain.candidates();
-    push(
-        &mut checks,
-        "单字不插表情",
-        plain_list.iter().any(|text| text == "四") && single_list == plain_list,
-        format!("有表情模块 {single_list:?},无模块 {plain_list:?}"),
-    );
-
+    check! {checks, "单字不插表情", plain_list.iter().any(|text| text == "四") && single_list == plain_list, format!("有表情模块 {single_list:?},无模块 {plain_list:?}")}
     // 英文:非拼音串给出英文词;大小写按词表;半截拼音不出现原文候选。
     let mut english = mini();
     letters(&mut english, "hello");
@@ -240,64 +164,26 @@ pub fn run(report: &mut String) -> usize {
         .candidates_detailed()
         .first()
         .and_then(|cand| cand.hint.as_deref());
-    push(
-        &mut checks,
-        "英文混输候选",
-        top(&english) == "hello" && english_hint == Some("英文"),
-        format!("{:?} 提示 {english_hint:?}", english.candidates()),
-    );
+    check! {checks, "英文混输候选", top(&english) == "hello" && english_hint == Some("英文"), format!("{:?} 提示 {english_hint:?}", english.candidates())}
     let events = english.process(Key::Space);
     let exported = english.export_user();
     // 英文上屏仍按同键记录,不参与中文重排。
-    push(
-        &mut checks,
-        "英文上屏学习到同键",
-        events
-            .iter()
-            .any(|event| matches!(event, Event::Commit(text) if text == "hello"))
-            && exported.contains("hello\thello\t"),
-        format!("{events:?} {exported:?}"),
-    );
-
+    check! {checks, "英文上屏学习到同键", events.iter().any(|event| matches!(event, Event::Commit(text) if text == "hello")) && exported.contains("hello\thello\t"), format!("{events:?} {exported:?}")}
     // 英文词与中文整词同形时,中文整词仍占首选:`he` 不能顶掉「和」。
     let mut shared = mini();
     letters(&mut shared, "he");
-    push(
-        &mut checks,
-        "英文不抢中文整词",
-        top(&shared) != "he",
-        format!("{:?}", shared.candidates()),
-    );
-
+    check! {checks, "英文不抢中文整词", top(&shared) != "he", format!("{:?}", shared.candidates())}
     let mut casing = mini();
     letters(&mut casing, "iphone");
-    push(
-        &mut checks,
-        "英文专名大小写",
-        top(&casing) == "iPhone",
-        format!("{:?}", casing.candidates()),
-    );
-
+    check! {checks, "英文专名大小写", top(&casing) == "iPhone", format!("{:?}", casing.candidates())}
     // v 是快捷输入前缀,但只有命中符号/数字/日期等触发串时才让位;
     // `vscode` 这类 v 开头英文词仍应正常混输。
     let mut vword = mini();
     letters(&mut vword, "vscode");
-    push(
-        &mut checks,
-        "v 开头英文词",
-        top(&vword) == "VSCode",
-        format!("{:?}", vword.candidates()),
-    );
-
+    check! {checks, "v 开头英文词", top(&vword) == "VSCode", format!("{:?}", vword.candidates())}
     let mut prefix = mini();
     letters(&mut prefix, "nih");
-    push(
-        &mut checks,
-        "英文不打断拼音前缀",
-        !prefix.candidates().iter().any(|text| text == "nih") && top(&prefix) != "nih",
-        format!("{:?}", prefix.candidates()),
-    );
-
+    check! {checks, "英文不打断拼音前缀", !prefix.candidates().iter().any(|text| text == "nih") && top(&prefix) != "nih", format!("{:?}", prefix.candidates())}
     // 末音节补全:少打最后一个字母时,用词典里更长的音节补出整词。
     let mut completion = mini();
     letters(&mut completion, "niha");
@@ -306,26 +192,10 @@ pub fn run(report: &mut String) -> usize {
         .iter()
         .find(|cand| cand.text == "你好")
         .and_then(|cand| cand.hint.as_deref());
-    push(
-        &mut checks,
-        "末音节补全",
-        top(&completion) == "你好" && completion_hint == Some("补全 ni hao"),
-        format!("{:?}", completion.candidates()),
-    );
+    check! {checks, "末音节补全", top(&completion) == "你好" && completion_hint == Some("补全 ni hao"), format!("{:?}", completion.candidates())}
     let events = completion.process(Key::Space);
     let exported = completion.export_user();
-    push(
-        &mut checks,
-        "补全上屏学补全键",
-        events
-            .iter()
-            .any(|event| matches!(event, Event::Commit(text) if text == "你好"))
-            && exported
-                .lines()
-                .any(|line| line.starts_with("w\tni'hao\t你好\t")),
-        format!("{events:?} 词库 {} 行", exported.lines().count()),
-    );
-
+    check! {checks, "补全上屏学补全键", events.iter().any(|event| matches!(event, Event::Commit(text) if text == "你好")) && exported.lines().any(|line| line.starts_with("w\tni'hao\t你好\t")), format!("{events:?} 词库 {} 行", exported.lines().count())}
     // 「你好啊」也能用 ni h a 吃完 niha,但那是把 h 当 hao 的简拼;不能
     // 因此挡掉用户少打末字母时补出的「你好」。
     let (dict, bad) = Dictionary::from_text("你好\t5328\tni'hao\n你好啊\t89\tni'hao'a\n");
@@ -333,37 +203,13 @@ pub fn run(report: &mut String) -> usize {
     let mut shortened =
         Engine::new(Arc::new(dict), Config::default()).with_modules(crate::builtins());
     letters(&mut shortened, "niha");
-    push(
-        &mut checks,
-        "简拼整词不挡补全",
-        top(&shortened) == "你好",
-        format!("{:?}", shortened.candidates()),
-    );
-
+    check! {checks, "简拼整词不挡补全", top(&shortened) == "你好", format!("{:?}", shortened.candidates())}
     let mut exact = mini();
     letters(&mut exact, "nihao");
-    push(
-        &mut checks,
-        "完整拼音不补全",
-        !exact
-            .candidates_detailed()
-            .iter()
-            .any(|cand| cand.hint.as_deref().is_some_and(|h| h.starts_with("补全"))),
-        format!("{:?}", exact.candidates()),
-    );
-
+    check! {checks, "完整拼音不补全", !exact.candidates_detailed().iter().any(|cand| cand.hint.as_deref().is_some_and(|h| h.starts_with("补全"))), format!("{:?}", exact.candidates())}
     let mut single = mini();
     letters(&mut single, "ni");
-    push(
-        &mut checks,
-        "单音节不补全",
-        !single
-            .candidates_detailed()
-            .iter()
-            .any(|cand| cand.hint.as_deref().is_some_and(|h| h.starts_with("补全"))),
-        format!("{:?}", single.candidates()),
-    );
-
+    check! {checks, "单音节不补全", !single.candidates_detailed().iter().any(|cand| cand.hint.as_deref().is_some_and(|h| h.starts_with("补全"))), format!("{:?}", single.candidates())}
     // 口语异读:同一个词同时有标准读音与 zhei/nei 读音,两种键都要直接命中
     // 整词;否则会落到「贼+个」「内+个」的碎切。
     let (readings, bad) = Dictionary::from_text(READINGS_DICT);
@@ -375,13 +221,7 @@ pub fn run(report: &mut String) -> usize {
     let mut nei = Engine::new(readings, Config::default()).with_modules(crate::builtins());
     letters(&mut nei, "neige");
     let nei_top = top(&nei);
-    push(
-        &mut checks,
-        "口语异读 zhei/nei",
-        zhei_top == "这个" && nei_top == "那个",
-        format!("zheige→{zhei_top} neige→{nei_top}"),
-    );
-
+    check! {checks, "口语异读 zhei/nei", zhei_top == "这个" && nei_top == "那个", format!("zheige→{zhei_top} neige→{nei_top}")}
     // 简繁:歧义短语、单字换形与繁体一字多形。
     let cases = [
         ("toufa", "頭髮"),
@@ -403,12 +243,7 @@ pub fn run(report: &mut String) -> usize {
         let (mut engine, _) = custom(Script::Traditional);
         letters(&mut engine, raw);
         let actual = top(&engine);
-        push(
-            &mut checks,
-            "简繁转换",
-            actual == want && inline(&engine) == raw,
-            format!("{raw} → {actual}"),
-        );
+        check! {checks, "简繁转换", actual == want && inline(&engine) == raw, format!("{raw} → {actual}")}
     }
 
     // 地区字形:在通用转换之上二次映射,只换异体字。台湾把 麪 換成 麵,
@@ -423,12 +258,7 @@ pub fn run(report: &mut String) -> usize {
         let (mut engine, _) = custom(script);
         letters(&mut engine, raw);
         let actual = top(&engine);
-        push(
-            &mut checks,
-            "地区字形",
-            actual == want && inline(&engine) == raw,
-            format!("{raw} {script:?} → {actual}"),
-        );
+        check! {checks, "地区字形", actual == want && inline(&engine) == raw, format!("{raw} {script:?} → {actual}")}
     }
 
     // 繁体显示、简体学习:词库保持简体,切回简体不召回繁体词。
@@ -436,28 +266,10 @@ pub fn run(report: &mut String) -> usize {
     letters(&mut canonical, "toufa");
     let events = canonical.process(Key::Space);
     let exported = canonical.export_user();
-    push(
-        &mut checks,
-        "繁体上屏学简体",
-        events
-            .iter()
-            .any(|event| matches!(event, Event::Commit(text) if text == "頭髮"))
-            && exported
-                .lines()
-                .any(|line| line.starts_with("w\ttou'fa\t头发\t"))
-            && !exported.contains("頭髮"),
-        format!("词库 {}", exported.lines().count()),
-    );
-
+    check! {checks, "繁体上屏学简体", events.iter().any(|event| matches!(event, Event::Commit(text) if text == "頭髮")) && exported.lines().any(|line| line.starts_with("w\ttou'fa\t头发\t")) && !exported.contains("頭髮"), format!("词库 {}", exported.lines().count())}
     script_handle.set_script(Script::Simplified);
     letters(&mut canonical, "toufa");
-    push(
-        &mut checks,
-        "切回简体不召回繁体",
-        !canonical.candidates().iter().any(|text| text == "頭髮") && top(&canonical) == "头发",
-        format!("{:?}", canonical.candidates()),
-    );
-
+    check! {checks, "切回简体不召回繁体", !canonical.candidates().iter().any(|text| text == "頭髮") && top(&canonical) == "头发", format!("{:?}", canonical.candidates())}
     // 组合中切换:候选换字形,内联拼音原文不动。模块句柄翻动后,引擎要靠
     // 宿主下发配置来重算(与服务端 apply_config 的路径一致)。
     let (mut switch, script_handle) = custom(Script::Simplified);
@@ -468,40 +280,17 @@ pub fn run(report: &mut String) -> usize {
     let traditional = top(&switch) == "頭髮" && inline(&switch) == "toufa";
     script_handle.set_script(Script::Simplified);
     switch.set_config(Config::default());
-    push(
-        &mut checks,
-        "组合中切换简繁",
-        simplified && traditional && top(&switch) == "头发" && inline(&switch) == "toufa",
-        format!("当前 {:?}", switch.candidates()),
-    );
-
+    check! {checks, "组合中切换简繁", simplified && traditional && top(&switch) == "头发" && inline(&switch) == "toufa", format!("当前 {:?}", switch.candidates())}
     // 繁体模式不碰 ASCII:英文候选与回车原样上屏都保持原样。
     let (mut ascii, _) = custom(Script::Traditional);
     letters(&mut ascii, "hello");
     let ascii_top = top(&ascii);
     let events = ascii.process(Key::Space);
-    push(
-        &mut checks,
-        "繁体不影响英文",
-        ascii_top == "hello"
-            && events
-                .iter()
-                .any(|event| matches!(event, Event::Commit(text) if text == "hello")),
-        format!("{ascii_top:?} {events:?}"),
-    );
-
+    check! {checks, "繁体不影响英文", ascii_top == "hello" && events.iter().any(|event| matches!(event, Event::Commit(text) if text == "hello")), format!("{ascii_top:?} {events:?}")}
     let (mut raw, _) = custom(Script::Traditional);
     letters(&mut raw, "toufa");
     let events = raw.process(Key::Enter);
-    push(
-        &mut checks,
-        "繁体不影响原文上屏",
-        events
-            .iter()
-            .any(|event| matches!(event, Event::Commit(text) if text == "toufa")),
-        format!("{events:?}"),
-    );
-
+    check! {checks, "繁体不影响原文上屏", events.iter().any(|event| matches!(event, Event::Commit(text) if text == "toufa")), format!("{events:?}")}
     // 自定义标点:表内覆盖默认映射,表外回落默认表,关闭中文标点时整体直通。
     let mut punct_cfg = Config::default();
     punct_cfg.punct.insert(',', "、".to_string());
@@ -509,56 +298,24 @@ pub fn run(report: &mut String) -> usize {
     let mut mapped =
         Engine::new(Arc::new(Dictionary::builtin()), punct_cfg).with_modules(crate::builtins());
     let events = mapped.process(Key::Punct(','));
-    push(
-        &mut checks,
-        "自定义标点覆盖默认",
-        events
-            .iter()
-            .any(|event| matches!(event, Event::Commit(text) if text == "、")),
-        format!("{events:?}"),
-    );
-
+    check! {checks, "自定义标点覆盖默认", events.iter().any(|event| matches!(event, Event::Commit(text) if text == "、")), format!("{events:?}")}
     let mut punct_cfg = Config::default();
     punct_cfg.punct.insert(',', "、".to_string());
     let mut fallback =
         Engine::new(Arc::new(Dictionary::builtin()), punct_cfg).with_modules(crate::builtins());
     let events = fallback.process(Key::Punct('?'));
-    push(
-        &mut checks,
-        "自定义标点不影响表外符号",
-        events
-            .iter()
-            .any(|event| matches!(event, Event::Commit(text) if text == "？")),
-        format!("{events:?}"),
-    );
-
+    check! {checks, "自定义标点不影响表外符号", events.iter().any(|event| matches!(event, Event::Commit(text) if text == "？")), format!("{events:?}")}
     let mut punct_cfg = Config::default();
     punct_cfg.punct.insert('.', ".".to_string());
     let mut dot =
         Engine::new(Arc::new(Dictionary::builtin()), punct_cfg).with_modules(crate::builtins());
     dot.process(Key::Digit(3));
     let events = dot.process(Key::Punct('.'));
-    push(
-        &mut checks,
-        "自定义句点不受数字后半角规则影响",
-        events
-            .iter()
-            .any(|event| matches!(event, Event::Commit(text) if text == ".")),
-        format!("{events:?}"),
-    );
-
+    check! {checks, "自定义句点不受数字后半角规则影响", events.iter().any(|event| matches!(event, Event::Commit(text) if text == ".")), format!("{events:?}")}
     let mut plain = Engine::new(Arc::new(Dictionary::builtin()), Config::default())
         .with_modules(crate::builtins());
     plain.process(Key::Digit(3));
     let events = plain.process(Key::Punct('.'));
-    push(
-        &mut checks,
-        "默认数字后半角",
-        events
-            .iter()
-            .any(|event| matches!(event, Event::Passthrough(Key::Punct('.')))),
-        format!("{events:?}"),
-    );
-
+    check! {checks, "默认数字后半角", events.iter().any(|event| matches!(event, Event::Passthrough(Key::Punct('.')))), format!("{events:?}")}
     crate::harness::write(report, "核心输入补齐", checks)
 }

@@ -45,13 +45,7 @@ fn type_text(engine: &mut Engine, text: &str) {
     }
 }
 
-fn first(engine: &Engine) -> String {
-    engine.candidates().first().cloned().unwrap_or_default()
-}
-
-fn has(engine: &Engine, word: &str) -> bool {
-    engine.candidates().iter().any(|text| text.as_str() == word)
-}
+use crate::harness::{first, has};
 
 fn commit(engine: &mut Engine, word: &str) -> bool {
     let Some(index) = engine.candidates().iter().position(|text| text == word) else {
@@ -69,7 +63,7 @@ fn check(
     ok: bool,
     note: String,
 ) {
-    checks.push((name, ok, note));
+    check! {checks, name, ok, note}
 }
 
 pub fn run(report: &mut String) -> usize {

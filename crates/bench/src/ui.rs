@@ -21,16 +21,10 @@ use std::sync::Arc;
 use lueying_core::{Config, Engine, Event, Key, MAX_RAW};
 use lueying_dict::Dictionary;
 
-use crate::harness::push;
-
-fn engine() -> Engine {
-    Engine::new(Arc::new(Dictionary::builtin()), Config::default()).with_modules(crate::builtins())
-}
+use crate::harness::mini as engine;
 
 fn type_into(engine: &mut Engine, raw: &str) {
-    for c in raw.chars() {
-        engine.process(Key::Letter(c));
-    }
+    crate::typing::type_input(engine, raw);
 }
 
 /// 按序号选候选;先翻到它所在的页。
@@ -54,13 +48,7 @@ pub fn run(report: &mut String) -> usize {
     let down = (e.page(), e.highlight());
     e.process(Key::PageUp);
     let up = (e.page(), e.highlight());
-    push(
-        &mut checks,
-        "键盘翻页移动页与高亮",
-        down == (1, e.page_size()) && up == (0, 0),
-        format!("down={down:?} up={up:?}"),
-    );
-
+    check! {checks, "键盘翻页移动页与高亮", down == (1, e.page_size()) && up == (0, 0), format!("down={down:?} up={up:?}")}
     // 方向键跨过页边界:高亮进入下一页时页号必须一起走,
     // 否则候选窗按当前页取项,高亮项根本不在窗口里。
     let mut e = engine();
@@ -75,19 +63,9 @@ pub fn run(report: &mut String) -> usize {
         let down = (e.page(), e.highlight());
         e.process(Key::Up);
         let up = (e.page(), e.highlight());
-        push(
-            &mut checks,
-            "方向键跨页时页号跟随",
-            before == (0, ps - 1) && down == (1, ps) && up == (0, ps - 1),
-            format!("{before:?} → {down:?} → {up:?}"),
-        );
+        check! {checks, "方向键跨页时页号跟随", before == (0, ps - 1) && down == (1, ps) && up == (0, ps - 1), format!("{before:?} → {down:?} → {up:?}")}
     } else {
-        push(
-            &mut checks,
-            "方向键跨页时页号跟随",
-            false,
-            "内置词库 yi 候选不足一页".into(),
-        );
+        check! {checks, "方向键跨页时页号跟随", false, "内置词库 yi 候选不足一页".into()}
     }
 
     // 翻页/移动高亮后继续打字:候选已经换了一批,页号和高亮必须回到第一条,
@@ -101,19 +79,9 @@ pub fn run(report: &mut String) -> usize {
         let before = (e.page(), e.highlight());
         e.process(Key::Letter('j'));
         let after = (e.page(), e.highlight());
-        push(
-            &mut checks,
-            "继续打字后候选回到第一条",
-            before.0 > 0 && before.1 > 0 && after == (0, 0),
-            format!("{before:?} → {after:?}"),
-        );
+        check! {checks, "继续打字后候选回到第一条", before.0 > 0 && before.1 > 0 && after == (0, 0), format!("{before:?} → {after:?}")}
     } else {
-        push(
-            &mut checks,
-            "继续打字后候选回到第一条",
-            false,
-            "内置词库 shi 候选不足一页".into(),
-        );
+        check! {checks, "继续打字后候选回到第一条", false, "内置词库 shi 候选不足一页".into()}
     }
 
     // 内联始终是拼音原文:换候选只动候选窗,空格上屏以候选窗高亮为准。
@@ -126,29 +94,14 @@ pub fn run(report: &mut String) -> usize {
         .composition()
         .map(|comp| comp.raw.clone())
         .unwrap_or_default();
-    push(
-        &mut checks,
-        "内联始终是拼音原文",
-        !second.is_empty() && second != first && inline == "shi",
-        format!("内联 {inline:?} / 第二候选 {second:?}"),
-    );
-
+    check! {checks, "内联始终是拼音原文", !second.is_empty() && second != first && inline == "shi", format!("内联 {inline:?} / 第二候选 {second:?}")}
     // 搜索框的 FinalizeExactCompositionString:按内联拼音原文落定,
     // 不补全剩余拼音,也不改选候选。
     let mut e = engine();
     type_into(&mut e, "nihao");
     let finalized = e.finalize_raw();
     let idle = e.finalize_raw();
-    push(
-        &mut checks,
-        "宿主原样落定拼音原文",
-        finalized.as_deref() == Some("nihao")
-            && e.composition().is_none()
-            && e.candidates().is_empty()
-            && idle.is_none(),
-        format!("落定 {finalized:?}"),
-    );
-
+    check! {checks, "宿主原样落定拼音原文", finalized.as_deref() == Some("nihao") && e.composition().is_none() && e.candidates().is_empty() && idle.is_none(), format!("落定 {finalized:?}")}
     // 展示排序先放最多八条整句,再展示分段入口;它不等于候选窗单页大小。
     let mut e = engine();
     type_into(&mut e, "jintiantianqi");
@@ -156,13 +109,7 @@ pub fn run(report: &mut String) -> usize {
     let available = detailed.iter().filter(|c| c.full).count();
     let leading = available.min(8);
     let first_prefix = detailed.iter().position(|c| !c.full);
-    push(
-        &mut checks,
-        "整句优先,分段入口紧随其后",
-        available >= 3 && first_prefix == Some(leading),
-        format!("整句 {available} 条,预期分段入口下标 {leading},实测 {first_prefix:?}"),
-    );
-
+    check! {checks, "整句优先,分段入口紧随其后", available >= 3 && first_prefix == Some(leading), format!("整句 {available} 条,预期分段入口下标 {leading},实测 {first_prefix:?}")}
     // 分段上屏学到的前缀词不能顶掉整句首选:选过一次「今天」后重打整句,
     // 首位仍应是整句候选,「今天」留在前缀词位置。
     let mut e = engine();
@@ -178,16 +125,7 @@ pub fn run(report: &mut String) -> usize {
     let detailed = e.candidates_detailed();
     let top_is_sentence = detailed.first().is_some_and(|c| c.full && c.text != "今天");
     let prefix_kept = detailed.iter().any(|c| c.text == "今天" && !c.full);
-    push(
-        &mut checks,
-        "学过的前缀词不顶掉整句",
-        slot.is_some() && top_is_sentence && prefix_kept,
-        format!(
-            "首位 {:?},仍保留前缀={prefix_kept}",
-            detailed.first().map(|c| (c.text.as_str(), c.full))
-        ),
-    );
-
+    check! {checks, "学过的前缀词不顶掉整句", slot.is_some() && top_is_sentence && prefix_kept, format!("首位 {:?},仍保留前缀={prefix_kept}", detailed.first().map(|c| (c.text.as_str(), c.full)))}
     // 宿主自绘候选时按全局序号移动高亮(TSF 的 SetSelection):
     // 页号必须跟着高亮走,GetCurrentPage 才能把候选画到正确的页。
     let mut e = engine();
@@ -200,18 +138,7 @@ pub fn run(report: &mut String) -> usize {
     e.set_highlight(count.saturating_sub(1));
     let last = (e.page(), e.highlight());
     let home = e.set_highlight(0);
-    push(
-        &mut checks,
-        "宿主移动高亮时页号跟随",
-        pages > 1
-            && moved
-            && second == (1, ps)
-            && last == (pages - 1, count - 1)
-            && home
-            && (e.page(), e.highlight()) == (0, 0),
-        format!("pages={pages} second={second:?} last={last:?}"),
-    );
-
+    check! {checks, "宿主移动高亮时页号跟随", pages > 1 && moved && second == (1, ps) && last == (pages - 1, count - 1) && home && (e.page(), e.highlight()) == (0, 0), format!("pages={pages} second={second:?} last={last:?}")}
     // 翻页越界:停在上/下边界。
     let mut e = engine();
     type_into(&mut e, "yi");
@@ -225,25 +152,13 @@ pub fn run(report: &mut String) -> usize {
     }
     let beyond = e.page_by(1);
     let at_end = (e.page(), e.highlight());
-    push(
-        &mut checks,
-        "翻页越界停住",
-        !beyond && at_end == (last, last * e.page_size()),
-        format!("last={last} at={at_end:?}"),
-    );
-
+    check! {checks, "翻页越界停住", !beyond && at_end == (last, last * e.page_size()), format!("last={last} at={at_end:?}")}
     // 点选越界:不上屏、不丢组合。
     let mut e = engine();
     type_into(&mut e, "yi");
     let before = e.candidates();
     let events = e.pick_in_page(999);
-    push(
-        &mut checks,
-        "点选越界不动组合",
-        events.is_empty() && e.composition().is_some() && e.candidates() == before,
-        format!("{} 条候选", before.len()),
-    );
-
+    check! {checks, "点选越界不动组合", events.is_empty() && e.composition().is_some() && e.candidates() == before, format!("{} 条候选", before.len())}
     // 点第二页第一条:上屏的必须正是该条,学习键是完整输入。
     let mut e = engine();
     type_into(&mut e, "yi");
@@ -252,90 +167,33 @@ pub fn run(report: &mut String) -> usize {
     let _ = e.page_by(1);
     let expected = cands.get(page_size).cloned().unwrap_or_default();
     let events = e.pick_in_page(0);
-    let committed: Vec<String> = events
-        .iter()
-        .filter_map(|event| match event {
-            Event::Commit(text) => Some(text.clone()),
-            _ => None,
-        })
-        .collect();
-    push(
-        &mut checks,
-        "点选上屏所点候选",
-        !expected.is_empty()
-            && committed == vec![expected.clone()]
-            && e.composition().is_none()
-            && e.export_user().contains(&format!("yi\t{expected}\t")),
-        format!("上屏 {committed:?}"),
-    );
-
+    let committed = crate::harness::commits(&events);
+    check! {checks, "点选上屏所点候选", !expected.is_empty() && committed == vec![expected.clone()] && e.composition().is_none() && e.export_user().contains(&format!("yi\t{expected}\t")), format!("上屏 {committed:?}")}
     // 候选浏览改成纯展开:核心不再把 -/= 当翻页键,组合中照常上屏标点。
     let mut e = engine();
     type_into(&mut e, "yi");
     let events = e.process(Key::Punct('='));
-    let typed: String = events
-        .iter()
-        .filter_map(|event| match event {
-            Event::Commit(text) => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    push(
-        &mut checks,
-        "= 不再翻页,照常上屏标点",
-        e.composition().is_none() && typed.ends_with('='),
-        format!("上屏 {typed:?}"),
-    );
-
+    let typed = crate::harness::commit_text(&events);
+    check! {checks, "= 不再翻页,照常上屏标点", e.composition().is_none() && typed.ends_with('='), format!("上屏 {typed:?}")}
     // 中括号恢复为中文方头括号。
     let mut e = engine();
     type_into(&mut e, "yi");
     let events = e.process(Key::Punct('['));
-    let typed: String = events
-        .iter()
-        .filter_map(|event| match event {
-            Event::Commit(text) => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    push(
-        &mut checks,
-        "中括号上屏方头括号",
-        e.composition().is_none() && typed.ends_with('【'),
-        format!("上屏 {typed:?}"),
-    );
-
+    let typed = crate::harness::commit_text(&events);
+    check! {checks, "中括号上屏方头括号", e.composition().is_none() && typed.ends_with('【'), format!("上屏 {typed:?}")}
     // 无中文映射的 `/`:先把首选上屏,再上屏 ASCII 斜杠。
     let mut e = engine();
     type_into(&mut e, "ni");
     let best = e.candidates().first().cloned().unwrap_or_default();
     let events = e.process(Key::Punct('/'));
-    let committed: Vec<String> = events
-        .iter()
-        .filter_map(|event| match event {
-            Event::Commit(text) => Some(text.clone()),
-            _ => None,
-        })
-        .collect();
-    push(
-        &mut checks,
-        "无映射标点先收组句再上屏 ASCII",
-        committed == vec![best.clone(), "/".into()] && e.composition().is_none(),
-        format!("上屏 {committed:?}"),
-    );
-
+    let committed = crate::harness::commits(&events);
+    check! {checks, "无映射标点先收组句再上屏 ASCII", committed == vec![best.clone(), "/".into()] && e.composition().is_none(), format!("上屏 {committed:?}")}
     // 换输入框后引号重新从开引号配对;沿用上一个文档的奇偶会打出闭引号。
     let mut e = engine();
     let first = e.process(Key::Punct('"'));
     e.clear_context();
     let second = e.process(Key::Punct('"'));
-    push(
-        &mut checks,
-        "失焦后引号重新配对",
-        first == vec![Event::Commit("“".into())] && second == vec![Event::Commit("“".into())],
-        format!("先 {first:?},换框后 {second:?}"),
-    );
-
+    check! {checks, "失焦后引号重新配对", first == vec![Event::Commit("“".into())] && second == vec![Event::Commit("“".into())], format!("先 {first:?},换框后 {second:?}")}
     // 焦点切回时从左邻文本恢复引号配对:已有未闭合开引号,下一引号必须是闭引号。
     let mut e = engine();
     e.set_context("他说：“你好");
@@ -344,16 +202,7 @@ pub fn run(report: &mut String) -> usize {
     e.set_context("他说：‘你好");
     let single_close = e.process(Key::Punct('\''));
     let single_open = e.process(Key::Punct('\''));
-    push(
-        &mut checks,
-        "左邻引号恢复配对",
-        close == vec![Event::Commit("”".into())]
-            && reopen == vec![Event::Commit("“".into())]
-            && single_close == vec![Event::Commit("’".into())]
-            && single_open == vec![Event::Commit("‘".into())],
-        format!("双引号 {close:?}/{reopen:?},单引号 {single_close:?}/{single_open:?}"),
-    );
-
+    check! {checks, "左邻引号恢复配对", close == vec![Event::Commit("”".into())] && reopen == vec![Event::Commit("“".into())] && single_close == vec![Event::Commit("’".into())] && single_open == vec![Event::Commit("‘".into())], format!("双引号 {close:?}/{reopen:?},单引号 {single_close:?}/{single_open:?}")}
     // 关闭中文标点后,逗号同样按 ASCII 上屏并结束组句。
     let mut e = Engine::new(
         Arc::new(Dictionary::builtin()),
@@ -366,89 +215,28 @@ pub fn run(report: &mut String) -> usize {
     type_into(&mut e, "ni");
     let best = e.candidates().first().cloned().unwrap_or_default();
     let events = e.process(Key::Punct(','));
-    let committed: Vec<String> = events
-        .iter()
-        .filter_map(|event| match event {
-            Event::Commit(text) => Some(text.clone()),
-            _ => None,
-        })
-        .collect();
-    push(
-        &mut checks,
-        "关闭中文标点仍先收组句",
-        committed == vec![best, ",".into()] && e.composition().is_none(),
-        format!("上屏 {committed:?}"),
-    );
-
+    let committed = crate::harness::commits(&events);
+    check! {checks, "关闭中文标点仍先收组句", committed == vec![best, ",".into()] && e.composition().is_none(), format!("上屏 {committed:?}")}
     // 当前页没有这个序号:组合必须整串落定后再上屏数字。
     let mut e = engine();
     type_into(&mut e, "ni");
     let best = e.candidates().first().cloned().unwrap_or_default();
-    let committed: Vec<String> = e
-        .process(Key::Digit(0))
-        .into_iter()
-        .filter_map(|event| match event {
-            Event::Commit(text) => Some(text),
-            _ => None,
-        })
-        .collect();
-    push(
-        &mut checks,
-        "空候选位数字先收组句",
-        committed == vec![best, "0".into()] && e.composition().is_none(),
-        format!("上屏 {committed:?}"),
-    );
-
+    let committed = crate::harness::commits(&e.process(Key::Digit(0)));
+    check! {checks, "空候选位数字先收组句", committed == vec![best, "0".into()] && e.composition().is_none(), format!("上屏 {committed:?}")}
     // Shift+字母(协议里是大写 Letter):先原样上屏拼音,再上屏大写。
     let mut e = engine();
     type_into(&mut e, "ni");
-    let committed: Vec<String> = e
-        .process(Key::Letter('A'))
-        .into_iter()
-        .filter_map(|event| match event {
-            Event::Commit(text) => Some(text),
-            _ => None,
-        })
-        .collect();
-    push(
-        &mut checks,
-        "组合中大写字母原样上屏",
-        committed == vec!["ni".to_string(), "A".to_string()] && e.composition().is_none(),
-        format!("上屏 {committed:?}"),
-    );
-
+    let committed = crate::harness::commits(&e.process(Key::Letter('A')));
+    check! {checks, "组合中大写字母原样上屏", committed == vec!["ni".to_string(), "A".to_string()] && e.composition().is_none(), format!("上屏 {committed:?}")}
     // 部分选词后还有剩余音节:失焦或全局切模式必须整串落定,
     // 只按一次空格会把剩余拼音永远留在组合里。
     let mut e = engine();
     type_into(&mut e, "jintiantianqi");
     let slot = e.candidates().iter().position(|c| c == "今天");
-    let picked: Vec<String> = slot
-        .map(|index| pick(&mut e, index))
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|event| match event {
-            Event::Commit(text) => Some(text),
-            _ => None,
-        })
-        .collect();
-    let flushed: Vec<String> = e
-        .flush()
-        .into_iter()
-        .filter_map(|event| match event {
-            Event::Commit(text) => Some(text),
-            _ => None,
-        })
-        .collect();
-    push(
-        &mut checks,
-        "整串落定剩余音节",
-        slot.is_some()
-            && picked == vec!["今天".to_string()]
-            && flushed == vec!["天气".to_string()]
-            && e.composition().is_none(),
-        format!("候选位 {slot:?},先 {picked:?},再 {flushed:?}"),
-    );
-
+    let picked =
+        crate::harness::commits(&slot.map(|index| pick(&mut e, index)).unwrap_or_default());
+    let flushed = crate::harness::commits(&e.flush());
+    check! {checks, "整串落定剩余音节", slot.is_some() && picked == vec!["今天".to_string()] && flushed == vec!["天气".to_string()] && e.composition().is_none(), format!("候选位 {slot:?},先 {picked:?},再 {flushed:?}")}
     // 部分选词后光标必须留在剩余拼音末尾:下一个字母接在后面,
     // 不能插到最前面把 `tianqi` 变成 `htianqi`。
     let mut e = engine();
@@ -460,15 +248,7 @@ pub fn run(report: &mut String) -> usize {
     let before = e.composition().map(|comp| comp.raw.clone());
     type_into(&mut e, "h");
     let after = e.composition().map(|comp| comp.raw.clone());
-    push(
-        &mut checks,
-        "部分选词后继续输入接在末尾",
-        slot.is_some()
-            && before.as_deref() == Some("tianqi")
-            && after.as_deref() == Some("tianqih"),
-        format!("候选位 {slot:?},选后 {before:?},再输入 h 后 {after:?}"),
-    );
-
+    check! {checks, "部分选词后继续输入接在末尾", slot.is_some() && before.as_deref() == Some("tianqi") && after.as_deref() == Some("tianqih"), format!("候选位 {slot:?},选后 {before:?},再输入 h 后 {after:?}")}
     // 长句不能被 40 字母的旧上限截断:45 个字母的常见句子要完整留在组合里,
     // 否则末尾拼音直接丢失,正确整句候选永远出不来。
     let mut e = engine();
@@ -478,13 +258,7 @@ pub fn run(report: &mut String) -> usize {
         .composition()
         .map(|comp| comp.raw.clone())
         .unwrap_or_default();
-    push(
-        &mut checks,
-        "长句完整保留在组合中",
-        kept == long,
-        format!("输入 {} 字母,组合保留 {} 字母", long.len(), kept.len()),
-    );
-
+    check! {checks, "长句完整保留在组合中", kept == long, format!("输入 {} 字母,组合保留 {} 字母", long.len(), kept.len())}
     // 到达上限后继续按键:先落定旧组合,再用新键起组,不能把键吞掉。
     let mut e = engine();
     let full: String = "a".repeat(MAX_RAW);
@@ -496,17 +270,6 @@ pub fn run(report: &mut String) -> usize {
         .composition()
         .map(|comp| (comp.raw.as_str(), comp.cursor))
         .unwrap_or_default();
-    push(
-        &mut checks,
-        "组合上限先落定再起新组",
-        at_limit == MAX_RAW
-            && committed
-            && restart == ("a", 1)
-            && !events
-                .iter()
-                .any(|event| matches!(event, Event::Passthrough(_))),
-        format!("上限 {at_limit},上屏 {committed},新组合 {restart:?}"),
-    );
-
+    check! {checks, "组合上限先落定再起新组", at_limit == MAX_RAW && committed && restart == ("a", 1) && !events.iter().any(|event| matches!(event, Event::Passthrough(_))), format!("上限 {at_limit},上屏 {committed},新组合 {restart:?}")}
     crate::harness::write(report, "候选窗交互", checks)
 }

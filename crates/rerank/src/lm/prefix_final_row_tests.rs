@@ -1,7 +1,7 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::fixtures::bits;
 use super::*;
 
 // 固定 527d2fa 的完整前缀入口；本片未改变任何底层算术 helper。
@@ -65,66 +65,9 @@ fn prefix_computes_only_the_last_query_in_the_final_layer() {
 }
 
 pub(super) fn model(width: usize, heads: usize, layers: usize, quantized: bool) -> SentenceModel {
-    let matrix = |rows: usize, inputs: usize, salt: usize| Matrix {
-        inner: if quantized {
-            Tensor::Quantized {
-                values: (0..rows * inputs)
-                    .map(|i| ((i * 7 + salt) % 23) as i8 - 11)
-                    .collect::<Vec<_>>()
-                    .into(),
-                scales: (0..rows).map(|i| (i % 7 + 1) as f32 / 128.0).collect(),
-            }
-        } else {
-            Tensor::Float(
-                (0..rows * inputs)
-                    .map(|i| (((i * 7 + salt) % 23) as f32 - 11.0) / 64.0)
-                    .collect(),
-            )
-        },
-    };
-    let vector = |count, salt| {
-        (0..count)
-            .map(|i| (((i * 3 + salt) % 19) as f32 - 9.0) / 32.0)
-            .collect()
-    };
-    SentenceModel {
-        config: Config {
-            vocab: 8,
-            n_layer: layers,
-            n_head: heads,
-            n_embd: width,
-            context: 64,
-        },
-        index: HashMap::new(),
-        token: matrix(8, width, 1),
-        position: vector(64 * width, 2),
-        blocks: (0..layers)
-            .map(|layer| Block {
-                ln1_weight: vector(width, layer + 1),
-                ln1_bias: vector(width, layer + 2),
-                qkv_weight: matrix(3 * width, width, layer + 3),
-                qkv_bias: vector(3 * width, layer + 4),
-                proj_weight: matrix(width, width, layer + 5),
-                proj_bias: vector(width, layer + 6),
-                ln2_weight: vector(width, layer + 7),
-                ln2_bias: vector(width, layer + 8),
-                fc_weight: matrix(4 * width, width, layer + 9),
-                fc_bias: vector(4 * width, layer + 10),
-                out_weight: matrix(width, 4 * width, layer + 11),
-                out_bias: vector(width, layer + 12),
-            })
-            .collect(),
-        final_weight: vector(width, 13),
-        final_bias: vector(width, 14),
-        segment: None,
-        variant: Default::default(),
-        attribution: String::new(),
-        license: String::new(),
-    }
-}
-
-fn bits(values: &[f32]) -> Vec<u32> {
-    values.iter().map(|value| value.to_bits()).collect()
+    super::fixtures::model(&super::fixtures::Spec::simple(
+        width, heads, layers, quantized,
+    ))
 }
 
 fn equal_prefix(a: &Prefix<'_>, b: &Prefix<'_>) {
@@ -142,10 +85,9 @@ fn equal_prefix(a: &Prefix<'_>, b: &Prefix<'_>) {
     assert_eq!(bits(&a.last_hidden.values), bits(&b.last_hidden.values));
 }
 
-#[test]
-fn final_prefix_row_preserves_all_kv_hidden_and_continuations() {
+fn prefix_sweep(widths: &[(usize, usize)]) {
     for quantized in [false, true] {
-        for (width, heads) in [(1, 1), (7, 1), (8, 2), (9, 3), (192, 4)] {
+        for &(width, heads) in widths {
             for layers in [0, 1, 3] {
                 let model = model(width, heads, layers, quantized);
                 for rows in [1, 4, 12] {
@@ -184,6 +126,17 @@ fn final_prefix_row_preserves_all_kv_hidden_and_continuations() {
             }
         }
     }
+}
+
+#[test]
+fn final_prefix_row_preserves_all_kv_hidden_and_continuations() {
+    prefix_sweep(&[(1, 1), (7, 1), (8, 2), (9, 3), (16, 4)]);
+}
+
+#[test]
+#[ignore = "宽层 release 预算扫描:192 宽在 debug 下单独就要一秒多"]
+fn wide_final_prefix_row_preserves_all_kv_hidden_and_continuations() {
+    prefix_sweep(&[(192, 4), (768, 8)]);
 }
 
 #[inline(never)]

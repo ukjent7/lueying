@@ -190,7 +190,7 @@ impl Engine {
                 }
                 if let Some(comp) = self.comp.as_mut() {
                     comp.raw.insert(comp.cursor, c);
-                    comp.cursor += 1;
+                    comp.cursor += c.len_utf8();
                 }
                 self.recompute();
                 Vec::new()

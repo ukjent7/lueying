@@ -229,7 +229,7 @@ fn handle_mouse(wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
 /// 别去重复转发、吞掉 Normal 应用的点击。
 fn visible_candidate() -> Option<[f32; 4]> {
     let state = STATE.get()?;
-    if state.active.load(std::sync::atomic::Ordering::Relaxed) != SESSION {
+    if state.active.get() != SESSION {
         return None;
     }
     Some(state.candidate_drawn.get())
@@ -451,7 +451,7 @@ pub(crate) fn report_active(state: &State, pid: u32, active: bool) {
 
 /// 宿主切到别的输入法:前台确是这个宿主时,收起回落组合与候选窗。
 pub(crate) fn deactivate(state: &State, pid: u32) {
-    if state.active.load(std::sync::atomic::Ordering::Relaxed) != SESSION {
+    if state.active.get() != SESSION {
         return;
     }
     let fg = unsafe { GetForegroundWindow() };
@@ -470,7 +470,10 @@ pub(crate) fn deactivate(state: &State, pid: u32) {
             key: KeyMsg::Esc,
         },
     );
-    state.activate(0);
+    // 只清自己做的那份激活:这段里别的会话可能已经抢到前台。
+    if state.active.blur(SESSION) {
+        super::touch_view(state);
+    }
 }
 
 /// 候选窗鼠标点选把上屏文本留在了 `ui_reply`;TSF 会话等下一次 Sync 取走,
@@ -479,7 +482,9 @@ pub(crate) fn flush(state: &State) {
     let Some(handle) = state.session(SESSION) else {
         return;
     };
-    let commits = handle.with(state, |s| s.ui_reply.take().map(|reply| reply.commits));
+    let commits = handle.with(state, |s| {
+        lueying_server::pending::take(&mut s.ui_reply).map(|reply| reply.commits)
+    });
     if let Some(commits) = commits {
         inject(&commits);
     }

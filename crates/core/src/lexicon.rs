@@ -195,6 +195,46 @@ fn identity(units: &[&Unit], eligible: bool) -> String {
     out
 }
 
+/// 常见单元串的缓存键长度上限。超长时退回堆上的 [`identity`],
+/// 正常查询在栈上完成,缓存命中不再分配字符串。
+const IDENTITY_MAX: usize = 512;
+
+fn push_identity(buf: &mut [u8], len: &mut usize, bytes: &[u8]) -> bool {
+    let Some(end) = len.checked_add(bytes.len()) else {
+        return false;
+    };
+    if end > buf.len() {
+        return false;
+    }
+    buf[*len..end].copy_from_slice(bytes);
+    *len = end;
+    true
+}
+
+fn identity_into<'b>(
+    buf: &'b mut [u8; IDENTITY_MAX],
+    units: &[&Unit],
+    eligible: bool,
+) -> Option<&'b str> {
+    let mut len = 0;
+    if !push_identity(buf, &mut len, if eligible { b"+" } else { b"-" }) {
+        return None;
+    }
+    for unit in units {
+        for part in [
+            unit.text.as_bytes(),
+            b"/",
+            unit.literal.as_bytes(),
+            if unit.abbrev { b"*" } else { b"'" },
+        ] {
+            if !push_identity(buf, &mut len, part) {
+                return None;
+            }
+        }
+    }
+    std::str::from_utf8(&buf[..len]).ok()
+}
+
 pub(crate) struct Lexicon<'a> {
     dict: &'a Dictionary,
     user: &'a UserDict,
@@ -235,8 +275,16 @@ impl<'a> Lexicon<'a> {
     /// `bonus` 为假时(简拼切进了完整音节),或单元不合格时,这串单元的用户匹配一律不给学习加分。
     pub(crate) fn lookup(&mut self, units: &[&Unit], bonus: bool) -> Arc<Vec<Hit>> {
         let eligible = bonus && bonus_eligible(units);
-        let id = identity(units, eligible);
-        if let Some(hits) = self.hits.get(&id) {
+        let mut stack = [0u8; IDENTITY_MAX];
+        let fallback;
+        let id = match identity_into(&mut stack, units, eligible) {
+            Some(id) => id,
+            None => {
+                fallback = identity(units, eligible);
+                fallback.as_str()
+            }
+        };
+        if let Some(hits) = self.hits.get(id) {
             return Arc::clone(hits);
         }
         let users = self.user_matches(units, eligible);
@@ -309,7 +357,7 @@ impl<'a> Lexicon<'a> {
         // 解码只取前面几条,按语言分排好就不用为其余的词建节点。
         hits.sort_by(|a, b| b.prior.total_cmp(&a.prior));
         let hits = Arc::new(hits);
-        self.hits.insert(id, Arc::clone(&hits));
+        self.hits.insert(id.to_string(), Arc::clone(&hits));
         hits
     }
 
@@ -337,8 +385,10 @@ impl<'a> Lexicon<'a> {
         // 纯简拼段只有一个字母时太模糊:不吃全拼学过的词的跨形式加分(`d` 不因学过「点」而加分)。
         // 同形式的简拼键(`t` 学过的「他」)不受影响;两个及以上的简拼单元照常。
         let lone_letter = units.len() < 2 && units.iter().all(|unit| unit.abbrev);
+        let joined = joined(units);
+        let initials = initials_of(units, false);
         let now = crate::user::now();
-        for key in self.user.matching_keys(&[initials_of(units, false)]) {
+        for key in self.user.matching_keys(&[initials]) {
             if lone_letter && key.split('\'').all(|part| !is_abbrev_key(part)) {
                 continue;
             }
@@ -355,7 +405,7 @@ impl<'a> Lexicon<'a> {
                 }
                 let level = entry.memory.level(now);
                 // 完整音节输入对简拼键:只有词典确认读音的词才能用这条互认。
-                let mutual = !abbreviated && key != joined(units);
+                let mutual = !abbreviated && key != joined;
                 let found = users
                     .entry(entry.word.clone())
                     .or_insert_with(|| UserMatch {

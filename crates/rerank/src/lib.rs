@@ -15,6 +15,10 @@ pub mod metrics;
 mod metrics_tests;
 
 #[cfg(test)]
+#[path = "rerank_tests.rs"]
+mod rerank_tests;
+
+#[cfg(test)]
 #[path = "gate_tests.rs"]
 mod gate_tests;
 
@@ -247,12 +251,30 @@ fn prefilter_pool() -> usize {
 /// 领先幅度(引擎分领先越多的真词,门槛越高)。默认 0.75;置 0 即回滚
 /// 到基线行为,与其他系数组合可调参。
 /// `LY_LEX_PRIOR`:单词条候选(非拼合路径)融合分加固定先验。默认 0。
-/// 未设置或解析失败时取默认值。
+/// 未设置、解析失败或不是有限值时取默认值。
 fn env_knob(name: &str, default: f32) -> f32 {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse().ok())
+    parse_knob(std::env::var(name).ok().as_deref(), default)
+}
+
+/// Parse one tuning override, rejecting values that cannot be a coefficient.
+///
+/// `inf`, `NaN` and values that overflow `f32` would otherwise enter the fused score and poison
+/// every comparison they touch.
+fn parse_knob(value: Option<&str>, default: f32) -> f32 {
+    value
+        .and_then(|value| value.trim().parse::<f32>().ok())
+        .filter(|value| value.is_finite())
         .unwrap_or(default)
+}
+
+/// Fold overflow and `NaN` back into the finite range, so a head delta added to an already extreme
+/// fused score cannot turn a ranking into infinities.
+fn finite(value: f32) -> f32 {
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(-f32::MAX, f32::MAX)
+    }
 }
 
 /// 实验开关:关掉 promote 的手工否决层,用来量它的净代价(LY_NO_VETO=1)。
@@ -733,7 +755,8 @@ impl Rerank {
         }
         let gap = (!vetoed)
             .then(|| order.get(1).map(|second| order[0].fused - second.fused))
-            .flatten();
+            .flatten()
+            .filter(|gap| gap.is_finite());
         ContextRank {
             order: order.into_iter().map(|score| score.index).collect(),
             gap,
@@ -859,28 +882,28 @@ impl Rerank {
         if scores.len() != compared.len() {
             return None;
         }
-        Some(
-            compared
-                .into_iter()
-                .zip(scores)
-                .enumerate()
-                .map(|(at, (index, conditioned))| {
-                    let fact = &facts[index];
-                    let total = conditioned * batch[at].chars().count() as f32;
-                    let leading = if at == 0 { LEADER_BONUS } else { 0.0 };
-                    let fused = total + ENGINE_WEIGHT * (fact.score + fact.channel - fact.personal)
-                        - CHANNEL_WEIGHT * fact.channel
-                        + PERSONAL_WEIGHT * fact.personal
-                        + leading
-                        + lexicon_adjust(facts, index);
-                    ContextScore {
-                        index,
-                        fused,
-                        conditioned,
-                    }
-                })
-                .collect(),
-        )
+        let mut ranked = Vec::with_capacity(compared.len());
+        for (at, (index, conditioned)) in compared.into_iter().zip(scores).enumerate() {
+            let fact = &facts[index];
+            let total = conditioned * batch[at].chars().count() as f32;
+            let leading = if at == 0 { LEADER_BONUS } else { 0.0 };
+            let fused = total + ENGINE_WEIGHT * (fact.score + fact.channel - fact.personal)
+                - CHANNEL_WEIGHT * fact.channel
+                + PERSONAL_WEIGHT * fact.personal
+                + leading
+                + lexicon_adjust(facts, index);
+            // A non-finite model score or arithmetic overflow cannot rank anything: `total_cmp`
+            // would place the `NaN` somewhere and the comparison would silently propagate.
+            if !conditioned.is_finite() || !fused.is_finite() {
+                return None;
+            }
+            ranked.push(ContextScore {
+                index,
+                fused,
+                conditioned,
+            });
+        }
+        Some(ranked)
     }
 
     fn score_indices_two_pass(
@@ -1007,22 +1030,23 @@ impl Rerank {
         let mut out = Vec::with_capacity(compared.len());
         for (at, &index) in compared.iter().enumerate() {
             let (pidx, d, chars) = cand_prefix[at];
-            if chars <= d {
-                let conditioned = p1_scores[pidx];
-                let total = conditioned * chars as f32;
-                out.push(ContextScore {
-                    index,
-                    fused: total + eng_terms[at],
-                    conditioned,
-                });
+            let conditioned = if chars <= d {
+                p1_scores[pidx]
             } else if let Some(conditioned) = pass2_lp[at] {
-                let total = conditioned * chars as f32;
-                out.push(ContextScore {
-                    index,
-                    fused: total + eng_terms[at],
-                    conditioned,
-                });
+                conditioned
+            } else {
+                continue;
+            };
+            let total = conditioned * chars as f32;
+            let fused = total + eng_terms[at];
+            if !conditioned.is_finite() || !fused.is_finite() {
+                return None;
             }
+            out.push(ContextScore {
+                index,
+                fused,
+                conditioned,
+            });
         }
         Some(out)
     }
@@ -1310,7 +1334,7 @@ impl Rerank {
             head_ms = head_start.elapsed().as_secs_f64() * 1000.0;
             for ((score, delta), prob) in selected.iter().zip(delta).zip(remove) {
                 if let Some(slot) = effective.iter_mut().find(|item| item.index == score.index) {
-                    slot.fused += delta;
+                    slot.fused = finite(slot.fused + delta);
                 }
                 if let Some(pos) = scores.iter().position(|item| item.index == score.index) {
                     remove_probs[pos] = prob;
@@ -1722,7 +1746,7 @@ fn prefiltered_order(
     }
     let batch: Vec<&str> = indices.iter().map(|&index| texts[index]).collect();
     let scores = filter.inner.prefilter_scores(context, &batch);
-    if scores.len() != indices.len() {
+    if scores.len() != indices.len() || scores.iter().any(|score| !score.is_finite()) {
         return indices;
     }
     let mut keyed: Vec<(usize, f32)> = indices

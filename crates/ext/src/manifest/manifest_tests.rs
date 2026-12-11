@@ -506,3 +506,18 @@ fn category_is_optional_and_closed() {
     value["category"] = json!("font");
     assert!(parse(value).is_err(), "未知类别必须拒绝");
 }
+
+/// 服务元数据表是唯一来源:顺序、名字、文案、权限与方法都与枚举一致。
+#[test]
+fn service_metadata_table_matches_enum() {
+    assert_eq!(SERVICE_META.len(), Service::ALL.len());
+    for (index, meta) in SERVICE_META.iter().enumerate() {
+        assert_eq!(meta.service as usize, index, "表顺序与枚举不一致");
+        assert_eq!(Service::ALL[index], meta.service);
+        assert_eq!(meta.service.key(), meta.key);
+        assert_eq!(meta.service.title(), meta.title);
+        assert_eq!(meta.service.permission(), meta.permission);
+        assert_eq!(meta.service.methods(), meta.methods);
+        assert!(!meta.methods.is_empty(), "{} 没有开放方法", meta.key);
+    }
+}

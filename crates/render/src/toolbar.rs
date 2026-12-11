@@ -317,6 +317,10 @@ fn inside(rect: Rect, px: f32, py: f32) -> bool {
 }
 
 #[cfg(test)]
+#[path = "toolbar_tests.rs"]
+mod property_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -120,6 +120,7 @@ fn poll_once(context: &PollContext) {
         edit::Write {
             commit: (!commits.is_empty()).then(|| commits.join("")),
             preedit: reply.preedit,
+            key: None,
             guard: Some(edit::Guard {
                 revision,
                 base_preedit: base,

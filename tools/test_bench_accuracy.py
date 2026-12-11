@@ -1,8 +1,11 @@
 import argparse
+import io
 import json
+import random
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from contextlib import redirect_stdout
 from unittest.mock import patch
 
 import bench_accuracy as accuracy
@@ -63,20 +66,6 @@ class AccuracyTests(unittest.TestCase):
                 rows = accuracy.load_base_snapshot(suite, contract)
                 self.assertEqual(len(cases), len(rows))
                 accuracy.validate(rows, {case.ref: (case, settle) for case, settle in cases})
-
-    def test_merge_rejects_shards_from_different_binaries(self):
-        part = {
-            "contract": {"protocol": accuracy.PROTOCOL, "reference_revision": accuracy.BASE_REV},
-            "suite": "nightly", "base_binary": "same", "head_binary": "first",
-            "shard": [0, 2], "head": {}, "base": {},
-        }
-        with TemporaryDirectory() as directory, patch.object(accuracy, "emit_report") as emit:
-            first, second = (Path(directory) / name for name in ("first.json", "second.json"))
-            first.write_text(json.dumps(part), encoding="utf-8")
-            second.write_text(json.dumps({**part, "shard": [1, 2], "head_binary": "second"}), encoding="utf-8")
-            args = argparse.Namespace(merge=[first, second], suite="nightly")
-            self.assertEqual(1, accuracy.merge(args))
-            self.assertIn("partial head binary differs", "\n".join(emit.call_args.args[1]))
 
     def test_numerical_interval_keeps_uncertainty_when_there_are_no_flips(self):
         lo, hi = accuracy.paired_interval(600, 0, 0, 0.025)
@@ -174,6 +163,91 @@ class AccuracyTests(unittest.TestCase):
         _, failures = accuracy.compare("release", cases, scores, scores)
         self.assertEqual(["settled/all P@1: inconclusive at -2 pp",
                           "settled/clean P@1: inconclusive at -2 pp"], failures)
+
+
+class MergeProvenanceTests(unittest.TestCase):
+    def test_mixed_head_or_base_binaries_are_rejected(self):
+        good = {"head_binary": "head-a", "base_binary": "base-a"}
+        for field in ("head_binary", "base_binary"):
+            with self.subTest(field=field):
+                parts = [good, dict(good, **{field: "other"})]
+                with self.assertRaisesRegex(ValueError, f"mixed {field}"):
+                    accuracy.merge_provenance(parts)
+        with self.assertRaisesRegex(ValueError, "missing head_binary"):
+            accuracy.merge_provenance([{"base_binary": "base-a"}])
+
+    def test_mixed_binary_partial_fails_the_merge_report(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = []
+            for index, head in enumerate(("head-a", "head-b")):
+                path = root / f"part-{index}.json"
+                path.write_text(json.dumps({
+                    "head_binary": head,
+                    "base_binary": "base-a",
+                }), encoding="utf-8")
+                paths.append(path)
+            report = root / "report.md"
+            with redirect_stdout(io.StringIO()):
+                status = accuracy.merge(argparse.Namespace(
+                    suite="nightly", merge=paths, report=report))
+            self.assertEqual(1, status)
+            text = report.read_text(encoding="utf-8")
+            self.assertIn("mixed head_binary", text)
+            self.assertIn("Result: FAIL", text)
+
+
+def _reference_kyss_stats(scope, base, head):
+    """The original four-pass implementation, kept as an equivalence oracle."""
+    rows = []
+    for c in scope:
+        bp, bg = base[c.ref]["picks"], base[c.ref]["pages"]
+        hp, hg = head[c.ref]["picks"], head[c.ref]["pages"]
+        if bp >= 0 and hp >= 0:
+            rows.append((bp, bg, hp, hg))
+    base_stuck = sum(base[c.ref]["picks"] < 0 for c in scope)
+    head_stuck = sum(head[c.ref]["picks"] < 0 for c in scope)
+    if not rows:
+        return 0, 0.0, 0.0, 0.0, 0.0, 0.0, base_stuck, head_stuck
+    base_keys = sum(r[0] for r in rows)
+    base_pages = sum(r[1] for r in rows)
+    head_keys = sum(r[2] for r in rows)
+    head_pages = sum(r[3] for r in rows)
+    before = base_keys / (base_keys + base_pages)
+    after = head_keys / (head_keys + head_pages)
+    rng = random.Random(20261129)
+    n = len(rows)
+    observed = after - before
+    boot = []
+    for _ in range(500):
+        sample = [rows[rng.randrange(n)] for _ in range(n)]
+        bp = sum(r[0] for r in sample)
+        bg = sum(r[1] for r in sample)
+        hp = sum(r[2] for r in sample)
+        hg = sum(r[3] for r in sample)
+        boot.append(hp / (hp + hg) - bp / (bp + bg))
+    boot.sort()
+    lo = boot[int(0.025 * (len(boot) - 1))]
+    hi = boot[int(0.975 * (len(boot) - 1))]
+    return n, before, after, observed, lo, hi, base_stuck, head_stuck
+
+
+class KyssEquivalenceTests(unittest.TestCase):
+    def test_single_pass_bootstrap_matches_four_pass_reference(self):
+        rng = random.Random(20261208)
+        for trial in range(40):
+            size = rng.randint(0, 25)
+            cases = [accuracy.Case("fixture", i, "word-full-writing", "gov", "a", "阿", "")
+                     for i in range(size)]
+            base, head = {}, {}
+            for case in cases:
+                base[case.ref] = {"picks": rng.choice([-1, *range(1, 17)]),
+                                  "pages": rng.randint(0, 20)}
+                head[case.ref] = {"picks": rng.choice([-1, *range(1, 17)]),
+                                  "pages": rng.randint(0, 20)}
+            with self.subTest(trial=trial):
+                self.assertEqual(_reference_kyss_stats(cases, base, head),
+                                 accuracy._kyss_stats(cases, base, head))
 
 
 if __name__ == "__main__":
