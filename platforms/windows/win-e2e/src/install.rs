@@ -128,13 +128,55 @@ fn apply_env(command: &mut Command, local: &Path, appdata: &Path, target: &Path,
         .env("APPDATA", appdata)
         .env("LUEYING_INSTALL_DIR", target)
         // 与真实安装/其他 E2E 的常驻服务隔离。
-        .env(
-            "LUEYING_PIPE_SUFFIX",
-            format!("install{}", std::process::id()),
-        )
+        .env("LUEYING_PIPE_SUFFIX", install_suffix())
         // 测试只验证安装/注册/卸载;候选窗在无桌面 CI 上不启动。
         .env("LUEYING_SERVER_NO_UI", "1")
         .env("LUEYING_INSTALL_TRACE", trace);
+}
+
+/// 安装 E2E 的管道后缀。父进程与子进程必须用同一个值才能看到同一根管道。
+fn install_suffix() -> String {
+    format!("install{}", std::process::id())
+}
+
+/// 等服务端管道出现;重启后第一次启动要读词典与模型,CI 上给 10 秒。
+///
+/// 返回 `true` 表示服务在测试后缀管道上,`false` 表示在默认管道上。
+fn wait_for_install_pipe(suffixed: &str, default: &str, limit: Duration) -> Option<bool> {
+    let deadline = Instant::now() + limit;
+    loop {
+        for (pipe, use_suffix) in [(suffixed, true), (default, false)] {
+            if std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(pipe)
+                .is_ok()
+            {
+                return Some(use_suffix);
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// 服务日志末尾。uiAccess 服务可能不继承测试的 LOCALAPPDATA,
+/// 所以测试目录与当前用户目录都看。
+fn install_server_logs(local: &Path) -> String {
+    let mut out = String::new();
+    let mut paths = vec![local.join("lueying/logs/server.log")];
+    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+        paths.push(PathBuf::from(base).join("lueying/logs/server.log"));
+    }
+    for path in paths {
+        match std::fs::read(&path) {
+            Ok(bytes) => out.push_str(&format!("\n{}:\n{}", path.display(), tail(&bytes))),
+            Err(_) => out.push_str(&format!("\n{}:不存在", path.display())),
+        }
+    }
+    out
 }
 
 fn real_run(candidate: Option<&Candidate>) -> Result<String, String> {
@@ -597,11 +639,28 @@ fn check_installed_typing(
         ));
     }
 
+    // uiAccess 进程可能由 AppInfo/Shell 拉起,不继承测试的 LUEYING_PIPE_SUFFIX,
+    // 于是服务落在默认管道上。等两根管道里的任意一根,再让被测进程用同一根。
+    let suffixed_pipe = lueying_protocol::pipe_name_for_suffix(&install_suffix());
+    let default_pipe = lueying_protocol::pipe_name_for_suffix("");
+    let Some(use_suffix) =
+        wait_for_install_pipe(&suffixed_pipe, &default_pipe, Duration::from_secs(10))
+    else {
+        return Err(format!(
+            "已安装的输入法服务没有启动(等待 {suffixed_pipe} / {default_pipe}){}",
+            install_server_logs(local)
+        ));
+    };
+
     let mut command = Command::new(std::env::current_exe().map_err(|error| error.to_string())?);
     command
         .arg("installed-typing")
         .env("LUEYING_TSF_LOG", trace);
     apply_env(&mut command, local, appdata, target, trace);
+    if !use_suffix {
+        // TSF DLL 在被测进程里连同一根管道;服务在默认管道时不能给客户端后缀。
+        command.env_remove("LUEYING_PIPE_SUFFIX");
+    }
     let output = run_command("已安装输入法打字", &mut command, Duration::from_secs(30))?;
     if output.status.success() {
         Ok(())
