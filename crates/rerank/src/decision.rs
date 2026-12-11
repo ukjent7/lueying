@@ -891,7 +891,7 @@ impl DecisionHead {
         let mut projected = [0.0f32; HEAD_DIM];
         let mut normed = [0.0f32; HEAD_DIM];
         for row in 0..rows {
-            self.in_proj.apply(&features[row], &mut projected[..d]);
+            self.in_proj.apply(features[row], &mut projected[..d]);
             self.in_norm.apply(&projected[..d], &mut normed[..d]);
             scratch.hidden[row * d..(row + 1) * d].copy_from_slice(&normed[..d]);
         }

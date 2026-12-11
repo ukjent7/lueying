@@ -515,8 +515,8 @@ fn pagination_clamps_extreme_deltas_and_rejects_next_page_slots() {
     });
     let before = engine.candidates();
     assert!(engine.pick_in_page(1).is_empty(), "slot=1 不属于页大小 1");
-    assert!(engine.pin_in_page(1) == false);
-    assert!(engine.demote_in_page(1) == false);
+    assert!(!engine.pin_in_page(1));
+    assert!(!engine.demote_in_page(1));
     assert_eq!(engine.candidates(), before);
 }
 
