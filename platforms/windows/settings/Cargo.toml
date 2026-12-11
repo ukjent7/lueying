@@ -45,7 +45,7 @@ tokio = { version = "1.54.1", features = ["io-util", "net", "rt", "time"] }
 lueying-ext = { workspace = true, default-features = false, features = ["host"] }
 # 设置窗界面层:Rune 普通窗口 + 控件库(与候选窗同一框架)。
 rune.workspace = true
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "4ea92d0092fa1d66170972f195e9e79dc9bad460", default-features = false }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "e13b774cb0c982ae2c70de437b066e3d99d4028e", default-features = false }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_Console",

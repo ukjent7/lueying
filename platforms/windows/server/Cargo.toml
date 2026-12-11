@@ -32,13 +32,13 @@ winresource = "0.1.34"
 [target."cfg(windows)".dependencies]
 rayon.workspace = true
 rune.workspace = true
-rune-motion = { git = "https://github.com/anomalyco/rune", rev = "4ea92d0092fa1d66170972f195e9e79dc9bad460" }
+rune-motion = { git = "https://github.com/anomalyco/rune", rev = "e13b774cb0c982ae2c70de437b066e3d99d4028e" }
 # 液态玻璃 GPU 光学:lens 折射/色散/frost 全在上游着色器,与 rune 同 rev。
-rune-fx = { git = "https://github.com/anomalyco/rune", rev = "4ea92d0092fa1d66170972f195e9e79dc9bad460" }
+rune-fx = { git = "https://github.com/anomalyco/rune", rev = "e13b774cb0c982ae2c70de437b066e3d99d4028e" }
 wgpu = { version = "~30.0.2", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12"] }
 # VK → 协议键的映射:低层钩子回落通道用。
 lueying-win-keys = { workspace = true }
-rune-text = { git = "https://github.com/anomalyco/rune", rev = "4ea92d0092fa1d66170972f195e9e79dc9bad460", default-features = false }
+rune-text = { git = "https://github.com/anomalyco/rune", rev = "e13b774cb0c982ae2c70de437b066e3d99d4028e", default-features = false }
 # 常驻进程与设置窗的分配器:降碎片,服务端峰值工作集门禁受益;纯分配器,无网络符号。
 mimalloc = "0.1.52"
 libmimalloc-sys = { version = "0.1.49", features = ["extended"] }

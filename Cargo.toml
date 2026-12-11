@@ -71,15 +71,15 @@ wasmtime = { version = "51.0.1", default-features = false, features = [
 ] }
 # Rune GPU UI 框架:候选窗与设置窗统一到这一个界面层。0.0.1 尚未发版,
 # 以 git rev 锁定可复现;字体不内嵌,中文走系统 Noto Sans SC(DirectWrite 解析)。
-rune = { git = "https://github.com/anomalyco/rune", rev = "4ea92d0092fa1d66170972f195e9e79dc9bad460", default-features = false, features = ["accessibility"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "e13b774cb0c982ae2c70de437b066e3d99d4028e", default-features = false, features = ["accessibility"] }
 
 # Rune vendored patches must be pinned to the same fork revision as Rune.
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "4ea92d0092fa1d66170972f195e9e79dc9bad460" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "4ea92d0092fa1d66170972f195e9e79dc9bad460" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "4ea92d0092fa1d66170972f195e9e79dc9bad460" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "4ea92d0092fa1d66170972f195e9e79dc9bad460" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "4ea92d0092fa1d66170972f195e9e79dc9bad460" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "e13b774cb0c982ae2c70de437b066e3d99d4028e" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "e13b774cb0c982ae2c70de437b066e3d99d4028e" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "e13b774cb0c982ae2c70de437b066e3d99d4028e" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "e13b774cb0c982ae2c70de437b066e3d99d4028e" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "e13b774cb0c982ae2c70de437b066e3d99d4028e" }
 
 # 视觉验证专用:release 的优化与体积 + debug_assertions(快照 harness
 # 门控)。不污染发布 profile,产物在 target/.../visual/。
