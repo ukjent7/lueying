@@ -165,9 +165,9 @@ pub fn run(report: &mut String) -> usize {
         .first()
         .and_then(|cand| cand.hint.as_deref());
     check! {checks, "英文混输候选", top(&english) == "hello" && english_hint == Some("英文"), format!("{:?} 提示 {english_hint:?}", english.candidates())}
-    let events = english.process(Key::Space);
+    let events = english.process(Key::Digit(1));
     let exported = english.export_user();
-    // 英文上屏仍按同键记录,不参与中文重排。
+    // 主动选词按同键学习;默认空格只接受预测,不能混作 explicit。
     check! {checks, "英文上屏学习到同键", events.iter().any(|event| matches!(event, Event::Commit(text) if text == "hello")) && exported.contains("hello\thello\t"), format!("{events:?} {exported:?}")}
     // 英文词与中文整词同形时,中文整词仍占首选:`he` 不能顶掉「和」。
     let mut shared = mini();
