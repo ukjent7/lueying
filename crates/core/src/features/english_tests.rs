@@ -205,6 +205,40 @@ fn obscure_exact_alternative_does_not_back_an_unrelated_head() {
 }
 
 #[test]
+fn static_table_is_sorted_and_carries_wordfreq_priors() {
+    let table = super::table();
+    assert!(table.len() > 20_000, "{} entries", table.len());
+    assert!(table.windows(2).all(|pair| pair[0].key < pair[1].key));
+    let zipf = |key: &str| {
+        table
+            .iter()
+            .find(|entry| entry.key == key)
+            .map(|entry| entry.zipf_x100)
+    };
+    // wordfreq 3.1.1; see tools/enrich_en_freq.py for the provenance.
+    assert_eq!(zipf("good"), Some(612));
+    assert_eq!(zipf("google"), Some(486));
+    assert_eq!(zipf("github"), Some(318));
+    assert_eq!(zipf("nuevo"), Some(276));
+    assert!(
+        table.iter().filter(|entry| entry.zipf_x100 > 0).count() > 19_000,
+        "wordfreq coverage regressed"
+    );
+}
+
+#[test]
+fn static_table_accepts_two_and_three_columns() {
+    let entries = super::parse_table("goo\tgoo\ngoogle\tGoogle\t486\n");
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| (entry.key, entry.word, entry.zipf_x100))
+            .collect::<Vec<_>>(),
+        [("goo", "goo", 0), ("google", "Google", 486)]
+    );
+}
+
+#[test]
 fn prefix_completion_returns_canonical_english_without_flooding() {
     for (raw, expected) in [
         ("goog", "Google"),
@@ -212,6 +246,7 @@ fn prefix_completion_returns_canonical_english_without_flooding() {
         ("gith", "GitHub"),
         ("github", "GitHub"),
         ("typescript", "TypeScript"),
+        ("docker", "docker"),
     ] {
         let mut engine = mixed_engine();
         type_into(&mut engine, raw);
@@ -230,13 +265,7 @@ fn prefix_completion_returns_canonical_english_without_flooding() {
     let mut goo = mixed_engine();
     type_into(&mut goo, "goo");
     let texts = goo.candidates();
-    assert_eq!(texts[0], "Google", "{texts:?}");
-    let google = texts
-        .iter()
-        .position(|text| text == "Google")
-        .unwrap_or_else(|| panic!("{texts:?}"));
-    assert!(google < 3, "{texts:?}");
-    assert!(texts.iter().take(3).any(|text| text == "good"), "{texts:?}");
+    assert_eq!(&texts[..2], &["Google", "good"], "{texts:?}");
     assert!(
         texts.len() <= 8,
         "english completion flooded the board: {texts:?}"
