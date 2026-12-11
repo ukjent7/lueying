@@ -83,13 +83,24 @@ fn learn_pool(dict: &Dictionary, limit: usize) -> Vec<(String, String)> {
                     .chars()
                     .all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
         })
-        .filter(|e| e.key.split('\'').all(is_syllable))
         .collect();
     entries.sort_by_key(|e| std::cmp::Reverse(e.freq));
+    entries.truncate(limit);
+    // PYD4 不存完整读音键,`Entry::key` 恒为空串;按桶名和默认读音还原。
+    let modern_keys = dict.modern().map(|modern| {
+        let wanted: HashSet<&str> = entries.iter().map(|e| e.word).collect();
+        modern.reading_keys_for(&wanted)
+    });
     entries
         .into_iter()
-        .take(limit)
-        .map(|e| (accent_key(e.key, 3), e.word.to_string()))
+        .filter_map(|e| {
+            let key = match &modern_keys {
+                Some(keys) => keys.get(e.word)?.as_str(),
+                None if e.key.split('\'').all(is_syllable) => e.key,
+                None => return None,
+            };
+            Some((accent_key(key, 3), e.word.to_string()))
+        })
         .collect()
 }
 

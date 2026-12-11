@@ -354,7 +354,7 @@ fn write_hashed(reader: &mut impl Read, writer: &mut impl Write) -> std::io::Res
         hasher.update(&buffer[..read]);
         written += read as u64;
     }
-    Ok((written, sha256::hex(&hasher.finalize())))
+    Ok((written, sha256::hex(hasher.finalize())))
 }
 
 /// 供官方扩展中心读取小文件(目录/校验文件)。返回 HTTP 状态与响应体。

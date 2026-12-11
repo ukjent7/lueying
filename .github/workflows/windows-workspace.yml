@@ -41,6 +41,14 @@ jobs:
           prefix-key: windows-workspace
       - name: Build native workspace
         run: cargo build --workspace --exclude lueying-tsf --target x86_64-pc-windows-msvc --locked
+      # 20261207 的 windows 镜像随 Git 2.56.1.windows.2 掉了 unzip,
+      # wasm-tools 的 Windows 发布包是 zip(actions/runner-images#15504)。
+      - name: Ensure unzip is available
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+            choco install unzip --yes --no-progress
+          }
       - name: Install wasm-tools
         uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:

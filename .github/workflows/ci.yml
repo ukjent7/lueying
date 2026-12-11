@@ -229,6 +229,17 @@ jobs:
         env:
           RUSTFLAGS: -C target-feature=+crt-static
         run: cargo check --release --locked -p lueying-tsf --target x86_64-pc-windows-msvc
+      # 20261207 的 windows-2025-vs2026 镜像随 Git 2.56.1.windows.2 掉了 unzip,
+      # wasm-tools 的 Windows 发布包是 zip,taiki-e 动作不会在 Windows 上自动补装
+      # (actions/runner-images#15504)。镜像修好前自己装一个,已有则跳过。
+      - name: 安装 unzip
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+            choco install unzip --yes --no-progress
+          }
       # 官方 guest:win-e2e 装扩展与发布包都要它;产物拷进仓库路径供运行期读取。
       - name: 安装 wasm-tools
         if: github.event_name != 'pull_request'
