@@ -25,7 +25,7 @@ use rune::{
     OverlaySpec, OverlaySupport, Phase, Pixels, SurfaceFit, TextStyle, Tx, el, row, text,
 };
 
-use crate::imp::{State, handle};
+use crate::imp::{ModeFeedback, State, handle, request};
 use crate::ui::{material, place};
 
 use glyph::{command_glyph, outlined_glyph};
@@ -149,10 +149,8 @@ impl BarHud {
     fn act(&mut self, button: Button) {
         match button.action() {
             Action::ToggleMode => {
-                // active 为 0(焦点落在没有掠影会话的窗口)也照发:
-                // 分发端没有会话就只翻全局位,按钮不能静默无效。
                 let session = self.state.active.get();
-                let _ = handle(&self.state, Request::ToggleMode { session });
+                let _ = request::toggle_mode(&self.state, session, ModeFeedback::Toolbar);
             }
             Action::ToggleFullWidth => {
                 let session = self.state.active.get();
@@ -598,7 +596,10 @@ fn toolbar_surface(s: ToolbarVisual<'_>, interactive: bool) -> El {
     }
     let moon_rect = toolbar::button_rect(1, t);
     // 月盘和描边使用同一份月相几何。
-    let moon = toolbar::moon_illumination(moon_rect.height() * 0.62 / 2.0, s.phase);
+    let moon = toolbar::moon_illumination(
+        moon_rect.height() * moon::DISC_DIAMETER_RATIO / 2.0,
+        s.phase,
+    );
     bar = bar.child(
         el().absolute(
             toolbar::command_divider_x(t) - 0.5 * t,
@@ -692,82 +693,107 @@ fn button_el(s: &ToolbarVisual<'_>, frame: &ButtonFrame, button: Button, index: 
     if let Some((on, value)) = a11y_toggle(button, &s.status) {
         cell = cell.checked(on).a11y_value(value);
     }
-    let mode_on = button == Button::Mode && s.status.chinese;
-    let (accent_fill, accent_ink) = theme::capsule_colors(palette.accent);
-    // 真玻璃上的中文模式沿用候选胶囊契约:实心强调色底 + 按对比度
-    // 选出的墨色;其它材质保留原本的半透明强调底与主题字色。
-    let ink = if high_contrast && mode_on {
-        theme::srgb(palette.selected_text)
-    } else if real_glass && mode_on {
-        accent_ink
-    } else if mode_on {
-        theme::srgb(palette.accent_text)
-    } else {
-        theme::srgb(palette.text)
-    };
-    if mode_on {
-        cell = cell.fill(if high_contrast {
-            theme::srgb(palette.selected_bg)
-        } else if real_glass {
-            accent_fill
-        } else {
-            theme::srgb_alpha(palette.accent, 0.16)
-        });
+    if button == Button::Mode {
+        return mode_button(cell, frame, s.status, real_glass);
     }
-    // 玻璃选中态悬停时,浅字略压暗底色、深字略提亮底色,不牺牲对比度。
-    let hover = if high_contrast {
-        theme::srgb(if mode_on {
-            palette.selected_bg
-        } else {
-            palette.hover
-        })
+    cell = cell.hover(button_hover(frame));
+    if button == Button::FullWidth {
+        if !high_contrast && (real_glass || s.material == UiMaterial::Ceramic) {
+            cell = cell.child(moon::moon_glow(frame.moon, size));
+        }
+        if real_glass {
+            cell = cell.child(moon::moon_outline(frame.moon, size, t));
+        }
+        cell.child(moon_el(frame.moon, size, high_contrast, palette))
     } else {
-        theme::srgb_alpha(palette.hover, 0.66)
+        let ink = theme::srgb(palette.text);
+        let glyph = |ink| {
+            if matches!(button, Button::Settings | Button::Hide) {
+                command_glyph(button, t, ink)
+            } else {
+                text(toolbar::label(button, s.status))
+                    .font(TextStyle::new(toolbar::FONT * t, 400.0))
+                    .color(ink)
+                    .a11y_hidden()
+            }
+        };
+        let glyph = if real_glass {
+            outlined_glyph(size, t, ink, glyph)
+        } else {
+            glyph(ink)
+        };
+        cell.child(glyph)
+    }
+}
+
+fn button_hover(frame: &ButtonFrame) -> Color {
+    if frame.high_contrast {
+        theme::srgb(frame.palette.hover)
+    } else {
+        theme::srgb_alpha(frame.palette.hover, 0.66)
+    }
+}
+
+fn mode_button(mut cell: El, frame: &ButtonFrame, status: Status, real_glass: bool) -> El {
+    let palette = frame.palette;
+    let (fill, ink) = if frame.high_contrast {
+        (
+            theme::srgb(palette.selected_bg),
+            theme::srgb(palette.selected_text),
+        )
+    } else if real_glass {
+        theme::capsule_colors(palette.accent)
+    } else {
+        (
+            theme::srgb_alpha(palette.accent, 0.16),
+            theme::srgb(palette.accent_text),
+        )
     };
-    cell = cell.hover(if real_glass && mode_on {
-        (if accent_ink.luminance() > 0.5 {
+    let hover = if status.chinese && frame.high_contrast {
+        fill
+    } else if status.chinese && real_glass {
+        (if ink.luminance() > 0.5 {
             Color::BLACK
         } else {
             Color::WHITE
         })
         .alpha(0.08)
     } else {
-        hover
-    });
-    cell = if button == Button::FullWidth {
-        if real_glass {
-            cell = cell.child(moon::moon_outline(frame.moon, size, t));
-        } else if s.material == UiMaterial::Ceramic && !high_contrast {
-            cell = cell.child(moon::ceramic_reflection(size));
-        }
-        cell.child(moon_el(frame.moon, size, high_contrast, palette))
-    } else {
-        let glyph = |ink| {
-            if matches!(button, Button::Settings | Button::Hide) {
-                command_glyph(button, t, ink)
-            } else {
-                text(toolbar::label(button, s.status))
-                    .font(TextStyle::new(
-                        toolbar::FONT * t,
-                        if button == Button::Mode { 550.0 } else { 400.0 },
-                    ))
-                    .color(ink)
-                    .a11y_hidden()
-            }
-        };
-        let glyph = if real_glass && !mode_on {
-            outlined_glyph(size, t, ink, glyph)
-        } else {
-            glyph(ink)
-        };
-        cell.child(glyph)
+        button_hover(frame)
     };
-    // 瓷面与高对比沿用替换式悬停填充;真玻璃选中态在上面的薄叠加
-    // 已经完整表达悬停,不再二次覆盖。
-    if mode_on && !real_glass {
+    cell = cell
+        .fill(fill.alpha(if status.chinese { fill.a } else { 0.0 }))
+        .hover(hover);
+    if status.chinese && !real_glass {
         cell = cell.hover_fill(hover);
     }
-    cell
+
+    let glyph = |chinese, ink| {
+        text(toolbar::label(Button::Mode, Status { chinese, ..status }))
+            .font(TextStyle::new(toolbar::FONT * frame.scale, 550.0))
+            .color(ink)
+            .a11y_hidden()
+    };
+    let english_ink = theme::srgb(palette.text);
+    let english = if real_glass {
+        outlined_glyph(frame.size, frame.scale, english_ink, |ink| {
+            glyph(false, ink)
+        })
+    } else {
+        glyph(false, english_ink)
+    };
+    // 描边与文字各自留在按钮中心，切换时整组只改透明度。
+    let face = |key, active, glyph| {
+        el().key(key)
+            .absolute(0.0, 0.0)
+            .size(frame.size, frame.size)
+            .center()
+            .opacity(if active { 1.0 } else { 0.0 })
+            .opacity_motion(motion::SNAP)
+            .child(glyph)
+    };
+    cell.child(face("mode-en", !status.chinese, english))
+        .child(face("mode-zh", status.chinese, glyph(true, ink)))
 }
 
 /// 拖动:按下非按钮处抓住,移动跟手并夹在屏幕内,松开写回配置。

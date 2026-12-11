@@ -127,3 +127,82 @@ pub(super) fn to_rect(r: RECT) -> Rect {
         bottom: r.bottom as f32,
     }
 }
+
+#[cfg(all(test, debug_assertions))]
+#[test]
+fn toolbar_mode_fades_in_place_on_ceramic_and_glass() {
+    let bar = Toolbar::at_default(Rect::from_xywh(0.0, 0.0, 1920.0, 1080.0));
+    for material in [UiMaterial::Ceramic, UiMaterial::Glass] {
+        let state = ToolbarShot {
+            bar,
+            material,
+            backdrop: material.is_glass().then(Pixels::new),
+            env: 0.5,
+            chinese: true,
+        };
+        let mut runtime =
+            rune::Runtime::new(state, shot_view, bar.size(), rune::Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let bounds = runtime.presented("toolbar-0").unwrap().0;
+        assert_eq!(runtime.presented("mode-zh"), Some((bounds, 1.0)));
+
+        for chinese in [false, true] {
+            runtime.update(|s, tx| {
+                s.chinese = chinese;
+                tx.animated();
+            });
+            for _ in 0..6 {
+                runtime.frame(1.0 / 60.0);
+                for key in ["mode-zh", "mode-en"] {
+                    assert_eq!(runtime.presented(key).unwrap().0, bounds);
+                }
+            }
+            let opacity = runtime
+                .presented(if chinese { "mode-zh" } else { "mode-en" })
+                .unwrap()
+                .1;
+            assert!(opacity > 0.0 && opacity < 1.0, "{opacity}");
+        }
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+#[test]
+fn toolbar_click_switches_mode_without_a_badge() {
+    use lueying_protocol::KeyMsg;
+
+    let state = crate::imp::visual_state();
+    let bar = Toolbar::at_default(Rect::from_xywh(0.0, 0.0, 1920.0, 1080.0));
+    let mut hud = BarHud::new(Arc::clone(&state), bar);
+
+    hud.act(Button::Mode);
+    assert!(!state.chinese.load(Ordering::Relaxed));
+    assert_eq!(state.hud_serial.load(Ordering::Relaxed), 0);
+
+    let session = 1;
+    handle(
+        &state,
+        Request::Hello {
+            session,
+            host: "toolbar-mode-test".into(),
+        },
+    );
+    let shift = || {
+        handle(
+            &state,
+            Request::Key {
+                session,
+                key: KeyMsg::Shift,
+            },
+        )
+    };
+    let label = || state.mode_hud.lock().unwrap().map(|hud| hud.label);
+    assert!(shift().chinese);
+    assert_eq!(label(), Some("中"));
+
+    hud.act(Button::Mode);
+    assert!(!state.active_published().unwrap().view.chinese);
+    assert_eq!(label(), None);
+    assert!(shift().chinese);
+    assert_eq!(label(), Some("中"));
+}

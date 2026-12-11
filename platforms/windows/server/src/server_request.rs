@@ -27,6 +27,52 @@ pub(crate) fn shutdown_ready() -> bool {
 #[path = "server_request/tests.rs"]
 mod tests;
 
+pub(crate) fn toggle_mode(state: &State, session: u64, feedback: ModeFeedback) -> Reply {
+    let _started = crate::sync_rerank::request_start();
+    // 会话不存在(焦点在桌面、设置窗这类没有掠影会话的窗口,active 已被
+    // Focus{false} 清零)时工具栏与全局热键仍要能切模式:只翻全局位并
+    // 遍历所有存活会话,新会话上线时跟随(current_mode)。
+    if state.session(session).is_none() {
+        set_global_mode(
+            state,
+            !state.chinese.load(Ordering::Relaxed),
+            None,
+            feedback,
+        );
+        return neutral(state);
+    }
+    state.activate(session);
+    let Some(handle) = state.session(session) else {
+        return neutral(state);
+    };
+    let caret = handle.published();
+    let caret = caret.view.caret.filter(|_| caret.composing);
+    let reply = handle.with(state, |s| {
+        let carried = s.ui_reply.take();
+        let before_rev = s.engine.revision();
+        let events = s.engine.process(Key::Shift);
+        if let Some(memory) = &mut s.neural_memory {
+            memory.confirm(None, &events, false);
+        }
+        // 组合被落定时动作也随之撤销,避免下一次组合用旧触发词注入。
+        sync_action(state, s);
+        if s.engine.revision() != before_rev {
+            crate::sync_rerank::apply(state, session, s);
+        }
+        let mut reply = reply_from(s, &events);
+        if let Some(carried) = carried {
+            let mut commits = carried.commits;
+            commits.extend(reply.commits);
+            reply.commits = commits;
+        }
+        refresh_view(s);
+        fill_view(&mut reply, &s.view);
+        reply
+    });
+    set_global_mode(state, reply.chinese, caret, feedback);
+    reply
+}
+
 pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
     match req {
         Request::Hello { session, host } => {
@@ -312,49 +358,11 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 reply
             });
             if let Some((chinese, caret)) = switched {
-                set_global_mode(state, chinese, caret);
+                set_global_mode(state, chinese, caret, ModeFeedback::Badge);
             }
             reply
         }
-        Request::ToggleMode { session } => {
-            // 会话不存在(焦点在桌面、设置窗这类没有掠影会话的窗口,active 已被
-            // Focus{false} 清零)时工具栏与全局热键仍要能切模式:只翻全局位并
-            // 遍历所有存活会话,新会话上线时跟随(current_mode)。
-            if state.session(session).is_none() {
-                set_global_mode(state, !state.chinese.load(Ordering::Relaxed), None);
-                return neutral(state);
-            }
-            state.activate(session);
-            let Some(handle) = state.session(session) else {
-                return neutral(state);
-            };
-            let caret = handle.published();
-            let caret = caret.view.caret.filter(|_| caret.composing);
-            let reply = handle.with(state, |s| {
-                let carried = s.ui_reply.take();
-                let before_rev = s.engine.revision();
-                let events = s.engine.process(Key::Shift);
-                if let Some(memory) = &mut s.neural_memory {
-                    memory.confirm(None, &events, false);
-                }
-                // 组合被落定时动作也随之撤销,避免下一次组合用旧触发词注入。
-                sync_action(state, s);
-                if s.engine.revision() != before_rev {
-                    crate::sync_rerank::apply(state, session, s);
-                }
-                let mut reply = reply_from(s, &events);
-                if let Some(carried) = carried {
-                    let mut commits = carried.commits;
-                    commits.extend(reply.commits);
-                    reply.commits = commits;
-                }
-                refresh_view(s);
-                fill_view(&mut reply, &s.view);
-                reply
-            });
-            set_global_mode(state, reply.chinese, caret);
-            reply
-        }
+        Request::ToggleMode { session } => toggle_mode(state, session, ModeFeedback::Badge),
         Request::Sync { session } => {
             let Some(reply) = state.with_session(session, |s| {
                 let mut reply = s.ui_reply.take().unwrap_or_default();
@@ -458,7 +466,7 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 fill_view(&mut reply, &s.view);
                 reply
             });
-            set_global_mode(state, chinese, caret);
+            set_global_mode(state, chinese, caret, ModeFeedback::Badge);
             reply
         }
         Request::ToggleFullwidth { session } => {

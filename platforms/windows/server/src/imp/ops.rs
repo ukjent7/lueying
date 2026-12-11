@@ -101,8 +101,18 @@ pub(crate) fn switch_mode(s: &mut Session, chinese: bool) -> Vec<Event> {
     }
 }
 
+pub(crate) enum ModeFeedback {
+    Badge,
+    Toolbar,
+}
+
 /// 中/英是全局状态:一个应用里切了,所有会话与之后的候选窗都跟着变。
-pub(crate) fn set_global_mode(state: &State, chinese: bool, caret: Option<(i32, i32, i32, i32)>) {
+pub(crate) fn set_global_mode(
+    state: &State,
+    chinese: bool,
+    caret: Option<(i32, i32, i32, i32)>,
+    feedback: ModeFeedback,
+) {
     let changed = state.chinese.swap(chinese, Ordering::Relaxed) != chinese;
     let target = if chinese {
         Mode::Chinese
@@ -143,8 +153,23 @@ pub(crate) fn set_global_mode(state: &State, chinese: bool, caret: Option<(i32, 
         touch_view(state);
     }
     if changed {
-        // 只给用户主动切换做徽标;焦点同步、同值 SetMode 不弹。
-        show_hud(state, if chinese { "中" } else { "英" }, caret);
+        match feedback {
+            ModeFeedback::Badge => show_hud(state, if chinese { "中" } else { "英" }, caret),
+            ModeFeedback::Toolbar => {
+                // 按钮自己显示新模式。上一回键盘切换的中英徽标也应消失。
+                let dismissed = state
+                    .mode_hud
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take_if(|hud| matches!(hud.label, "中" | "英"))
+                    .is_some();
+                if dismissed {
+                    touch_hud(state);
+                } else {
+                    crate::ui::kick_toolbar();
+                }
+            }
+        }
     }
 }
 

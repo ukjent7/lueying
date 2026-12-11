@@ -1,5 +1,6 @@
 //! 中英、全半与标点切换的短暂反馈。透明、无焦点的 Rune 浮层。
 
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -7,9 +8,10 @@ use std::time::Duration;
 use lueying_render::{badge, panel};
 use lueying_server::theme;
 use rune::{
-    Curve, Cx, El, KeyPolicy, OverlayHandle, OverlayInput, OverlayOptions, OverlaySpec, TextStyle,
-    Transition, Tx, el, text,
+    Curve, Cx, Easing, El, KeyPolicy, OverlayHandle, OverlayInput, OverlayOptions, OverlaySpec,
+    TextStyle, Transition, Tx, el, text,
 };
+use rune_motion::Animated;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -26,6 +28,7 @@ const HALF_TURN: Duration = Duration::from_millis(EXIT.as_millis() as u64 / 2);
 const CENTER_SCALE: f32 = 2.0;
 const CENTER_FILL: f32 = 0.76;
 const CARET_FILL: f32 = 0.94;
+const CARD_BORDER: f32 = 1.0;
 
 type Rect = (i32, i32, i32, i32);
 static HANDLE: OnceLock<OverlayHandle<BadgeHud>> = OnceLock::new();
@@ -58,11 +61,49 @@ struct Anchor {
     label: &'static str,
 }
 
-#[derive(Clone, Copy)]
-enum Turn {
-    Rest,
-    Prepare(&'static str),
-    TowardEdge { next: &'static str, at_edge: f64 },
+struct Card {
+    labels: [&'static str; 2],
+    rotation: Animated<f32>,
+}
+
+impl Card {
+    fn new(label: &'static str, effects: bool, now: f64) -> Self {
+        let mut rotation = Animated::new(if effects { FRAC_PI_4 } else { 0.0 });
+        rotation.animate_to(
+            0.0,
+            Curve::tween(HALF_TURN.as_secs_f32(), Easing::EASE_OUT),
+            now,
+        );
+        Self {
+            labels: [label; 2],
+            rotation,
+        }
+    }
+
+    fn turn_to(&mut self, label: &'static str, now: f64) {
+        let visible = Self::side(self.rotation.sample(now));
+        let target = if self.labels[visible] == label {
+            visible
+        } else {
+            1 - visible
+        };
+        self.labels[target] = label;
+        self.rotation.animate_to(
+            target as f32 * PI,
+            Curve::tween_proportional((2 * HALF_TURN).as_secs_f32(), Easing::EASE_IN_OUT),
+            now,
+        );
+    }
+
+    fn side(angle: f32) -> usize {
+        usize::from(angle >= FRAC_PI_2)
+    }
+
+    fn face(&self, angle: f32) -> (&'static str, f32) {
+        let side = Self::side(angle);
+        // 转过中线后展示反面自己的正向字形。
+        (self.labels[side], angle - side as f32 * PI)
+    }
 }
 
 pub(super) struct BadgeHud {
@@ -71,8 +112,9 @@ pub(super) struct BadgeHud {
     anchor: Option<Anchor>,
     resolved: Option<(&'static str, Option<Rect>)>,
     style: Style,
-    face: Option<&'static str>,
-    turn: Turn,
+    card: Option<Card>,
+    opacity: Animated<f32>,
+    frame_at: f64,
     shown_at: Option<f64>,
     appearance: theme::Appearance,
     accent: usize,
@@ -88,8 +130,9 @@ impl BadgeHud {
             anchor: None,
             resolved: None,
             style: Style::Caret,
-            face: None,
-            turn: Turn::Rest,
+            card: None,
+            opacity: Animated::new(0.0),
+            frame_at: 0.0,
             shown_at: None,
             appearance: theme::Appearance::of_system(),
             accent: 0,
@@ -114,92 +157,69 @@ impl BadgeHud {
     }
 
     fn show_face(&mut self, label: &'static str, now: f64, tx: &mut Tx) {
+        self.frame_at = now;
         self.shown_at = Some(now);
-        self.turn = match (self.effects, self.face, self.turn) {
-            (false, _, _) => {
-                self.face = Some(label);
-                tx.instant();
-                Turn::Rest
-            }
-            (true, None, _) => {
-                self.face = Some(previous_face(label));
-                Turn::Prepare(label)
-            }
-            (true, Some(face), _) if face == label => {
-                tx.animated();
-                Turn::Rest
-            }
-            (true, _, Turn::TowardEdge { at_edge, .. }) => Turn::TowardEdge {
-                next: label,
-                at_edge,
-            },
-            (true, _, _) => Turn::TowardEdge {
-                next: label,
-                at_edge: now + HALF_TURN.as_secs_f64(),
-            },
-        };
-        if self.effects {
-            tx.animated();
+        if !self.effects {
+            self.card = Some(Card::new(label, false, now));
+            self.opacity.set(1.0);
+            tx.instant();
+            return;
         }
+        if let Some(card) = &mut self.card {
+            card.turn_to(label, now);
+        } else {
+            self.card = Some(Card::new(label, true, now));
+        }
+        self.opacity.animate_to(
+            1.0,
+            Curve::tween(HALF_TURN.as_secs_f32(), Easing::EASE_OUT),
+            now,
+        );
     }
 
     fn step(&mut self, now: f64, tx: &mut Tx) -> bool {
         let Some(at) = self.shown_at else {
             return false;
         };
-        if now >= at + (HOLD + EXIT).as_secs_f64() {
-            self.shown_at = None;
-            self.face = None;
-            self.turn = Turn::Rest;
-            if let Some(handle) = HANDLE.get() {
-                handle.hide();
-            }
-            return false;
+        let fade_at = at + HOLD.as_secs_f64();
+        let end = if self.effects {
+            at + (HOLD + EXIT).as_secs_f64()
+        } else {
+            fade_at
+        };
+        if now >= end {
+            self.hide();
+            return true;
         }
-        if now >= at + HOLD.as_secs_f64() {
-            tx.wake_at(at + (HOLD + EXIT).as_secs_f64());
-            if self.face.take().is_some() {
-                self.turn = Turn::Rest;
-                tx.animated();
-                return true;
-            }
-            return false;
+        if now >= fade_at {
+            self.opacity.animate_to(
+                0.0,
+                Curve::tween(EXIT.as_secs_f32(), Easing::EASE_IN_OUT),
+                fade_at,
+            );
+        } else {
+            tx.wake_at(fade_at);
         }
-        tx.wake_at(at + HOLD.as_secs_f64());
-        match self.turn {
-            Turn::Rest => false,
-            Turn::Prepare(next) => {
-                self.turn = Turn::TowardEdge {
-                    next,
-                    at_edge: now + HALF_TURN.as_secs_f64(),
-                };
-                tx.wake_at(now + HALF_TURN.as_secs_f64());
-                tx.animated();
-                true
-            }
-            Turn::TowardEdge { next, at_edge } if now >= at_edge => {
-                self.face = Some(next);
-                self.turn = Turn::Rest;
-                tx.animated();
-                true
-            }
-            Turn::TowardEdge { at_edge, .. } => {
-                tx.wake_at(at_edge);
-                false
-            }
+        let settles_at = self
+            .card
+            .as_ref()
+            .map_or(f64::NEG_INFINITY, |card| card.rotation.settle_time())
+            .max(self.opacity.settle_time());
+        if now < settles_at {
+            tx.wake_after(Duration::ZERO);
         }
+        let changed = self.frame_at < settles_at;
+        self.frame_at = now;
+        changed
     }
-}
 
-fn previous_face(label: &'static str) -> &'static str {
-    match label {
-        "中" => "英",
-        "英" => "中",
-        "全" => "半",
-        "半" => "全",
-        "，。" => ",.",
-        ",." => "，。",
-        _ => label,
+    fn hide(&mut self) {
+        self.shown_at = None;
+        self.card = None;
+        self.opacity.set(0.0);
+        if let Some(handle) = HANDLE.get() {
+            handle.hide();
+        }
     }
 }
 
@@ -337,7 +357,7 @@ fn start_anchor(s: &mut BadgeHud, hud: ModeHud, now: f64) {
                                 return;
                             }
                             let waiting = s.anchor.take().is_some();
-                            let showing = s.shown_at.is_some();
+                            let showing = s.card.is_some();
                             if !waiting && !showing && s.resolved.is_none() {
                                 return;
                             }
@@ -463,7 +483,11 @@ fn badge_poll(s: &mut BadgeHud, now: f64, tx: &mut Tx) -> bool {
         s.anchor = None;
         s.resolved = None;
         let hud = *s.state.mode_hud.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(hud) = hud.filter(|hud| hud.foreground == foreground()) {
+        let Some(hud) = hud else {
+            s.hide();
+            return false;
+        };
+        if hud.foreground == foreground() {
             start_anchor(s, hud, now);
         }
     }
@@ -489,10 +513,6 @@ fn badge_poll(s: &mut BadgeHud, now: f64, tx: &mut Tx) -> bool {
             handle.set_placement(Some(super::rune::placement_rect(rect, dpi)));
             handle.show();
         }
-        if matches!(s.turn, Turn::Prepare(_)) {
-            tx.wake_at(now);
-            return true;
-        }
         s.step(now, tx);
         return true;
     }
@@ -500,12 +520,17 @@ fn badge_poll(s: &mut BadgeHud, now: f64, tx: &mut Tx) -> bool {
 }
 
 fn badge_view(s: &BadgeHud, cx: &mut Cx<BadgeHud>) -> El {
-    cx.reduced_motion(cx.system_reduced_motion());
-    let Some(face) = s.face else { return el() };
+    let reduced = cx.system_reduced_motion();
+    cx.reduced_motion(reduced);
+    let Some(card) = &s.card else { return el() };
+    let target = card.rotation.target();
+    let (face, angle) = card.face(if reduced {
+        target
+    } else {
+        card.rotation.sample(s.frame_at)
+    });
     let colors = theme::colors_with(s.appearance, s.accent);
     let (w, h) = s.style.size();
-    let closing = matches!(s.turn, Turn::TowardEdge { .. });
-    let border = 1.0;
     let radius = (badge::RADIUS * s.style.scale()).min(panel::capsule_radius(w, h));
     let fill = theme::srgb(colors.bg).alpha(
         if s.transparency && s.appearance != theme::Appearance::HighContrast {
@@ -518,46 +543,65 @@ fn badge_view(s: &BadgeHud, cx: &mut Cx<BadgeHud>) -> El {
         },
     );
     let ink = theme::srgb(colors.text);
-    let curve = Curve::ease_in_out(HALF_TURN.as_secs_f32());
-    let face_plate = super::material::rounded_surface(
-        el().key("card").w(if closing { border } else { w }).h(h),
-        radius,
-    )
-    .frame_motion(curve)
-    .fill(fill)
-    .border(border, theme::srgb(colors.border))
-    .transition(Transition::none());
-    let glyph = text(face)
-        .key("glyph")
-        .font(TextStyle::new(badge::TEXT_SIZE * s.style.scale(), 600.0))
-        .color(ink)
-        .scale(if closing { 0.0 } else { 1.0 })
-        .scale_motion(curve)
-        .transition(Transition::none())
-        .a11y_hidden();
+    // 牌面沿原地收窄，字随之淡隐。直接画卡片和文字，省掉整卡的中间纹理。
+    let width_scale = angle.cos().max(0.0);
+    let width = width_scale * w;
+    let border = theme::srgb(colors.border);
+    let font_size = badge::TEXT_SIZE * s.style.scale();
+    let label_space =
+        (font_size * face.chars().count() as f32 + 2.0 * CARD_BORDER).min(w - CARD_BORDER);
+    let label_opacity = ((width - label_space) / (w - label_space)).clamp(0.0, 1.0);
+    let face_plate = if width <= CARD_BORDER {
+        // 正对卡边时仍能看见描边的厚度，跨到另一面时不会整张闪空。
+        el().size(CARD_BORDER, h)
+            .radius(CARD_BORDER / 2.0)
+            .fill(border)
+    } else {
+        super::material::rounded_surface(el().size(width, h).center(), radius)
+            .fill(fill)
+            .border(CARD_BORDER, border)
+            .child(
+                el().size(width, h).clip_x().child(
+                    el().absolute((width - w) / 2.0, 0.0)
+                        .size(w, h)
+                        .center()
+                        .child(
+                            text(face)
+                                .font(TextStyle::new(font_size, 600.0))
+                                .color(ink)
+                                .opacity(label_opacity)
+                                .opacity_motion(Curve::Instant)
+                                .transition(Transition::none())
+                                .a11y_hidden(),
+                        ),
+                ),
+            )
+    };
     el().size(w, h)
+        .center()
         .key("mode-hud")
         .role("status")
-        .label_static(face)
-        .transition(Transition::opacity())
+        .label_static(card.labels[Card::side(target)])
+        .opacity(s.opacity.sample(s.frame_at))
+        .opacity_motion(Curve::Instant)
+        .transition(Transition::none())
         .child(
-            el().absolute(0.0, 0.0)
-                .size(w, h)
-                .center()
-                .child(face_plate),
+            face_plate
+                .key("card")
+                .frame_motion(Curve::Instant)
+                .transition(Transition::none()),
         )
-        .child(el().absolute(0.0, 0.0).size(w, h).center().child(glyph))
 }
 
 #[cfg(debug_assertions)]
 pub(crate) fn snap(scene: &str, output: String, frames: String) -> Result<(), String> {
-    fn poll(s: &mut BadgeHud, now: f64, tx: &mut Tx) -> bool {
-        if s.serial == 0 && now >= 0.25 {
-            s.serial = 1;
-            s.show_face("英", now, tx);
-            if matches!(s.turn, Turn::Prepare(_)) {
-                tx.wake_at(now);
-            }
+    fn shot(s: &mut BadgeHud, now: f64, tx: &mut Tx, cues: &[(f64, &'static str)]) -> bool {
+        if let Some(&(at, label)) = cues.get(s.serial as usize)
+            && now >= at
+        {
+            s.serial += 1;
+            s.show_face(label, now, tx);
+            s.step(now, tx);
             return true;
         }
         s.step(now, tx)
@@ -574,6 +618,11 @@ pub(crate) fn snap(scene: &str, output: String, frames: String) -> Result<(), St
         theme::Appearance::Dark
     };
     s.effects = scene != "reduced";
+    let poll: fn(&mut BadgeHud, f64, &mut Tx) -> bool = match scene {
+        "turn" => |s, now, tx| shot(s, now, tx, &[(0.25, "英"), (0.50, "中")]),
+        "reverse" => |s, now, tx| shot(s, now, tx, &[(0.25, "英"), (0.50, "中"), (0.60, "英")]),
+        _ => |s, now, tx| shot(s, now, tx, &[(0.25, "英")]),
+    };
     let spec = rune::AppSpec {
         families: ("Noto Sans SC", "Noto Sans SC"),
         poll: Some(poll),
@@ -656,37 +705,48 @@ mod tests {
     }
 
     #[test]
-    fn card_turns_at_the_edge_and_can_reverse_before_changing_face() {
-        let mut state = BadgeHud::new(crate::imp::visual_state());
-        state.effects = true;
-        state.appearance = theme::Appearance::Dark;
-        state.face = Some("中");
-        let (width, height) = state.style.size();
-        let mut rt = rune::Runtime::new(
-            state,
-            badge_view,
-            (width, height),
-            rune::Env::new(true, 1.0),
+    fn card_changes_face_at_the_edge_and_reverses_from_the_current_angle() {
+        let mut card = Card::new("中", false, 0.0);
+        let half = HALF_TURN.as_secs_f64();
+        card.turn_to("英", 0.0);
+        let turning = card.rotation.sample(half / 2.0);
+        assert!(turning > 0.0 && turning < FRAC_PI_2);
+        assert_eq!(card.face(turning).0, "中");
+
+        card.turn_to("中", half / 2.0);
+        assert!((card.rotation.sample(half / 2.0) - turning).abs() < f32::EPSILON);
+        assert_eq!(card.rotation.sample(2.0 * half), 0.0);
+
+        card.turn_to("英", 2.0 * half);
+        assert_eq!(card.face(card.rotation.sample(2.5 * half)).0, "中");
+        assert_eq!(card.face(card.rotation.sample(3.5 * half)).0, "英");
+        assert_eq!(card.face(card.rotation.sample(5.0 * half)), ("英", 0.0));
+    }
+
+    #[test]
+    fn first_badge_shows_new_label_and_fades_without_cutting_off() {
+        let mut badge = BadgeHud::new(crate::imp::visual_state());
+        badge.effects = true;
+        let mut tx = Tx::default();
+        badge.show_face("英", 0.0, &mut tx);
+        let card = badge.card.as_ref().unwrap();
+        assert_eq!(card.face(card.rotation.sample(0.0)), ("英", FRAC_PI_4));
+        assert_eq!(
+            card.face(card.rotation.sample(HALF_TURN.as_secs_f64())),
+            ("英", 0.0)
         );
-        rt.frame(0.0);
-        rt.update(|s, tx| s.show_face("英", 0.0, tx));
-        rt.frame(HALF_TURN.as_secs_f64() / 2.0);
-        let [x, _, w, _] = rt.presented("card").unwrap().0;
-        assert!(w > 1.0 && w < width, "card width {w}");
-        assert!((x + w / 2.0 - width / 2.0).abs() <= 1.0);
-        assert_eq!(rt.state.face, Some("中"));
-        rt.update(|s, tx| s.show_face("中", HALF_TURN.as_secs_f64() / 2.0, tx));
-        rt.frame(HALF_TURN.as_secs_f64());
-        assert_eq!(rt.state.face, Some("中"));
-        assert!((rt.presented("card").unwrap().0[2] - width).abs() <= 1.0);
-        rt.update(|s, tx| s.show_face("英", 0.25, tx));
-        rt.frame(HALF_TURN.as_secs_f64());
-        assert!(rt.presented("card").unwrap().0[2] <= 2.0);
-        rt.update(|s, tx| {
-            s.step(0.25 + HALF_TURN.as_secs_f64(), tx);
-        });
-        rt.frame(HALF_TURN.as_secs_f64());
-        assert_eq!(rt.state.face, Some("英"));
-        assert!((rt.presented("card").unwrap().0[2] - width).abs() <= 1.0);
+
+        let fade = HOLD.as_secs_f64();
+        let end = fade + EXIT.as_secs_f64();
+        let mid = f64::midpoint(fade, end);
+        assert!(badge.step(mid, &mut tx));
+        let alpha = badge.opacity.sample(mid);
+        assert!(alpha > 0.0 && alpha < 1.0);
+        badge.show_face("中", mid, &mut tx);
+        assert!((badge.opacity.sample(mid) - alpha).abs() < f32::EPSILON);
+        let new_end = mid + (HOLD + EXIT).as_secs_f64();
+        assert!(badge.step(new_end, &mut tx));
+        assert!(badge.card.is_none());
+        assert_eq!(badge.opacity.sample(new_end), 0.0);
     }
 }

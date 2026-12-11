@@ -5,9 +5,12 @@ use lueying_render::toolbar;
 use lueying_server::theme;
 use rune::{Color, El, el};
 
-/// 月面暖色在按钮大小内落到釉面，向四周收尽。
-pub(super) fn ceramic_reflection(size: f32) -> El {
+pub(super) const DISC_DIAMETER_RATIO: f32 = 0.62;
+
+/// 暖光随可见月面增亮，从月盘边缘向按钮边缘收尽。
+pub(super) fn moon_glow(moon: toolbar::MoonIllumination, size: f32) -> El {
     let radius = size * 0.5;
+    let warm = theme::srgb_alpha(0xfac738, 0.16 * moon.emitting_area_ratio);
     el().absolute(0.0, 0.0)
         .size(size, size)
         .radius(radius)
@@ -15,7 +18,8 @@ pub(super) fn ceramic_reflection(size: f32) -> El {
             [0.5, 0.5],
             radius,
             [
-                (0.0, theme::srgb_alpha(0xfac738, 0.16)),
+                (0.0, warm),
+                (DISC_DIAMETER_RATIO, warm),
                 (1.0, Color::TRANSPARENT),
             ],
         )
@@ -25,7 +29,7 @@ pub(super) fn ceramic_reflection(size: f32) -> El {
 /// 玻璃上的月亮轮廓:扩大真实月盘、收窄影圆后挖空,留下的只是贴着
 /// 可见弯月外沿的一圈深色描边;缺月部分保持透明,不再垫黑整盘。
 pub(super) fn moon_outline(moon: toolbar::MoonIllumination, size: f32, scale: f32) -> El {
-    let r = size * 0.62 / 2.0;
+    let r = size * DISC_DIAMETER_RATIO / 2.0;
     let edge = 0.85 * scale;
     let rr = r + edge;
     let at = size * 0.5 - rr;
@@ -47,7 +51,7 @@ pub(super) fn moon_el(
     high_contrast: bool,
     palette: Palette,
 ) -> El {
-    let d = box_size * 0.62;
+    let d = box_size * DISC_DIAMETER_RATIO;
     let r = d / 2.0;
     let at = (box_size - d) / 2.0;
     let yellow = theme::srgb(0xfac738);
@@ -55,13 +59,17 @@ pub(super) fn moon_el(
     let disc = if high_contrast {
         disc.fill(theme::srgb(palette.text))
     } else {
+        // 月牙的高光贴着亮区，满月时回到盘心并提亮整个盘面。
+        let center = 0.5 + moon.centroid_offset * toolbar::FRAC_1_SQRT_2 / d;
+        let highlight = theme::srgb(0xffe9a0);
+        let lit = moon.emitting_area_ratio;
         disc.fill(yellow).radial_gradient(
-            [0.64, 0.68],
+            [center, center],
             d,
             [
-                (0.0, theme::srgb(0xffe9a0)),
-                (0.38, yellow),
-                (1.0, theme::srgb(0xc1871e)),
+                (0.0, highlight),
+                (0.38, yellow.mix(highlight, lit)),
+                (1.0, theme::srgb(0xc1871e).mix(yellow, lit)),
             ],
         )
     };
