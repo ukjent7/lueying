@@ -1,0 +1,82 @@
+name: Determine CI scope
+description: Classify the commit diff into docs, core, UI-cost, packaging, E2E, Windows, or full scenarios
+
+inputs:
+  force-full:
+    description: Force a full run (release, schedule, manual dispatch, or global change)
+    required: false
+    default: "false"
+  base-sha:
+    description: Optional explicit baseline commit
+    required: false
+    default: ""
+
+outputs:
+  docs_only:
+    value: ${{ steps.scope.outputs.docs_only }}
+  core:
+    value: ${{ steps.scope.outputs.core }}
+  ui_cost:
+    value: ${{ steps.scope.outputs.ui_cost }}
+  packaging:
+    value: ${{ steps.scope.outputs.packaging }}
+  win_e2e:
+    value: ${{ steps.scope.outputs.win_e2e }}
+  windows:
+    value: ${{ steps.scope.outputs.windows }}
+  full:
+    value: ${{ steps.scope.outputs.full }}
+
+runs:
+  using: composite
+  steps:
+    - name: Classify changed paths
+      id: scope
+      shell: bash
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        REF_NAME: ${{ github.ref_name }}
+        HEAD_SHA: ${{ github.sha }}
+        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        PUSH_BEFORE: ${{ github.event.before }}
+        FORCE_FULL: ${{ inputs.force-full }}
+        BASE_SHA: ${{ inputs.base-sha }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        if [ "$FORCE_FULL" = "true" ] || [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ] || [[ "$GITHUB_REF" = refs/tags/* ]]; then
+          python "${{ github.action_path }}/../../../tools/ci_scope.py" --full
+          exit 0
+        fi
+        head="${HEAD_SHA:-$(git rev-parse HEAD)}"
+        base="$BASE_SHA"
+        if [ -z "$base" ] && [ -n "${PR_BASE_SHA:-}" ] && git cat-file -e "$PR_BASE_SHA^{commit}" 2>/dev/null; then
+          # PR 的默认检出是 refs/pull/N/merge;事件 base.sha 是它的第一父提交,
+          # 直接比较事件 base 与实际测试的 merge commit。
+          base="$PR_BASE_SHA"
+        fi
+        if [ -z "$base" ] && [ "$EVENT_NAME" = "push" ] && [ "$REF_NAME" = "main" ]; then
+          # 以最近一次成功且是 HEAD 祖先的 main CI 提交为基准;这样被取消的推送
+          # 或合并推送带过的改动不会漏测。
+          if command -v gh >/dev/null 2>&1 && [ -n "${GH_TOKEN:-}" ]; then
+            while IFS= read -r candidate; do
+              [ -z "$candidate" ] && continue
+              [ "$candidate" = "$head" ] && continue
+              if git cat-file -e "$candidate^{commit}" 2>/dev/null &&
+                 git merge-base --is-ancestor "$candidate" "$head"; then
+                base="$candidate"
+                break
+              fi
+            done < <(gh run list --workflow ci.yml --branch main --event push --status success \
+              --limit 50 --json headSha --jq '.[].headSha' 2>/dev/null || true)
+          fi
+          if [ -z "$base" ] && [ -n "${PUSH_BEFORE:-}" ] && [[ ! "$PUSH_BEFORE" =~ ^0+$ ]] &&
+             git cat-file -e "$PUSH_BEFORE^{commit}" 2>/dev/null; then
+            base="$PUSH_BEFORE"
+          fi
+        fi
+        if [ -n "$base" ]; then
+          python "${{ github.action_path }}/../../../tools/ci_scope.py" --base "$base" --head "$head"
+        else
+          python "${{ github.action_path }}/../../../tools/ci_scope.py" --full
+        fi

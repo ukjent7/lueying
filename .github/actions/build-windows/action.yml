@@ -1,0 +1,118 @@
+name: Build Windows release inputs
+description: Build the unsigned product, TSF, harness, xtask and Wasm files shared by main and tag runs
+
+inputs:
+  assert-imports:
+    description: Assert that the resident server never imports WinHTTP/WinINet and settings imports crypt32
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    # The pinned fork keeps compiled dependencies outside target/. main saves one
+    # entry per toolchain/lockfile; PR, tag and windows-test runs only restore it.
+    - name: Restore Cargo fork shared dependencies (read-only)
+      if: github.ref != 'refs/heads/main'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cargo/targets/shared-deps
+        key: windows-shared-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'tools/cargo_fork.py') }}
+    - name: Restore and save Cargo fork shared dependencies
+      if: github.ref == 'refs/heads/main'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cargo/targets/shared-deps
+        key: windows-shared-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'tools/cargo_fork.py') }}
+
+    # 20261207 的 windows-2025-vs2026 镜像随 Git 2.56.1.windows.2 掉了 unzip,
+    # wasm-tools 的 Windows 发布包是 zip(actions/runner-images#15504)。
+    - name: Ensure unzip is available
+      shell: pwsh
+      run: |
+        if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+          choco install unzip --yes --no-progress
+        }
+
+    - name: Install wasm-tools
+      uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      with:
+        tool: wasm-tools
+
+    - name: Build official Wasm components
+      shell: pwsh
+      run: |
+        $PSNativeCommandUseErrorActionPreference = $true
+        python tools/build_wasm.py official
+
+    - name: Build fixture-a component
+      shell: pwsh
+      run: |
+        $PSNativeCommandUseErrorActionPreference = $true
+        python tools/build_wasm.py fixture-a
+        "LUEYING_SELFTEST_WASM=$PWD/target/fixture-a.wasm" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+    # ARM64 安装被 lueying.iss 明确拒绝:ARM64 与 x64 共用同一份 64 位注册表
+    # 视图,原生宿主能加载的 TSF 得做成 ARM64X DLL,目前没有。这里仍做真实
+    # 链接而不只是 check,保证该目标随时可产出可用的原生 DLL。
+    - name: Build ARM64 TSF
+      shell: bash
+      env:
+        RUSTFLAGS: -C target-feature=+crt-static
+      run: |
+        rustup target add aarch64-pc-windows-msvc
+        cargo build --release -p lueying-tsf --target aarch64-pc-windows-msvc --locked
+
+    # One Cargo invocation builds the four release products; the helper locates
+    # each exact filename in the compiler-artifact messages.
+    - name: Build release products
+      shell: bash
+      run: |
+        python tools/cargo_artifact.py \
+          --artifact lueying-server.exe=target/release/lueying-server.exe \
+          --artifact lueying-settings.exe=target/release/lueying-settings.exe \
+          --artifact lueying-ext-host.exe=target/release/lueying-ext-host.exe \
+          --artifact lueying-user.exe=target/release/lueying-user.exe \
+          -- --release --locked -p lueying-server -p lueying-settings -p lueying-ext-host -p lueying-installer
+
+    # TSF DLL 装在宿主进程里,必须静态链接 CRT(见 .cargo/config.toml),
+    # 显式目标三元组与 RUSTFLAGS 保留各架构的产物。
+    - name: Build x64 TSF with static CRT
+      shell: bash
+      env:
+        RUSTFLAGS: -C target-feature=+crt-static
+      run: |
+        python tools/cargo_artifact.py --output target/release/lueying_tsf.dll lueying_tsf.dll -- \
+          --release --locked -p lueying-tsf --target x86_64-pc-windows-msvc
+
+    - name: Build Windows E2E harness
+      shell: bash
+      run: |
+        python tools/cargo_artifact.py --output target/release/lueying-win-e2e.exe lueying-win-e2e.exe -- \
+          --release --locked -p lueying-win-e2e
+
+    - name: Build xtask
+      shell: bash
+      run: |
+        python tools/cargo_artifact.py --output target/release/xtask.exe xtask.exe -- \
+          --release --locked -p xtask
+
+    # 常驻进程不联网的可证明约束:按键、词库与候选窗都在 lueying-server 手里,它的
+    # 导入表不得出现 WinHTTP/WinINet。联网只在两处:设置窗(更新、扩展商店)与扩展宿主。
+    # 反向对照:设置窗的导入表必须能找到 crypt32(HTTPS 证书链经系统证书库校验)。
+    - name: Assert process import tables
+      if: inputs.assert-imports == 'true'
+      shell: pwsh
+      run: |
+        $objdump = "C:\Program Files\LLVM\bin\llvm-objdump.exe"
+        $server = & $objdump -x target/release/lueying-server.exe | Select-String -Pattern 'winhttp|wininet'
+        if ($LASTEXITCODE -ne 0) { throw "llvm-objdump 读取 lueying-server.exe 失败" }
+        if ($server) {
+          $server | ForEach-Object { Write-Host $_ }
+          throw "lueying-server.exe 的导入表出现 WinHTTP/WinINet,常驻进程联网约束被破坏"
+        }
+        $settings = & $objdump -x target/release/lueying-settings.exe | Select-String -Pattern 'crypt32'
+        if ($LASTEXITCODE -ne 0) { throw "llvm-objdump 读取 lueying-settings.exe 失败" }
+        if (-not $settings) {
+          throw "lueying-settings.exe 的导入表没有 crypt32:更新与扩展商店的联网路径丢了,断言失去对照"
+        }
