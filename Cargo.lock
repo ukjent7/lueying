@@ -2356,6 +2356,7 @@ dependencies = [
  "rayon",
  "rune",
  "rune-fx",
+ "rune-motion",
  "rune-text",
  "serde",
  "serde_json",

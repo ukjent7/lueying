@@ -2,17 +2,18 @@
 //! 右键菜单打开设置。Win10/11 的输入指示器只认这个按钮,写好转换模式
 //! compartment 不会自动出现中英状态。
 
-use std::ffi::c_void;
 use std::rc::Rc;
 
 use lueying_protocol::Request;
 use windows::Win32::Foundation::{COLORREF, E_FAIL, E_INVALIDARG, E_NOINTERFACE, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateBitmap, CreateCompatibleBitmap,
-    CreateCompatibleDC, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER,
-    DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FW_BOLD, FillRect, GetDC,
-    HGDIOBJ, OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACKNESS, CLIP_DEFAULT_PRECIS,
+    CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject,
+    DrawTextW, FW_BOLD, GdiFlush, HDC, OUT_DEFAULT_PRECIS, PatBlt, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT,
 };
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::TextServices::{
     GUID_LBI_INPUTMODE, ITfLangBarItem_Impl, ITfLangBarItemButton, ITfLangBarItemButton_Impl,
     ITfLangBarItemMgr, ITfLangBarItemSink, ITfMenu, ITfSource, ITfSource_Impl, ITfThreadMgr,
@@ -23,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ICONINFO, MB_ICONINFORMATION, MB_OK, MF_SEPARATOR, MF_STRING, MessageBoxW, TPM_NONOTIFY,
     TPM_RETURNCMD, TrackPopupMenu,
 };
-use windows::core::{BOOL, BSTR, GUID, HSTRING, Interface, PCWSTR, Ref, Result, implement};
+use windows::core::{BOOL, BSTR, GUID, HSTRING, Interface, PCWSTR, Ref, Result, implement, w};
 
 use crate::apartment::ApartmentState;
 use crate::log;
@@ -263,32 +264,92 @@ impl ITfSource_Impl for ModeButton_Impl {
     }
 }
 
-/// 16×16 模式图标:圆角色块上写「中 / 英 / A」。
+const ICON_SIZE: i32 = 16;
+
+/// 任务栏跟随 Windows 模式,而不是应用模式。
+fn taskbar_is_dark() -> bool {
+    let mut light = 0u32;
+    let mut size = std::mem::size_of_val(&light) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(std::ptr::addr_of_mut!(light).cast()),
+            Some(&mut size),
+        )
+    };
+    !status.is_ok() || light == 0
+}
+
+/// 透明模式图标,只显示「中 / 英 / A」。
 fn icon(label: &str) -> Option<HICON> {
-    let background = if label == "中" { 0x2f6fed } else { 0x70707a };
     unsafe {
-        let screen = GetDC(None);
-        if screen.is_invalid() {
-            return None;
-        }
-        let memory = CreateCompatibleDC(Some(screen));
+        let memory = CreateCompatibleDC(None);
         if memory.is_invalid() {
-            ReleaseDC(None, screen);
             return None;
         }
-        let color = CreateCompatibleBitmap(screen, 16, 16);
-        let old_bitmap = SelectObject(memory, HGDIOBJ(color.0));
-        let brush = CreateSolidBrush(COLORREF(background));
-        let rect = RECT {
-            left: 0,
-            top: 0,
-            right: 16,
-            bottom: 16,
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: ICON_SIZE,
+                biHeight: -ICON_SIZE,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
         };
-        FillRect(memory, &rect, brush);
-        SetBkMode(memory, TRANSPARENT);
-        SetTextColor(memory, COLORREF(0x00ff_ffff));
-        let face: Vec<u16> = "Microsoft YaHei".encode_utf16().chain([0]).collect();
+        let mut bits = std::ptr::null_mut();
+        let Ok(color) = CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut bits, None, 0)
+        else {
+            let _ = DeleteDC(memory);
+            return None;
+        };
+        let old_bitmap = SelectObject(memory, color.into());
+        let drawn = !old_bitmap.is_invalid() && draw_glyph(memory, label);
+        let _ = DeleteDC(memory);
+        let result = if drawn {
+            let pixels = std::slice::from_raw_parts_mut(
+                bits.cast::<[u8; 4]>(),
+                (ICON_SIZE * ICON_SIZE) as usize,
+            );
+            let white_text = taskbar_is_dark();
+            // GDI 的灰度是字形覆盖率。用它作 alpha,背景像素就完全透明。
+            for pixel in pixels {
+                let alpha = pixel[0];
+                let shade = if white_text { alpha } else { 0 };
+                *pixel = [shade, shade, shade, alpha];
+            }
+
+            // 32 位图标用 alpha 合成。CreateBitmap 仍需要 1bpp 掩码,16 像素每行一个 u16。
+            let mask_bits = [0u16; ICON_SIZE as usize];
+            let mask = CreateBitmap(ICON_SIZE, ICON_SIZE, 1, 1, Some(mask_bits.as_ptr().cast()));
+            let result = CreateIconIndirect(&ICONINFO {
+                fIcon: BOOL(1),
+                hbmMask: mask,
+                hbmColor: color,
+                ..Default::default()
+            })
+            .ok();
+            let _ = DeleteObject(mask.into());
+            result
+        } else {
+            None
+        };
+        let _ = DeleteObject(color.into());
+        result
+    }
+}
+
+fn draw_glyph(memory: HDC, label: &str) -> bool {
+    unsafe {
+        if !PatBlt(memory, 0, 0, ICON_SIZE, ICON_SIZE, BLACKNESS).as_bool() {
+            return false;
+        }
         let font = CreateFontW(
             -12,
             0,
@@ -301,40 +362,31 @@ fn icon(label: &str) -> Option<HICON> {
             DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS,
             CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
+            ANTIALIASED_QUALITY,
             u32::from(DEFAULT_PITCH.0),
-            PCWSTR(face.as_ptr()),
+            w!("Microsoft YaHei"),
         );
-        let old_font = SelectObject(memory, HGDIOBJ(font.0));
+        if font.is_invalid() {
+            return false;
+        }
+        let old_font = SelectObject(memory, font.into());
+        SetBkMode(memory, TRANSPARENT);
+        SetTextColor(memory, COLORREF(0x00ff_ffff));
         let mut text: Vec<u16> = label.encode_utf16().collect();
-        let mut text_rect = rect;
-        DrawTextW(
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: ICON_SIZE,
+            bottom: ICON_SIZE,
+        };
+        let drawn = DrawTextW(
             memory,
             &mut text,
-            &mut text_rect,
+            &mut rect,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-        );
+        ) != 0;
         SelectObject(memory, old_font);
-        let _ = DeleteObject(HGDIOBJ(font.0));
-        let _ = DeleteObject(HGDIOBJ(brush.0));
-        SelectObject(memory, old_bitmap);
-        let _ = DeleteDC(memory);
-        ReleaseDC(None, screen);
-
-        // 1bpp 全 0 掩码 = 整个图标不透明。16 像素宽的掩码按 4 字节
-        // 行对齐,16 行共 64 字节;少给会让 CreateBitmap 越界读栈。
-        let mask_bits = [0u8; 64];
-        let mask = CreateBitmap(16, 16, 1, 1, Some(mask_bits.as_ptr().cast::<c_void>()));
-        let info = ICONINFO {
-            fIcon: BOOL(1),
-            xHotspot: 0,
-            yHotspot: 0,
-            hbmMask: mask,
-            hbmColor: color,
-        };
-        let result = CreateIconIndirect(&info).ok();
-        let _ = DeleteObject(HGDIOBJ(mask.0));
-        let _ = DeleteObject(HGDIOBJ(color.0));
-        result
+        let _ = DeleteObject(font.into());
+        GdiFlush().as_bool() && drawn
     }
 }

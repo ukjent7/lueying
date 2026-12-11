@@ -57,14 +57,14 @@
 
 模式切换时优先核对当前前台输入框里的组句锚点或 Win32 插入点。自绘输入框通过既有 UI Automation 工作线程读取活跃插入点，超时或失焦结果作废。没有可用插入点时，以前台窗口所在显示器的工作区为准，徽标中心在水平中线及自上而下四分之三处。卡片放大且背景更透，字保持实色。系统关闭透明或启用高对比时，使用实底。[Win32 插入点](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-guithreadinfo)、[坐标换算](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-clienttoscreen)。
 
-Rune 让卡片沿中线收窄，立起来成为一条边时才换字，再展开另一面。连按切回原模式时，牌面沿当前宽度打开。系统或项目关闭动效时直接显示新面。[翻牌动图](evidence/mode-badge-flip.png)。
+徽标初次出现就显示新状态。连续切换时，卡片在原地翻面，文字随牌面淡隐。到卡边时才换字，反切沿当前角度返回，停留结束后整张卡片一同淡出。系统或项目关闭动效时直接显示新面。
 
-Windows 离屏逐帧轨迹中，光标旁和屏幕版的牌面分别从 46、92 逻辑点收至 1 点，中心偏移小于 0.1 点。2× 的浅、深和减少动态效果样本四个角像素均全透明。深色样本背景 alpha 从光标旁的 239 降到屏幕版的 193（满值为 255）。副屏负坐标、150% 缩放和候选窗避让通过几何单测，真实应用及双屏桌面上的定位仍需联测。
+副屏负坐标、150% 缩放和候选窗避让由几何单测覆盖。真实应用的输入反馈延迟及双屏桌面的定位仍需联测。[旧版翻牌动图](evidence/mode-badge-flip.png)。
 
 Windows 发行版带现有词典和 8M + 25M 模型实测。标准内存探针黑瓷空闲 124.00 MiB、峰值 192.99 MiB，玻璃空闲 123.53 MiB、峰值 193.91 MiB。用内存探针加 `--badge --rounds 2`，在候选棋盘展开时切换全半角，确认独立徽标窗口已经可见后采样。黑瓷空闲 123.95 MiB、峰值 192.99 MiB，玻璃空闲 123.83 MiB、峰值 193.61 MiB。
 
 ```powershell
-foreach ($scene in 'caret', 'center', 'light', 'reduced') {
+foreach ($scene in 'caret', 'center', 'light', 'reduced', 'turn', 'reverse') {
     $env:LYMOTIONTRACE = "badge-$scene.jsonl"
     Start-Process -Wait $exe -ArgumentList "--visual-badge $scene badge-$scene.png frames-badge-$scene"
 }
