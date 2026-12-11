@@ -3,6 +3,13 @@
 
 Use --shard I/N with --partial-out on separate runners, then --merge to compare the
 combined rows. A shard never certifies anything by itself; only the merged report gates.
+
+Two modes:
+  legacy (default)  the frozen 8M/25M accuracy-v2 suites described above.
+  product-path      replay the Windows production path with
+                    `lueying-bench pareto product-path`: the single-stage
+                    rerank-unified.safetensors + rerank-head.safetensors assets,
+                    first-loss attribution and real physical-key KSPC.
 """
 
 from __future__ import annotations
@@ -47,6 +54,49 @@ KYSS_MARGIN = -0.02
 FULL_ALPHA = 0.025  # Two co-primary intervals, Bonferroni family coverage >= .95.
 CACHE_DIR = ROOT / "target" / "accuracy-cache"  # 同一份二进制/数据/用例清单只跑一次
 BASE_SNAPSHOT = ROOT / "tools" / "accuracy-base-{suite}.json.gz"
+
+PRODUCT_MODE = "product-path"
+PRODUCT_BASELINE_SCHEMA = "product-path-baseline-v1"
+# `pareto product-path` 的首次丢失层；数量与 crates/bench/src/pareto.rs 的 PRODUCT_ATTRIBUTIONS 对齐。
+PRODUCT_ATTRIBUTIONS = (
+    "hit_top5",
+    "dict_pool_unreachable",
+    "not_in_lm_window",
+    "lm_ranked_out_of_top5",
+    "head_pruned",
+    "model_skipped",
+    "unclassified",
+)
+# Windows 发行包里的四份真实资产；旧的 8M/25M ORT 不再是生产同路径的输入。
+PRODUCT_ASSETS = (
+    "main.pyd4",
+    "collocation.bin",
+    "rerank/rerank-unified.safetensors",
+    "rerank/rerank-head.safetensors",
+)
+PRODUCT_ASSET_ROLES = {
+    "dict": "main.pyd4",
+    "collocation": "collocation.bin",
+    "lm": "rerank/rerank-unified.safetensors",
+    "decision_head": "rerank/rerank-head.safetensors",
+}
+PRODUCT_DRIVER = "lueying_core::session::decide_unified"
+PRODUCT_APPLY = "lueying_core::Engine::apply_unified_decision"
+# fetch_dict.sh 用 `fetch <sha> <name>`，fetch_rerank.sh 的一体化资产用
+# `fetch_from <url> <sha> <name>`；两种都认，才能同时核到四份生产资产。
+PRODUCT_PIN = re.compile(
+    r"^[ \t]*(?:fetch|fetch_from)[ \t]+(?:\S+[ \t]+)?([0-9a-f]{64})[ \t]+(\S+)[ \t]*$",
+    re.MULTILINE,
+)
+# 这些是绝对护栏，不是显著性检验。数字沿用仓库既有口径：
+# Top-1 1 pp / Top-5 2 pp 与 tools/bench_ui_cost.py 的容差一致；
+# -2 pp 是 docs/benchmark-design.md 的 KySS/KSPC 门禁；
+# 1% 是 certified pruning 实验里写死的 gold-loss 预算（RANK_ABSTENTION.md）。
+PRODUCT_TOP1_MARGIN = 0.01
+PRODUCT_TOP5_MARGIN = 0.02
+PRODUCT_ORACLE_MARGIN = 0.02
+PRODUCT_KSPC_MARGIN = 0.02
+PRODUCT_HEAD_PRUNED_BUDGET = 0.01
 
 
 def sha(data: bytes) -> str:
@@ -723,9 +773,658 @@ def merge(args: argparse.Namespace) -> int:
     return int(bool(failures))
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=(*QUOTAS, "overlap"))
+def product_pins(root: Path) -> dict[str, str]:
+    pins = {}
+    for script in ("fetch_dict.sh", "fetch_rerank.sh"):
+        text = (root / "tools" / script).read_text(encoding="utf-8")
+        for checksum, name in PRODUCT_PIN.findall(text):
+            pins[name] = checksum
+    return pins
+
+
+def product_assets(data: Path) -> dict[str, str]:
+    """四份 Windows 生产资产必须存在，且与下载脚本里钉住的 SHA-256 一致。"""
+    pins = product_pins(ROOT)
+    result = {}
+    for relative in PRODUCT_ASSETS:
+        path = data / relative
+        try:
+            actual = digest(path)
+        except OSError as error:
+            raise ValueError(f"production asset missing: {path}: {error}") from error
+        pinned = pins.get(Path(relative).name)
+        if pinned is None:
+            raise ValueError(f"production asset missing pin: {path}")
+        if actual != pinned:
+            raise ValueError(f"production asset checksum mismatch: {path} ({actual})")
+        result[relative] = actual
+    return result
+
+
+def product_corpus(cases: list[tuple[Case, bool]]) -> str:
+    """pareto product-path 的语料列：category/source/input/expected/context。"""
+    return "".join(
+        f"{case.category}\t{case.source}\t{case.keys}\t{case.gold}\t{case.context}\n"
+        for case, _ in cases
+    )
+
+
+def _product_int(value: object, label: str) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{label} must be a non-negative integer")
+    return value
+
+
+def _product_number(value: object, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} must be a number")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"{label} must be finite")
+    return number
+
+
+def _product_quality(quality: object, cases: int) -> dict[str, int]:
+    if not isinstance(quality, dict):
+        raise ValueError("report.quality must be an object")
+    hits = {}
+    for name in ("strict_top1", "strict_top5", "oracle_recall"):
+        cell = quality.get(name)
+        if not isinstance(cell, dict):
+            raise ValueError(f"report.quality.{name} must be an object")
+        total = _product_int(cell.get("total"), f"report.quality.{name}.total")
+        hit = _product_int(cell.get("hits"), f"report.quality.{name}.hits")
+        if total != cases:
+            raise ValueError(f"report.quality.{name}.total {total} != cases {cases}")
+        if hit > total:
+            raise ValueError(f"report.quality.{name}.hits {hit} > total {total}")
+        pct = _product_number(cell.get("pct"), f"report.quality.{name}.pct")
+        if not math.isclose(pct, 100.0 * hit / total, rel_tol=1e-9, abs_tol=1e-9):
+            raise ValueError(f"report.quality.{name}.pct {pct} != 100*hits/total")
+        hits[name] = hit
+    if hits["strict_top1"] > hits["strict_top5"]:
+        raise ValueError("strict_top1 hits exceed strict_top5 hits")
+    if hits["oracle_recall"] < hits["strict_top5"]:
+        raise ValueError("oracle_recall hits are below strict_top5 hits")
+    return hits
+
+
+def _product_attribution(cell: object, cases: int, top5: int) -> dict[str, int]:
+    if not isinstance(cell, dict):
+        raise ValueError("report.attribution must be an object")
+    known = set(PRODUCT_ATTRIBUTIONS)
+    if set(cell) != known:
+        missing = sorted(known - set(cell))
+        extra = sorted(set(cell) - known)
+        raise ValueError(f"report.attribution keys differ: missing {missing}, extra {extra}")
+    result = {
+        name: _product_int(cell[name], f"report.attribution.{name}")
+        for name in PRODUCT_ATTRIBUTIONS
+    }
+    if sum(result.values()) != cases:
+        raise ValueError(f"report.attribution sums to {sum(result.values())} != cases {cases}")
+    if result["hit_top5"] != top5:
+        raise ValueError(
+            f"report.attribution.hit_top5 {result['hit_top5']} != strict_top5 hits {top5}"
+        )
+    return result
+
+
+def _product_coverage(cell: object, cases: int) -> dict[str, int]:
+    if not isinstance(cell, dict):
+        raise ValueError("report.coverage must be an object")
+    denominator = _product_int(cell.get("denominator"), "report.coverage.denominator")
+    if denominator != cases:
+        raise ValueError(f"report.coverage.denominator {denominator} != cases {cases}")
+    applied = _product_int(cell.get("model_applied"), "report.coverage.model_applied")
+    protected = _product_int(cell.get("protected_pinned"), "report.coverage.protected_pinned")
+    skipped = _product_int(
+        cell.get("skipped_no_composition"), "report.coverage.skipped_no_composition"
+    )
+    if applied + protected + skipped != cases:
+        raise ValueError(f"report.coverage {applied}+{protected}+{skipped} != cases {cases}")
+    return {
+        "model_applied": applied,
+        "protected_pinned": protected,
+        "skipped_no_composition": skipped,
+    }
+
+
+def _product_kspc_value(value: object, keys: int, chars: int, label: str) -> float | None:
+    if chars == 0:
+        if value is not None:
+            raise ValueError(f"{label} must be null when no characters were committed")
+        return None
+    number = _product_number(value, label)
+    if not math.isclose(number, keys / chars, rel_tol=1e-9, abs_tol=1e-9):
+        raise ValueError(f"{label} {number} != physical_keys/correct_committed_chars")
+    return number
+
+
+def _product_kspc(cell: object, cases: int) -> dict[str, object]:
+    if not isinstance(cell, dict):
+        raise ValueError("report.kspc must be an object")
+    keys = _product_int(cell.get("physical_keys"), "report.kspc.physical_keys")
+    letters = _product_int(cell.get("letters"), "report.kspc.letters")
+    pages = _product_int(cell.get("pages"), "report.kspc.pages")
+    picks = _product_int(cell.get("picks"), "report.kspc.picks")
+    if keys != letters + pages + picks:
+        raise ValueError("report.kspc.physical_keys != letters + pages + picks")
+    committed = _product_int(
+        cell.get("correct_committed_chars"), "report.kspc.correct_committed_chars"
+    )
+    expected = _product_int(cell.get("expected_chars"), "report.kspc.expected_chars")
+    if committed > expected:
+        raise ValueError("report.kspc.correct_committed_chars exceeds expected_chars")
+    completed = _product_int(cell.get("completed_cases"), "report.kspc.completed_cases")
+    failed = _product_int(cell.get("failed_cases"), "report.kspc.failed_cases")
+    if completed + failed != cases:
+        raise ValueError(f"report.kspc completed+failed {completed + failed} != cases {cases}")
+    overall = _product_kspc_value(cell.get("kspc"), keys, committed, "report.kspc.kspc")
+    completed_only = cell.get("completed_only")
+    if not isinstance(completed_only, dict):
+        raise ValueError("report.kspc.completed_only must be an object")
+    done_keys = _product_int(
+        completed_only.get("keys"), "report.kspc.completed_only.keys"
+    )
+    done_chars = _product_int(
+        completed_only.get("correct_committed_chars"),
+        "report.kspc.completed_only.correct_committed_chars",
+    )
+    done = _product_kspc_value(
+        completed_only.get("kspc"), done_keys, done_chars, "report.kspc.completed_only.kspc"
+    )
+    return {
+        "physical_keys": keys,
+        "letters": letters,
+        "pages": pages,
+        "picks": picks,
+        "correct_committed_chars": committed,
+        "expected_chars": expected,
+        "kspc": overall,
+        "completed_cases": completed,
+        "failed_cases": failed,
+        "completed_only_kspc": done,
+    }
+
+
+def _product_decision(cell: object) -> None:
+    if not isinstance(cell, dict):
+        raise ValueError("report.decision must be an object")
+    for name in ("admitted_total", "trie_nodes_total", "pruned_total"):
+        _product_int(cell.get(name), f"report.decision.{name}")
+
+
+def _product_assets(
+    result: dict, expected: dict[str, str] | None
+) -> dict[str, dict[str, object]]:
+    cell = result.get("assets")
+    if not isinstance(cell, dict):
+        raise ValueError("assets must be an object")
+    result_assets = {}
+    for role, relative in PRODUCT_ASSET_ROLES.items():
+        asset = cell.get(role)
+        if not isinstance(asset, dict):
+            raise ValueError(f"assets.{role} must be an object; production needs {relative}")
+        checksum = asset.get("sha256")
+        if not isinstance(checksum, str) or not re.fullmatch("[0-9a-f]{64}", checksum):
+            raise ValueError(f"assets.{role}.sha256 is not a SHA-256 digest")
+        if expected is not None and checksum != expected[relative]:
+            raise ValueError(
+                f"assets.{role} SHA-256 {checksum} != pinned {expected[relative]} ({relative})"
+            )
+        size = _product_int(asset.get("bytes"), f"assets.{role}.bytes")
+        path = asset.get("path")
+        if not isinstance(path, str) or not path:
+            raise ValueError(f"assets.{role}.path must be a non-empty string")
+        result_assets[role] = {"sha256": checksum, "bytes": size, "path": path}
+    return result_assets
+
+
+def product_metrics(result: dict, expected_assets: dict[str, str] | None = None) -> dict:
+    """严格解析 `pareto product-path` 写出的 JSON，并把零样本当成错误。"""
+    if not isinstance(result, dict):
+        raise ValueError("product-path result must be a JSON object")
+    if result.get("mode") != PRODUCT_MODE:
+        raise ValueError(f"product-path result mode {result.get('mode')!r} != {PRODUCT_MODE!r}")
+    malformed = _product_int(result.get("malformed"), "malformed")
+    if malformed != 0:
+        raise ValueError(f"product-path corpus has {malformed} malformed rows")
+    report = result.get("report")
+    if not isinstance(report, dict):
+        raise ValueError("product-path result has no report object")
+    cases = _product_int(report.get("cases"), "report.cases")
+    if cases == 0:
+        raise ValueError("report.cases must be > 0 (zero denominator)")
+    quality = _product_quality(report.get("quality"), cases)
+    attribution = _product_attribution(
+        report.get("attribution"), cases, quality["strict_top5"]
+    )
+    coverage = _product_coverage(report.get("coverage"), cases)
+    kspc = _product_kspc(report.get("kspc"), cases)
+    _product_decision(report.get("decision"))
+    assets = _product_assets(result, expected_assets)
+    policy = result.get("policy")
+    if not isinstance(policy, dict) or policy.get("head_loaded") is not True:
+        raise ValueError(
+            "policy.head_loaded must be true; production replay needs rerank-head.safetensors"
+        )
+    if policy.get("driver") != PRODUCT_DRIVER or policy.get("apply") != PRODUCT_APPLY:
+        raise ValueError("policy driver/apply is not the Windows production path")
+    if policy.get("expanded") is not False:
+        raise ValueError("policy.expanded must be false for the production replay")
+    variables = result.get("variables")
+    if not isinstance(variables, dict):
+        raise ValueError("variables must be an object")
+    corpus_cases = _product_int(variables.get("corpus_cases"), "variables.corpus_cases")
+    evaluated = _product_int(variables.get("evaluated_cases"), "variables.evaluated_cases")
+    if evaluated != cases:
+        raise ValueError(f"variables.evaluated_cases {evaluated} != report.cases {cases}")
+    if corpus_cases < cases:
+        raise ValueError(f"variables.corpus_cases {corpus_cases} < report.cases {cases}")
+    return {
+        "cases": cases,
+        "corpus_cases": corpus_cases,
+        "strict_top1_hits": quality["strict_top1"],
+        "strict_top5_hits": quality["strict_top5"],
+        "oracle_recall_hits": quality["oracle_recall"],
+        "attribution": attribution,
+        "coverage": coverage,
+        **kspc,
+        "assets": assets,
+        "asset_sha256": {
+            relative: assets[role]["sha256"] for role, relative in PRODUCT_ASSET_ROLES.items()
+        },
+        "policy": {
+            "head_loaded": True,
+            "driver": policy.get("driver"),
+            "apply": policy.get("apply"),
+            "expanded": policy.get("expanded"),
+            "notes": policy.get("notes"),
+        },
+    }
+
+
+def product_baseline_payload(suite: str, corpus_sha256: str, metrics: dict) -> dict:
+    return {
+        "schema": PRODUCT_BASELINE_SCHEMA,
+        "suite": suite,
+        "corpus_sha256": corpus_sha256,
+        "assets": dict(sorted(metrics["asset_sha256"].items())),
+        "metrics": {
+            "cases": metrics["cases"],
+            "strict_top1_hits": metrics["strict_top1_hits"],
+            "strict_top5_hits": metrics["strict_top5_hits"],
+            "oracle_recall_hits": metrics["oracle_recall_hits"],
+            "head_pruned": metrics["attribution"]["head_pruned"],
+            "kspc": metrics["kspc"],
+            "physical_keys": metrics["physical_keys"],
+            "correct_committed_chars": metrics["correct_committed_chars"],
+            "failed_cases": metrics["failed_cases"],
+            "attribution": metrics["attribution"],
+        },
+    }
+
+
+def load_product_baseline(path: Path) -> dict:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"cannot read product-path baseline {path}: {error}") from error
+    if not isinstance(payload, dict):
+        raise ValueError(f"product-path baseline {path} is not a JSON object")
+    return payload
+
+
+def save_product_baseline(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+
+def product_checks(
+    metrics: dict, baseline: dict, corpus_sha256: str, suite: str
+) -> tuple[list[str], list[dict]]:
+    """配对同语料/同资产的护栏；聚合 JSON 没有逐条翻转，所以不做 McNemar。"""
+    if not isinstance(baseline, dict) or baseline.get("schema") != PRODUCT_BASELINE_SCHEMA:
+        return [f"product-path baseline schema is not {PRODUCT_BASELINE_SCHEMA}"], []
+    errors = []
+    if baseline.get("suite") != suite:
+        errors.append(f"baseline suite {baseline.get('suite')!r} != {suite!r}")
+    if baseline.get("corpus_sha256") != corpus_sha256:
+        errors.append(
+            f"corpus SHA-256 {corpus_sha256} != baseline {baseline.get('corpus_sha256')}; "
+            "refresh the baseline for this corpus"
+        )
+    base_assets = baseline.get("assets")
+    if not isinstance(base_assets, dict):
+        errors.append("baseline assets are missing")
+    else:
+        for relative in PRODUCT_ASSETS:
+            if base_assets.get(relative) != metrics["asset_sha256"][relative]:
+                errors.append(
+                    f"production asset {relative} changed; refresh the baseline with --save-baseline"
+                )
+    base = baseline.get("metrics")
+    if not isinstance(base, dict):
+        return errors + ["baseline metrics are missing"], []
+    n = _product_int(base.get("cases"), "baseline.metrics.cases")
+    if n == 0:
+        return errors + ["baseline.metrics.cases must be > 0"], []
+    if metrics["cases"] != n:
+        return errors + [f"cases {metrics['cases']} != baseline {n}"], []
+    if errors:
+        return errors, []
+    rows = []
+
+    def rate_row(label: str, key: str, margin: float) -> None:
+        base_hits = _product_int(base.get(key), f"baseline.metrics.{key}")
+        if base_hits > n:
+            errors.append(f"baseline.metrics.{key} {base_hits} > baseline cases {n}")
+            return
+        hits = metrics[key]
+        base_rate = base_hits / n
+        rate = hits / n
+        ok = rate >= base_rate - margin - 1e-12
+        rows.append(
+            {
+                "metric": label,
+                "baseline": f"{base_hits}/{n} ({100 * base_rate:.2f}%)",
+                "actual": f"{hits}/{n} ({100 * rate:.2f}%)",
+                "allowed": f">= {100 * (base_rate - margin):.2f}%",
+                "ok": ok,
+            }
+        )
+        if not ok:
+            errors.append(
+                f"{label} {100 * rate:.2f}% < baseline {100 * base_rate:.2f}% - "
+                f"{100 * margin:g} pp"
+            )
+
+    rate_row("Top-1", "strict_top1_hits", PRODUCT_TOP1_MARGIN)
+    rate_row("Top-5", "strict_top5_hits", PRODUCT_TOP5_MARGIN)
+    rate_row("oracle recall", "oracle_recall_hits", PRODUCT_ORACLE_MARGIN)
+
+    base_head = _product_int(base.get("head_pruned"), "baseline.metrics.head_pruned")
+    allowed_head = max(base_head, math.ceil(n * PRODUCT_HEAD_PRUNED_BUDGET))
+    head = metrics["attribution"]["head_pruned"]
+    ok = head <= allowed_head
+    rows.append(
+        {
+            "metric": "head_pruned",
+            "baseline": f"{base_head}",
+            "actual": f"{head}",
+            "allowed": f"<= {allowed_head}",
+            "ok": ok,
+        }
+    )
+    if not ok:
+        errors.append(
+            f"head_pruned {head} > allowed {allowed_head} "
+            f"(baseline {base_head}, {100 * PRODUCT_HEAD_PRUNED_BUDGET:g}% gold-loss budget)"
+        )
+
+    base_kspc = base.get("kspc")
+    if base_kspc is not None:
+        base_kspc = _product_number(base_kspc, "baseline.metrics.kspc")
+        actual = metrics["kspc"]
+        ok = actual is not None and actual <= base_kspc + PRODUCT_KSPC_MARGIN + 1e-12
+        rows.append(
+            {
+                "metric": "KSPC",
+                "baseline": f"{base_kspc:.3f}",
+                "actual": "n/a" if actual is None else f"{actual:.3f}",
+                "allowed": f"<= {base_kspc + PRODUCT_KSPC_MARGIN:.3f}",
+                "ok": ok,
+            }
+        )
+        if actual is None:
+            errors.append("KSPC undefined; no correctly committed characters")
+        elif not ok:
+            errors.append(
+                f"KSPC {actual:.3f} > baseline {base_kspc:.3f} + {PRODUCT_KSPC_MARGIN:.3f}"
+            )
+    elif metrics["kspc"] is None:
+        errors.append("KSPC is undefined in current and baseline")
+    return errors, rows
+
+
+def compare_product(metrics: dict, baseline: dict, corpus_sha256: str, suite: str) -> list[str]:
+    return product_checks(metrics, baseline, corpus_sha256, suite)[0]
+
+
+def product_report(
+    metrics: dict,
+    suite: str,
+    corpus_sha256: str,
+    corpus_label: str,
+    baseline: dict | None,
+    rows: list[dict],
+    failures: list[str],
+    seconds: float,
+    saved: Path | None = None,
+) -> list[str]:
+    cases = metrics["cases"]
+    lines = [f"# Product-path: {suite} ({PRODUCT_MODE})", ""]
+    lines += [
+        f"- Corpus: {corpus_label}; {cases} evaluated cases; SHA-256 `{corpus_sha256}`.",
+        "- Windows production path: `lueying-bench pareto product-path` "
+        "(same `decide_unified` / `apply_unified_decision` driver as Windows sync rerank).",
+        f"- Policy: driver `{metrics['policy']['driver']}`, apply `{metrics['policy']['apply']}`, "
+        f"head loaded `{metrics['policy']['head_loaded']}`, expanded `{metrics['policy']['expanded']}`.",
+        "- Scope: no expanded candidate window; transport, queue, gate and UI latency are not modeled.",
+    ]
+    if saved is not None:
+        lines.append(f"- Baseline saved: `{saved}`.")
+    lines += [
+        "",
+        "### Production assets",
+        "",
+        "| Role | Path | Bytes | SHA-256 |",
+        "|---|---|---:|---|",
+    ]
+    for role in PRODUCT_ASSET_ROLES:
+        asset = metrics["assets"][role]
+        lines.append(
+            f"| {role} | `{asset['path']}` | {asset['bytes']} | `{asset['sha256']}` |"
+        )
+    lines += [
+        "",
+        "### Quality",
+        "",
+        "| Metric | Hits | Total | Pct | 95% one-sided lower |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    for label, key in (
+        ("strict top-1", "strict_top1_hits"),
+        ("strict top-5", "strict_top5_hits"),
+        ("oracle recall", "oracle_recall_hits"),
+    ):
+        hits = metrics[key]
+        lower = 1.0 - binomial_upper(cases, cases - hits, 0.05)
+        lines.append(
+            f"| {label} | {hits} | {cases} | {100 * hits / cases:.2f} | {100 * lower:.2f} |"
+        )
+    base_attribution = None
+    if baseline:
+        base_metrics = baseline.get("metrics")
+        if isinstance(base_metrics, dict) and isinstance(base_metrics.get("attribution"), dict):
+            base_attribution = base_metrics["attribution"]
+    lines += ["", "### First-loss attribution", ""]
+    if isinstance(base_attribution, dict):
+        lines += [
+            "| Layer | Cases | Share | Baseline | Delta |",
+            "|---|---:|---:|---:|---:|",
+        ]
+        for name in PRODUCT_ATTRIBUTIONS:
+            count = metrics["attribution"][name]
+            old = base_attribution.get(name)
+            delta = "-" if not isinstance(old, int) else f"{count - old:+d}"
+            lines.append(
+                f"| {name} | {count} | {100 * count / cases:.2f}% | "
+                f"{'-' if old is None else old} | {delta} |"
+            )
+    else:
+        lines += ["| Layer | Cases | Share |", "|---|---:|---:|"]
+        for name in PRODUCT_ATTRIBUTIONS:
+            count = metrics["attribution"][name]
+            lines.append(f"| {name} | {count} | {100 * count / cases:.2f}% |")
+    completed_only = metrics["completed_only_kspc"]
+    lines += [
+        "",
+        "### Physical selection cost (KSPC)",
+        "",
+        f"- Failed cases stay in the denominator: {metrics['failed_cases']} failed / "
+        f"{metrics['completed_cases']} completed of {cases}.",
+        f"- Physical keys: {metrics['physical_keys']} = letters {metrics['letters']} + "
+        f"pages {metrics['pages']} + picks {metrics['picks']}.",
+        f"- Correctly committed characters: {metrics['correct_committed_chars']} of "
+        f"{metrics['expected_chars']} expected.",
+    ]
+    if metrics["kspc"] is None:
+        lines.append("- KSPC: n/a (no correctly committed characters).")
+    else:
+        done = "n/a" if completed_only is None else f"{completed_only:.3f}"
+        lines.append(
+            f"- KSPC (all cases): {metrics['kspc']:.3f}; completed-only: {done}."
+        )
+    coverage = metrics["coverage"]
+    lines.append(
+        f"- Coverage: model applied {coverage['model_applied']}, protected "
+        f"{coverage['protected_pinned']}, skipped {coverage['skipped_no_composition']}; "
+        f"all {cases} stay in every denominator."
+    )
+    if rows:
+        lines += [
+            "",
+            "### Baseline non-inferiority",
+            "",
+            "| Metric | Baseline | Actual | Allowed | Result |",
+            "|---|---:|---:|---:|---|",
+        ]
+        for row in rows:
+            lines.append(
+                f"| {row['metric']} | {row['baseline']} | {row['actual']} | "
+                f"{row['allowed']} | {'PASS' if row['ok'] else 'FAIL'} |"
+            )
+    lines += [
+        "",
+        "Guardrails are absolute, not significance tests: Top-1 -1 pp, Top-5 -2 pp, "
+        "oracle recall -2 pp, head_pruned <= max(baseline, ceil(1% of cases)), KSPC +0.020. "
+        "Baseline comparisons are matched on the same corpus, assets and case count; the replay "
+        "emits aggregate counts only, so the gate is an absolute guardrail rather than a per-case "
+        "McNemar test. The accuracy suite owns paired inference.",
+        f"Wall time (product-path): {seconds:.2f}s.",
+        "",
+        *(f"FAIL: {message}" for message in failures),
+        "Result: FAIL" if failures else "Result: PASS",
+    ]
+    return lines
+
+
+def run_product_path(args: argparse.Namespace, suite: str) -> int:
+    t0 = time.monotonic()
+    failures: list[str] = []
+    rows: list[dict] = []
+    baseline = None
+    metrics = None
+    result = None
+    corpus_sha256 = ""
+    corpus_label = ""
+    saved = None
+    try:
+        binary = args.bin.resolve()
+        if not binary.is_file():
+            raise ValueError(f"bench binary not found: {binary}")
+        data = args.data.resolve()
+        expected_assets = product_assets(data)
+        corpus_path = args.corpus.resolve() if args.corpus else None
+        generated_cases = None
+        if corpus_path is not None:
+            try:
+                corpus_text = corpus_path.read_text(encoding="utf-8")
+            except OSError as error:
+                raise ValueError(f"cannot read corpus {corpus_path}: {error}") from error
+            corpus_label = str(corpus_path)
+        else:
+            cases, _ = choose(suite)
+            if sha(payload(cases).encode()) != MANIFESTS[suite]:
+                raise ValueError(
+                    f"{suite} manifest changed; production replay needs the frozen accuracy suite"
+                )
+            corpus_text = product_corpus(cases)
+            generated_cases = len(cases)
+            corpus_label = f"frozen {suite} accuracy suite"
+        corpus_sha256 = sha(corpus_text.encode())
+        with tempfile.TemporaryDirectory(prefix="lueying-product-path-") as tmp:
+            work = Path(tmp)
+            if corpus_path is None:
+                corpus_path = work / "corpus.tsv"
+                corpus_path.write_text(corpus_text, encoding="utf-8")
+            out = work / "product-path.json"
+            command = [
+                str(binary), "pareto", PRODUCT_MODE,
+                "--dict", str(data / "main.pyd4"),
+                "--gram", str(data / "collocation.bin"),
+                "--rerank-dir", str(data / "rerank"),
+                "--head-file", str(data / "rerank/rerank-head.safetensors"),
+                "--corpus", str(corpus_path),
+                "--out", str(out),
+            ]
+            subprocess.run(command, check=True)
+            if not out.is_file():
+                raise ValueError(f"product-path output missing: {out}")
+            result = json.loads(out.read_text(encoding="utf-8"))
+        metrics = product_metrics(result, expected_assets)
+        if metrics["corpus_cases"] != metrics["cases"]:
+            raise ValueError(
+                f"corpus has {metrics['corpus_cases']} cases but {metrics['cases']} were evaluated"
+            )
+        if generated_cases is not None and generated_cases != metrics["cases"]:
+            raise ValueError(
+                f"generated corpus has {generated_cases} cases but {metrics['cases']} were evaluated"
+            )
+        if metrics["correct_committed_chars"] == 0:
+            failures.append("no correctly committed characters; KSPC is undefined")
+        if args.save_baseline:
+            if failures:
+                raise ValueError("refusing to save a failing product-path run as baseline")
+            save_product_baseline(
+                args.save_baseline,
+                product_baseline_payload(suite, corpus_sha256, metrics),
+            )
+            saved = args.save_baseline
+        if args.baseline:
+            baseline = load_product_baseline(args.baseline)
+            errors, rows = product_checks(metrics, baseline, corpus_sha256, suite)
+            failures.extend(errors)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+        failures.append(f"Incomplete product-path run: {error}")
+    if metrics is None:
+        report = [f"# Product-path: {suite} ({PRODUCT_MODE})", ""]
+        report += [f"- Assets: four pinned production files under `{args.data}`."]
+        report += [""]
+        report += [*(f"FAIL: {message}" for message in failures), "Result: FAIL"]
+    else:
+        report = product_report(
+            metrics, suite, corpus_sha256, corpus_label, baseline, rows,
+            failures, time.monotonic() - t0, saved,
+        )
+    emit_report(args, report)
+    return int(bool(failures))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("suite", nargs="?", default=None,
+                        choices=(*QUOTAS, "overlap", PRODUCT_MODE))
+    parser.add_argument("--mode", choices=("legacy", PRODUCT_MODE), default=None,
+                        help="legacy（默认）或 product-path 生产同路径回放")
+    parser.add_argument("--product-path", action="store_true",
+                        help="四份真实资产 + `pareto product-path`；不再校验 8M/25M ORT")
     parser.add_argument("--bin", type=Path)
     parser.add_argument("--base-bin", type=Path,
                         help="optional; otherwise use the frozen tools/accuracy-base-<suite>.json.gz")
@@ -736,13 +1435,45 @@ def main() -> int:
     parser.add_argument("--partial-out", type=Path)
     parser.add_argument("--merge", nargs="+", type=Path,
                         help="合并多个 --partial-out 文件并出完整报告")
+    parser.add_argument("--corpus", type=Path,
+                        help="product-path 语料；默认用冻结的 nightly/release 套件")
+    baseline = parser.add_mutually_exclusive_group()
+    baseline.add_argument("--baseline", type=Path,
+                          help="product-path 基线 JSON；同语料同资产下检查非劣门禁")
+    baseline.add_argument("--save-baseline", type=Path,
+                          help="把本次 product-path 指标写成基线 JSON")
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
     args = parser.parse_args()
-    if args.suite == "overlap":
+    if args.mode == "legacy" and (args.product_path or args.suite == PRODUCT_MODE):
+        parser.error("--mode legacy cannot be combined with --product-path")
+    product = args.mode == PRODUCT_MODE or args.product_path or args.suite == PRODUCT_MODE
+    if product:
+        if args.suite == "overlap":
+            parser.error("overlap is not a product-path suite")
+        if args.merge or args.partial_out or args.shard != (0, 1) or args.base_bin:
+            parser.error(
+                "--merge/--shard/--partial-out/--base-bin are not supported with --product-path"
+            )
+        if not args.bin:
+            parser.error("--bin is required")
+        suite = args.suite if args.suite not in (None, PRODUCT_MODE) else "nightly"
+        return run_product_path(args, suite)
+    if args.baseline or args.save_baseline:
+        parser.error("--baseline/--save-baseline require --product-path")
+    suite = args.suite
+    if suite == "overlap":
         print(json.dumps(overlap_annotations(), sort_keys=True, indent=1))
         return 0
     if args.merge:
+        if suite is None:
+            parser.error("suite is required with --merge")
         return merge(args)
-    suite = args.suite
+    if suite is None:
+        parser.error("suite is required (nightly or release), or use --product-path")
     if not args.bin:
         parser.error("--bin is required")
     if args.shard != (0, 1) and not args.partial_out:
