@@ -1,7 +1,8 @@
 # push/PR:格式、构建、静态检查、单测;PR 的 Windows 只做编译检查,main/tag 才做 release、记录体积、查导入表与打包。
 # Windows 全链路 E2E 与安装冒烟在 push 到 main 与手动 dispatch 时随 windows job 直跑;
 # Linux 场景 E2E、候选基准与学习模拟在 quality.yml,核心路径改动时由本工作流调用。
-# tag 发版先过准确率复核，再对实际发布安装包跑安装和打字验证。
+# tag 发版:准确率、Windows 产物准备和 windows-test 并行;产物准备优先复用同一 SHA 的 main 构建,
+# 缺失/过期/校验失败时从 tag 源码完整构建。打包与发布拆成 windows-package 和 release 两个 job。
 name: ci
 
 on:
@@ -46,45 +47,37 @@ jobs:
           while IFS= read -r member; do packages+=(-p "$member"); done <<< "$members"
           cargo fmt --check "${packages[@]}"
 
-  # 改动分级:核心路径(引擎、词典、会话、特征、输入方案与词典数据)动了,才在 push 到 main 时
-  # 调用 quality.yml。手动触发一律跑全量;PR 与其余改动只跑上面的基本检查。
+  # 改动分级:文档、核心、UI 成本、打包、Windows E2E、Windows、全量。
+  # 未知路径、依赖清单/锁、.cargo、工具链与 .github 一律走全量。
   changes:
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    if: ${{ !cancelled() }}
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      core: ${{ steps.check.outputs.core }}
+      docs_only: ${{ steps.scope.outputs.docs_only }}
+      core: ${{ steps.scope.outputs.core }}
+      ui_cost: ${{ steps.scope.outputs.ui_cost }}
+      packaging: ${{ steps.scope.outputs.packaging }}
+      win_e2e: ${{ steps.scope.outputs.win_e2e }}
+      windows: ${{ steps.scope.outputs.windows }}
+      full: ${{ steps.scope.outputs.full }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # 比对 before..sha 需要完整历史;浅克隆里父提交不存在。
+          # main 以最近一次成功且是祖先的 CI 提交为基准,需要完整历史。
           fetch-depth: 0
           persist-credentials: false
-      - name: 判定核心路径改动
-        id: check
-        shell: bash
-        env:
-          EVENT: ${{ github.event_name }}
-          BEFORE: ${{ github.event.before }}
-          SHA: ${{ github.sha }}
-        run: |
-          core_re='^(crates/(bench|dict|core|rerank)/|dicts/|tools/(fetch_dict\.sh|fetch_rerank\.sh|bench_shared\.py|bench_shard\.sh|make_eval_v3\.py|make_dev_v4\.py)$)'
-          # 手动触发跑全量;新分支首推(before 全零)或历史缺失时保守地当作核心改动。
-          if [ "$EVENT" = workflow_dispatch ] || [[ "$BEFORE" =~ ^0+$ ]] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
-            core=true
-          elif git diff --name-only "$BEFORE" "$SHA" | grep -Eq "$core_re"; then
-            core=true
-          else
-            core=false
-          fi
-          echo "核心路径改动: $core"
-          echo "core=$core" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/ci-scope
+        id: scope
 
-  # 核心路径改动:Linux 场景 E2E、候选基准与学习模拟,复用 quality.yml;
+  # 核心或 UI 成本路径改动:Linux 场景 E2E、候选基准与学习模拟,复用 quality.yml。
   # Windows E2E 与安装冒烟已在下面的 windows job 直跑,不再重复起一套 Windows 构建。
   quality:
     needs: changes
-    if: needs.changes.outputs.core == 'true'
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && (needs.changes.outputs.full == 'true' || needs.changes.outputs.core == 'true' || needs.changes.outputs.ui_cost == 'true') }}
     permissions:
       contents: read
       actions: read
@@ -106,8 +99,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-targets: false
-          lookup-only: ${{ github.event_name == 'pull_request' }}
-          prefix-key: linux
+          # PR、tag 与手动触发都恢复下载缓存;只有 main 写,避免 PR 作用域重复存一份。
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # engine 与 quality 的 Linux job 同 OS、同工具链、同一批下载依赖。
+          shared-key: linux
       # 工具链固定,警告即失败;偶发的新 lint 先修再合。
       - name: Clippy
         run: cargo clippy --workspace --exclude ppocr --all-targets --locked -- -D warnings
@@ -184,7 +179,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-targets: false
-          lookup-only: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # fork 的共享依赖也只恢复;windows job 在 main 上集中写入。
+      - name: Restore Cargo fork shared dependencies (read-only)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/targets/shared-deps
+          key: windows-shared-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'tools/cargo_fork.py') }}
       - name: 服务端单元测试(Windows)
         # 测试二进制同样不能被 uiAccess 清单拦住;它只验证库逻辑,不需要真实候选窗资格。
         env:
@@ -199,26 +200,33 @@ jobs:
     with:
       release: true
 
+  # 产物准备:main 验证成功后保存;tag 先找同一 SHA 的 main 产物,找不到再完整构建。
+  # 它与 release-accuracy 并行,发版关键路径因此从「准确率 + Windows 构建」变成两者取大。
   windows:
-    needs: release-accuracy
-    if: ${{ !cancelled() && (!startsWith(github.ref, 'refs/tags/') || needs.release-accuracy.result == 'success') }}
+    if: ${{ !cancelled() }}
     runs-on: windows-latest
     timeout-minutes: 45
-    # 打 tag 时创建 Release;其他触发只读。
     permissions:
-      contents: write
+      contents: read
+      actions: read
     steps:
       # 与 engine 一致按事件 SHA 检出;tag 构建检出的就是打 tag 的那个提交。
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-cargo
-      # 缓存只留 windows job(Windows 原生链路编译最慢,Linux job 全量也只要几分钟);
-      # PR 时 lookup-only 只恢复不保存,否则 PR 作用域会另存一份 1.5GB,挤爆 10GB 免费配额
+      # PR/tag 只恢复不保存,避免 PR 作用域另存一份 1.5GB,挤爆 10GB 免费配额。
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-targets: false
-          lookup-only: ${{ github.event_name == 'pull_request' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # PR 的编译检查也恢复 fork 共享依赖,但只读;写入仍集中在 main。
+      - name: Restore Cargo fork shared dependencies (PR read-only)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/targets/shared-deps
+          key: windows-shared-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'tools/cargo_fork.py') }}
       # PR 只验证 Windows 编译面,不产出 release/安装包;链接、体积、导入表与 E2E
       # 由 main/tag 的完整流程负责。Linux engine job 已经编过 wasm guest。
       - name: PR 编译检查 (Windows)
@@ -229,39 +237,9 @@ jobs:
         env:
           RUSTFLAGS: -C target-feature=+crt-static
         run: cargo check --release --locked -p lueying-tsf --target x86_64-pc-windows-msvc
-      # 20261207 的 windows-2025-vs2026 镜像随 Git 2.56.1.windows.2 掉了 unzip,
-      # wasm-tools 的 Windows 发布包是 zip,taiki-e 动作不会在 Windows 上自动补装
-      # (actions/runner-images#15504)。镜像修好前自己装一个,已有则跳过。
-      - name: 安装 unzip
-        if: github.event_name != 'pull_request'
-        shell: pwsh
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
-            choco install unzip --yes --no-progress
-          }
-      # 官方 guest:win-e2e 装扩展与发布包都要它;产物拷进仓库路径供运行期读取。
-      - name: 安装 wasm-tools
-        if: github.event_name != 'pull_request'
-        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
-        with:
-          tool: wasm-tools
-      - name: 构建官方 guest
-        if: github.event_name != 'pull_request'
-        shell: pwsh
-        run: python tools/build_wasm.py official
-      # 扩展自检的外观客人:fixture-guest 编出的组件(固定主题色)。
-      - name: 组件测试客人构建
-        if: github.event_name != 'pull_request'
-        shell: pwsh
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          python tools/build_wasm.py fixture-a
-          "LUEYING_SELFTEST_WASM=$PWD/target/fixture-a.wasm" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-      # 测试安装包(push 到 main)与发版打包共用同一份 Inno 脚本;PR 不需要安装器。
-      # 直接下载固定版本,避免 choco 包版本漂移。
+      # main/dispatch 的安装冒烟要现场编测试安装包,需要 Inno;tag 的打包在 windows-package。
       - name: 安装 Inno Setup
-        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main'
+        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
         shell: pwsh
         run: |
           $setup = Join-Path $env:RUNNER_TEMP "innosetup-7.1.1-x64.exe"
@@ -274,52 +252,132 @@ jobs:
           ) | Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $iscc) { throw "Inno Setup 安装失败" }
           "LUEYING_ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-      # ARM64 安装被 lueying.iss 明确拒绝:ARM64 与 x64 共用同一份 64 位注册表
-      # 视图,原生宿主能加载的 TSF 得做成 ARM64X DLL,目前没有。这里仍做真实
-      # 链接而不只是 check,保证该目标随时可产出可用的原生 DLL。
-      # TSF DLL 装在宿主进程里,必须静态链接 CRT(见 .cargo/config.toml),
-      # 显式目标三元组与 RUSTFLAGS 保留各架构的产物。
-      - name: ARM64 TSF 构建
-        if: github.event_name != 'pull_request'
+      # tag:查本仓库 main 分支、push、success、head_sha 精确等于当前提交的 ci.yml run,
+      # 再用 run ID + artifact ID 下载 windows-release-inputs-v1-<完整 SHA>。
+      - name: 查找同一提交的 main 构建产物
+        id: reuse
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
         env:
-          RUSTFLAGS: -C target-feature=+crt-static
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
         run: |
-          rustup target add aarch64-pc-windows-msvc
-          cargo build --release -p lueying-tsf --target aarch64-pc-windows-msvc --locked
-      # Clippy 已在 Linux engine job 跑过;Windows 这份只观察、不阻断,纯属重复编译。
-      - name: Build (release)
-        id: build
-        if: github.event_name != 'pull_request'
-        # 只编发版真正用到的包;E2E 宿主只在手动触发、打 tag 与 quality.yml 里编。
-        # 安装冒烟成本更高,留在 quality.yml 跑。
-        # TSF 不在这里:它要静态 CRT,单独一步构建。
-        run: cargo build --release --locked -p lueying-server -p lueying-settings -p lueying-ext-host -p lueying-installer
+          set -euo pipefail
+          artifact="windows-release-inputs-v1-${SHA}"
+          hit=false
+          run_id=""
+          artifact_id=""
+          reason=""
+          runs_file="$RUNNER_TEMP/main-ci-runs.json"
+          if ! gh api --paginate \
+            "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100" \
+            > "$runs_file" 2>/dev/null; then
+            reason="GitHub API 查询 main CI run 失败"
+          else
+            run_id=$(jq -s -r --arg sha "$SHA" --arg repo "$REPO" '
+              [.[].workflow_runs[] | select(
+                .head_sha == $sha and
+                .head_branch == "main" and
+                .event == "push" and
+                .status == "completed" and
+                .conclusion == "success" and
+                (.path | test("(^|/)ci\\.yml(@.*)?$")) and
+                ((.head_repository.full_name // $repo) == $repo)
+              )] | sort_by(.run_number) | last | .id // empty' "$runs_file" 2>/dev/null || true)
+            if [ -z "$run_id" ]; then
+              statuses=$(jq -s -r --arg sha "$SHA" '
+                [.[].workflow_runs[] | select(.head_sha == $sha and .head_branch == "main" and .event == "push")
+                 | "\(.status)/\(.conclusion // "pending")"] | join(",")' "$runs_file" 2>/dev/null || true)
+              reason="没有成功的 main ci.yml push run（当前状态: ${statuses:-无}）"
+            fi
+          fi
+          if [ -n "$run_id" ]; then
+            artifacts_file="$RUNNER_TEMP/main-ci-artifacts.json"
+            if ! gh api --paginate \
+              "repos/$REPO/actions/runs/$run_id/artifacts?name=$artifact&per_page=100" \
+              > "$artifacts_file" 2>/dev/null; then
+              reason="查询 run $run_id 的 artifact 失败"
+            else
+              artifact_id=$(jq -s -r --arg name "$artifact" '
+                [.[].artifacts[] | select(.name == $name and .expired == false)]
+                | sort_by(.created_at) | last | .id // empty' "$artifacts_file" 2>/dev/null || true)
+              if [ -n "$artifact_id" ]; then
+                hit=true
+                reason="复用 main run $run_id 的 artifact $artifact_id"
+              else
+                reason="run $run_id 没有未过期的 $artifact"
+              fi
+            fi
+          fi
+          echo "::notice::同 SHA 产物判定: $reason"
+          {
+            echo "hit=$hit"
+            echo "run-id=$run_id"
+            echo "artifact-id=$artifact_id"
+            echo "reason=$reason"
+          } >> "$GITHUB_OUTPUT"
+      - name: 下载同一提交的 main 构建产物
+        id: download
+        if: startsWith(github.ref, 'refs/tags/') && steps.reuse.outputs.hit == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.reuse.outputs.artifact-id }}
+          run-id: ${{ steps.reuse.outputs.run-id }}
+          github-token: ${{ github.token }}
+          path: target/windows-release-inputs-main
+          digest-mismatch: error
+      - name: 校验同一提交的 main 构建产物
+        id: verify
+        if: startsWith(github.ref, 'refs/tags/') && steps.reuse.outputs.hit == 'true' && steps.download.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        run: |
+          python tools/ci_windows_bundle.py verify \
+            --root . --staging target/windows-release-inputs-main --sha "$GITHUB_SHA"
+      - name: 恢复同一提交的 main 构建产物
+        if: steps.verify.outcome == 'success'
+        shell: bash
+        run: |
+          python tools/ci_windows_bundle.py restore \
+            --root . --staging target/windows-release-inputs-main --sha "$GITHUB_SHA"
+      - name: 记录产物来源
+        if: always() && startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          if [ "${{ steps.verify.outcome }}" = "success" ]; then
+            echo "符合条件:复用 main run ${{ steps.reuse.outputs.run-id }} 的 artifact ${{ steps.reuse.outputs.artifact-id }}"
+          elif [ "${{ steps.download.outcome }}" = "failure" ]; then
+            echo "::warning::main artifact 下载失败;将从当前 tag 源码完整构建"
+          elif [ "${{ steps.reuse.outputs.hit }}" = "true" ]; then
+            echo "::warning::main artifact 校验失败（${{ steps.reuse.outputs.reason }}）;将从当前 tag 源码完整构建"
+          else
+            echo "::warning::未复用 main 产物（${{ steps.reuse.outputs.reason }}）;将从当前 tag 源码完整构建"
+          fi
+      # 冷路径:main 尚未完成、artifact 过期、SHA 不匹配、下载损坏或手动强制重建。
+      - name: 构建 Windows 发布输入（冷路径）
+        if: github.event_name != 'pull_request' && (!startsWith(github.ref, 'refs/tags/') || steps.verify.outcome != 'success')
+        uses: ./.github/actions/build-windows
       # 常驻进程不联网的可证明约束:按键、词库与候选窗都在 lueying-server 手里,它的
       # 导入表不得出现 WinHTTP/WinINet。联网只在两处:设置窗(更新、扩展商店)与扩展宿主。
       # 反向对照:设置窗的导入表必须能找到 crypt32(HTTPS 证书链经系统证书库校验),否则上面的断言失去对照、可能空转。
-      - name: 进程导入表断言(常驻 Server 不联网,设置窗是联网界面)
+      - name: 进程导入表断言(复用与冷路径都执行)
         if: github.event_name != 'pull_request'
         shell: pwsh
         run: |
           $objdump = "C:\Program Files\LLVM\bin\llvm-objdump.exe"
           $server = & $objdump -x target/release/lueying-server.exe | Select-String -Pattern 'winhttp|wininet'
+          if ($LASTEXITCODE -ne 0) { throw "llvm-objdump 读取 lueying-server.exe 失败" }
           if ($server) {
             $server | ForEach-Object { Write-Host $_ }
             throw "lueying-server.exe 的导入表出现 WinHTTP/WinINet,常驻进程联网约束被破坏"
           }
           $settings = & $objdump -x target/release/lueying-settings.exe | Select-String -Pattern 'crypt32'
+          if ($LASTEXITCODE -ne 0) { throw "llvm-objdump 读取 lueying-settings.exe 失败" }
           if (-not $settings) {
             throw "lueying-settings.exe 的导入表没有 crypt32:更新与扩展商店的联网路径丢了,断言失去对照"
           }
-      # 服务提供者(服务缝 T3)的 Windows 集成验证在 windows-test job:真 GDI 截图、
-      # 真 WinRT 识别与热键注册语义;语言包缺失时只接受确定性的「没有可用引擎」失败。
-      # 从 Cargo 的产物消息定位静态 CRT 的 TSF DLL，放入发布暂存目录。
-      - name: TSF 构建(静态 CRT)
-        if: github.event_name != 'pull_request'
-        env:
-          RUSTFLAGS: -C target-feature=+crt-static
-        run: |
-          python tools/cargo_artifact.py --output target/release/lueying_tsf.dll lueying_tsf.dll -- --release --locked -p lueying-tsf --target x86_64-pc-windows-msvc
       # 记录运行文件体积。安装包体积由 xtask pack 校验。
       - name: 记录运行时体积
         if: github.event_name != 'pull_request'
@@ -333,16 +391,12 @@ jobs:
             "{0} {1:N1} MiB" -f $name, ($length / 1MB)
           }
           "合计 {0:N1} MiB" -f ($bytes / 1MB)
-      - name: Build Windows E2E harness
-        id: build_e2e
-        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
-        run: cargo build --release --locked -p lueying-win-e2e
       # E2E 用显式目标构建无 uiAccess 的测试 server，发布版保留在宿主构建目录。uiAccess 清单
       # 要求受信任签名,CI 的未签名产品 server 会被进程创建直接拒绝。
       # 测试逻辑继续留在 lueying-win-e2e;workflow 只构建并调用一次,避免每来
       # 一项 Windows 验证就往 YAML 里加一步。
       - name: Windows 全链路 E2E
-        if: (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main') && steps.build.outcome == 'success' && steps.build_e2e.outcome == 'success'
+        if: (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main')
         # E2E 本体实测约 20 秒；20 分钟只兜住启动卡死。
         timeout-minutes: 20
         shell: pwsh
@@ -366,10 +420,9 @@ jobs:
             "target/release/lueying-ext-host.exe" $stage -Force
           & (Join-Path $stage "lueying-win-e2e.exe")
       - name: 安装/卸载冒烟
-        # 构建失败时没有 lueying-user.exe,这条只会在日志里添一条假失败。
-        if: (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main') && steps.build.outcome == 'success' && steps.build_e2e.outcome == 'success'
+        if: (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main')
         timeout-minutes: 8
-        run: cargo run -p lueying-win-e2e --release --locked -- install
+        run: target/release/lueying-win-e2e.exe install
       # Setup 在语言/提权问题下会在写 /LOG 前退出,默认日志落在 %TEMP%。
       # 失败时把两份都收进 artifact,否则只剩一个退出码。
       - name: 收集安装日志
@@ -414,14 +467,120 @@ jobs:
             target/install-e2e-trace.log
             # 子进程输出走文件,超时/非零退出时看最后一段。
             target/install-e2e-logs/
-      # 发布目录在手动触发、push 到 main 与打 tag 时生成;push 到 main 只出测试安装包(见校验步骤后的 artifact),
-      # main 只出测试安装包。tag 发布同时上传安装包、SHA-256 和已签名的更新清单。
+      # 主分支每次推送的测试安装包;artifact 名带短提交号,重跑同一提交时覆盖旧包。
+      - name: 下载词典与搭配表(测试安装包)
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        run: bash tools/fetch_dict.sh data
+      - name: 下载神经重排模型(测试安装包)
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        run: bash tools/fetch_rerank.sh --unified-only data/rerank
+      - name: 打包测试安装包
+        if: github.ref == 'refs/heads/main'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          & target/release/xtask.exe pack --root . --bin target/release --data data --out dist/lueying
+      - name: 校验测试发布目录
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          test -f dist/lueying/LICENSE
+          test -f dist/lueying/licenses/Apache-2.0.txt
+          test -f dist/lueying/licenses/CC-BY-4.0.txt
+          test -f dist/lueying/lueying-user.exe
+          test -f dist/lueying/lueying_tsf.dll
+          test -f dist/lueying/collocation.bin
+          ls dist/lueying-*-setup.exe >/dev/null
+          du -sh dist/lueying
+          ls -lh dist/lueying-*-setup.exe
+      - name: 取短提交号
+        id: short
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        run: echo "sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref == 'refs/heads/main'
+        with:
+          name: lueying-setup-${{ steps.short.outputs.sha }}
+          path: dist/lueying-*-setup.exe
+          if-no-files-found: error
+          overwrite: true
+      # 同一提交未签名的发版输入:main 在 E2E 与安装冒烟通过后才写,tag 复用或重建后也写,
+      # 供 windows-package 用当前 run 的不可变 artifact 交接。
+      - name: 写 Windows 发版输入清单
+        if: github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          python tools/ci_windows_bundle.py create \
+            --root . --staging target/windows-release-inputs --sha "$GITHUB_SHA"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name != 'pull_request'
+        with:
+          name: windows-release-inputs-v1-${{ github.sha }}
+          path: target/windows-release-inputs
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
+
+  # 签名、打包和实际安装包 E2E:只在 tag 或手动 dispatch 运行。
+  # 只读仓库内容;唯一的 contents: write 在最后的 release job。
+  windows-package:
+    needs: [windows, release-accuracy]
+    if: ${{ always() && needs.windows.result == 'success' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && (github.event_name == 'workflow_dispatch' || needs.release-accuracy.result == 'success') }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 下载 Windows 发版输入
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-release-inputs-v1-${{ github.sha }}
+          path: target/windows-release-inputs
+          digest-mismatch: error
+      - name: 校验并恢复 Windows 发版输入
+        shell: bash
+        run: |
+          python tools/ci_windows_bundle.py restore \
+            --root . --staging target/windows-release-inputs --sha "$GITHUB_SHA"
+      - name: 进程导入表断言(打包前)
+        shell: pwsh
+        run: |
+          $objdump = "C:\Program Files\LLVM\bin\llvm-objdump.exe"
+          $server = & $objdump -x target/release/lueying-server.exe | Select-String -Pattern 'winhttp|wininet'
+          if ($LASTEXITCODE -ne 0) { throw "llvm-objdump 读取 lueying-server.exe 失败" }
+          if ($server) {
+            $server | ForEach-Object { Write-Host $_ }
+            throw "lueying-server.exe 的导入表出现 WinHTTP/WinINet,常驻进程联网约束被破坏"
+          }
+          $settings = & $objdump -x target/release/lueying-settings.exe | Select-String -Pattern 'crypt32'
+          if ($LASTEXITCODE -ne 0) { throw "llvm-objdump 读取 lueying-settings.exe 失败" }
+          if (-not $settings) {
+            throw "lueying-settings.exe 的导入表没有 crypt32:更新与扩展商店的联网路径丢了,断言失去对照"
+          }
+      # 直接下载固定版本,避免 choco 包版本漂移。
+      - name: 安装 Inno Setup
+        shell: pwsh
+        run: |
+          $setup = Join-Path $env:RUNNER_TEMP "innosetup-7.1.1-x64.exe"
+          Invoke-WebRequest -Uri "https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe" -OutFile $setup -MaximumRetryCount 5 -RetryIntervalSec 15
+          Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/SP-" -Wait
+          $iscc = @(
+            "C:\Program Files\Inno Setup 7\ISCC.exe",
+            "C:\Program Files (x86)\Inno Setup 7\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { throw "Inno Setup 安装失败" }
+          "LUEYING_ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: 下载词典与搭配表(发布包)
-        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main'
         shell: bash
         run: bash tools/fetch_dict.sh data
       - name: 下载神经重排模型(发布包)
-        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main'
         shell: bash
         run: bash tools/fetch_rerank.sh --unified-only data/rerank
       - name: 读取发布版本
@@ -432,14 +591,13 @@ jobs:
           # xtask pack validates the SemVer tag before writing output.
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: 打包发布目录并签名
-        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main'
         env:
           WINDOWS_PFX_BASE64: ${{ startsWith(github.ref, 'refs/tags/') && secrets.WINDOWS_PFX_BASE64 || '' }}
           WINDOWS_PFX_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/') && secrets.WINDOWS_PFX_PASSWORD || '' }}
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $packArgs = @('--bin', 'target/release', '--data', 'data', '--out', 'dist/lueying')
+          $packArgs = @('pack', '--root', '.', '--bin', 'target/release', '--data', 'data', '--out', 'dist/lueying')
           if ($env:VERSION) { $packArgs += @('--version', $env:VERSION) }
           $pfx = $null
           try {
@@ -459,13 +617,12 @@ jobs:
             } elseif ($env:VERSION) {
               Write-Warning "未配置发布证书，本次沿用安装时的本地签名"
             }
-            cargo run -p xtask --release --locked -- pack @packArgs
+            & target/release/xtask.exe @packArgs
             if ($pfx) { Sign-ReleaseFile "dist/lueying-$env:VERSION-setup.exe" }
           } finally {
             if ($pfx) { Remove-Item -LiteralPath $pfx -ErrorAction SilentlyContinue }
           }
       - name: 校验发布目录
-        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main'
         shell: bash
         run: |
           test -f dist/lueying/LICENSE
@@ -482,7 +639,6 @@ jobs:
           du -sh dist/lueying
           ls -lh dist/lueying-*-setup.exe
       - name: 验证实际发布安装包
-        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
         # 全新安装和覆盖升级各跑一次，安装器内部已有单项超时；这里再兜一层。
         timeout-minutes: 15
         shell: pwsh
@@ -495,6 +651,7 @@ jobs:
           $test = "target/release/lueying-win-e2e.exe"
           $artifacts = "target/release-install-e2e"
           New-Item -ItemType Directory -Path $artifacts -Force | Out-Null
+          $before = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant()
           function Test-Installer($name, $previous) {
             $testArgs = @('install', $setup, $version)
             if ($previous) { $testArgs += $previous }
@@ -507,47 +664,41 @@ jobs:
             }
           }
           Test-Installer "fresh"
-          if (-not $env:VERSION) { exit 0 }
-          $releases = gh api "repos/$env:GITHUB_REPOSITORY/releases" `
-            --jq '[.[] | {tag_name, draft, published_at, assets: [.assets[].name]}]' | ConvertFrom-Json
-          # 用上一个实际发布的应用安装包做覆盖测试，预发布也算。
-          $previous = $releases | Where-Object {
-            $tag = $_.tag_name
-            -not $_.draft -and $tag -like 'v*' -and $tag -ne $env:GITHUB_REF_NAME -and
-              $_.assets -contains "lueying-$($tag.Substring(1))-setup.exe"
-          } | Sort-Object published_at -Descending | Select-Object -First 1
-          if ($previous) {
-            $old = Join-Path $env:RUNNER_TEMP "lueying-previous-setup.exe"
-            gh release download $previous.tag_name --pattern "lueying-*-setup.exe" --output $old
-            Remove-Item target/install-e2e-logs -Recurse -Force -ErrorAction SilentlyContinue
-            Test-Installer "upgrade-from-$($previous.tag_name)" $old
+          if ($env:VERSION) {
+            # 分页取全部 Release;查询失败必须红,只有确认没有历史安装包才允许首发跳过升级。
+            $pages = gh api --paginate --slurp "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0) { throw "查询历史 Release 失败" }
+            $releases = @($pages | ForEach-Object { $_ })
+            # 用上一个实际发布的应用安装包做覆盖测试，预发布也算。
+            $previous = $releases | Where-Object {
+              $tag = $_.tag_name
+              $assetNames = @($_.assets | ForEach-Object { $_.name })
+              -not $_.draft -and $tag -like 'v*' -and $tag -ne $env:GITHUB_REF_NAME -and
+                $assetNames -contains "lueying-$($tag.Substring(1))-setup.exe"
+            } | Sort-Object published_at -Descending | Select-Object -First 1
+            if ($previous) {
+              $old = Join-Path $env:RUNNER_TEMP "lueying-previous-setup.exe"
+              gh release download $previous.tag_name --pattern "lueying-*-setup.exe" --output $old
+              if ($LASTEXITCODE -ne 0) { throw "下载上一个版本 $($previous.tag_name) 失败" }
+              Remove-Item target/install-e2e-logs -Recurse -Force -ErrorAction SilentlyContinue
+              Test-Installer "upgrade-from-$($previous.tag_name)" $old
+            } else {
+              Write-Host "确认没有可用的历史安装包，跳过覆盖升级"
+            }
           }
+          $after = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($before -ne $after) { throw "实际安装包 E2E 前后 SHA-256 不一致" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/'))
+        if: always()
         with:
           name: release-install-e2e
           path: target/release-install-e2e/
           if-no-files-found: ignore
-      # 主分支每次推送的测试安装包;artifact 名带短提交号,重跑同一提交时覆盖旧包。
-      - name: 取短提交号
-        id: short
-        if: github.ref == 'refs/heads/main'
-        shell: bash
-        run: echo "sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.ref == 'refs/heads/main'
-        with:
-          name: lueying-setup-${{ steps.short.outputs.sha }}
-          path: dist/lueying-*-setup.exe
-          if-no-files-found: error
-          overwrite: true
       # ppocr.exe 由 extensions.yml 单独发 Release,主发布不带这份资产。
       - name: 生成安装包校验文件
-        if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         run: |
-          $version = $env:VERSION
-          if (-not $version) { throw "缺少 VERSION" }
+          $version = (Get-Content -Raw dist/lueying/version.txt).Trim()
           $setup = "dist/lueying-$version-setup.exe"
           if (-not (Test-Path $setup)) { throw "缺少 $setup" }
           $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -568,50 +719,79 @@ jobs:
           if (-not (Test-Path $setup)) { throw "缺少 $setup" }
           $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant()
           $mirror = "https://github.com/ukjent7/lueying/releases/download/$env:GITHUB_REF_NAME/lueying-$version-setup.exe"
-          cargo run -p xtask --release --locked -- update-manifest `
+          & target/release/xtask.exe update-manifest `
             --version $version `
             --name "lueying-$version-setup.exe" `
             --size (Get-Item $setup).Length `
             --sha256 $hash `
             --mirror $mirror `
             --out dist
-          cargo run -p xtask --release --locked -- sign-manifest `
+          & target/release/xtask.exe sign-manifest `
             --manifest dist/lueying-manifest.json --key-env LUEYING_SIGN_KEY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: lueying-windows
+          path: dist/
+          if-no-files-found: warn
+          overwrite: true
+
+  # 唯一的 contents: write job。所有门禁成功后下载并复核同一批字节,再创建/更新 Release。
+  release:
+    needs: [fmt, engine, windows-test, release-accuracy, windows-package]
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') && needs.fmt.result == 'success' && needs.engine.result == 'success' && needs.windows-test.result == 'success' && needs.release-accuracy.result == 'success' && needs.windows-package.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lueying-windows
+          path: dist
+          digest-mismatch: error
+      - name: 复核安装包 SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          setup="dist/lueying-$version-setup.exe"
+          test -f "$setup"
+          test -f "$setup.sha256"
+          expected=$(cut -d' ' -f1 "$setup.sha256")
+          actual=$(sha256sum "$setup" | cut -d' ' -f1)
+          test "$expected" = "$actual"
+          echo "复核通过: $actual  $(basename "$setup")"
       - name: 发布 GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: pwsh
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $version = $env:VERSION
-          $tag = $env:GITHUB_REF_NAME
-          $setup = "dist/lueying-$version-setup.exe"
-          $sha = "$setup.sha256"
-          $manifest = "dist/lueying-manifest.json"
-          $signed = Test-Path -LiteralPath "$manifest.sig"
-          $assets = @($setup, $sha)
-          if ($signed) { $assets += @($manifest, "$manifest.sig") }
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          version="${tag#v}"
+          setup="dist/lueying-$version-setup.exe"
+          sha="$setup.sha256"
+          manifest="dist/lueying-manifest.json"
+          assets=("$setup" "$sha")
+          signed=false
+          if [ -f "$manifest.sig" ]; then
+            signed=true
+            assets+=("$manifest" "$manifest.sig")
+          fi
           # Release 说明用 GitHub 自动生成的提交列表,仓库不再维护 CHANGELOG。
-          $published = gh release view $tag --json assets --jq '.assets[].name' 2>$null
-          if ($LASTEXITCODE -eq 0) {
-            if (-not $signed -and $published -contains 'lueying-manifest.json.sig') {
-              throw "重发已签名版本需要发布签名密钥"
-            }
-            gh release upload $tag @assets --clobber
-          } elseif (($version -split '\+', 2)[0].Contains('-')) {
+          if gh release view "$tag" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/release-assets.txt" 2>/dev/null; then
+            if [ "$signed" = false ] && grep -qx 'lueying-manifest.json.sig' "$RUNNER_TEMP/release-assets.txt"; then
+              echo "重发已签名版本需要发布签名密钥" >&2
+              exit 1
+            fi
+            gh release upload "$tag" "${assets[@]}" --clobber
+          elif [[ "${version%%+*}" == *-* ]]; then
             # 预发布不能成为 releases/latest,否则稳定版用户会被升级到 beta。
-            gh release create $tag @assets --title "掠影 $version" --generate-notes --prerelease
-          } else {
-            gh release create $tag @assets --title "掠影 $version" --generate-notes
-          }
-          if ($LASTEXITCODE -ne 0) { throw "GitHub Release 发布失败" }
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
-        with:
-          name: lueying-windows
-          path: |
-            dist/lueying
-            dist/lueying-*-setup.exe
-            dist/lueying-*-setup.exe.sha256
-            dist/lueying-manifest.json
-            dist/lueying-manifest.json.sig
+            gh release create "$tag" "${assets[@]}" --title "掠影 $version" --generate-notes --prerelease
+          else
+            gh release create "$tag" "${assets[@]}" --title "掠影 $version" --generate-notes
+          fi

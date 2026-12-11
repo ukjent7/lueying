@@ -10,6 +10,9 @@ pub(crate) struct PackArgs {
     data: PathBuf,
     out: PathBuf,
     version: String,
+    /// 当前 checkout 的仓库根;缺省用编译期 CARGO_MANIFEST_DIR 的父目录。
+    /// 跨 runner 执行 xtask.exe 时用 `--root .` 读取本 tag 的安装脚本与许可。
+    root: Option<PathBuf>,
     allow_missing_data: bool,
     server_signed: bool,
 }
@@ -20,6 +23,7 @@ pub(crate) fn parse_pack(it: &mut impl Iterator<Item = String>) -> PackArgs {
         data: PathBuf::from("data"),
         out: PathBuf::from("dist/lueying"),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        root: None,
         allow_missing_data: false,
         server_signed: false,
     };
@@ -29,6 +33,7 @@ pub(crate) fn parse_pack(it: &mut impl Iterator<Item = String>) -> PackArgs {
             "--data" => args.data = it.next().map(PathBuf::from).unwrap_or(args.data),
             "--out" => args.out = it.next().map(PathBuf::from).unwrap_or(args.out),
             "--version" => args.version = it.next().unwrap_or(args.version),
+            "--root" => args.root = it.next().map(PathBuf::from).or(args.root),
             "--allow-missing-data" => args.allow_missing_data = true,
             "--server-signed" => args.server_signed = true,
             other => {
@@ -91,10 +96,7 @@ pub(crate) fn pack(args: PackArgs) -> Result<(), String> {
 
     // 许可与第三方署名随二进制分发。主程序 GPL 放根目录;LM 运行时与两档
     // 重排模型是 Apache-2.0,放 licenses/,避免安装包里只有可执行文件。
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .map(Path::to_path_buf)
-        .ok_or("找不到仓库根目录")?;
+    let root = repository_root(&args.root)?;
     let license = root.join("LICENSE");
     if license.exists() {
         copy_file(&license, &payload, "LICENSE", &mut files)?;
@@ -230,6 +232,16 @@ fn require_absent(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// `--root` 缺省时保持原行为:以编译 xtask 的仓库根查找安装脚本与许可。
+fn repository_root(root: &Option<PathBuf>) -> Result<PathBuf, String> {
+    if let Some(root) = root {
+        return Ok(root.clone());
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "找不到仓库根目录".to_string())
+}
 fn publish_payload(from: &Path, to: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -333,4 +345,41 @@ fn copy_file(
         std::fs::copy(source, &target).map_err(|e| format!("复制 {}: {e}", source.display()))?;
     files.push((name.to_string(), bytes));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> PackArgs {
+        parse_pack(&mut args.iter().map(|arg| arg.to_string()))
+    }
+
+    #[test]
+    fn root_defaults_to_the_compiled_checkout() {
+        let args = parse(&["--bin", "bin", "--data", "data"]);
+        let expected = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("xtask has a repository parent")
+            .to_path_buf();
+        assert_eq!(repository_root(&args.root).unwrap(), expected);
+    }
+
+    #[test]
+    fn explicit_root_overrides_the_compiled_checkout() {
+        let args = parse(&["--root", ".", "--out", "dist/out"]);
+        assert_eq!(args.root.as_deref(), Some(Path::new(".")));
+        assert_eq!(repository_root(&args.root).unwrap(), PathBuf::from("."));
+    }
+
+    #[test]
+    fn root_parsing_keeps_other_defaults() {
+        let args = parse(&["--root", "checkout"]);
+        assert_eq!(args.bin, PathBuf::from("target/release"));
+        assert_eq!(args.data, PathBuf::from("data"));
+        assert_eq!(args.out, PathBuf::from("dist/lueying"));
+        assert_eq!(args.version, env!("CARGO_PKG_VERSION"));
+        assert!(!args.allow_missing_data);
+        assert!(!args.server_signed);
+    }
 }

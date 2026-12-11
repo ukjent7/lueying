@@ -10,11 +10,16 @@ TAG="v0.3.0-beta.1"
 BASE="https://github.com/ukjent7/lueying-dict/releases/download/${TAG}"
 
 # 下到 .part 再改名:失败时不留下一个看着齐全的半截文件。
+# 已有文件哈希匹配时直接复用,缓存恢复后不必重新下载。
 fetch() {
   local sha="$1" name="$2"
-  curl -fsSL --retry 5 --retry-delay 15 -o "${OUT}/${name}.part" "${BASE}/${name}"
-  echo "${sha}  ${OUT}/${name}.part" | sha256sum -c --quiet
-  mv "${OUT}/${name}.part" "${OUT}/${name}"
+  local target="${OUT}/${name}"
+  if [ -f "$target" ] && echo "${sha}  ${target}" | sha256sum -c --quiet 2>/dev/null; then
+    return
+  fi
+  curl -fsSL --retry 5 --retry-delay 15 -o "${target}.part" "${BASE}/${name}"
+  echo "${sha}  ${target}.part" | sha256sum -c --quiet
+  mv "${target}.part" "$target"
 }
 
 # PYD4 是发布格式:词池定长 3 字节/字、桶索引改音节位图,体积约为 PYD2 的三成,
