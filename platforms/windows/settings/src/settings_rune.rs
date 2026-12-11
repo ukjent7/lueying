@@ -464,12 +464,33 @@ fn scene(s: &State) -> El {
 /// 右栏:滚动的卡片流。
 fn page_scene(page: &model::Page, kit: &Kit, colors: &Colors, appearance: theme::Appearance) -> El {
     let mut cards = col().key("cards").w_full().gap(12.0);
-    // 相邻同名分组只画一次标题,官方扩展的多张卡片不重复起头。
     let mut previous_title = None;
-    for group in &page.groups {
+    let mut i = 0;
+    while i < page.groups.len() {
+        let group = &page.groups[i];
+        if extension_card_button(group).is_some() {
+            let title = group.title.as_str();
+            let start = i;
+            while i < page.groups.len()
+                && page.groups[i].title == title
+                && extension_card_button(&page.groups[i]).is_some()
+            {
+                i += 1;
+            }
+            cards = cards.child(store::deck(
+                title,
+                &page.groups[start..i],
+                kit,
+                colors,
+                appearance,
+            ));
+            previous_title = Some(title);
+            continue;
+        }
         let show_title = previous_title != Some(group.title.as_str());
         cards = cards.child(group_card(group, kit, colors, appearance, show_title));
         previous_title = Some(group.title.as_str());
+        i += 1;
     }
     let mut viewport = col()
         .key("page")
@@ -489,14 +510,8 @@ fn page_scene(page: &model::Page, kit: &Kit, colors: &Colors, appearance: theme:
         .child(cards)
 }
 
-fn group_card(
-    group: &model::Group,
-    kit: &Kit,
-    colors: &Colors,
-    appearance: theme::Appearance,
-    show_title: bool,
-) -> El {
-    let extension = match group.rows.as_slice() {
+pub(super) fn extension_card_button(group: &model::Group) -> Option<&model::Button> {
+    match group.rows.as_slice() {
         [
             model::Row {
                 control: Control::Buttons { items },
@@ -509,11 +524,17 @@ fn group_card(
             )
         }),
         _ => None,
-    };
-    let key = extension.map_or_else(
-        || group.title.clone(),
-        |button| format!("{}-{}", button.id.base, button.id.index),
-    );
+    }
+}
+
+fn group_card(
+    group: &model::Group,
+    kit: &Kit,
+    colors: &Colors,
+    appearance: theme::Appearance,
+    show_title: bool,
+) -> El {
+    let key = group.title.clone();
     // 表面色和描边给卡片分组,与窗底拉开层次。
     let mut card = col()
         .key(format!("group-{key}"))
@@ -521,12 +542,6 @@ fn group_card(
         .radius(12.0)
         .fill(color(colors.surface))
         .border(1.0, color(colors.border));
-    if let Some(button) = extension {
-        let id = button.id.clone();
-        card = card
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut State| activate(s, id.base.clone(), id.index));
-    }
     let mut inner = col().w_full().padding(10.0);
     for (i, row_data) in group.rows.iter().enumerate() {
         inner = inner.child(setting_row(row_data, kit, colors, appearance).key(format!("row-{i}")));
