@@ -325,6 +325,11 @@ pub struct AppConfig {
     pub ocr_backend: OcrBackend,
     /// 更新渠道。
     pub update_channel: Channel,
+    /// `update_channel` 是否由用户配置文件显式指定。
+    ///
+    /// 只有显式选择才阻止「预发布版默认走测试渠道」;缺省值不算用户选择,
+    /// 也不会在保存其它设置时被顺手写进文件。
+    pub update_channel_explicit: bool,
     /// 自定义标点映射,来自 `punct.txt`。
     pub punct: BTreeMap<char, String>,
     /// 按应用覆盖层,来自 `apps.toml`;键是宿主 exe 名小写。
@@ -362,6 +367,7 @@ impl Default for AppConfig {
             triggers: Vec::new(),
             ocr_backend: OcrBackend::System,
             update_channel: Channel::Stable,
+            update_channel_explicit: false,
             punct: BTreeMap::new(),
             apps: BTreeMap::new(),
             ext_settings: BTreeMap::new(),

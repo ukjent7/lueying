@@ -293,6 +293,28 @@ learning = false
     );
 }
 
+/// 只有用户配置文件里真的写了 `update_channel` 才算显式选择;
+/// 缺省值不阻止预发布版自动走测试渠道。
+#[test]
+fn update_channel_explicit_only_when_written_by_user() {
+    let implicit = load_text("channel-implicit", "");
+    assert!(!implicit.update_channel_explicit);
+    assert_eq!(implicit.update_channel, Channel::Stable);
+
+    let stable = load_text("channel-stable", "update_channel = \"stable\"\n");
+    assert!(stable.update_channel_explicit);
+    assert_eq!(stable.update_channel, Channel::Stable);
+
+    let beta = load_text("channel-beta", "update_channel = \"beta\"\n");
+    assert!(beta.update_channel_explicit);
+    assert_eq!(beta.update_channel, Channel::Beta);
+
+    // 非法值记 issue,不冒充用户选择。
+    let invalid = load_text("channel-invalid", "update_channel = \"nightly\"\n");
+    assert!(!invalid.update_channel_explicit);
+    assert_eq!(invalid.update_channel, Channel::Stable);
+}
+
 /// TOML 基本字符串转义,测试里嵌任意值用。
 fn toml_string(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))

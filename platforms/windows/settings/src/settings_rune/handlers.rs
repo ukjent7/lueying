@@ -99,7 +99,7 @@ pub(super) fn dispatch(s: &mut State, action: Action) {
         Action::OpenPhrases => open_text(s, TextKind::Phrases),
         Action::OpenPunct => open_text(s, TextKind::Punct),
         Action::CheckUpdate => start_update_check(s),
-        Action::InstallUpdate(_) => confirm_install(s),
+        Action::InstallUpdate(version) => confirm_install(s, &version),
     }
 }
 
@@ -370,31 +370,32 @@ pub(super) fn confirm(s: &mut State, action: ConfirmAction) {
     s.overlay = Overlay::None;
     match action {
         ConfirmAction::Install => {
-            let Some(release) = s.core.release.clone() else {
+            let Some(release) = s.core.settings.begin_install() else {
+                s.core
+                    .settings
+                    .say(Notice::Error, "没有可安装的更新,请重新检查");
                 return;
             };
-            s.core.settings.say(Notice::Info, "正在下载安装包");
-            if let Some(handle) = ui_handle() {
-                let spawned = rune::task::spawn("settings-update", move || {
-                    if let Err(error) = actions::download_and_run_installer(&release) {
-                        handle.update(move |s: &mut State, _| {
-                            s.core
-                                .settings
-                                .say(Notice::Error, format!("更新失败: {error}"));
-                        });
-                    } else {
-                        handle.update(|s: &mut State, tx| {
-                            if close_request(s) == rune::CloseResponse::Close {
-                                tx.close_window();
-                            }
-                        });
-                    }
-                });
-                if let Err(error) = spawned {
-                    s.core
-                        .settings
-                        .say(Notice::Error, format!("启动下载任务失败: {error}"));
+            let Some(handle) = ui_handle() else {
+                s.core.settings.install_failed("无法获取设置窗口句柄");
+                return;
+            };
+            let spawned = rune::task::spawn("settings-update", move || {
+                match actions::download_and_run_installer(&release) {
+                    Err(error) => handle.update(move |s: &mut State, _| {
+                        s.core.settings.install_failed(error);
+                    }),
+                    Ok(()) => handle.update(|s: &mut State, tx| {
+                        if close_request(s) == rune::CloseResponse::Close {
+                            tx.close_window();
+                        }
+                    }),
                 }
+            });
+            if let Err(error) = spawned {
+                s.core
+                    .settings
+                    .install_failed(format!("启动下载任务失败: {error}"));
             }
         }
         ConfirmAction::Consent { id, name } => {
@@ -537,44 +538,49 @@ pub(super) fn write_text(path: &Path, text: &str) -> Result<(), String> {
 }
 
 /// 后台查更新:网络慢不能卡住窗口;结果回 UI 线程再改状态。
+/// 每次检查带代际号,切渠道后迟到的结果会被状态机丢弃。
 pub(super) fn start_update_check(s: &mut State) {
-    if matches!(s.core.settings.updates, UpdateState::Checking) {
-        return;
-    }
     let channel = match s.core.settings.cfg.update_channel {
         config::Channel::Beta => update::Channel::Beta,
         config::Channel::Stable => update::Channel::Stable,
     };
-    s.core.settings.updates = UpdateState::Checking;
+    let Some(generation) = s.core.settings.begin_update_check() else {
+        return;
+    };
     let Some(handle) = ui_handle() else {
+        s.core
+            .settings
+            .abort_update_check(generation, "无法获取设置窗口句柄");
         return;
     };
     let spawned = rune::task::spawn("settings-update", move || {
         let result = update::check_channel(channel);
         handle.update(move |s: &mut State, _| {
-            s.core.settings.updates = match result {
-                Ok(Check::Latest) => UpdateState::Latest,
-                Ok(Check::Available(release)) => {
-                    let version = release.version.clone();
-                    s.core.release = Some(release);
-                    UpdateState::Available(version)
-                }
-                Ok(Check::NoRelease) => UpdateState::NoRelease,
-                Err(error) => UpdateState::Failed(error),
-            };
+            s.core
+                .settings
+                .finish_update_check(generation, channel, result);
         });
     });
     if let Err(error) = spawned {
         s.core
             .settings
-            .say(Notice::Error, format!("检查更新的任务启动失败: {error}"));
+            .abort_update_check(generation, format!("检查更新任务启动失败: {error}"));
     }
 }
 
-pub(super) fn confirm_install(s: &mut State) {
-    let Some(release) = s.core.release.clone() else {
+pub(super) fn confirm_install(s: &mut State, version: &str) {
+    let Some(release) = s.core.settings.release.clone() else {
+        s.core
+            .settings
+            .say(Notice::Error, "安装包信息已失效,请重新检查更新");
         return;
     };
+    if release.version != version {
+        s.core
+            .settings
+            .say(Notice::Error, "更新信息已变化,请重新检查更新");
+        return;
+    }
     let mut message = format!(
         "安装掠影 {}？\n\n设置会验证安装包并启动更新，随后关闭此窗口。",
         release.version

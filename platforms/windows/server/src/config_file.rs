@@ -221,7 +221,11 @@ pub fn apply(
     }
     if let Some(value) = file.update_channel {
         match Channel::parse(&value) {
-            Some(channel) => cfg.update_channel = channel,
+            Some(channel) => {
+                cfg.update_channel = channel;
+                // 显式写下的选择优先于「预发布版默认走测试渠道」。
+                cfg.update_channel_explicit = true;
+            }
             None => note(format!("update_channel={value} 不合法")),
         }
     }

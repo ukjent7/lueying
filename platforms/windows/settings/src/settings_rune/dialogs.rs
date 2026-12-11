@@ -120,7 +120,22 @@ pub(super) fn overlay_scene(
 pub(super) fn overlay_actions(kit: &Kit, overlay: &Overlay) -> El {
     let cancel = KitButton::new("取消")
         .variant(ButtonVariant::Outline)
-        .on_press(|s: &mut State| s.overlay = Overlay::None)
+        .on_press(|s: &mut State| {
+            let cancelled_install = matches!(
+                &s.overlay,
+                Overlay::Confirm {
+                    action: ConfirmAction::Install,
+                    ..
+                }
+            );
+            s.overlay = Overlay::None;
+            if cancelled_install {
+                // 取消安装不动 Available 状态,只给一句可见反馈。
+                s.core
+                    .settings
+                    .say(Notice::Info, "已取消安装,可以再点「安装」重试");
+            }
+        })
         .build(kit);
     let confirm = match overlay {
         Overlay::Picker { .. } | Overlay::Extension(_) | Overlay::None => el(),
@@ -458,10 +473,10 @@ pub(super) fn keyboard_selftest(lines: &mut Vec<String>) -> Result<(), String> {
             .into_iter()
             .find(|el| el.focused && el.focus_visible)
     }
-    fn predict_switch(rt: &rune::Runtime<State>) -> Option<rune::ElementInfo> {
+    fn typing_log_switch(rt: &rune::Runtime<State>) -> Option<rune::ElementInfo> {
         rt.elements()
             .into_iter()
-            .find(|el| el.role == "switch" && el.label.as_deref() == Some("下一词联想"))
+            .find(|el| el.role == "switch" && el.label.as_deref() == Some("本地打字记录"))
     }
 
     let state = State {
@@ -540,17 +555,27 @@ pub(super) fn keyboard_selftest(lines: &mut Vec<String>) -> Result<(), String> {
     }
     lines.push("键盘: Tab→nav-input,Down→nav-candidate,Enter 切到候选页".into());
 
-    // d. 「下一词联想」初始被页底裁掉;Tab 走到它时页要滚动并留出边距。
-    let predict =
-        predict_switch(&rt).ok_or_else(|| "键盘: 候选页找不到「下一词联想」开关".to_string())?;
-    let (rect, visible) = (predict.rect, predict.visible);
+    // 切回输入页测底部开关滚入与空格翻转。
+    key(&mut rt, rune::Key::Up, false);
+    key(&mut rt, rune::Key::Enter, false);
+    if rt.state.core.settings.page != PageId::Input {
+        return Err(format!(
+            "键盘: 在左侧「输入」回车没有切回输入页,实际 {:?}",
+            rt.state.core.settings.page
+        ));
+    }
+
+    // d. 「本地打字记录」初始被页底裁掉;Tab 走到它时页要滚动并留出边距。
+    let typing = typing_log_switch(&rt)
+        .ok_or_else(|| "键盘: 输入页找不到「本地打字记录」开关".to_string())?;
+    let (rect, visible) = (typing.rect, typing.visible);
     if visible[3] >= rect[3] - 1.0 {
         return Err(format!(
-            "键盘: 「下一词联想」初始应被页底裁掉,rect={rect:?} visible={visible:?}"
+            "键盘: 「本地打字记录」初始应被页底裁掉,rect={rect:?} visible={visible:?}"
         ));
     }
     lines.push(format!(
-        "键盘: 「下一词联想」初始在视口外(rect y={:.1}..{:.1}, visible y={:.1}..{:.1})",
+        "键盘: 「本地打字记录」初始在视口外(rect y={:.1}..{:.1}, visible y={:.1}..{:.1})",
         rect[1],
         rect[1] + rect[3],
         visible[1],
@@ -562,7 +587,7 @@ pub(super) fn keyboard_selftest(lines: &mut Vec<String>) -> Result<(), String> {
     loop {
         if tab_count == 24 {
             return Err(format!(
-                "键盘: Tab 24 次仍未到「下一词联想」;途经 {:?}",
+                "键盘: Tab 24 次仍未到「本地打字记录」;途经 {:?}",
                 reached
             ));
         }
@@ -571,43 +596,43 @@ pub(super) fn keyboard_selftest(lines: &mut Vec<String>) -> Result<(), String> {
         let el =
             focused(&rt).ok_or_else(|| format!("键盘: 第 {tab_count} 次 Tab 后没有可见焦点"))?;
         reached.push(focus_desc(&el));
-        if el.role == "switch" && el.label.as_deref() == Some("下一词联想") {
+        if el.role == "switch" && el.label.as_deref() == Some("本地打字记录") {
             break;
         }
     }
-    let predict =
-        predict_switch(&rt).ok_or_else(|| "键盘: 聚焦后找不到「下一词联想」开关".to_string())?;
-    let (rect, visible) = (predict.rect, predict.visible);
+    let typing = typing_log_switch(&rt)
+        .ok_or_else(|| "键盘: 聚焦后找不到「本地打字记录」开关".to_string())?;
+    let (rect, visible) = (typing.rect, typing.visible);
     if (visible[2] - rect[2]).abs() > 1.0 || (visible[3] - rect[3]).abs() > 1.0 {
         return Err(format!(
-            "键盘: Tab 到「下一词联想」后仍被裁,rect={rect:?} visible={visible:?} scrolled={:?}",
-            predict.scrolled
+            "键盘: Tab 到「本地打字记录」后仍被裁,rect={rect:?} visible={visible:?} scrolled={:?}",
+            typing.scrolled
         ));
     }
-    if predict.scrolled[1] <= 0.0 {
+    if typing.scrolled[1] <= 0.0 {
         return Err(format!(
-            "键盘: Tab 到「下一词联想」后页面没有滚动,scrolled={:?} rect={rect:?} visible={visible:?}",
-            predict.scrolled
+            "键盘: Tab 到「本地打字记录」后页面没有滚动,scrolled={:?} rect={rect:?} visible={visible:?}",
+            typing.scrolled
         ));
     }
     lines.push(format!(
-        "键盘: Tab {tab_count} 次到「下一词联想」({}),整行可见并滚动 {:.1}pt;途经 {:?}",
-        focus_desc(&predict),
-        predict.scrolled[1],
+        "键盘: Tab {tab_count} 次到「本地打字记录」({}),整行可见并滚动 {:.1}pt;途经 {:?}",
+        focus_desc(&typing),
+        typing.scrolled[1],
         reached
     ));
 
     // e. 空格翻转开关。
-    let before = rt.state.core.settings.cfg.predict;
+    let before = rt.state.core.settings.cfg.typing_log;
     key(&mut rt, rune::Key::Text(" ".into()), false);
-    let after = rt.state.core.settings.cfg.predict;
+    let after = rt.state.core.settings.cfg.typing_log;
     if after == before {
         return Err(format!(
-            "键盘: 空格没有翻转「下一词联想」({before} -> {after}),当前焦点 {:?}",
+            "键盘: 空格没有翻转「本地打字记录」({before} -> {after}),当前焦点 {:?}",
             focused(&rt).as_ref().map(focus_desc)
         ));
     }
-    lines.push(format!("键盘: 空格翻转「下一词联想」{before} -> {after}"));
+    lines.push(format!("键盘: 空格翻转「本地打字记录」{before} -> {after}"));
 
     // f. 页脚顺序:关闭、保存;Shift+Tab 回关闭,再 Tab 回保存。
     let expect_focus =
@@ -629,7 +654,20 @@ pub(super) fn keyboard_selftest(lines: &mut Vec<String>) -> Result<(), String> {
             }
             Ok(())
         };
-    expect_focus(&mut rt, "footer-close", false)?;
+    for step in 1..=6 {
+        key(&mut rt, rune::Key::Tab, false);
+        let el =
+            focused(&rt).ok_or_else(|| format!("键盘: 往页脚第 {step} 次 Tab 后没有可见焦点"))?;
+        if el.key.as_deref() == Some("footer-close") {
+            break;
+        }
+        if step == 6 {
+            return Err(format!(
+                "键盘: 往页脚 Tab 6 次仍未到 footer-close,实际 key={:?} label={:?}",
+                el.key, el.label
+            ));
+        }
+    }
     expect_focus(&mut rt, "footer-save", false)?;
     expect_focus(&mut rt, "footer-close", true)?;
     expect_focus(&mut rt, "footer-save", false)?;

@@ -7,4 +7,6 @@ pub mod ext;
 pub mod model;
 pub mod schema;
 mod text;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod update_state;
 pub mod view;

@@ -11,8 +11,8 @@ use std::time::Duration;
 use lueying_protocol::Request;
 use rune::tok::motion;
 use rune::{
-    App, AppHandle, AppSpec, Color, Cursor, Cx, El, ScrollSpec, TextEdit, TextStyle, Tx, col, el,
-    row, text,
+    App, AppHandle, AppSpec, Color, Cursor, Cx, El, ScrollSpec, TextEdit, TextStyle, Tx, WakeKey,
+    col, el, row, text,
 };
 use rune_kit::{
     Button as KitButton, ButtonVariant, ControlSize, Kit, PaletteSeed, SegmentedControl, Slider,
@@ -22,9 +22,9 @@ use rune_kit::{
 use crate::ext_secret;
 use crate::settings::actions;
 use crate::settings::model::{self as model, ButtonKind, Control};
+use crate::settings::view::Settings;
 use crate::settings::view::{Action, ConsentState, Notice, PageColors, PageId};
-use crate::settings::view::{Settings, UpdateState};
-use crate::update::{self, Check, Release};
+use crate::update;
 use lueying_server::accents::ACCENTS;
 use lueying_server::candidate_panel::preview::{PreviewStyle, stage_art};
 use lueying_server::candidate_panel::preview_fx::{PREVIEW_SLOT, PreviewFx};
@@ -38,8 +38,6 @@ mod store;
 #[derive(Default)]
 struct Core {
     settings: Settings,
-    /// 待安装的新版;检查更新成功后填入。
-    release: Option<Release>,
 }
 
 #[derive(Default)]
@@ -117,6 +115,7 @@ impl TextKind {
 #[derive(Default)]
 struct State {
     core: Core,
+    celestial: Option<celestial::Celestial>,
     /// 系统外观缓存;None 时视图回退到即时读取(测试/未初始化)。
     appearance: Option<theme::Appearance>,
     /// 系统「减少动态效果」缓存;None 时视图回退到框架快照。
@@ -139,6 +138,7 @@ struct State {
 }
 
 const SETTINGS_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const SETTINGS_POLL_WAKE: WakeKey = WakeKey::new(0x50524546);
 
 thread_local! {
     /// UI 线程保存句柄;控件回调用它启动后台任务或关窗。
@@ -157,7 +157,9 @@ pub fn run() {
     };
     // 真实窗口先填系统偏好;测试/缺省状态仍回退到框架快照。
     state.appearance = Some(theme::Appearance::of_system());
-    state.reduced_motion = Some(!theme::client_area_animation());
+    let reduced_motion = !theme::client_area_animation();
+    state.reduced_motion = Some(reduced_motion);
+    state.celestial = Some(celestial::Celestial::new(reduced_motion));
     state.transparency = Some(theme::transparency_enabled());
     state.initial_groups_pending = true;
     let spec = AppSpec {
@@ -207,13 +209,14 @@ fn load_core() -> Core {
     settings.path = path;
     // 引擎状态由首帧后的后台线程读取,首屏不为两条管道请求阻塞。
     settings.status_loading = true;
-    settings.current = update::current_version();
+    let current = update::current_version();
+    // 预发布版在用户没有显式选渠道时默认跟测试渠道,否则装完 beta
+    // 仍停在稳定渠道,永远查不到后续预发布。
+    settings.apply_channel_default(&current);
+    settings.current = current;
     // 扩展目录扫描、OCR 目录检查、运行指标读取都放到首帧后的后台任务;
     // 首屏先用空列表,加载完再由 update 落回同一份状态。
-    Core {
-        settings,
-        release: None,
-    }
+    Core { settings }
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -226,33 +229,40 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     scene(s)
 }
 
-/// 仅在窗口可见时复查系统外观、动态效果和透明度。
+/// 仅在窗口可见时更新天象与系统偏好。
 fn settings_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if !tx.window_visible() {
         s.next_poll_at = 0.0;
+        tx.cancel_wake(SETTINGS_POLL_WAKE);
+        if let Some(sky) = &s.celestial {
+            sky.suspend(tx);
+        }
         return false;
     }
-    if now < s.next_poll_at {
-        return false;
-    }
-    s.next_poll_at = now + SETTINGS_POLL_INTERVAL.as_secs_f64();
-    let appearance = theme::Appearance::of_system();
-    let reduced = !theme::client_area_animation();
-    let transparency = theme::transparency_enabled();
+    let sample_preferences = now >= s.next_poll_at;
     let mut changed = false;
-    if s.appearance != Some(appearance) {
-        s.appearance = Some(appearance);
-        changed = true;
+    if sample_preferences {
+        s.next_poll_at = now + SETTINGS_POLL_INTERVAL.as_secs_f64();
+        let appearance = Some(theme::Appearance::of_system());
+        let reduced = Some(!theme::client_area_animation());
+        let transparency = Some(theme::transparency_enabled());
+        changed =
+            (s.appearance, s.reduced_motion, s.transparency) != (appearance, reduced, transparency);
+        (s.appearance, s.reduced_motion, s.transparency) = (appearance, reduced, transparency);
+        tx.wake_at_key(SETTINGS_POLL_WAKE, s.next_poll_at);
     }
-    if s.reduced_motion != Some(reduced) {
-        s.reduced_motion = Some(reduced);
-        changed = true;
+    if let Some(sky) = &mut s.celestial {
+        sky.poll(
+            now,
+            celestial::Preferences {
+                visible: tx.window_visible(),
+                high_contrast: s.appearance == Some(theme::Appearance::HighContrast),
+                reduced_motion: s.reduced_motion.unwrap_or(false),
+            },
+            sample_preferences,
+            tx,
+        );
     }
-    if s.transparency != Some(transparency) {
-        s.transparency = Some(transparency);
-        changed = true;
-    }
-    tx.wake_after(SETTINGS_POLL_INTERVAL);
     changed
 }
 
@@ -346,6 +356,11 @@ fn scene(s: &State) -> El {
         );
     if let Some(button) = &page.header_button {
         header = header.child(button_el(button, &kit));
+    }
+    if appearance != theme::Appearance::HighContrast
+        && let Some(sky) = &s.celestial
+    {
+        header = sky.header(header);
     }
 
     // 侧栏导航是一个 list 焦点组:Tab 只停一次,方向键在条目间巡游,
@@ -767,6 +782,7 @@ fn footer_button_el(button: &model::Button, kit: &Kit) -> El {
     control.press_on_return()
 }
 
+mod celestial;
 mod dialogs;
 mod handlers;
 

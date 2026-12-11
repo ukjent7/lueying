@@ -19,6 +19,26 @@ fn handles_build_metadata_and_invalid_versions() {
     assert!(!is_newer("2.0", "1.0.0"));
 }
 
+/// 版本发现把非法 tag 与非法本机版本分开处理:解析失败必须是明确错误,
+/// 不能被 `is_newer` 的 false 吞成「已是最新」。
+#[test]
+fn parse_accepts_v_prefix_and_rejects_non_semver() {
+    assert_eq!(parse(" v1.2.3 ").unwrap().to_string(), "1.2.3");
+    assert_eq!(parse("0.3.0-beta.4").unwrap().pre.as_str(), "beta.4");
+    assert!(parse("rerank-unified-v1").is_err());
+    assert!(parse("0.3").is_err());
+    assert!(parse("").is_err());
+}
+
+#[test]
+fn prerelease_detection_ignores_invalid_tags() {
+    assert!(is_prerelease("v0.3.0-beta.4"));
+    assert!(is_prerelease("0.3.0-rc.1+build"));
+    assert!(!is_prerelease("0.3.0"));
+    assert!(!is_prerelease("rerank-unified-v1"));
+    assert!(!is_prerelease(""));
+}
+
 /// 确定性伪随机数,失败可复现。
 struct Rng(u64);
 
