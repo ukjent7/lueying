@@ -24,13 +24,10 @@ use crate::lexicon::{
 use crate::query::{BuildArgs, Built, Candidate};
 use crate::user::UserDict;
 
-/// 首页留给整句的名额。
-const FIRST_PAGE: usize = 5;
 /// 中间位置每个终点保留的不同文本路径数。
 const BEAM: usize = 200;
-/// 末位束宽:整句候选的上限。候选上限还要给逐段上屏的前缀词留位置。
+/// 末位束宽。公开拼句数在候选发布时单独控制。
 const BEAM_LAST: usize = 300;
-const MAX_CANDS: usize = BEAM_LAST + 32;
 /// 每个 (起点, 终点) 保留的最高分节点数。同音字里正确的字常排在前十之外,要靠束与
 /// 重排才能认出来;节点限额与束宽同时放大才有效(见 design.txt)。
 const NODE_CAP: usize = 48;
@@ -61,11 +58,11 @@ const EXACT_PROTECT_MIN_FREQ: u64 = 1;
 /// 与首位接近时才说明两种读法都成立;差距过大留给模糊读法。
 /// 3.0 会让「藏书/参数」这类词频差 20–50 倍的精确整句落在门外,放宽到 5.0;
 /// 口音语料与中立难例一起看,若保护了「总过」这类勉强切分就回收。
-const EXACT_SENTENCE_MARGIN: f64 = 5.0;
+pub(crate) const EXACT_SENTENCE_MARGIN: f64 = 5.0;
 /// 首位已经是模糊/手误读法时,精确词要追到多近才允许被拉回首位。
 /// 精确路径相对弱的时候,纠错读法应当保留领先;只有精确词分数接近时才按
 /// 「常用精确词优先」处理。1.5 nat ≈ 4.5 倍词频,足够挡住明确的模糊读法。
-const EXACT_WORD_MARGIN: f64 = 1.5;
+pub(crate) const EXACT_WORD_MARGIN: f64 = 1.5;
 /// 精确整词达到这个频次就不补全;1 表示只要词典里有整词就不猜用户少打了字母。
 const COMPLETION_EXACT_MIN_FREQ: u64 = 1;
 /// 补全词频超过精确词这么多倍时,精确词只是语料碎片,不能挡住补全:
@@ -175,17 +172,35 @@ impl Walker<'_, '_> {
             if !self.admits(unit) {
                 continue;
             }
+            let len = self.units.len();
             self.units.push(unit);
-            self.run(root, unit.span.1);
-            self.units.pop();
+            if let Some(tail) = unit.paired.as_deref() {
+                if self.units.len() == MAX_WORD_SYL {
+                    self.units.pop();
+                    continue;
+                }
+                self.units.push(tail);
+            }
+            self.run(root, unit.end());
+            self.units.truncate(len);
         }
     }
 
+    fn typos(&self) -> usize {
+        // 一次跨界换位改写两个读音，只占一个手误名额。
+        self.units.iter().filter(|unit| unit.typo).count()
+            - self
+                .units
+                .iter()
+                .filter(|unit| unit.paired.is_some())
+                .count()
+    }
+
     fn admits(&self, unit: &Unit) -> bool {
-        let typos = self.units.iter().filter(|known| known.typo).count() + usize::from(unit.typo);
+        let typos = self.typos() + usize::from(unit.typo);
         let edits = self.units.iter().map(|known| known.edits).sum::<usize>() + unit.edits;
-        // 简拼本身已丢掉大半读音,再叠手误或多处模糊就只是在碰运气,还最费查询。
-        let abbrev = unit.abbrev || self.units.iter().any(|known| known.abbrev);
+        // 独立简拼与手误分词搜索；跨界换位产生的尾声母属于同一条弧。
+        let abbrev = unit.abbrev || self.units.iter().any(|known| known.abbrev && !known.typo);
         if abbrev {
             typos == 0 && edits <= MAX_WORD_EDITS_LONG
         } else {
@@ -205,7 +220,7 @@ impl Walker<'_, '_> {
         }
         let cost: f64 = self.units.iter().map(|unit| unit.cost).sum();
         let edits: usize = self.units.iter().map(|unit| unit.edits).sum();
-        let typos = self.units.iter().filter(|unit| unit.typo).count();
+        let typos = self.typos();
         let units_exact = bonus && crate::lexicon::bonus_eligible(&self.units);
         let groups = self.units.iter().fold(0, |mask, unit| mask | unit.groups);
         // 组级学习只降低该组的模糊代价,不改精确命中的保护;只在见过的左邻生效。
@@ -503,6 +518,7 @@ struct Variant {
     abbrev_sequence: bool,
     /// 长输入:每词的模糊与手误上限不同。
     long: bool,
+    contextual_typos: bool,
 }
 
 impl Variant {
@@ -512,6 +528,7 @@ impl Variant {
             typos: !quick_trigger,
             abbrev_sequence: channel::is_abbrev_sequence(raw),
             long: raw.len() > LONG_INPUT_BYTES,
+            contextual_typos: channel::contextual_typos(raw),
         }
     }
 }
@@ -763,7 +780,7 @@ fn finishable(raw: &str, edges: &[Vec<Unit>]) -> Vec<bool> {
         finish[i] = if raw.as_bytes()[i] == b'\'' {
             finish[i + 1]
         } else {
-            edges[i].iter().any(|unit| finish[unit.span.1])
+            edges[i].iter().any(|unit| finish[unit.end()])
         };
     }
     finish

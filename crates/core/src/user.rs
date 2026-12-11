@@ -8,7 +8,7 @@
 //!
 //! 文件布局:`user_learn` 放学习与打分,`user_io` 放导出与导入。
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 #[cfg(all(not(test), feature = "sim-clock"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -32,6 +32,8 @@ pub(crate) const PROMOTE_LEVEL: f64 = 1.0;
 const MISS_FLOOR: f64 = 0.5;
 /// 「立刻删掉重打」的时间窗口(秒):上屏后这段时间内同键改选别的词,算误选。
 pub(crate) const MISPICK_SECS: u64 = 60;
+/// 主动选词可保留首页位置的会话窗口(秒)。
+pub(crate) const RECENT_PICK_SECS: u64 = 1800;
 
 /// 模拟时钟(秒);0 表示用系统时钟。只在测试与 `sim-clock` 特性下存在,产品构建没有这个口子。
 #[cfg(all(not(test), feature = "sim-clock"))]
@@ -110,7 +112,12 @@ impl Memory {
             return 0.0;
         }
         let kept = retention(self.stability, elapsed_days(self.last, now));
-        f64::from(self.uses) * kept
+        let level = f64::from(self.uses) * kept;
+        if self.uses == 1 {
+            level.min(PROMOTE_LEVEL.next_down())
+        } else {
+            level
+        }
     }
 
     /// 一次使用:先按当前保持率增长稳定度,再记下这次时刻。
@@ -196,7 +203,7 @@ pub(crate) struct WordEntry {
     pub memory: Memory,
     /// 最近一次误选的时刻;`None` 表示没有误选记录。
     pub miss: Option<u64>,
-    /// 非首选位置被主动选中的次数;与曝光分开,用来把一次纠正变成首选。
+    /// 非首选位置被主动选中的次数,与曝光分开。
     pub corrected: Corrected,
     /// 仅分段选过时,只在见过的组合左邻给读音词加分。旧档案和独立选词不受限。
     pub fragment_contexts: Option<BTreeSet<[char; 2]>>,
@@ -205,8 +212,43 @@ pub(crate) struct WordEntry {
 impl WordEntry {
     /// 打分用的有效层级:曝光记忆 + 纠正证据(按半衰期衰减)。
     pub(crate) fn level(&self, now: u64, half_life: f64) -> f64 {
-        self.memory.level(now) + self.corrected.level(now, half_life)
+        let level = self.memory.level(now) + self.corrected.level(now, half_life);
+        if self.memory.uses <= 1 {
+            level.min(PROMOTE_LEVEL.next_down())
+        } else {
+            level
+        }
     }
+}
+
+pub(crate) struct RecentPick {
+    pub word: String,
+    pub display: String,
+    pub key: String,
+    pub spans: Vec<(usize, usize)>,
+    pub exact: bool,
+    pub trusted: bool,
+    pub at: u64,
+}
+
+/// 用户明确提交的英文词,按大小写保留最近一次提交的规范拼写。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnglishEntry {
+    pub word: String,
+    pub key: String,
+    pub uses: u32,
+    pub confirmations: u32,
+    pub last: u64,
+}
+
+pub(crate) fn is_english_word(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+        && word
+            .split(['\'', '-', '_'])
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 #[derive(Default)]
@@ -217,10 +259,13 @@ pub struct UserDict {
     by_initials: HashMap<String, Vec<String>>,
     /// 各变体的音节前缀(以隔音符结尾)。判断「能否接更长的用户词」时查这里。
     prefixes: HashSet<String>,
-    /// 词条总数。
+    /// 读音词条总数。
     count: usize,
     /// 击键串(小写、无隔音符)→ 上屏过的词。只在击键串逐字相同时命中,不经读音。
     raw: HashMap<String, Vec<RawEntry>>,
+    /// 同方案、同实际击键的首页名额,仅在误选可回退的会话窗口内有效。
+    recent: HashMap<&'static str, HashMap<String, RecentPick>>,
+    english: BTreeMap<String, EnglishEntry>,
     /// 前词 → 后词 → 记忆。只记相邻词对。
     transitions: HashMap<String, HashMap<String, Memory>>,
     /// 词 → 最完整的拼音学习键;下一词联想用它把已学词还原成可匹配的拼音。

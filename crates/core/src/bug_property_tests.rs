@@ -453,6 +453,7 @@ fn zero_frequency_dictionary_entries_score_like_frequency_one() {
         edits: 0,
         groups: 0,
         typo: false,
+        paired: None,
     };
     let unit_zai = Unit {
         text: "zai".into(),
@@ -463,6 +464,7 @@ fn zero_frequency_dictionary_entries_score_like_frequency_one() {
         edits: 0,
         groups: 0,
         typo: false,
+        paired: None,
     };
     let units = [&unit_xian, &unit_zai];
     let mut lex_zero = Lexicon::new(&zero, &user, zero.total_weight() as f64, "", HashMap::new());

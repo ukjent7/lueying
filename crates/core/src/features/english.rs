@@ -1,14 +1,34 @@
 //! 中文态的英文混输,保留专名大小写。
 //!
-//! 英文不重排中文,有可信中文时作为后一项。已知英文照常可选和学习,
-//! 但早先自动上屏积累的词频不视为主动要求英文优先;可用置顶明确选择。
+//! 英文不重排中文;可信中文整词与短英文撞车时英文退到其后。前缀补全与
+//! 用户明确学过的英文词按英文自身的证据竞争,必要时直接占首位。可用置顶
+//! 明确选择,置顶优先于这里的语言仲裁。
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::Candidate;
-
 use crate::module::{CandidateContext, Capability, Manifest, Module};
+use crate::user::EnglishEntry;
+
+/// 每个组合最多发布的英文候选数,避免前缀补全刷屏。
+const ENGLISH_LIMIT: usize = 4;
+/// 单字中文整词达到这个词频,才视为压过英文的常用词。
+const STRONG_CHINESE_FREQ: u64 = 1_000;
+/// 用户重复主动确认后,短英文词可以越过中文首位。
+const REPEATED_CONFIRMATIONS: u32 = 2;
+/// 没有可信中文读音时,最多保留几条前缀补全。
+const PREFIX_COMPLETIONS: usize = 3;
+
+const EXACT_BONUS: f64 = 4.0;
+const PROPER_BONUS: f64 = 3.2;
+const PROPER_PREFIX_BONUS: f64 = 5.0;
+const LENGTH_BONUS: f64 = 0.12;
+const LENGTH_CAP: usize = 16;
+const SUFFIX_PENALTY: f64 = 1.5;
+const USER_BONUS: f64 = 6.0;
+const USER_WEIGHT: f64 = 0.8;
 
 /// 内置英文混输模块。
 #[derive(Default)]
@@ -34,48 +54,295 @@ impl Module for EnglishModule {
         if raw.len() < 2 || !raw.bytes().all(|b| b.is_ascii_lowercase()) {
             return;
         }
-        let text = match table().get(raw) {
-            Some(&text) => text,
-            None if cands.is_empty() => raw,
-            None => return,
-        };
-        let mut cand = Candidate::whole(raw.len(), text, 0.0);
-        cand.words.clear();
-        cand.full = false;
-        cand.verbatim_english = true;
-        cand.hint = Some("英文".to_string());
-        cand.learn_key = Some(raw.to_string());
-        // 同文的显式候选不能被英文装饰去重掉。置顶英文仍按英文上屏,不接入中文词序。
-        if let Some(existing) = cands
-            .iter_mut()
-            .find(|other| other.text == text && (other.pinned || other.quick || other.no_learn))
-        {
-            if existing.pinned {
-                cand.pinned = true;
-                *existing = cand;
+        let latin = continues_latin_clause(ctx.context);
+        let wordlist = table();
+        let start = wordlist.partition_point(|entry| entry.key < raw);
+        let end = start + wordlist[start..].partition_point(|entry| entry.key.starts_with(raw));
+        let users = ctx
+            .english_user
+            .map(|user| user.english_matches_prefix(raw))
+            .unwrap_or_default();
+        let mut overrides: HashMap<_, _> = users
+            .iter()
+            .map(|&user| (user.key.as_str(), user))
+            .collect();
+        let mut top: [Option<Pick<'_>>; ENGLISH_LIMIT] = [None; ENGLISH_LIMIT];
+        for entry in &wordlist[start..end] {
+            let user = overrides.remove(entry.key);
+            let word = user.map_or(entry.word, |user| user.word.as_str());
+            offer(
+                &mut top,
+                Pick {
+                    key: entry.key,
+                    word,
+                    score: score(raw, entry.key, word, user, latin),
+                    confirmations: user.map_or(0, |user| user.confirmations),
+                    user: user.is_some(),
+                },
+            );
+        }
+        for user in &users {
+            if !overrides.contains_key(user.key.as_str()) {
+                continue;
+            }
+            offer(
+                &mut top,
+                Pick {
+                    key: &user.key,
+                    word: &user.word,
+                    score: score(raw, &user.key, &user.word, Some(user), latin),
+                    confirmations: user.confirmations,
+                    user: true,
+                },
+            );
+        }
+        if top[0].is_none() {
+            // 词表与个人记忆都没有命中时,保留原来的字面入口。
+            if cands.is_empty() {
+                cands.push(english_candidate(raw.len(), raw, raw, 0.0));
             }
             return;
         }
-        cands.retain(|other| other.text != text);
-        let fixed = cands
-            .iter()
-            .take_while(|other| {
-                other.pinned
-                    || other.quick
-                    || other.no_learn
-                    || other.attested_context
-                    || other.learned_enough()
-            })
-            .count();
-        let chinese_first =
-            !continues_latin_clause(ctx.context) && has_chinese_reading(&cands[fixed..]);
-        cands.insert(fixed + usize::from(chinese_first), cand);
+
+        let chinese = !latin && has_chinese_reading(&cands[leading_protected(cands)..]);
+        let mut picks = Vec::new();
+        if let Some(exact) = exact_pick(raw, &users, latin) {
+            picks.push(exact);
+        }
+        if chinese {
+            if raw.len() >= 3
+                && let Some(user) = user_prefix_pick(raw, &users, latin)
+            {
+                picks.push(user);
+            }
+        } else {
+            let mut prefixes = 0;
+            for pick in top.iter().flatten() {
+                if pick.key == raw
+                    || prefixes == PREFIX_COMPLETIONS
+                    || picks.iter().any(|known| known.key == pick.key)
+                {
+                    continue;
+                }
+                picks.push(*pick);
+                prefixes += 1;
+            }
+            picks.sort_by(|a, b| b.score.total_cmp(&a.score));
+        }
+
+        let mut group = Vec::new();
+        for pick in &picks {
+            let text = pick.word;
+            if group.iter().any(|(known, _)| *known == text) {
+                continue;
+            }
+            if let Some(existing) = cands
+                .iter_mut()
+                .find(|other| other.text == text && other.pinned)
+            {
+                let mut cand = english_candidate(raw.len(), text, pick.key, pick.score);
+                cand.pinned = true;
+                *existing = cand;
+                continue;
+            }
+            if cands
+                .iter()
+                .any(|other| other.text == text && (other.quick || other.no_learn))
+            {
+                continue;
+            }
+            group.push((
+                text,
+                english_candidate(raw.len(), text, pick.key, pick.score),
+            ));
+        }
+        for (text, _) in &group {
+            cands.retain(|other| other.text != *text);
+        }
+
+        let protected = leading_protected(cands);
+        let strong = strong_chinese_head(cands, protected);
+        let after_chinese = strong.map_or(protected + 1, |index| (index + 1).max(protected + 1));
+        let english_first = !chinese
+            || picks.first().is_some_and(|pick| {
+                pick.key == raw && pick.confirmations >= REPEATED_CONFIRMATIONS
+            });
+        let first = if english_first {
+            protected
+        } else {
+            after_chinese
+        };
+        for (_, cand) in group.into_iter().rev() {
+            // Confirmed exact hits may take the top slot, but a learned prefix still
+            // stays behind the backed Chinese head.
+            let at = if chinese && cand.learn_key.as_deref() != Some(raw) {
+                after_chinese
+            } else {
+                first
+            };
+            cands.insert(at, cand);
+        }
     }
+}
+
+#[derive(Clone, Copy)]
+struct Pick<'a> {
+    key: &'a str,
+    word: &'a str,
+    score: f64,
+    confirmations: u32,
+    user: bool,
+}
+
+fn score(raw: &str, key: &str, word: &str, user: Option<&EnglishEntry>, latin: bool) -> f64 {
+    let suffix = key.len().saturating_sub(raw.len());
+    let proper = proper_case(word);
+    let mut score = 0.0;
+    if key == raw {
+        score += EXACT_BONUS;
+    }
+    if proper {
+        score += PROPER_BONUS;
+    }
+    score += LENGTH_BONUS * word.chars().count().min(LENGTH_CAP) as f64;
+    score -= SUFFIX_PENALTY * suffix as f64;
+    if proper && (latin || (raw.len() >= 3 && suffix <= PREFIX_COMPLETIONS)) {
+        score += PROPER_PREFIX_BONUS;
+    }
+    if let Some(user) = user {
+        score += USER_BONUS
+            + USER_WEIGHT * (f64::from(user.confirmations) + f64::from(user.uses)).ln_1p();
+    }
+    score
+}
+
+fn exact_pick<'a>(raw: &str, users: &[&'a EnglishEntry], latin: bool) -> Option<Pick<'a>> {
+    if let Some(user) = users.iter().copied().find(|user| user.key == raw) {
+        return Some(Pick {
+            key: &user.key,
+            word: &user.word,
+            score: score(raw, &user.key, &user.word, Some(user), latin),
+            confirmations: user.confirmations,
+            user: true,
+        });
+    }
+    let entry = static_entry(raw)?;
+    Some(Pick {
+        key: entry.key,
+        word: entry.word,
+        score: score(raw, entry.key, entry.word, None, latin),
+        confirmations: 0,
+        user: false,
+    })
+}
+
+fn user_prefix_pick<'a>(raw: &str, users: &[&'a EnglishEntry], latin: bool) -> Option<Pick<'a>> {
+    users
+        .iter()
+        .copied()
+        .filter(|user| user.key != raw)
+        .map(|user| Pick {
+            key: &user.key,
+            word: &user.word,
+            score: score(raw, &user.key, &user.word, Some(user), latin),
+            confirmations: user.confirmations,
+            user: true,
+        })
+        .max_by(|a, b| a.score.total_cmp(&b.score))
+}
+
+fn proper_case(word: &str) -> bool {
+    let mut chars = word.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_uppercase() || chars.any(|ch| ch.is_ascii_uppercase())
+}
+
+fn offer<'a>(top: &mut [Option<Pick<'a>>], pick: Pick<'a>) {
+    if let Some(slot) = top
+        .iter_mut()
+        .find(|slot| slot.is_some_and(|known| known.key == pick.key))
+    {
+        let known = slot.as_ref().expect("matched occupied slot");
+        if pick.user && !known.user || pick.score >= known.score {
+            *slot = Some(pick);
+        }
+    } else if let Some(slot) = top.iter_mut().find(|slot| slot.is_none()) {
+        *slot = Some(pick);
+    } else {
+        let Some((index, worst)) = top
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| slot.map(|pick| (index, pick.score)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+        else {
+            return;
+        };
+        if pick.score <= worst {
+            return;
+        }
+        top[index] = Some(pick);
+    }
+    top.sort_by(|a, b| match (a, b) {
+        (Some(a), Some(b)) => b.score.total_cmp(&a.score).then_with(|| a.key.cmp(b.key)),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    });
+}
+
+fn english_candidate(raw_len: usize, text: &str, key: &str, score: f64) -> Candidate {
+    let mut cand = Candidate::whole(raw_len, text, score);
+    cand.words.clear();
+    cand.full = false;
+    cand.verbatim_english = true;
+    cand.hint = Some("英文".to_string());
+    cand.learn_key = Some(key.to_string());
+    cand
+}
+
+fn static_entry(key: &str) -> Option<&'static StaticEntry> {
+    let words = table();
+    let index = words.partition_point(|entry| entry.key < key);
+    words.get(index).filter(|entry| entry.key == key)
+}
+
+fn leading_protected(cands: &[Candidate]) -> usize {
+    cands
+        .iter()
+        .take_while(|cand| cand.pinned || cand.quick || cand.no_learn)
+        .count()
+}
+
+fn strong_chinese_head(cands: &[Candidate], from: usize) -> Option<usize> {
+    if !has_chinese_reading(&cands[from..]) {
+        return None;
+    }
+    let index = backed_chinese_head_index(cands, from)?;
+    let head = &cands[index];
+    ((head.words.len() == 1 && head.freq >= STRONG_CHINESE_FREQ) || head.learned_enough())
+        .then_some(index)
+}
+
+fn backed_chinese_head_index(cands: &[Candidate], from: usize) -> Option<usize> {
+    cands
+        .iter()
+        .enumerate()
+        .skip(from)
+        .find(|(_, cand)| backed_chinese_head(cand))
+        .map(|(index, _)| index)
 }
 
 fn has_chinese_reading(available: &[Candidate]) -> bool {
     available.first().is_some_and(|head| {
         backed_chinese_head(head)
+            // A dictionary-backed typo correction is still a Chinese reading.
+            || (head.correction
+                && head.edits > 0
+                && head.freq > 0
+                && head.spans.last().is_some_and(|span| span.1 >= 3)
+                && usable_chinese(head))
             // A literal full spelling can justify staying in Chinese when the decoder
             // prefers a backed fuzzy reading, not when it only offers an unsupported join.
             || (head.edits > 0
@@ -119,16 +386,23 @@ fn continues_latin_clause(context: &str) -> bool {
             .all(|b| b.is_ascii_alphabetic() || matches!(b, b' ' | b'\''))
 }
 
-fn table() -> &'static HashMap<&'static str, &'static str> {
-    static TABLE: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+struct StaticEntry {
+    key: &'static str,
+    word: &'static str,
+}
+
+fn table() -> &'static [StaticEntry] {
+    static TABLE: OnceLock<Vec<StaticEntry>> = OnceLock::new();
     TABLE.get_or_init(|| {
-        include_str!("../../data/en.tsv")
+        let mut entries: Vec<StaticEntry> = include_str!("../../data/en.tsv")
             .lines()
             .filter_map(|line| {
                 let (key, word) = line.split_once('\t')?;
-                (!key.is_empty() && !word.is_empty()).then_some((key, word))
+                (!key.is_empty() && !word.is_empty()).then_some(StaticEntry { key, word })
             })
-            .collect()
+            .collect();
+        entries.sort_unstable_by(|a, b| a.key.cmp(b.key));
+        entries
     })
 }
 

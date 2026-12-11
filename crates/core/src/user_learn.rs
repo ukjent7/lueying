@@ -49,7 +49,11 @@ impl UserDict {
     /// 同键下 `word` 的有效层级(见 `Memory::level`);没有记录为 0。
     pub fn level(&self, key: &str, word: &str) -> f64 {
         self.entry(key, word)
-            .map_or(0.0, |e| e.level(now(), self.correction_half_life))
+            .map_or(0.0, |e| self.entry_level(e, now()))
+    }
+
+    pub(crate) fn entry_level(&self, entry: &WordEntry, now: u64) -> f64 {
+        entry.level(now, self.correction_half_life)
     }
 
     /// 同键下的词是否已达到首位门槛(与词库首位保护同一标准)。
@@ -146,6 +150,9 @@ impl UserDict {
             // 直接改掉的一次纠正不再算数:不能靠一次误选永久占首位。
             entry.corrected.count = entry.corrected.count.saturating_sub(1);
             entry.miss = Some(now);
+            for picks in self.recent.values_mut() {
+                picks.retain(|_, pick| pick.key != key || pick.word != word);
+            }
             self.touch();
         }
     }
@@ -158,6 +165,90 @@ impl UserDict {
             entry.memory.weaken();
             self.touch();
         }
+    }
+
+    pub(crate) fn remember_pick(&mut self, scheme: &'static str, typed: &str, pick: RecentPick) {
+        self.recent.retain(|_, picks| {
+            picks.retain(|_, entry| pick.at.saturating_sub(entry.at) <= RECENT_PICK_SECS);
+            !picks.is_empty()
+        });
+        self.recent
+            .entry(scheme)
+            .or_default()
+            .insert(typed.to_owned(), pick);
+    }
+
+    pub(crate) fn recent_pick(&self, scheme: &str, typed: &str) -> Option<&RecentPick> {
+        let pick = self.recent.get(scheme)?.get(typed)?;
+        (now().saturating_sub(pick.at) <= RECENT_PICK_SECS
+            && self.entry(&pick.key, &pick.word).is_some_and(|entry| {
+                entry.memory.uses > 0 && entry.miss.is_none_or(|miss| miss < pick.at)
+            }))
+        .then_some(pick)
+    }
+
+    pub(crate) fn forget_pick(&mut self, scheme: &str, typed: &str, word: &str) -> bool {
+        let Some(picks) = self.recent.get_mut(scheme) else {
+            return false;
+        };
+        if picks.get(typed).is_some_and(|pick| pick.word == word) {
+            picks.remove(typed);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn learn_english(&mut self, word: &str) {
+        if !is_english_word(word) {
+            return;
+        }
+        let key = word.to_ascii_lowercase();
+        let entry = self
+            .english
+            .entry(key.clone())
+            .or_insert_with(|| EnglishEntry {
+                word: word.to_owned(),
+                key,
+                uses: 0,
+                confirmations: 0,
+                last: 0,
+            });
+        entry.word.clear();
+        entry.word.push_str(word);
+        entry.uses = entry.uses.saturating_add(1);
+        entry.confirmations = entry.confirmations.saturating_add(1);
+        entry.last = now();
+        self.touch();
+    }
+
+    pub(crate) fn demote_english(&mut self, word: &str) {
+        let key = word.to_ascii_lowercase();
+        if let Some(entry) = self.english.get_mut(&key) {
+            entry.uses = entry.uses.saturating_sub(1);
+            entry.confirmations = entry.confirmations.saturating_sub(1);
+            if entry.uses == 0 && entry.confirmations == 0 {
+                self.english.remove(&key);
+            }
+            self.touch();
+        }
+    }
+
+    /// 按小写键查询用户英文词,接受任意 ASCII 大小写。
+    pub fn english_entry(&self, key: &str) -> Option<&EnglishEntry> {
+        self.english.get(&key.to_ascii_lowercase())
+    }
+
+    /// 取匹配前缀的英文词,按小写键排序。
+    pub fn english_matches_prefix(&self, prefix: &str) -> Vec<&EnglishEntry> {
+        if prefix.is_empty() || !prefix.is_ascii() {
+            return Vec::new();
+        }
+        let prefix = prefix.to_ascii_lowercase();
+        self.english
+            .range(prefix.clone()..)
+            .take_while(|(key, _)| key.starts_with(&prefix))
+            .map(|(_, entry)| entry)
+            .collect()
     }
 
     /// 跳过:同键下用户选了排在它后面的候选,它减弱一次。
@@ -373,7 +464,7 @@ impl UserDict {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.words.is_empty() && self.raw.is_empty()
+        self.words.is_empty() && self.raw.is_empty() && self.english.is_empty()
     }
 
     /// 纠正证据的半衰期(天)。设置页/实验可调;0 表示纠正证据立即失效。
@@ -397,6 +488,8 @@ impl UserDict {
         self.prefixes.clear();
         self.count = 0;
         self.raw.clear();
+        self.recent.clear();
+        self.english.clear();
         self.transitions.clear();
         self.word_keys.clear();
         self.pinned.clear();
@@ -406,7 +499,7 @@ impl UserDict {
 
     /// 词条总数。
     pub fn len(&self) -> usize {
-        self.count
+        self.count + self.english.len()
     }
 
     /// 模糊组的打字习惯学习:选中一个模糊读法时调用;`context` 是上屏时的

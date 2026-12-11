@@ -44,6 +44,7 @@ impl Engine {
             context: &context,
             previous: self.last_word.as_deref(),
             raw: &expansion.query,
+            keystrokes: &raw,
             quick_trigger: self.modules.raw_trigger(&expansion.query),
         });
         remap_to_keystrokes(&mut built.cands, &expansion, raw.len());
@@ -68,6 +69,7 @@ impl Engine {
                 now,
                 previous: self.last_word.as_deref(),
                 user: &user,
+                english_user: self.learning.then_some(&*user),
             };
             self.modules.candidates(&module_ctx, &mut built.cands);
         }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use lueying_dict::Dictionary;
 
-use crate::{Config, Engine, Key};
+use crate::{Config, Engine, Event, Key};
 
 const WORDS: &str = "\
 你\t9000\tni
@@ -154,4 +154,196 @@ fn vowel_initials_abbreviate_zero_initial_words() {
         "{candidates:?}"
     );
     assert_eq!(digest(&typing), digest(&fresh(&dict, "eqh")));
+}
+
+#[test]
+fn long_homophone_inputs_publish_words_and_singles_before_deferred_sentences() {
+    let mut words = String::from(
+        "事实\t90000\tshi'shi\n实施\t80000\tshi'shi\n事实实施\t100000\tshi'shi'shi'shi\n",
+    );
+    for (i, ch) in "史识时十试诗".chars().enumerate() {
+        let freq = 9000 - i;
+        words.push_str(&format!(
+            "{ch}事\t{freq}\tshi'shi\n{ch}事实\t{freq}\tshi'shi'shi\n"
+        ));
+    }
+    let singles: Vec<_> = ('\u{4e00}'..='\u{4e4f}').collect();
+    for (i, ch) in singles.iter().enumerate() {
+        words.push_str(&format!("{ch}\t{}\tshi\n", 1000 - i));
+    }
+    let (dict, bad) = Dictionary::from_text(&words);
+    assert_eq!(bad, 0);
+    let dict = Arc::new(dict);
+    for syllables in 4..=6 {
+        let raw = "shi".repeat(syllables);
+        let mut engine = fresh(&dict, &raw);
+        let cands = engine.candidates_detailed();
+        let prefix = cands.iter().position(|cand| !cand.full).unwrap();
+        let tail = cands
+            .iter()
+            .position(|cand| !cand.full && cand.text.chars().count() == 1)
+            .unwrap();
+        let composed = cands[..prefix]
+            .iter()
+            .filter(|cand| cand.words.len() > 1 && cand.freq == 0)
+            .count();
+        assert!((1..=5).contains(&composed), "{raw}: {composed}");
+        if syllables == 4 {
+            assert_eq!(cands[0].text, "事实实施");
+            assert!(cands[0].trusted);
+        }
+        assert_eq!(tail - prefix, 8);
+        assert!(
+            cands[prefix..tail]
+                .iter()
+                .all(|cand| { !cand.full && cand.trusted && cand.text.chars().count() > 1 })
+        );
+        assert!(cands[prefix..tail].windows(2).all(|pair| {
+            pair[0].consume > pair[1].consume
+                || pair[0].consume == pair[1].consume && pair[0].score >= pair[1].score
+        }));
+        let deep = tail + cands[tail..].iter().take_while(|cand| !cand.full).count();
+        assert!(
+            cands[tail..deep]
+                .iter()
+                .all(|cand| { cand.text.chars().count() == 1 && cand.spans[0].1 > 0 })
+        );
+        assert!(deep < cands.len(), "{raw}");
+        assert!(
+            cands[deep..]
+                .iter()
+                .all(|cand| { cand.full && crate::sentence_summary::unlearned_composition(cand) })
+        );
+        let snapshot = crate::session::snapshot(&engine).unwrap();
+        assert!(snapshot.facts[deep..].iter().any(|fact| fact.answers_key));
+        for ch in &singles {
+            assert!(
+                cands[tail..deep]
+                    .iter()
+                    .any(|cand| { cand.text.starts_with(*ch) && cand.spans == [(0, 3)] }),
+                "{raw}: {ch}"
+            );
+        }
+        let last = singles.last().unwrap().to_string();
+        let index = cands.iter().position(|cand| cand.text == last).unwrap();
+        engine.set_page_size(5);
+        assert!(engine.set_highlight(index));
+        assert_eq!(engine.pick_in_page(index % 5), [Event::Commit(last)]);
+        assert_eq!(engine.composition().unwrap().raw, raw[3..]);
+    }
+}
+
+#[test]
+fn each_literal_first_syllable_in_an_ambiguous_reading_can_advance() {
+    let (dict, bad) = Dictionary::from_text(
+        "西\t8000\txi\n细\t10\txi\n先\t9000\txian\n县\t10\txian\n安\t8000\tan\n好\t9000\thao\n",
+    );
+    assert_eq!(bad, 0);
+    let dict = Arc::new(dict);
+    for (text, cut) in [("西", 2), ("细", 2), ("先", 4), ("县", 4)] {
+        let mut engine = fresh(&dict, "xianhao");
+        let index = engine
+            .candidates_detailed()
+            .iter()
+            .position(|cand| cand.text == text && cand.spans == [(0, cut)])
+            .unwrap();
+        assert_eq!(engine.pick(index), [Event::Commit(text.into())]);
+        assert_eq!(engine.composition().unwrap().raw, "xianhao"[cut..]);
+    }
+}
+
+#[test]
+fn common_short_phrases_and_exact_words_stay_on_the_first_page() {
+    let (dict, bad) = Dictionary::from_text(&format!("{WORDS}时节\t1000\tshi'jie\n"));
+    assert_eq!(bad, 0);
+    let dict = Arc::new(dict);
+    for (raw, top, alternative) in [
+        ("nihao", "你好", "拟好"),
+        ("nh", "你好", "拟好"),
+        ("nihaoshijie", "你好世界", "你好时节"),
+        ("renmin", "人民", "人民"),
+    ] {
+        let engine = fresh(&dict, raw);
+        let cands = engine.candidates_detailed();
+        assert_eq!(cands[0].text, top, "{raw}");
+        assert!(
+            cands
+                .iter()
+                .take(5)
+                .any(|cand| cand.full && cand.text == alternative),
+            "{raw}: {:?}",
+            engine.candidates()
+        );
+    }
+}
+
+#[test]
+fn contextual_typos_and_boundary_swaps_reach_dictionary_sentences() {
+    let (dict, bad) = Dictionary::from_text(
+        "见\t100\tjian\n件\t90\tjian\n间\t80\tjian\n今\t9000\tjin\n\
+         今天\t8000\tjin'tian\n好累\t5000\thao'lei\n我\t9000\two\n明天\t8000\tming'tian\n\
+         上午\t9000\tshang'wu\n吧\t5000\tba\n我们\t9000\two'men\n打游戏\t8000\tda'you'xi\n\
+         打游\t8000\tda'you\n帮我\t8000\tbang'wo\n方案\t6000\tfang'an\n快递\t9000\tkuai'di\n",
+    );
+    assert_eq!(bad, 0);
+    let dict = Arc::new(dict);
+    for (raw, expected, key, spans) in [
+        (
+            "jiantianhaolei",
+            "今天好累",
+            "jin'tian'hao'lei",
+            &[(0, 4), (4, 8), (8, 11), (11, 14)][..],
+        ),
+        (
+            "womintianhsnagwu",
+            "我明天上午",
+            "wo'ming'tian'shang'wu",
+            &[(0, 2), (2, 5), (5, 9), (9, 14), (14, 16)],
+        ),
+        ("dayoxui", "打游戏", "da'you'xi", &[(0, 2), (2, 5), (5, 7)]),
+        (
+            "wmdayoxui",
+            "我们打游戏",
+            "w'm'da'you'xi",
+            &[(0, 1), (1, 2), (2, 4), (4, 7), (7, 9)],
+        ),
+        ("banwg", "帮我", "bang'w", &[(0, 4), (4, 5)]),
+        ("fnagan", "方案", "fang'an", &[(0, 4), (4, 6)]),
+        ("kuiadi", "快递", "kuai'di", &[(0, 4), (4, 6)]),
+        ("ab", "吧", "ba", &[(0, 2)]),
+    ] {
+        let mut engine = Engine::new(
+            Arc::clone(&dict),
+            Config {
+                fuzzy: lueying_dict::Fuzzy::off(),
+                ..Config::default()
+            },
+        );
+        for ch in raw.chars() {
+            engine.process(Key::Letter(ch));
+        }
+        let candidate = engine
+            .candidates_detailed()
+            .iter()
+            .find(|c| c.full && c.text == expected && c.correction)
+            .unwrap_or_else(|| panic!("{raw} 缺少 {expected}"));
+        assert_eq!(candidate.spans, spans, "{raw}");
+        assert_eq!(candidate.learn_key.as_deref(), Some(key), "{raw}");
+    }
+    for (raw, expected) in [
+        ("jian", "见"),
+        ("jintianhaolei", "今天好累"),
+        ("womingtian", "我明天"),
+        ("dayouxi", "打游戏"),
+        ("bangwo", "帮我"),
+    ] {
+        let engine = fresh(&dict, raw);
+        let first = &engine.candidates_detailed()[0];
+        assert_eq!(first.text, expected, "{raw}");
+        assert!(!first.correction, "{raw}");
+    }
+    let engine = fresh(&dict, "dayoxui");
+    assert!(!engine.candidates_detailed().iter().any(|cand| {
+        cand.text == "打游" && cand.spans == [(0, 2), (2, 5)] && cand.correction
+    }));
 }

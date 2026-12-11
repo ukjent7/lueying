@@ -13,7 +13,7 @@ use lueying_dict::{Dictionary, Entry, signature};
 
 use crate::channel::Unit;
 use crate::query::Candidate;
-use crate::user::{UserDict, fragment_context};
+use crate::user::{RecentPick, UserDict, fragment_context};
 
 pub(crate) const CHAR_BONUS: f64 = 0.5;
 const USER_W: f64 = 3.0;
@@ -56,7 +56,6 @@ pub(crate) fn bonus_eligible(units: &[&Unit]) -> bool {
 /// 用户词库里的一条匹配。
 struct UserMatch {
     level: f64,
-    uses: u32,
     key: String,
     /// 只靠简拼与全拼互认命中(输入是完整音节、键是简拼):词典没有确认这组音节的读音时,
     /// 不能凭互认单独成词。
@@ -95,6 +94,45 @@ pub(crate) fn raw_candidate(raw_len: usize, word: &str, level: f64, total: f64) 
     cand.personal = cache_gain(level);
     cand.level = level;
     cand.learned = true;
+    cand
+}
+
+pub(crate) fn recall_pick(dict: &Dictionary, pick: &RecentPick, level: f64) -> Candidate {
+    let (freq, key) = if let Some(modern) = dict.modern() {
+        modern
+            .lookup_key(&pick.key)
+            .into_iter()
+            .filter(|hit| hit.word == pick.word)
+            .max_by_key(|hit| hit.freq)
+            .map(|hit| (hit.freq, hit.syllables().join("'")))
+    } else {
+        dict.lookup_exact(&pick.key)
+            .into_iter()
+            .filter(|hit| hit.word == pick.word)
+            .max_by_key(|hit| hit.freq)
+            .map(|hit| (hit.freq, hit.key.to_owned()))
+    }
+    .unwrap_or_else(|| (0, pick.key.clone()));
+    let score = prior(
+        &pick.word,
+        freq.max(1) as f64,
+        level,
+        dict.total_weight().max(1) as f64,
+    );
+    let cut = pick.spans.last().map_or(0, |span| span.1);
+    let mut cand = Candidate::whole(cut, &pick.word, score);
+    cand.text.clone_from(&pick.display);
+    cand.learn_text = (pick.display != pick.word).then(|| pick.word.clone());
+    cand.spans.clone_from(&pick.spans);
+    cand.consume = cand.spans.len();
+    cand.learn_key = Some(key);
+    cand.freq = freq;
+    cand.trusted = freq > 0 && pick.trusted;
+    cand.exact = pick.exact;
+    cand.lexical_evidence = cand.trusted;
+    cand.learned = true;
+    cand.level = level;
+    cand.personal = user_gain(level);
     cand
 }
 
@@ -334,10 +372,6 @@ impl<'a> Lexicon<'a> {
         };
         // 用户词并入:词典已有的词已带上提频,只补词典没有的。
         for (word, found) in &users {
-            // 只用过一次的纯用户词还没有证据:不加入候选,否则它会以基准分盖过切分出的整句。
-            if found.uses <= 1 {
-                continue;
-            }
             // 词典里没有这个词,而且它只靠简拼互认命中:不能凭互认新加进候选。
             if found.mutual {
                 continue;
@@ -403,18 +437,19 @@ impl<'a> Lexicon<'a> {
                 if !user_key_matches(key, units) {
                     continue;
                 }
-                let level = entry.memory.level(now);
+                if entry.memory.uses == 0 {
+                    continue;
+                }
+                let level = self.user.entry_level(entry, now);
                 // 完整音节输入对简拼键:只有词典确认读音的词才能用这条互认。
                 let mutual = !abbreviated && key != joined;
                 let found = users
                     .entry(entry.word.clone())
                     .or_insert_with(|| UserMatch {
                         level: 0.0,
-                        uses: entry.memory.uses,
                         key: key.to_string(),
                         mutual: true,
                     });
-                found.uses = found.uses.max(entry.memory.uses);
                 found.mutual &= mutual;
                 if level > found.level {
                     found.level = level;

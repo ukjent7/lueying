@@ -5,6 +5,8 @@
 
 use super::*;
 
+const RECENT_PICK_PAGE_LIMIT: usize = 5;
+
 /// 一次单阶段决策实际落地的两半:摘掉几条、是否重排。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Applied {
@@ -137,6 +139,7 @@ impl Engine {
             return;
         }
         self.scheme = scheme;
+        self.last_pick = None;
         if self.comp.is_some() {
             self.clear_comp();
         }
@@ -166,6 +169,9 @@ impl Engine {
             // 私密/普通字段切换:前一段文本、引号配对和词序都不能带进新字段。
             self.update_host_context(None);
             self.phrase = None;
+            if self.comp.is_some() {
+                self.refresh_candidates();
+            }
         }
     }
 
@@ -208,6 +214,60 @@ impl Engine {
     /// 是否由词典精确回答整个按键,`edits` 是模糊改动处数。
     pub fn candidates_detailed(&self) -> &[Candidate] {
         &self.cands
+    }
+
+    fn refresh_candidates(&mut self) {
+        self.recompute();
+        self.publish_recent_pick();
+    }
+
+    pub(crate) fn publish_recent_pick(&mut self) {
+        if !self.learning || self.hl != 0 || self.page != 0 {
+            return;
+        }
+        let Some(comp) = &self.comp else {
+            return;
+        };
+        let user = self.user.read().unwrap_or_else(|p| p.into_inner());
+        let Some(pick) = user.recent_pick(self.scheme.manifest().id, &comp.raw) else {
+            return;
+        };
+        let visible = self.page_size().clamp(1, RECENT_PICK_PAGE_LIMIT);
+        let existing = self.cands.iter().position(|cand| cand.matches_pick(pick));
+        if existing.is_some_and(|index| index < visible) {
+            return;
+        }
+        let mut from = existing.unwrap_or(self.cands.len());
+        if existing.is_none() {
+            let level = user.level(&pick.key, &pick.word);
+            self.cands
+                .push(crate::lexicon::recall_pick(&self.dict, pick, level));
+        }
+        drop(user);
+        let movable = |cand: &Candidate| {
+            !cand.pinned
+                && !cand.attested_context
+                && !cand.learned_enough()
+                && !cand.quick
+                && !cand.no_learn
+                && !cand.verbatim_english
+        };
+        if from >= visible
+            && let Some(to) = (1..visible.min(self.cands.len()))
+                .rev()
+                .find(|&index| movable(&self.cands[index]))
+        {
+            // 普通候选依次后移,受保护的槽位保持原样。
+            for index in (to..from).rev() {
+                if movable(&self.cands[index]) {
+                    self.cands.swap(index, from);
+                    from = index;
+                }
+            }
+        }
+        if from == 0 {
+            self.sync_spans();
+        }
     }
 
     /// 候选集合版本号。异步结果只在版本号未变时落地。
@@ -351,7 +411,7 @@ impl Engine {
             return;
         }
         if refresh_candidates && self.comp.is_some() && self.page == 0 && self.hl == 0 {
-            self.recompute();
+            self.refresh_candidates();
         } else {
             // 保持已显示的顺序,只撤销对旧上下文的保护。
             for cand in &mut self.cands {
@@ -408,14 +468,11 @@ impl Engine {
         // 摘要只清理当前页；页大小为 1 时不把变体推到下一页之后。
         let summary_window = self.sentence_summary_window.min(self.cfg.page_size.max(1));
         crate::sentence_summary::arrange(&mut self.cands, summary_window);
-        if let Some(comp) = self.comp.as_mut()
-            && let Some(top) = self.cands.first()
-        {
-            comp.seg_spans = top.spans.clone();
-        }
         self.hl = 0;
         self.page = 0;
-        self.rev = self.rev.wrapping_add(1);
+        self.publish_recent_pick();
+        self.sync_spans();
+        self.bump_revision();
         true
     }
 
@@ -461,6 +518,7 @@ impl Engine {
         // 摘要只清理当前页；页大小为 1 时不把变体推到下一页之后。
         let summary_window = self.sentence_summary_window.min(self.cfg.page_size.max(1));
         crate::sentence_summary::arrange(&mut self.cands, summary_window);
+        self.publish_recent_pick();
         self.sync_spans();
         self.bump_revision();
         true
@@ -471,6 +529,7 @@ impl Engine {
     /// The permutation must satisfy the same eligibility predicate as
     /// [`Self::reorder_candidates`]; removals use the same guardrail as
     /// [`Self::remove_candidates`], evaluated at each candidate's new position.
+    /// Unlearned compositions stay available in the deep tail.
     /// Returns `true` when anything changed.
     pub fn apply_unified_decision(
         &mut self,
@@ -508,7 +567,8 @@ impl Engine {
             }
             // `order` reads "post-reorder slot <- pre-reorder index", so the post-reorder
             // position of an original candidate is its rank inside `order`.
-            let mut removals: Vec<usize> = Vec::with_capacity(pruned.len());
+            let mut removals = Vec::with_capacity(pruned.len());
+            let mut folded = Vec::new();
             for &index in pruned {
                 let pos = order
                     .iter()
@@ -516,22 +576,45 @@ impl Engine {
                     .map(|rank| slots[rank])
                     .unwrap_or(index);
                 if self.prunable(pos) {
-                    removals.push(pos);
+                    if crate::sentence_summary::unlearned_composition(&self.cands[pos]) {
+                        folded.push(pos);
+                    } else {
+                        removals.push(pos);
+                    }
                 }
-            }
-            if !reordered && removals.is_empty() {
-                return false;
             }
             removals.sort_unstable();
             removals.dedup();
-            if removals.is_empty() {
-                self.bump_revision();
-            } else {
+            folded.sort_unstable();
+            let compact = |slot| slot - removals.partition_point(|&removed| removed < slot);
+            let ranked: Vec<_> = slots
+                .into_iter()
+                .filter(|slot| {
+                    removals.binary_search(slot).is_err() && folded.binary_search(slot).is_err()
+                })
+                .take(crate::sentence_summary::MAX_COMPOSITIONS)
+                .map(compact)
+                .collect();
+            let folded: Vec<_> = folded.into_iter().map(compact).collect();
+            if !removals.is_empty() {
                 // `remove_positions` also advances the revision once.
                 self.remove_positions(&mut removals);
             }
-            let summary_window = self.sentence_summary_window.min(self.cfg.page_size.max(1));
-            crate::sentence_summary::arrange(&mut self.cands, summary_window);
+            let published = self.comp.as_ref().is_some_and(|comp| {
+                crate::sentence_summary::publish_ranked(
+                    &mut self.cands,
+                    comp.raw.trim_end_matches('\'').len(),
+                    &ranked,
+                    &folded,
+                )
+            });
+            if !reordered && removals.is_empty() && !published {
+                return false;
+            }
+            if removals.is_empty() {
+                self.bump_revision();
+            }
+            self.publish_recent_pick();
             self.sync_spans();
             return true;
         }
@@ -564,9 +647,13 @@ impl Engine {
             .then(|| decision_order(self.cands.len(), order, &removed));
         let mut slots = removed.clone();
         self.remove_positions(&mut slots);
+        let reordered = reorder.is_some_and(|order| self.reorder_slots(&order));
+        if !reordered {
+            self.publish_recent_pick();
+        }
         Applied {
             removed: removed.len(),
-            reordered: reorder.is_some_and(|order| self.reorder_slots(&order)),
+            reordered,
         }
     }
 
@@ -626,6 +713,7 @@ impl Engine {
             // 摘要只清理当前页;剪完之后同一族仍要留一个代表,和重排、提升走同一条路。
             let summary_window = self.sentence_summary_window.min(self.cfg.page_size.max(1));
             crate::sentence_summary::arrange(&mut self.cands, summary_window);
+            self.publish_recent_pick();
         }
         removed
     }
@@ -671,6 +759,15 @@ impl Engine {
             && !cand.pinned
             && !cand.attested_context
             && !cand.learned_enough()
+            && !self.comp.as_ref().is_some_and(|comp| {
+                self.learning
+                    && self
+                        .user
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .recent_pick(self.scheme.manifest().id, &comp.raw)
+                        .is_some_and(|pick| cand.matches_pick(pick))
+            })
     }
 
     /// 已校验过的位置集合:单趟压实,再把版本号推一格。
@@ -830,7 +927,7 @@ impl Engine {
                 .write()
                 .unwrap_or_else(|p| p.into_inner())
                 .pin(&key, &pin);
-            self.recompute();
+            self.refresh_candidates();
             if let Some(pos) = self.cands.iter().position(|cand| cand.pinned) {
                 self.hl = pos;
                 self.page = pos / self.cfg.page_size.max(1);
@@ -843,7 +940,7 @@ impl Engine {
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .pin(&key, text);
-        self.recompute();
+        self.refresh_candidates();
         // 置顶词保持高亮,后续按键接着补全。
         if let Some(pos) = self.cands.iter().position(|cand| cand.pinned) {
             self.hl = pos;
@@ -873,11 +970,19 @@ impl Engine {
             .clone()
             .unwrap_or_else(|| self.scheme.key_for_spans(&comp.raw, &cand.spans));
         let text = cand.learning_text();
-        self.user
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .skip(&key, text);
-        self.recompute();
+        {
+            let mut user = self.user.write().unwrap_or_else(|p| p.into_inner());
+            let forgotten = user.forget_pick(self.scheme.manifest().id, &comp.raw, text);
+            if cand.verbatim_english {
+                user.demote_english(text);
+            } else {
+                user.skip(&key, text);
+                if forgotten {
+                    user.mispick_raw(&comp.raw.replace('\'', ""), text);
+                }
+            }
+        }
+        self.refresh_candidates();
         true
     }
 
@@ -904,14 +1009,18 @@ impl Engine {
             return Vec::new();
         }
         self.hl = index;
+        let revision = self.revision();
         // 点选动作候选执行命令,不上屏文字。
         let mut events = match self.take_action(index) {
             Some(id) => vec![Event::Action(id)],
             None => self
-                .commit_highlighted()
+                .commit_highlighted(true)
                 .map(|text| vec![Event::Commit(text)])
                 .unwrap_or_default(),
         };
+        if self.revision() != revision {
+            self.publish_recent_pick();
+        }
         self.apply_output(self.mode, &mut events);
         self.note_events(&events);
         events
@@ -925,7 +1034,7 @@ impl Engine {
     pub fn set_config(&mut self, cfg: Config) {
         self.cfg = cfg;
         if self.comp.is_some() {
-            self.recompute();
+            self.refresh_candidates();
         } else {
             self.page = 0;
             self.hl = 0;
@@ -940,7 +1049,7 @@ impl Engine {
         }
         self.action = action;
         if self.comp.is_some() {
-            self.recompute();
+            self.refresh_candidates();
         }
     }
 
@@ -968,6 +1077,10 @@ impl Engine {
             .group_stats()
     }
 }
+
+#[cfg(test)]
+#[path = "recent_learning_tests.rs"]
+mod recent_learning_tests;
 
 #[cfg(test)]
 mod predict_tests {

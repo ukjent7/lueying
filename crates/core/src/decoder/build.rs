@@ -1,22 +1,26 @@
 //! 解码主循环与候选排序:从 `decoder` 的网格/束状态产出最终候选。
 
 use super::*;
+use crate::sentence_summary::{front_candidate, select_compositions, unlearned_composition};
+
+const FIRST_PAGE: usize = 5;
+const COMPLETION_CAP: usize = 332;
 
 /// 从开头词节点构造前缀候选;字段口径与整句候选一致,只是 `full` 看是否吃完。
 fn word_candidate(
-    raw_len: usize,
+    input_end: usize,
     end: usize,
     node: &Node,
     gain: f64,
     penalized: bool,
 ) -> Candidate {
     let keys = node.reading.keys.as_str();
-    let mut cand = Candidate::whole(raw_len, node.word.to_string(), node.score + gain);
+    let mut cand = Candidate::whole(end, node.word.to_string(), node.score + gain);
     cand.consume = node.reading.spans.len();
     cand.spans = node.reading.spans.clone();
     cand.channel = node.channel;
     cand.personal = node.personal;
-    cand.full = end == raw_len;
+    cand.full = end == input_end;
     cand.lexical_evidence = cand.full && node.backed_reading();
     cand.trusted = node.trusted;
     cand.exact = node.exact;
@@ -78,9 +82,11 @@ pub(crate) fn decode(args: BuildArgs<'_>) -> Built {
         context,
         previous,
         raw,
+        keystrokes,
         quick_trigger,
         charts,
     } = args;
+    let input_end = raw.trim_end_matches('\'').len();
     let total = dict.total_weight() as f64;
     charts.sync(context, (user.revision(), crate::user::day()), *fuzzy);
     let mut lexicon = Lexicon::new(dict, user, total, context, std::mem::take(&mut charts.hits));
@@ -96,6 +102,18 @@ pub(crate) fn decode(args: BuildArgs<'_>) -> Built {
         reuse = 0;
         (found, truncated) = enumerate(&mut lexicon, user, &edges, raw, &finish, variant, 0);
     }
+    let before = tail(context, "");
+    let prefix_gain =
+        |end, word: &str| gram.map_or(0.0, |gram| gram.score(&before, word, end == raw.len()));
+    let mut words = literal_single_candidates(
+        input_end,
+        &edges[0],
+        &finish,
+        &bounds,
+        &mut lexicon,
+        user,
+        prefix_gain,
+    );
     charts.hits = lexicon.into_hits();
     let chart = charts.chart(variant);
 
@@ -182,18 +200,31 @@ pub(crate) fn decode(args: BuildArgs<'_>) -> Built {
     full.iter_mut().for_each(personal);
     // 原样输入记忆:同一击键串上屏过的词。读音路径已经给出的词补上学习加分;没有的
     // (手误、简拼或读音路径够不着)按用户词先验补进整串候选。
-    let typed: String = raw.chars().filter(|c| *c != '\'').collect();
     let clause_start = at_clause_start(context);
-    let raw_words = user.raw_words(&typed, context);
+    let actual = keystrokes.replace('\'', "");
+    let expanded = (raw != keystrokes).then(|| raw.replace('\'', ""));
+    let keys =
+        std::iter::once(actual.as_str()).chain(expanded.as_deref().filter(|&key| key != actual));
+    let mut raw_words = std::collections::BTreeMap::new();
+    for key in keys {
+        for (word, level, uses) in user.raw_words(key, context) {
+            let best = raw_words.entry(word).or_insert((level, uses));
+            if (level, uses) > *best {
+                *best = (level, uses);
+            }
+        }
+    }
     let anchors: HashSet<&str> = if !clause_start {
         raw_words
             .iter()
-            .filter_map(|&(word, level, _)| (level >= crate::user::PROMOTE_LEVEL).then_some(word))
+            .filter_map(|(&word, &(level, _))| {
+                (level >= crate::user::PROMOTE_LEVEL).then_some(word)
+            })
             .collect()
     } else {
         HashSet::new()
     };
-    for (word, level, uses) in raw_words {
+    for (word, (level, uses)) in raw_words {
         if full.iter().any(|cand| cand.text == word) {
             if level > RAW_MIN_LEVEL {
                 let gain = cache_gain(level);
@@ -257,16 +288,12 @@ pub(crate) fn decode(args: BuildArgs<'_>) -> Built {
     full.extend(fallback);
     full.extend(later);
     // 单词候选:只取从输入开头起的词(选中后剩余输入继续组合)。
-    let mut words: Vec<Candidate> = Vec::new();
-    let before = tail(context, "");
     for (end, column) in columns.iter().chain(std::iter::once(&last)).enumerate() {
         for node in column.nodes.iter().filter(|node| node.start == 0) {
             let keys = node.reading.keys.as_str();
             let penalized = user.penalized(keys, &node.word);
-            let gain = gram.map_or(0.0, |gram| {
-                gram.score(&before, &node.word, end == raw.len())
-            });
-            words.push(word_candidate(raw.len(), end, node, gain, penalized));
+            let gain = prefix_gain(end, &node.word);
+            words.push(word_candidate(input_end, end, node, gain, penalized));
         }
     }
     // 前缀词也吃同一份个人上下文,逐段上屏时第一段就能按习惯排序。
@@ -290,10 +317,9 @@ pub(crate) fn decode(args: BuildArgs<'_>) -> Built {
     let mut rest = full.into_iter();
     cands.extend(rest.by_ref().take(page));
     let taken: HashSet<String> = cands.iter().map(|c| c.text.clone()).collect();
-    let mut words = words.into_iter();
-    // 第 6 位的分段入口不能与已收录的整句重复;重复项留着也会被去重掉。
-    if let Some(prefix) = words.find(|w| !taken.contains(&w.text)) {
-        cands.push(prefix);
+    // 为首位保护提供分段回退，其余候选仍按实际消费位置去重。
+    if let Some(index) = words.iter().position(|w| !taken.contains(&w.text)) {
+        cands.push(words.remove(index));
     }
     cands.extend(rest);
     cands.extend(words);
@@ -313,8 +339,7 @@ pub(crate) fn decode(args: BuildArgs<'_>) -> Built {
         mark_clause_particles(&mut cands);
     }
     protect_exact(&mut cands);
-    layout_candidates(&mut cands, &bounds);
-    cands.truncate(MAX_CANDS);
+    layout_candidates(&mut cands, &bounds, input_end);
 
     chart.raw = raw.to_string();
     chart.finish = finish;
@@ -322,6 +347,49 @@ pub(crate) fn decode(args: BuildArgs<'_>) -> Built {
     chart.truncated = truncated;
     chart.columns = columns;
     Built { cands }
+}
+
+/// 从首音节直接召回字面单字，发布时不受词图节点或末束宽度限制。
+fn literal_single_candidates(
+    input_end: usize,
+    initial: &[Unit],
+    finish: &[bool],
+    bounds: &[bool],
+    lexicon: &mut Lexicon<'_>,
+    user: &UserDict,
+    gain: impl Fn(usize, &str) -> f64,
+) -> Vec<Candidate> {
+    let mut words = Vec::new();
+    for unit in initial
+        .iter()
+        .filter(|unit| unit.cost == 0.0 && finish[unit.span.1])
+    {
+        let end = unit.span.1;
+        let key = unit.literal.as_str();
+        let bonus = !unit.abbrev || bounds[end];
+        let exact = bonus && crate::lexicon::bonus_eligible(&[unit]);
+        for hit in lexicon
+            .lookup(&[unit], bonus)
+            .iter()
+            .filter(|hit| single_char(&hit.word))
+        {
+            let mut cand =
+                Candidate::whole(end, hit.word.as_ref(), hit.prior + gain(end, &hit.word));
+            cand.spans[0] = unit.span;
+            cand.full = end == input_end;
+            cand.trusted = hit.dictionary;
+            cand.exact = exact;
+            cand.lexical_evidence = cand.full && hit.freq > 0 && !unit.abbrev;
+            cand.personal = user_gain(hit.level);
+            cand.freq = hit.freq;
+            cand.level = hit.level;
+            cand.learned = hit.learned;
+            cand.learn_key = Some(key.to_string());
+            cand.rejected = user.penalized(key, &hit.word);
+            words.push(cand);
+        }
+    }
+    words
 }
 
 /// 整串精确整词:每个音节都必须是完整拼音,不能靠把半个音节当简拼凑出来。
@@ -405,53 +473,61 @@ fn completion_candidates(
         }
     }
     out.sort_by(|a, b| b.score.total_cmp(&a.score));
-    out.truncate(MAX_CANDS);
+    out.truncate(COMPLETION_CAP);
     out
 }
 
-/// Keep the full-reading order for the reranker while giving common prefix picks early slots.
-fn layout_candidates(cands: &mut Vec<Candidate>, bounds: &[bool]) {
-    const WHOLE: usize = 8;
-    const MULTI: usize = 4;
-    const SINGLE: usize = 10;
-    let prefix_tier = |cand: &Candidate| {
-        if cand.full
-            || !cand.trusted
-            || cand.edits != 0
-            || cand.rejected
-            || cand.completion
-            || cand.spans.is_empty()
-            || !cand
-                .spans
-                .iter()
-                .all(|&(_, end)| bounds.get(end) == Some(&true))
-        {
-            return None;
-        }
-        match cand.text.chars().count() {
-            0 => None,
-            1 => Some(3),
-            2 => Some(2),
-            _ => Some(1),
-        }
+/// 发布首页整词与精选整句，其次是剩余整词与可靠前缀，再接单字和延后整句。
+fn layout_candidates(cands: &mut Vec<Candidate>, bounds: &[bool], input_end: usize) {
+    const PREFIX_PER_LENGTH_GROUP: usize = 4;
+    let reliable_prefix = |cand: &Candidate| {
+        cand.trusted
+            && cand.edits == 0
+            && !cand.rejected
+            && !cand.spans.is_empty()
+            && cand.spans.iter().all(|&(_, end)| bounds[end])
     };
-    if !cands.first().is_some_and(|cand| cand.full)
-        || !cands.iter().any(|cand| prefix_tier(cand).is_some())
-    {
+    if cands.is_empty() {
         return;
     }
-    let limits = [WHOLE, MULTI, MULTI, SINGLE];
-    let mut tiers: [Vec<Candidate>; 5] = std::array::from_fn(|_| Vec::new());
-    for cand in cands.drain(..) {
-        let tier = if cand.full {
-            Some(0)
-        } else {
-            prefix_tier(&cand)
-        };
-        let tier = tier.filter(|&i| tiers[i].len() < limits[i]).unwrap_or(4);
-        tiers[tier].push(cand);
+    let selected = select_compositions(cands, input_end, &[], &[]);
+    let mut whole = Vec::new();
+    let mut prefixes = Vec::new();
+    let mut singles = Vec::new();
+    let mut deferred = Vec::new();
+    for (index, cand) in std::mem::take(cands).into_iter().enumerate() {
+        if index == 0 || front_candidate(&cand) || selected.contains(&index) {
+            cands.push(cand);
+        } else if cand.full {
+            if unlearned_composition(&cand) {
+                deferred.push(cand);
+            } else {
+                whole.push(cand);
+            }
+        } else if single_char(&cand.text) {
+            singles.push(cand);
+        } else if cand.learned || cand.personal > 0.0 {
+            whole.push(cand);
+        } else if reliable_prefix(&cand) {
+            prefixes.push(cand);
+        }
     }
-    cands.extend(tiers.into_iter().flatten());
+    prefixes.sort_by(|a, b| {
+        b.consume
+            .cmp(&a.consume)
+            .then(b.score.total_cmp(&a.score))
+            .then(b.freq.cmp(&a.freq))
+    });
+    let mut counts = [0, 0];
+    prefixes.retain(|cand| {
+        let count = &mut counts[usize::from(cand.consume > 2)];
+        *count += 1;
+        *count <= PREFIX_PER_LENGTH_GROUP
+    });
+    cands.extend(whole);
+    cands.extend(prefixes);
+    cands.extend(singles);
+    cands.extend(deferred);
 }
 
 fn mark_clause_particles(cands: &mut [Candidate]) {
