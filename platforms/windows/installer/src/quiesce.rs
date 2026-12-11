@@ -53,6 +53,7 @@ mod windows {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
     use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
 
     use windows::Win32::Foundation::{
         ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION, ERROR_PATH_NOT_FOUND,
@@ -84,6 +85,8 @@ mod windows {
     const SHUTDOWN_WAIT_MS: u32 = 10_000;
     /// 强停后的退出等待上限;TerminateProcess 异步完成,必须等到句柄有信号。
     const TERMINATE_WAIT_MS: u32 = 5_000;
+    /// 文件占用与安装 E2E 的就绪检查用同一轮询间隔。
+    const FILE_RELEASE_POLL: Duration = Duration::from_millis(100);
 
     /// 卸载前入口:独占打开三个可执行文件,停止进程,提交删除并确认路径消失。
     ///
@@ -105,15 +108,13 @@ mod windows {
             }
         }
         stop_installed_processes(dir)?;
+        let deadline = Instant::now() + Duration::from_millis(u64::from(TERMINATE_WAIT_MS));
         for path in deferred {
-            match open_exclusive(&path)? {
-                Opened::Held(handle) => files.push(Exclusive { path, handle }),
+            match wait_for_exclusive(&path, deadline)? {
+                Some(handle) => files.push(Exclusive { path, handle }),
                 // 停进程期间文件自己消失(或目标已被别处删掉):同样算已缺席。
-                Opened::Missing => {
+                None => {
                     crate::imp::trace(&format!("quiesce: {} 在停进程后已不存在", path.display()))
-                }
-                Opened::Busy => {
-                    return Err(format!("停进程后 {} 仍被占用,放弃删除", path.display()));
                 }
             }
         }
@@ -197,6 +198,22 @@ mod windows {
                 }
                 _ => Err(format!("独占打开 {}: {error}", path.display())),
             },
+        }
+    }
+
+    fn wait_for_exclusive(path: &Path, deadline: Instant) -> Result<Option<OwnedHandle>, String> {
+        // 进程已退出时，扫描器等仍可能短暂持有文件。只重试共享/锁冲突。
+        loop {
+            match open_exclusive(path)? {
+                Opened::Held(handle) => return Ok(Some(handle)),
+                Opened::Missing => return Ok(None),
+                Opened::Busy => {}
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!("停进程后 {} 仍被占用,放弃删除", path.display()));
+            }
+            std::thread::sleep(FILE_RELEASE_POLL.min(remaining));
         }
     }
 
