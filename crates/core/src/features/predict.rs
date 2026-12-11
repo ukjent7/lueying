@@ -84,7 +84,7 @@ impl Module for Prediction {
             if cands.iter().any(|cand| cand.text == word) {
                 continue;
             }
-            let mut cand = Candidate::whole(ctx.raw.len(), word, 1.0e8 - inserted as f64);
+            let mut cand = Candidate::whole(ctx.raw.len(), word, 0.0);
             cand.learn_key = Some(key.to_string());
             cand.completion = true;
             cand.hint = Some("联想".to_string());

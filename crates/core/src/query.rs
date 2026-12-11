@@ -5,7 +5,7 @@ use lueying_dict::gram::Gram;
 use lueying_dict::syllables::Fuzzy;
 
 use crate::decoder::{self, Charts};
-use crate::user::UserDict;
+use crate::user::{RecentPick, UserDict};
 
 /// 展示给上层的候选。
 #[derive(Clone, Debug)]
@@ -93,6 +93,18 @@ impl Candidate {
         self.learn_text.as_deref().unwrap_or(&self.text)
     }
 
+    pub(crate) fn matches_pick(&self, pick: &RecentPick) -> bool {
+        self.action.is_none()
+            && !self.verbatim_english
+            && self.learning_text() == pick.word
+            && self
+                .consume
+                .checked_sub(1)
+                .and_then(|end| self.spans.get(end))
+                .zip(pick.spans.last())
+                .is_some_and(|(span, chosen)| span.1 == chosen.1)
+    }
+
     /// 合并另一条同文本候选丢掉的证据。分数与切分保持当前(更高分)那条,
     /// 只把「词典/用户/完成度」这些用户看不见的事实取并集。
     pub(crate) fn absorb_evidence(&mut self, other: &Self) {
@@ -169,6 +181,7 @@ pub(crate) struct BuildArgs<'a> {
     pub context: &'a str,
     pub previous: Option<&'a str>,
     pub raw: &'a str,
+    pub keystrokes: &'a str,
     /// 当前串处于快捷模块的触发会话;触发键要秒出,不加手误读法。
     pub quick_trigger: bool,
 }

@@ -4,7 +4,7 @@
 //! 共享 crate 根里的私有字段。跨文件调用的方法显式标为 `pub(crate)`。
 
 use super::*;
-use crate::user::MISPICK_SECS;
+use crate::user::{MISPICK_SECS, RecentPick, is_english_word};
 
 impl Engine {
     /// 原样落定当前组合(回车语义):不选候选、不学习,返回拼音原文。
@@ -15,6 +15,21 @@ impl Engine {
         Some(raw)
     }
 
+    pub(crate) fn commit_enter(&mut self) -> Option<String> {
+        let raw = &self.comp.as_ref()?.raw;
+        if self.learning
+            && !raw.contains('\'')
+            && is_english_word(raw)
+            && !self.modules.raw_trigger(raw)
+        {
+            self.user
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .learn_english(raw);
+        }
+        self.commit_raw()
+    }
+
     /// 逐段落定整个组合;没有候选时上屏原文。返回按序的上屏事件。
     ///
     /// 每轮都要求剩余输入严格变短:模块给出 `consume == 0` 或零长度切分时,
@@ -22,7 +37,7 @@ impl Engine {
     pub(crate) fn commit_all(&mut self) -> Vec<Event> {
         let mut events = Vec::new();
         while let Some(before) = self.comp.as_ref().map(|comp| comp.raw.len()) {
-            let Some(text) = self.commit_highlighted() else {
+            let Some(text) = self.commit_highlighted(false) else {
                 break;
             };
             let after = self.comp.as_ref().map_or(0, |comp| comp.raw.len());
@@ -56,7 +71,7 @@ impl Engine {
 
     /// 上屏高亮候选;无候选时上屏原文。动作候选是命令入口:标点、切模式与
     /// 失焦落定都不执行它,退到第一条文字候选;执行只走空格/数字/点选。
-    pub(crate) fn commit_highlighted(&mut self) -> Option<String> {
+    pub(crate) fn commit_highlighted(&mut self, explicit: bool) -> Option<String> {
         self.comp.as_ref()?;
         if self.cands.is_empty() {
             let raw = self.take_finished_composition().map(|c| c.raw);
@@ -71,7 +86,7 @@ impl Engine {
                 .position(|cand| cand.action.is_none())
                 .unwrap_or(idx);
         }
-        self.apply_consume(idx)
+        self.apply_consume(idx, explicit)
     }
 
     /// 选中动作候选:清空组合并返回完整命令 id。命令不上屏文字,组合直接结束。
@@ -82,7 +97,7 @@ impl Engine {
     }
 
     /// 应用第 idx 个候选:上屏文本,吃掉 consume 个音节,剩余留作组合并学习。
-    pub(crate) fn apply_consume(&mut self, idx: usize) -> Option<String> {
+    pub(crate) fn apply_consume(&mut self, idx: usize, explicit: bool) -> Option<String> {
         let cand = self.cands.get(idx)?.clone();
         if cand.consume == 0 {
             return None;
@@ -110,7 +125,13 @@ impl Engine {
         }
         // 学习与上下文用规范字形:繁体显示时仍写简体,切回简体不召回繁体词。
         let learn_text = cand.learning_text().to_string();
-        let fixed = cand.quick || cand.no_learn;
+        let fixed = cand.quick || cand.no_learn || cand.verbatim_english;
+        if self.learning && explicit && cand.verbatim_english {
+            self.user
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .learn_english(&learn_text);
+        }
         // 快捷/固定候选不是词:不写用户词库,也不把日期/金额当作用词接进词序。
         // 它们也不参与同一次组合的自动造词。
         if cand.quick {
@@ -121,9 +142,9 @@ impl Engine {
         }
         // 用户词库的键必须和查询时的音节键一致(ni'hao),不能存原始串(nihao),
         // 否则多音节词学完也匹配不上。
-        // 本次上屏对应的击键串:去掉隔音符,与 `comp.raw` 同为小写。
-        let typed: String = raw[..cut].chars().filter(|c| *c != '\'').collect();
+        // 首页记忆保留隔音符,原样输入缓存继续使用去掉隔音符的键。
         let rest = raw[cut..].trim_start_matches('\'').to_string();
+        let typed = if rest.is_empty() { &raw } else { &raw[..cut] };
         let learned = if fixed {
             String::new()
         } else {
@@ -135,14 +156,37 @@ impl Engine {
         if self.learning && !fixed {
             let now = crate::user::now();
             let mut user = self.user.write().unwrap_or_else(|p| p.into_inner());
-            // 同键下被越过的候选减弱一次。只统计吃掉同样多音节的候选:
-            // 用户改选前缀词上屏时,不能被当成否定了整句读法。手误纠正的候选
-            // 是推测出来的键,不拿它去减弱正确输入的记忆。
-            for skipped in self.cands.iter().take(idx) {
-                if skipped.quick || skipped.no_learn || skipped.consume != cand.consume {
+            // 只比较同语言、同一消费边界的候选。
+            let comparable = |skipped: &Candidate| {
+                !skipped.quick
+                    && !skipped.no_learn
+                    && !skipped.verbatim_english
+                    && skipped
+                        .consume
+                        .checked_sub(1)
+                        .and_then(|end| skipped.spans.get(end))
+                        .is_some_and(|span| span.1 == cut)
+            };
+            let mispick = self.last_pick.take().filter(|pick| {
+                pick.typed == typed
+                    && pick.word != learn_text
+                    && now.saturating_sub(pick.at) <= MISPICK_SECS
+            });
+            for skipped in self
+                .cands
+                .iter()
+                .take(idx)
+                .filter(|skipped| explicit && comparable(skipped))
+            {
+                if mispick
+                    .as_ref()
+                    .is_some_and(|pick| pick.word == skipped.learning_text())
+                {
                     continue;
                 }
-                let scheme_key = self.scheme.key_for_spans(&raw, &skipped.spans);
+                let scheme_key = self
+                    .scheme
+                    .key_for_spans(&raw, &skipped.spans[..skipped.consume]);
                 // 纠正/补全候选的学习键是推测出来的,和原始击键的规范键不同;
                 // 它们被越过不代表用户否定了正确输入。
                 if skipped
@@ -156,13 +200,8 @@ impl Engine {
                 user.skip(&key, skipped.learning_text());
             }
             // 误选:上一次上屏的词在同一串击键下立刻被改选成别的词,那次选择不算数。
-            if let Some(pick) = self.last_pick.take()
-                && pick.typed == typed
-                && pick.word != learn_text
-                && now.saturating_sub(pick.at) <= MISPICK_SECS
-            {
+            if let Some(pick) = mispick {
                 user.mispick(&pick.key, &pick.word);
-                user.mispick_raw(&pick.typed, &pick.word);
             }
             if !rest.is_empty() || self.phrase.is_some() {
                 user.learn_fragment(&learned, &learn_text, &self.context);
@@ -170,10 +209,8 @@ impl Engine {
                 user.learn(&learned, &learn_text);
             }
             // 非首选位置被主动选中:这是纠正证据,权重比曝光高一级。
-            // 只看同 consume 的可比候选,快捷项与日期/符号不算「首选」。
-            let corrected = self.cands.iter().take(idx).any(|skipped| {
-                !skipped.quick && !skipped.no_learn && skipped.consume == cand.consume
-            });
+            // 只有吃到同一位置的普通候选才可比较。
+            let corrected = explicit && self.cands.iter().take(idx).any(comparable);
             if corrected {
                 user.correction(&learned, &learn_text);
             }
@@ -181,9 +218,24 @@ impl Engine {
                 user.learn_groups(cand.groups, &self.context);
             }
             user.learn_transitions(self.last_word.as_deref(), &cand.words);
-            user.learn_raw(&typed, &learn_text, &self.context);
+            user.learn_raw(&typed.replace('\'', ""), &learn_text, &self.context);
+            if explicit {
+                user.remember_pick(
+                    self.scheme.manifest().id,
+                    typed,
+                    RecentPick {
+                        word: learn_text.clone(),
+                        display: cand.text.clone(),
+                        key: learned.clone(),
+                        spans: cand.spans[..cand.consume].to_vec(),
+                        exact: cand.exact,
+                        trusted: cand.trusted,
+                        at: now,
+                    },
+                );
+            }
             self.last_pick = Some(LastPick {
-                typed: typed.clone(),
+                typed: typed.to_string(),
                 key: learned.clone(),
                 word: learn_text.clone(),
                 at: now,
@@ -204,15 +256,18 @@ impl Engine {
         // 同一次组合里连续选词:把各段的击键、拼音与文本拼起来,整串结束时造一个
         // 整句词条。只选一次(整串或单段)时上面已经学过,不重复记。
         let phrase = if self.learning && !fixed {
+            let consumed = &raw[..raw.len() - rest.len()];
             match self.phrase.take() {
                 Some((mut typed_all, mut key, mut text)) => {
-                    typed_all.push_str(&typed);
+                    typed_all.push_str(consumed);
                     key.push('\'');
                     key.push_str(&learned);
                     text.push_str(&learn_text);
                     Some((typed_all, key, text))
                 }
-                None if !rest.is_empty() => Some((typed.clone(), learned, learn_text.clone())),
+                None if !rest.is_empty() => {
+                    Some((consumed.to_owned(), learned, learn_text.clone()))
+                }
                 None => None,
             }
         } else {
@@ -232,7 +287,35 @@ impl Engine {
                 if !known {
                     let mut user = self.user.write().unwrap_or_else(|p| p.into_inner());
                     user.learn(&key, &text);
-                    user.learn_raw(&typed_all, &text, &self.context);
+                    user.learn_raw(&typed_all.replace('\'', ""), &text, &self.context);
+                    if explicit {
+                        let at = crate::user::now();
+                        let mut spans = self.scheme.segments(&typed_all);
+                        if let Some(last) = spans.last_mut() {
+                            last.1 = typed_all.len();
+                        } else {
+                            spans.push((0, typed_all.len()));
+                        }
+                        user.remember_pick(
+                            self.scheme.manifest().id,
+                            &typed_all,
+                            RecentPick {
+                                word: text.clone(),
+                                display: text.clone(),
+                                key: key.clone(),
+                                spans,
+                                exact: false,
+                                trusted: false,
+                                at,
+                            },
+                        );
+                        self.last_pick = Some(LastPick {
+                            typed: typed_all,
+                            key,
+                            word: text,
+                            at,
+                        });
+                    }
                 }
             }
         } else {

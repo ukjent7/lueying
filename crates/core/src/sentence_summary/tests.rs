@@ -94,3 +94,158 @@ fn a_rerank_winner_stays_first_and_a_deferred_spelling_can_commit() {
         [Event::Commit("他家电话是多少啊".to_owned())]
     );
 }
+
+#[test]
+fn publication_folds_near_homophones_and_requires_quality_after_the_fallback() {
+    let mut cands = fixture();
+    cands[4].channel = 8.0;
+    cands[5].words = cands[5].text.chars().map(|ch| ch.to_string()).collect();
+    let mut attested = sentence("他家手机是多少啊");
+    attested.lexical_evidence = true;
+    attested.score = -4.0;
+    let mut distant = sentence("他家电话打不通啊");
+    distant.score = -6.0;
+    let mut partial = sentence("他家电器是多少啊");
+    partial.spans.pop();
+    let mut learned = sentence("他家电视是多少啊");
+    learned.learned = true;
+    learned.score = -50.0;
+    let mut personal = sentence("他家电脑是多少啊");
+    personal.personal = 0.1;
+    personal.score = -50.0;
+    cands.extend([
+        sentence("牠家电话是多少啊"),
+        distant,
+        partial,
+        attested,
+        learned,
+        personal,
+    ]);
+    let selected = select_compositions(&cands, 8, &[], &[]);
+    let chosen: Vec<_> = selected.iter().map(|&i| cands[i].text.as_str()).collect();
+    assert_eq!(
+        chosen,
+        [
+            "他家电话是多少啊",
+            "她家电话是多少啊",
+            "塔家电话是多少啊",
+            "它家电话是多少啊",
+            "他家手机是多少啊"
+        ]
+    );
+    assert_eq!(cands.len(), 12);
+}
+
+#[test]
+fn even_high_scoring_distinct_sentences_share_a_small_public_budget() {
+    let mut cands: Vec<_> = (0..100)
+        .map(|index| {
+            let left = char::from_u32(0x4e00 + index).unwrap();
+            let right = char::from_u32(0x4f00 + index).unwrap();
+            sentence(&format!("{left}{right}电话是多少啊"))
+        })
+        .collect();
+    cands[0].channel = 8.0;
+    cands[0].words = cands[0].text.chars().map(|ch| ch.to_string()).collect();
+    let head = cands[0].text.clone();
+    let mut single = Candidate::whole(1, "一", 0.0);
+    single.full = false;
+    cands.push(single);
+    publish_ranked(&mut cands, 8, &[], &[]);
+    assert_eq!(cands.len(), 101);
+    assert_eq!(cands[0].text, head);
+    assert_eq!(cands[MAX_COMPOSITIONS].text, "一");
+    assert!(
+        cands[MAX_COMPOSITIONS + 1..]
+            .iter()
+            .all(unlearned_composition)
+    );
+}
+
+#[test]
+fn a_shared_abbreviation_does_not_prove_two_spelling_variants_are_homophones() {
+    let mut cands = fixture();
+    cands.truncate(2);
+    assert!(same_family(&cands[0], &cands[1]));
+    for cand in &mut cands {
+        cand.learn_key = Some("t'j'd'h's'd's'a".into());
+    }
+    assert!(!same_family(&cands[0], &cands[1]));
+}
+
+#[test]
+fn a_near_variant_does_not_fold_sentences_distinct_from_the_representative() {
+    let cands = [
+        "对的电话是多少啊",
+        "队的电话是多少啊",
+        "对得电话是多少啊",
+        "堆得电话是多少啊",
+        "队得电话是多少啊",
+    ]
+    .map(sentence)
+    .to_vec();
+    let selected = select_compositions(&cands, 8, &[], &[]);
+    let chosen: Vec<_> = selected.iter().map(|&i| cands[i].text.as_str()).collect();
+    assert_eq!(
+        chosen,
+        [
+            "对的电话是多少啊",
+            "队的电话是多少啊",
+            "对得电话是多少啊",
+            "堆得电话是多少啊"
+        ]
+    );
+}
+
+#[test]
+fn opening_summary_keeps_partial_words_and_single_characters_in_their_tail() {
+    let mut cands = fixture();
+    cands.truncate(2);
+    for text in ["他家", "他", "她"] {
+        let mut cand = Candidate::whole(2, text, 0.0);
+        cand.full = false;
+        cands.push(cand);
+    }
+    arrange(&mut cands, 3);
+    assert_eq!(
+        texts(&cands),
+        ["他家电话是多少啊", "她家电话是多少啊", "他家", "他", "她"]
+    );
+}
+
+#[test]
+fn unified_decision_can_lift_a_deep_sentence_and_keep_pruned_sentences_selectable() {
+    let (dict, _) = Dictionary::from_text("他\t100\tta\n");
+    let mut engine = Engine::new(Arc::new(dict), Config::default());
+    engine.set_learning(false);
+    engine.set_page_size(3);
+    for ch in "tajiadia".chars() {
+        engine.process(Key::Letter(ch));
+    }
+    let mut head = Candidate::whole(8, "固定首选", 0.0);
+    head.pinned = true;
+    let mut single = Candidate::whole(2, "他", 0.0);
+    single.full = false;
+    engine.cands = vec![head, single];
+    let mut sentences = fixture();
+    for cand in &mut sentences {
+        cand.channel = 8.0;
+        cand.correction = true;
+    }
+    engine.cands.extend(sentences);
+    let winner = engine.cands.len() - 1;
+    assert!(engine.apply_unified_decision(&[winner, 2], &[2], None));
+    assert_eq!(engine.cands[1].text, "他家电费是多少呀");
+    assert_eq!(engine.cands[2].text, "他");
+    let deferred = engine
+        .cands
+        .iter()
+        .position(|cand| cand.text == "他家电话是多少啊")
+        .unwrap();
+    assert!(deferred >= engine.page_size());
+    assert!(engine.set_highlight(deferred));
+    assert_eq!(
+        engine.pick_in_page(deferred % 3),
+        [Event::Commit("他家电话是多少啊".to_owned())]
+    );
+}

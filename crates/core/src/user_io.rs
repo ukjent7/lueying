@@ -10,6 +10,7 @@
 //! - `g 模糊组 次数 时刻 左邻串`:打字习惯,模糊组;左邻串与 `r` 同构,旧档案可无此列。
 //! - `a 键 快捷动作 次数 时刻`:打字习惯,快捷词的字面选择。
 //! - `p 键 词`:置顶。
+//! - `e 小写键 词 次数 主动确认次数 最近时刻`:用户英文词记忆。
 //!
 //! 数字用 Rust 默认的最短往返格式输出,导入后逐位相等。坏行整行跳过;
 //! 同一条记录重复导入时取较新的那份,不累加。
@@ -115,6 +116,12 @@ impl UserDict {
         }
         for (key, word) in in_key_order(&self.pinned) {
             out.push_str(&format!("p\t{key}\t{word}\n"));
+        }
+        for entry in self.english.values() {
+            out.push_str(&format!(
+                "e\t{}\t{}\t{}\t{}\t{}\n",
+                entry.key, entry.word, entry.uses, entry.confirmations, entry.last
+            ));
         }
         out
     }
@@ -283,6 +290,36 @@ impl UserDict {
                     return false;
                 }
                 self.pinned.insert(key.to_string(), word.to_string());
+                true
+            }
+            ["e", key, word, uses, confirmations, last] => {
+                let (Some((uses, last)), Ok(confirmations)) =
+                    (parse_uint_pair(uses, last), confirmations.parse::<u32>())
+                else {
+                    return false;
+                };
+                if uses == 0
+                    || confirmations > uses
+                    || !is_english_word(word)
+                    || word.to_ascii_lowercase() != key
+                {
+                    return false;
+                }
+                if self.english.get(key).is_some_and(|entry| {
+                    (entry.last, entry.uses, entry.confirmations) >= (last, uses, confirmations)
+                }) {
+                    return false;
+                }
+                self.english.insert(
+                    key.to_owned(),
+                    EnglishEntry {
+                        key: key.to_owned(),
+                        word: word.to_owned(),
+                        uses,
+                        confirmations,
+                        last,
+                    },
+                );
                 true
             }
             _ => false,

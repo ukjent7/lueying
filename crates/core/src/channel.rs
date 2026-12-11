@@ -5,7 +5,7 @@
 //! 全部单元,`cost` 是对数概率(nat)的负值。解码只跑一次,语言分减信道代价决定名次,
 //! 不再有「先精确、失败了再纠错」的分支。隔音符只作硬边界,不产单元。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use lueying_dict::syllables::{
@@ -62,9 +62,19 @@ pub struct Unit {
     pub groups: u8,
     /// 由手误纠正得到:单元文本与原文不同,学习按单元文本。
     pub typo: bool,
+    /// 跨界换位的后半段。两段一起进词图，不在中间生成词尾。
+    pub paired: Option<Box<Unit>>,
+}
+
+pub(crate) fn contextual_typos(raw: &str) -> bool {
+    raw.len() > MAX_SYLL_LEN
 }
 
 impl Unit {
+    pub(crate) fn end(&self) -> usize {
+        self.paired.as_ref().map_or(self.span.1, |tail| tail.span.1)
+    }
+
     fn plain(text: String, abbrev: bool, span: (usize, usize)) -> Self {
         Self {
             literal: text.clone(),
@@ -75,6 +85,7 @@ impl Unit {
             edits: 0,
             groups: 0,
             typo: false,
+            paired: None,
         }
     }
 }
@@ -164,6 +175,9 @@ pub fn lattice(raw: &str, fuzzy: &Fuzzy, typos: bool) -> Vec<Vec<Unit>> {
     }
     if typos {
         add_typos(raw, complete, &mut out);
+        if !complete {
+            add_boundary_swaps(raw, &mut out);
+        }
     }
     out
 }
@@ -203,6 +217,8 @@ fn spread(mut unit: Unit, fuzzy: &Fuzzy, complete: bool, out: &mut Vec<Unit>) {
 fn add_typos(raw: &str, complete: bool, out: &mut [Vec<Unit>]) {
     let b = raw.as_bytes();
     let table = misspellings();
+    let contextual = contextual_typos(raw);
+    let contextual_table = contextual.then(contextual_misspellings);
     let extra = if complete { TYPO_COMPLETE_INPUT } else { 0.0 };
     for pos in 0..b.len() {
         for len in TYPO_MIN_WINDOW..=TYPO_MAX_WINDOW.min(b.len() - pos) {
@@ -213,23 +229,144 @@ fn add_typos(raw: &str, complete: bool, out: &mut [Vec<Unit>]) {
             let Ok(window) = std::str::from_utf8(window) else {
                 break;
             };
-            let Some(intended) = table.get(window) else {
+            let promoted = contextual_table
+                .and_then(|table| table.get(window))
+                .map_or(&[][..], Vec::as_slice);
+            let ordinary = table.get(window);
+            if promoted.is_empty() && ordinary.is_none() {
                 continue;
-            };
+            }
             let valid = if is_syllable(window) {
                 TYPO_VALID_WINDOW
             } else {
                 0.0
             };
-            for &(syllable, cost) in intended {
+            let ordinary = ordinary
+                .into_iter()
+                .flatten()
+                .filter_map(|&(syllable, cost)| {
+                    if promoted.iter().any(|&(text, _)| text == syllable) {
+                        return None;
+                    }
+                    let cost = if contextual
+                        && !complete
+                        && cost == TYPO_EXTRA
+                        && repeated_letter(window, syllable)
+                    {
+                        FUZZY_COST
+                    } else {
+                        cost * TYPO_SCALE
+                    };
+                    Some((syllable, cost + valid))
+                });
+            for (syllable, cost) in promoted.iter().copied().chain(ordinary) {
                 out[pos].push(Unit {
-                    cost: cost * TYPO_SCALE + valid + extra,
+                    cost: cost + extra,
                     typo: true,
-                    // 字面是用户实际打出的字母,不是纠正后的音节:学习的同键匹配以此为准。
+                    // 保留用户打出的字母，词图按纠正后的读音写学习键。
                     literal: window.to_string(),
                     ..Unit::plain(syllable.to_string(), false, (pos, pos + len))
                 });
             }
+        }
+    }
+}
+
+type ContextualMisspellings = HashMap<&'static str, Vec<(&'static str, f64)>>;
+
+fn contextual_misspellings() -> &'static ContextualMisspellings {
+    static TABLE: OnceLock<ContextualMisspellings> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = HashMap::new();
+        let syllables: HashSet<_> = SYLLABLES.iter().copied().collect();
+        for &typed in SYLLABLES {
+            let mut readings = Vec::new();
+            if typed.ends_with('n')
+                && let Some(&nasal) = syllables.get(format!("{typed}g").as_str())
+            {
+                readings.push((nasal, TYPO_SWAP * TYPO_SCALE));
+            }
+            for i in 1..typed.len() - 1 {
+                if matches!(typed.as_bytes()[i], b'a' | b'e' | b'i' | b'o' | b'u' | b'v') {
+                    let mut dropped = typed.to_string();
+                    dropped.remove(i);
+                    if let Some(&syllable) = syllables.get(dropped.as_str())
+                        && !readings.iter().any(|&(known, _)| known == syllable)
+                    {
+                        readings.push((syllable, TYPO_NEAR_KEY * TYPO_SCALE));
+                    }
+                }
+            }
+            readings.truncate(2);
+            if !readings.is_empty() {
+                table.insert(typed, readings);
+            }
+        }
+        table
+    })
+}
+
+fn repeated_letter(typed: &str, intended: &str) -> bool {
+    if typed.len() != intended.len() + 1 {
+        return false;
+    }
+    let duplicate = typed
+        .bytes()
+        .zip(intended.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    duplicate > 0
+        && typed.as_bytes()[duplicate] == typed.as_bytes()[duplicate - 1]
+        && typed[duplicate + 1..] == intended[duplicate..]
+}
+
+fn add_boundary_swaps(raw: &str, out: &mut [Vec<Unit>]) {
+    let bytes = raw.as_bytes();
+    for (start, edges) in out.iter_mut().enumerate().take(bytes.len()) {
+        let letters = bytes[start..]
+            .iter()
+            .take(2 * MAX_SYLL_LEN)
+            .take_while(|byte| byte.is_ascii_lowercase())
+            .count();
+        let mut swapped = [0; 2 * MAX_SYLL_LEN];
+        swapped[..letters].copy_from_slice(&bytes[start..start + letters]);
+        for split in 1..letters.min(MAX_SYLL_LEN + 1) {
+            if swapped[split - 1] == swapped[split] {
+                continue;
+            }
+            swapped.swap(split - 1, split);
+            let typed_left = &raw[start..start + split];
+            let left = std::str::from_utf8(&swapped[..split]).expect("ASCII");
+            if is_syllable(left) {
+                for end in split + 1..=letters.min(split + MAX_SYLL_LEN) {
+                    let typed_right = &raw[start + split..start + end];
+                    let right = std::str::from_utf8(&swapped[split..end]).expect("ASCII");
+                    let abbrev = right.len() == 1 && is_initial(right);
+                    if !(is_syllable(right) || abbrev)
+                        || (is_syllable(typed_left)
+                            && (is_syllable(typed_right) || is_initial(typed_right)))
+                    {
+                        continue;
+                    }
+                    let tail = Unit {
+                        typo: true,
+                        literal: typed_right.to_string(),
+                        ..Unit::plain(
+                            canonical(right).to_string(),
+                            abbrev,
+                            (start + split, start + end),
+                        )
+                    };
+                    edges.push(Unit {
+                        cost: TYPO_SWAP * TYPO_SCALE,
+                        typo: true,
+                        literal: typed_left.to_string(),
+                        paired: Some(Box::new(tail)),
+                        ..Unit::plain(canonical(left).to_string(), false, (start, start + split))
+                    });
+                }
+            }
+            swapped.swap(split - 1, split);
         }
     }
 }
@@ -270,6 +407,18 @@ fn slips(syllable: &str) -> Vec<(String, f64)> {
         if i + 1 < b.len() && b[i] != b[i + 1] {
             let mut typed = b.to_vec();
             typed.swap(i, i + 1);
+            if i == 0 && matches!(&syllable[..2], "zh" | "ch" | "sh") {
+                for j in 2..b.len() - 1 {
+                    if typed[j] != typed[j + 1] {
+                        let mut twice = typed.clone();
+                        twice.swap(j, j + 1);
+                        let twice = letters(twice);
+                        if !is_syllable(&twice) {
+                            out.push((twice, 2.0 * TYPO_SWAP));
+                        }
+                    }
+                }
+            }
             out.push((letters(typed), TYPO_SWAP));
         }
         for (key, cost) in confusable(char::from(b[i])) {

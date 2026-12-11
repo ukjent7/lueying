@@ -39,6 +39,7 @@
 
 use std::sync::Arc;
 
+pub use crate::user::EnglishEntry;
 use crate::{Candidate, CivilTime, Key, Mode};
 
 /// 模块声明。宿主用它展示已接入的能力、诊断冲突或按开关筛选。
@@ -98,6 +99,8 @@ pub struct CandidateContext<'a> {
     pub previous: Option<&'a str>,
     /// 当前用户词库只读视图;模块可据此学习、联想或做个性化排序。
     pub user: &'a crate::UserDict,
+    /// 用户英文词的只读查询入口,私密输入时为空。
+    pub english_user: Option<&'a crate::UserDict>,
 }
 
 /// 上屏阶段的只读上下文。

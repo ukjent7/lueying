@@ -182,6 +182,55 @@ pub fn rank_context_with_gap(rerank: &mut Rerank, snapshot: &Snapshot) -> Contex
     )
 }
 
+fn admission_indices(snapshot: &Snapshot) -> Vec<usize> {
+    use crate::sentence_summary::near_text_signatures;
+    use std::collections::HashMap;
+
+    let count = snapshot.texts.len();
+    if !snapshot.facts.iter().any(|fact| fact.composed) {
+        return (0..count).collect();
+    }
+    let mut indices = vec![0];
+    let mut families = HashMap::new();
+    let mut sizes = Vec::new();
+    let mut deferred = Vec::new();
+    let mut other = Vec::new();
+    for (index, fact) in snapshot.facts.iter().enumerate() {
+        let full = snapshot.full[index];
+        if full && fact.composed && fact.answers_key {
+            let text = &snapshot.texts[index];
+            let family = near_text_signatures(text)
+                .filter_map(|key| families.get(&key).copied())
+                .min()
+                .unwrap_or_else(|| {
+                    let family = sizes.len();
+                    for signature in near_text_signatures(text) {
+                        families.entry(signature).or_insert(family);
+                    }
+                    sizes.push(0);
+                    family
+                });
+            sizes[family] += 1;
+            if index != 0 {
+                if sizes[family] <= 2 {
+                    indices.push(index);
+                } else {
+                    deferred.push(index);
+                }
+            }
+        } else if index != 0 {
+            if full && (fact.composed || fact.trusted_dictionary_hit || fact.personal > 0.0) {
+                indices.push(index);
+            } else {
+                other.push(index);
+            }
+        }
+    }
+    indices.extend(deferred);
+    indices.extend(other);
+    indices
+}
+
 /// 一体化零停顿决策:同步档模型一次完成重排、剪枝与首位提升裁决。
 ///
 /// 快照的信道元数据喂给 34 维 V2 决策头;没有决策头时退化为纯 LM 重排。
@@ -192,19 +241,41 @@ pub fn decide_unified(
     snapshot: &Snapshot,
     thresholds: lueying_rerank::decision::MondrianThresholds,
 ) -> UnifiedDecision {
-    let texts: Vec<&str> = snapshot.texts.iter().map(String::as_str).collect();
-    rerank.decide_unified_realtime_v2(
+    let count = snapshot.texts.len();
+    if snapshot.facts.len() != count || snapshot.full.len() != count {
+        return UnifiedDecision::default();
+    }
+    let indices = admission_indices(snapshot);
+    let texts: Vec<_> = indices
+        .iter()
+        .map(|&i| snapshot.texts[i].as_str())
+        .collect();
+    let facts: Vec<_> = indices.iter().map(|&i| snapshot.facts[i]).collect();
+    let meta: Vec<_> = indices
+        .iter()
+        .map(|&i| snapshot.meta.get(i).copied().unwrap_or_default())
+        .collect();
+    let full: Vec<_> = indices.iter().map(|&i| snapshot.full[i]).collect();
+    let mut result = rerank.decide_unified_realtime_v2(
         &snapshot.context,
         &texts,
-        &snapshot.facts,
-        Some(&snapshot.meta),
+        &facts,
+        Some(&meta),
         snapshot.adjacent_word.as_deref(),
         lueying_rerank::UNIFIED_BUDGET,
-        &snapshot.full,
+        &full,
         head,
         thresholds,
         None,
-    )
+    );
+    for index in result.order.iter_mut().chain(&mut result.pruned) {
+        *index = indices[*index];
+    }
+    result.promote = result.promote.map(|index| indices[index]);
+    for (index, _) in &mut result.remove_probs {
+        *index = indices[*index];
+    }
+    result
 }
 
 /// [`rank_context`] 的预筛版:停顿决策由小模型(每键同步档)先从更深的
@@ -270,6 +341,45 @@ mod tests {
             engine.process(Key::Letter(key));
         }
         engine
+    }
+
+    #[test]
+    fn admission_reserves_the_window_for_distinct_compositions() {
+        let (candidate_budget, node_budget) = lueying_rerank::UNIFIED_BUDGET;
+        let mut texts: Vec<_> = ('\u{4e00}'..='\u{9fff}')
+            .take(node_budget)
+            .map(|ch| format!("我们{ch}天再约时间聊"))
+            .collect();
+        let distinct = texts.len();
+        texts.push("这件事就拜托你了谢谢".into());
+        let count = texts.len();
+        let snapshot = Snapshot {
+            texts,
+            full: vec![true; count],
+            facts: vec![
+                Fact {
+                    composed: true,
+                    answers_key: true,
+                    ..Fact::default()
+                };
+                count
+            ],
+            ..Snapshot::default()
+        };
+
+        let indices = admission_indices(&snapshot);
+        assert_eq!(indices[..3], [0, 1, distinct]);
+        assert_eq!(indices[3..], (2..distinct).collect::<Vec<_>>());
+        assert!(!((0..count).take(candidate_budget)).any(|i| i == distinct));
+        let prefixes: std::collections::HashSet<_> = indices[..3]
+            .iter()
+            .flat_map(|&i| {
+                let text = &snapshot.texts[i];
+                text.char_indices()
+                    .map(move |(at, ch)| &text[..at + ch.len_utf8()])
+            })
+            .collect();
+        assert!(prefixes.len() < node_budget);
     }
 
     #[test]

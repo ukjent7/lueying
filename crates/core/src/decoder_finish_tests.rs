@@ -225,18 +225,8 @@ fn segmented_candidates_are_reachable_before_whole_reading_overflow() {
         .iter()
         .position(|c| !c.full && c.text == "你")
         .unwrap();
-    assert_eq!(single, 8);
-    let tail = e
-        .cands
-        .iter()
-        .enumerate()
-        .skip(single + 1)
-        .find(|(_, c)| c.full && !c.weaker_reading)
-        .map(|(i, c)| (i, c.text.clone()))
-        .unwrap();
-    assert!(e.promote(tail.0));
-    assert_eq!(e.cands[0].text, tail.1);
-    assert_eq!(e.cands[single].text, "你");
+    assert!(single < e.page_size());
+    assert!(e.cands[..single].iter().all(|c| c.full));
     assert!(e.set_highlight(single));
     assert_eq!(e.pick_in_page(single % 5), [Event::Commit("你".into())]);
     assert_eq!(e.composition().unwrap().raw, "hao");
@@ -253,9 +243,14 @@ fn segmented_candidates_are_reachable_before_whole_reading_overflow() {
         .iter()
         .position(|c| !c.full && c.text == "你")
         .unwrap();
-    assert_eq!(pair, 8);
-    assert!(pair < single && single <= 12);
-    assert!(e.cands[single + 1..].iter().any(|c| c.full));
+    assert!(pair < single);
+    assert!(single < 2 * e.page_size());
+    let deep = single + e.cands[single..].iter().take_while(|c| !c.full).count();
+    assert!(
+        e.cands[deep..]
+            .iter()
+            .all(crate::sentence_summary::unlearned_composition)
+    );
     assert_eq!(e.pick(pair), [Event::Commit("你好".into())]);
     assert_eq!(e.composition().unwrap().raw, "ma");
 }

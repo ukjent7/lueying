@@ -4,7 +4,7 @@ use lueying_dict::Dictionary;
 
 use crate::{Config, Engine, Event, Key, Script, features, schemes, session};
 
-const DICT: &str = "不是\t100000\tbu'shi\n问题\t100000\twen'ti\n不要\t90000\tbu'yao\n错的\t10000\tcuo'de\n差\t100\tcha\n推广平台\t100\ttui'guang'ping'tai\n你\t10000\tni\n等\t1000000\tdeng\n扽\t1\tden\n";
+const DICT: &str = "不是\t100000\tbu'shi\n问题\t100000\twen'ti\n不要\t90000\tbu'yao\n错的\t10000\tcuo'de\n差\t100\tcha\n推广平台\t100\ttui'guang'ping'tai\n你\t10000\tni\n等\t1000000\tdeng\n扽\t1\tden\n和\t100000\the\n参\t100000\tcan\n有\t100000\tyou\n我们\t100000\two'men\n";
 
 fn dict() -> Arc<Dictionary> {
     let (dict, errors) = Dictionary::from_text(DICT);
@@ -202,4 +202,199 @@ fn obscure_exact_alternative_does_not_back_an_unrelated_head() {
     let mut alternate = crate::Candidate::whole(3, "阿皮", 0.0);
     alternate.lexical_evidence = true;
     assert!(!super::has_chinese_reading(&[guess, alternate]));
+}
+
+#[test]
+fn prefix_completion_returns_canonical_english_without_flooding() {
+    for (raw, expected) in [
+        ("goog", "Google"),
+        ("google", "Google"),
+        ("gith", "GitHub"),
+        ("github", "GitHub"),
+        ("typescript", "TypeScript"),
+    ] {
+        let mut engine = mixed_engine();
+        type_into(&mut engine, raw);
+        let texts = engine.candidates();
+        assert_eq!(texts[0], expected, "{raw}: {texts:?}");
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|text| text.as_str() == expected)
+                .count(),
+            1,
+            "{raw}: {texts:?}"
+        );
+    }
+
+    let mut goo = mixed_engine();
+    type_into(&mut goo, "goo");
+    let texts = goo.candidates();
+    assert_eq!(texts[0], "Google", "{texts:?}");
+    let google = texts
+        .iter()
+        .position(|text| text == "Google")
+        .unwrap_or_else(|| panic!("{texts:?}"));
+    assert!(google < 3, "{texts:?}");
+    assert!(texts.iter().take(3).any(|text| text == "good"), "{texts:?}");
+    assert!(
+        texts.len() <= 8,
+        "english completion flooded the board: {texts:?}"
+    );
+
+    let mut latin = mixed_engine();
+    latin.set_context("I use ");
+    type_into(&mut latin, "goo");
+    assert_eq!(latin.candidates()[0], "Google", "{:?}", latin.candidates());
+
+    let mut learned = mixed_engine();
+    type_into(&mut learned, "goog");
+    assert_eq!(
+        learned.process(Key::Digit(1)),
+        [Event::Commit("Google".to_string())]
+    );
+    type_into(&mut learned, "goo");
+    let texts = learned.candidates();
+    assert_eq!(texts[0], "Google", "{texts:?}");
+    assert_eq!(
+        texts[1..]
+            .iter()
+            .filter(|text| text.as_str() == "Google")
+            .count(),
+        0,
+        "{texts:?}"
+    );
+}
+
+#[test]
+fn short_english_collisions_stay_behind_backed_chinese() {
+    for (raw, chinese) in [
+        ("he", "和"),
+        ("can", "参"),
+        ("you", "有"),
+        ("women", "我们"),
+    ] {
+        let mut engine = mixed_engine();
+        type_into(&mut engine, raw);
+        let texts = engine.candidates();
+        assert_eq!(texts[0], chinese, "{raw}: {texts:?}");
+        assert_eq!(texts[1], raw, "{raw}: {texts:?}");
+    }
+}
+
+#[test]
+fn learned_technical_word_recalls_exactly_and_by_prefix() {
+    let mut engine = mixed_engine();
+    type_into(&mut engine, "codex");
+    assert_eq!(engine.process(Key::Enter), [Event::Commit("codex".into())]);
+    {
+        let user = engine.user.read().unwrap();
+        let entry = user.english_entry("codex").unwrap();
+        assert_eq!(
+            (&*entry.word, entry.uses, entry.confirmations),
+            ("codex", 1, 1)
+        );
+    }
+
+    type_into(&mut engine, "codex");
+    let texts = engine.candidates();
+    assert_eq!(texts[0], "codex", "{texts:?}");
+    assert_eq!(
+        texts.iter().filter(|text| text.as_str() == "codex").count(),
+        1,
+        "{texts:?}"
+    );
+    assert!(engine.process(Key::Esc).is_empty());
+
+    type_into(&mut engine, "cod");
+    let texts = engine.candidates();
+    let codex = texts
+        .iter()
+        .position(|text| text == "codex")
+        .unwrap_or_else(|| panic!("{texts:?}"));
+    assert!(codex < 4, "{texts:?}");
+    assert_eq!(
+        texts.iter().filter(|text| text.as_str() == "codex").count(),
+        1,
+        "{texts:?}"
+    );
+}
+
+#[test]
+fn chinese_typo_readings_reject_static_english_prefixes() {
+    for (raw, head) in [("si", "是"), ("shi", "是"), ("nue", "虐"), ("hoa", "好")] {
+        let mut engine = Engine::new(Arc::new(Dictionary::builtin()), Config::default())
+            .with_modules(Arc::new(features::builtins(Script::Simplified)));
+        type_into(&mut engine, raw);
+        let texts = engine.candidates();
+        assert_eq!(texts[0], head, "{raw}: {texts:?}");
+        assert!(
+            !engine
+                .candidates_detailed()
+                .iter()
+                .any(|cand| cand.hint.as_deref() == Some("英文")),
+            "{raw} was polluted by English prefixes: {texts:?}"
+        );
+    }
+}
+
+#[test]
+fn chinese_whole_word_beats_canonical_english_name() {
+    let (dict, errors) = Dictionary::from_text(&format!("{DICT}台湾\t1000000\ttai'wan\n"));
+    assert_eq!(errors, 0);
+    let dict = Arc::new(dict);
+    for (script, head) in [(Script::Simplified, "台湾"), (Script::Traditional, "臺灣")] {
+        let mut engine = Engine::new(Arc::clone(&dict), Config::default())
+            .with_modules(Arc::new(features::builtins(script)));
+        type_into(&mut engine, "taiwan");
+        assert_eq!(engine.candidates()[0], head, "{engine:?}", engine = script);
+    }
+}
+
+#[test]
+fn demoting_english_completion_withdraws_only_its_english_memory() {
+    let now = 1_800_000_000;
+    crate::user::set_sim_now(now);
+    let mut engine = mixed_engine();
+    let chinese_level = {
+        let mut user = engine.user.write().unwrap();
+        user.learn("github", "GitHub");
+        user.learn("github", "GitHub");
+        user.learn_english("GitHub");
+        user.learn_english("GitHub");
+        user.remember_pick(
+            "full",
+            "gith",
+            crate::user::RecentPick {
+                word: "GitHub".into(),
+                display: "GitHub".into(),
+                key: "github".into(),
+                spans: vec![(0, 4)],
+                exact: true,
+                trusted: false,
+                at: now,
+            },
+        );
+        assert!(user.recent_pick("full", "gith").is_some());
+        user.level("github", "GitHub")
+    };
+    assert!(chinese_level > 0.0);
+    type_into(&mut engine, "gith");
+    for remaining in [1, 0] {
+        let index = engine
+            .cands
+            .iter()
+            .position(|cand| cand.verbatim_english && cand.text == "GitHub")
+            .unwrap();
+        assert!(engine.demote(index));
+        let user = engine.user.read().unwrap();
+        assert_eq!(user.level("github", "GitHub"), chinese_level);
+        assert!(user.recent_pick("full", "gith").is_none());
+        if remaining == 0 {
+            assert!(user.english_entry("github").is_none());
+        } else {
+            let entry = user.english_entry("github").unwrap();
+            assert_eq!((entry.uses, entry.confirmations), (remaining, remaining));
+        }
+    }
 }

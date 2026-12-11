@@ -12,7 +12,11 @@ impl Engine {
         // Shift 会先原样落定中文组合再切模式;上屏文本仍属于切换前的模式。
         let mode = self.mode;
         let composing = self.comp.is_some();
+        let revision = self.revision();
         let mut events = self.process_inner(key);
+        if self.revision() != revision {
+            self.publish_recent_pick();
+        }
         self.apply_output(mode, &mut events);
         self.note_events(&events);
         self.note_typing(Some(key), composing, &events);
@@ -221,7 +225,7 @@ impl Engine {
                 let idx = self.hl.min(self.cands.len().saturating_sub(1));
                 self.take_action(idx).map_or_else(
                     || {
-                        self.commit_highlighted()
+                        self.commit_highlighted(self.hl > 0)
                             .map(|t| vec![Event::Commit(t)])
                             .unwrap_or_default()
                     },
@@ -229,7 +233,7 @@ impl Engine {
                 )
             }
             Key::Enter => self
-                .commit_raw()
+                .commit_enter()
                 .map(|raw| vec![Event::Commit(raw)])
                 .unwrap_or_default(),
             Key::Esc => {
@@ -417,7 +421,7 @@ impl Engine {
             if let Some(id) = self.take_action(idx) {
                 return vec![Event::Action(id)];
             }
-            match self.apply_consume(idx) {
+            match self.apply_consume(idx, true) {
                 Some(t) => vec![Event::Commit(t)],
                 None => vec![Event::Passthrough(Key::Digit(d))],
             }

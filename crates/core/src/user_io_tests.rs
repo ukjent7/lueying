@@ -25,10 +25,14 @@ fn round_trip_is_lossless() {
     user.learn_groups(1, "");
     user.learn_literal("rq", "!date");
     user.pin("ni", "你");
+    user.learn_english("GitHub");
+    user.learn_english("GitHub");
+    user.learn_english("Vite");
     let text = user.export();
     let mut again = UserDict::new();
     again.import(&text);
     assert_eq!(again.export(), text);
+    assert_eq!(again.english_entry("GITHUB"), user.english_entry("github"));
     set_sim_now(0);
 }
 
@@ -63,17 +67,33 @@ fn correction_evidence_round_trips_and_reset_clears_it() {
     let mut user = UserDict::new();
     user.learn("ni'hao", "你好");
     user.correction("ni'hao", "你好");
-    assert!(user.promoted("ni'hao", "你好"), "一次纠正应达到首位门槛");
+    assert!(user.level("ni'hao", "你好") > 0.0);
+    assert!(!user.promoted("ni'hao", "你好"));
     let text = user.export();
     assert!(text.contains("x\tni'hao\t你好\t1\t"), "{text}");
     let mut again = UserDict::new();
     again.import(&text);
     assert_eq!(again.export(), text);
+    assert!(!again.promoted("ni'hao", "你好"));
+    again.learn("ni'hao", "你好");
+    again.correction("ni'hao", "你好");
     assert!(again.promoted("ni'hao", "你好"));
     again.reset();
     assert!(again.is_empty());
     assert_eq!(again.export(), "");
     set_sim_now(0);
+}
+
+#[test]
+fn old_profiles_keep_pinyin_and_do_not_import_latin_as_english() {
+    let mut user = UserDict::new();
+    let old = "w\tni\t你\t2\t1\t100\t0\nx\tni\t你\t1\t100\n\
+                w\twei\twei\t1\t1\t100\t0\nr\tni\t你\t2\t1\t100\n\
+                t\t你\t好\t2\t1\t100\np\tni\t你\n";
+    user.import(old);
+    assert_eq!(user.export(), old);
+    assert!(user.english_matches_prefix("we").is_empty());
+    assert_eq!(user.pinned("ni"), Some("你"));
 }
 
 #[test]
@@ -83,7 +103,7 @@ fn mispick_withdraws_the_correction() {
     user.learn("ni'hao", "你好");
     user.correction("ni'hao", "你好");
     user.mispick("ni'hao", "你好");
-    assert!(!user.promoted("ni'hao", "你好"), "误选后纠正证据应撤回");
+    assert_eq!(user.level("ni'hao", "你好"), 0.0, "误选后纠正证据应撤回");
     set_sim_now(0);
 }
 
@@ -94,9 +114,6 @@ fn correction_half_life_decays() {
     user.learn("ni'hao", "你好");
     user.correction("ni'hao", "你好");
     set_sim_now(T0 + 42 * DAY);
-    assert!(
-        !user.promoted("ni'hao", "你好"),
-        "六周后纠正权重减半,不再单独升首位"
-    );
+    assert_eq!(user.level("ni'hao", "你好"), 0.5);
     set_sim_now(0);
 }
