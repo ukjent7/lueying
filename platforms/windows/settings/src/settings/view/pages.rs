@@ -114,7 +114,6 @@ impl Settings {
                     colors,
                 ),
                 self.settings_group("排版", page, &["page_size", "ui_layout", "ui_font"], colors),
-                self.settings_group("候选行为", page, &["effects", "predict"], colors),
             ],
             PageId::Extensions => {
                 let mut groups = self.extension_cards();
@@ -494,6 +493,9 @@ impl Settings {
             UpdateState::Available(version) => {
                 (format!("安装 {version}"), ButtonKind::Primary, true)
             }
+            UpdateState::Installing(version) => {
+                (format!("正在下载 {version}"), ButtonKind::Primary, false)
+            }
             UpdateState::Failed(_) => ("检查失败 · 重试".to_string(), ButtonKind::Ghost, true),
         };
         Button {
@@ -504,15 +506,19 @@ impl Settings {
         }
     }
 
-    /// 页脚那行字:有话说就说,没话说就提醒保存。
+    /// 页脚那行字:更新失败/无发布时给出明确反馈,不让空消息把原因吞掉。
     fn notice_text(&self) -> String {
         if !self.message.is_empty() {
             return self.message.clone();
         }
-        if let UpdateState::Failed(error) = &self.updates {
-            return format!("检查更新失败: {error}");
+        match &self.updates {
+            UpdateState::Failed(error) => format!("检查更新失败: {error}"),
+            UpdateState::NoRelease => "仓库里还没有可安装的 Release".to_string(),
+            UpdateState::Available(version) => {
+                format!("发现新版本 {version},点右上角安装")
+            }
+            _ => "修改后点保存生效".to_string(),
         }
-        "修改后点保存生效".to_string()
     }
 
     /// 页脚那行字的颜色。

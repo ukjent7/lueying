@@ -273,8 +273,6 @@ flag!(punct_get, punct_set, chinese_punct);
 flag!(typing_get, typing_set, typing_log);
 flag!(shift_get, shift_set, shift_toggle);
 flag!(traditional_get, traditional_set, traditional);
-flag!(effects_get, effects_set, effects);
-flag!(predict_get, predict_set, predict);
 
 fn scheme_get(cfg: &AppConfig) -> usize {
     SchemeId::ALL
@@ -697,12 +695,7 @@ pub static SETTINGS: &[SettingDef] = &[
         detail: "候选窗出现、翻页与高亮的弹簧阻尼动效",
         value: ValueType::Bool,
         default: DefaultValue::Bool(true),
-        ui: Some(UiDef {
-            page: PageId::Candidate,
-            keywords: "效果 动画 外观 弹性 弹簧",
-            control: toggle(ids::EFFECTS_TOGGLE, effects_get, effects_set),
-            visible: always,
-        }),
+        ui: None,
     },
     SettingDef {
         key: "predict",
@@ -710,12 +703,7 @@ pub static SETTINGS: &[SettingDef] = &[
         detail: "按本机上屏词序补全",
         value: ValueType::Bool,
         default: DefaultValue::Bool(true),
-        ui: Some(UiDef {
-            page: PageId::Candidate,
-            keywords: "联想 预测 下一词",
-            control: toggle(ids::PREDICT, predict_get, predict_set),
-            visible: always,
-        }),
+        ui: None,
     },
     SettingDef {
         key: "ocr_engine",

@@ -35,7 +35,6 @@ pub mod ids {
     pub const FROST: &str = "glass-frost";
     pub const FONT: &str = "font";
     pub const ACCENT: &str = "accent";
-    pub const EFFECTS_TOGGLE: &str = "effects-toggle";
     pub const SCRIPTS: &str = "scripts";
     pub const SCRIPTS_DIR: &str = "scripts-dir";
     pub const IMPORT_LUEXT: &str = "ext-import";
@@ -45,7 +44,6 @@ pub mod ids {
     pub const EXT_INSTALLED: &str = "ext-installed";
     pub const OCR: &str = "ocr";
     pub const OCR_DIR: &str = "ocr-dir";
-    pub const PREDICT: &str = "predict";
     pub const PHRASES: &str = "phrases";
     pub const PUNCT: &str = "punct";
     pub const APPS: &str = "apps";
@@ -181,6 +179,8 @@ pub enum UpdateState {
     NoRelease,
     /// 有新版可装,版本号在这里。
     Available(String),
+    /// 正在下载安装包;版本号用于按钮文案,按钮同时禁用防重复点击。
+    Installing(String),
     Failed(String),
 }
 
@@ -258,6 +258,10 @@ pub struct Settings {
     /// 安装目录里的版本号。
     pub current: String,
     pub updates: UpdateState,
+    /// 可安装的发布元数据;Available/Installing 时存在。
+    pub release: Option<crate::update::Release>,
+    /// 更新检查的代际号;切渠道或重新检查时递增,过期回调按它丢弃。
+    pub update_generation: u64,
     /// 已安装的运行期扩展包;平台侧读目录后填入。
     pub scripts: Vec<ScriptEntry>,
     /// PP-OCRv6 模型是否齐全;平台侧检查目录后填入。
@@ -284,6 +288,8 @@ impl Default for Settings {
             notice: Notice::None,
             current: String::new(),
             updates: UpdateState::Idle,
+            release: None,
+            update_generation: 0,
             scripts: Vec::new(),
             ppocr_ready: false,
             ext_metrics: None,
@@ -393,6 +399,7 @@ impl Settings {
             let Some(ui) = &def.ui else {
                 return None;
             };
+            let mut channel_changed = false;
             match &ui.control {
                 ControlDef::Toggle { get, set, .. } => {
                     let next = !get(&self.cfg);
@@ -400,12 +407,23 @@ impl Settings {
                 }
                 ControlDef::Segment { choices, set, .. } => {
                     if id.index < choices.len() {
+                        let previous = self.cfg.update_channel;
                         set(&mut self.cfg, id.index);
+                        channel_changed =
+                            def.key == "update_channel" && self.cfg.update_channel != previous;
                     }
                 }
                 ControlDef::Slider { .. } => {}
             }
-            self.clear_notice();
+            if channel_changed {
+                // 用户自己在界面上选过渠道,后续不再被「预发布版默认走测试」覆盖。
+                self.cfg.update_channel_explicit = true;
+                // 旧渠道的版本信息和在途检查都属于别的渠道,立即作废。
+                self.reset_updates();
+                self.say(Notice::Info, "已切换更新渠道,点「检查更新」按新渠道检查");
+            } else {
+                self.clear_notice();
+            }
             return None;
         }
         if let Some(field) = ext::Field::find(&self.scripts, &id.base) {
@@ -430,7 +448,13 @@ impl Settings {
                 .get(id.index)
                 .map(|entry| Action::OpenExtension(entry.id.clone())),
             ids::OCR_DIR => Some(Action::OpenOcrModels),
-            ids::UPDATE => Some(Action::CheckUpdate),
+            ids::UPDATE => match &self.updates {
+                UpdateState::Checking | UpdateState::Installing(_) => None,
+                UpdateState::Available(version) if self.release.is_some() => {
+                    Some(Action::InstallUpdate(version.clone()))
+                }
+                _ => Some(Action::CheckUpdate),
+            },
             ids::SCRIPTS => Some(Action::ChooseScript),
             ids::SCRIPTS_DIR => Some(Action::OpenScripts),
             ids::TYPING_OPEN => Some(Action::OpenTypingLog),
