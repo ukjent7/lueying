@@ -165,7 +165,7 @@ pub struct NextWord {
 pub struct Composition {
     /// 原始输入(小写字母与隔音符)。
     pub raw: String,
-    /// 光标(原始串内字节偏移,内容全 ASCII)。
+    /// 光标(原始串内字节偏移,始终落在 UTF-8 字符边界;方案符号可能多字节)。
     pub cursor: usize,
     /// 当前切分各音节的原始区间。
     pub seg_spans: Vec<(usize, usize)>,

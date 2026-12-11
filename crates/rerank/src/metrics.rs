@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// 微秒桶上界;最后一个是兜底桶,避免超长调用被丢掉。
-const BOUNDS_US: [u64; 13] = [
+pub(crate) const BOUNDS_US: [u64; 13] = [
     100,
     250,
     500,
@@ -83,10 +83,27 @@ fn percentile(
     percent: u64,
     max_us: u64,
 ) -> u64 {
-    let target = count.saturating_mul(percent).div_ceil(100);
-    let mut seen = 0;
-    for (index, bucket) in buckets.iter().enumerate() {
-        seen += bucket.load(Ordering::Relaxed);
+    let counts = std::array::from_fn(|index| buckets[index].load(Ordering::Relaxed));
+    percentile_from(&counts, count, percent, max_us)
+}
+
+/// The percentile rule, over plain counts so it can be checked against a wide-integer oracle.
+///
+/// `count * percent` overflows `u64` long before the division: saturating it first moves the
+/// target by orders of magnitude near `u64::MAX`, which picks a bucket that no sample reached.
+/// The product is exact in `u128`, and the bucket walk uses saturating addition because a hostile
+/// histogram can put `u64::MAX` samples in every bucket.
+pub(crate) fn percentile_from(
+    counts: &[u64; BOUNDS_US.len()],
+    count: u64,
+    percent: u64,
+    max_us: u64,
+) -> u64 {
+    let target =
+        u64::try_from((u128::from(count) * u128::from(percent)).div_ceil(100)).unwrap_or(u64::MAX);
+    let mut seen = 0u64;
+    for (index, &bucket) in counts.iter().enumerate() {
+        seen = seen.saturating_add(bucket);
         if seen >= target {
             return BOUNDS_US[index].min(max_us.max(1));
         }

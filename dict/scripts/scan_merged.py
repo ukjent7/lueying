@@ -15,35 +15,14 @@ from __future__ import annotations
 import argparse
 import collections
 import gzip
-import heapq
 import json
 import multiprocessing as mp
 import os
 import pickle
-import queue as queues
-import re
 import sys
 import time
-import traceback
-import zlib
 
-ONE = 1 << 32
-LIMIT = 4_500_000
-BATCH = 64
-MAX_WORD = 6
-STALL = 1800
-HANZI_RUN = re.compile(r"[一-鿿]+")
-TRAD = re.compile("[這們個為來時國會對於說過還學發經應樣開從點當間現長見關與頭將實體問話給後裡讓]")
-
-
-def lossy(table: dict, floor: int) -> tuple[dict, int]:
-    if len(table) <= LIMIT:
-        return table, floor
-    while True:
-        floor += 1
-        kept = {k: v for k, v in table.items() if (v >> 32) >= floor}
-        if len(kept) <= LIMIT // 2:
-            return kept, floor
+from scan_common import BATCH, HANZI_RUN, MAX_WORD, ONE, STALL, TRAD, lossy
 
 
 def worker(jobs, results) -> None:

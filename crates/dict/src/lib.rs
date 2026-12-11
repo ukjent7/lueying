@@ -13,7 +13,7 @@ pub mod lib3;
 pub mod readings;
 pub mod syllables;
 
-pub use lib3::{Dictionary3, Match, Unit, Word};
+pub use lib3::{DictError, Dictionary3, Match, PackError, Unit, Word};
 
 static PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -55,6 +55,18 @@ pub struct Entry<'a> {
     /// 音节键,`'` 分隔。
     pub key: &'a str,
     pub freq: u64,
+}
+
+/// 新格式的命中没有读音键;转成老的 `Entry` 时键统一给空串。
+fn matched_entries<'a>(matches: Vec<lib3::Match<'a>>) -> Vec<Entry<'a>> {
+    matches
+        .into_iter()
+        .map(|found| Entry {
+            word: found.word,
+            key: "",
+            freq: found.freq,
+        })
+        .collect()
 }
 
 /// 二进制格式魔数:`PYD2` + 版本 1。
@@ -446,15 +458,7 @@ impl Dictionary {
     pub fn lookup_exact(&self, key: &str) -> Vec<Entry<'_>> {
         if let Some(modern) = &self.modern {
             // 新格式没有键:按「读音 → 字」反推进单元,再做逐字查询。
-            return modern
-                .lookup_key(key)
-                .into_iter()
-                .map(|found| Entry {
-                    word: found.word,
-                    key: "",
-                    freq: found.freq,
-                })
-                .collect();
+            return matched_entries(modern.lookup_key(key));
         }
         let start = self.partition_key(key);
         let mut out = Vec::new();
@@ -553,15 +557,7 @@ impl Dictionary {
     pub fn lookup_sig(&self, sig: &str, max_visits: usize) -> Vec<Entry<'_>> {
         if let Some(modern) = &self.modern {
             // 简拼签名在新格式里本身就是查询:每个音节字母是一个缩写单元。
-            return modern
-                .lookup_sig(sig, max_visits)
-                .into_iter()
-                .map(|found| Entry {
-                    word: found.word,
-                    key: "",
-                    freq: found.freq,
-                })
-                .collect();
+            return matched_entries(modern.lookup_sig(sig, max_visits));
         }
         let mut out = Vec::new();
         for i in self.partition_sig(sig)..self.count {
@@ -581,15 +577,7 @@ impl Dictionary {
     /// 键前缀查询(前缀以 `'` 结尾保证音节边界),最多 `max_visits` 条。
     pub fn lookup_prefix(&self, prefix: &str, max_visits: usize) -> Vec<Entry<'_>> {
         if let Some(modern) = &self.modern {
-            return modern
-                .lookup_prefix(prefix, max_visits)
-                .into_iter()
-                .map(|found| Entry {
-                    word: found.word,
-                    key: "",
-                    freq: found.freq,
-                })
-                .collect();
+            return matched_entries(modern.lookup_prefix(prefix, max_visits));
         }
         let start = self.partition_key(prefix);
         let mut out = Vec::new();

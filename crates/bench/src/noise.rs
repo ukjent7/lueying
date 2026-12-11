@@ -11,17 +11,15 @@
 
 use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Instant;
 
 use lueying_core::{Engine, Event, Fuzzy, Key};
-use lueying_dict::Dictionary;
-use lueying_dict::gram::Gram;
 use lueying_rerank::Rerank;
 
 use crate::bench;
-use crate::rerank::{self, Models};
-use crate::shared;
+use crate::rerank::Models;
+use crate::shared::{self, value};
+use crate::typing;
 
 const DEFAULT_PER_GROUP: usize = 200;
 const KEY_ROWS: [&str; 3] = ["qwertyuiop", "asdfghjkl", "zxcvbnm"];
@@ -59,13 +57,6 @@ const ENGLISH: &[(&str, &str)] = &[
     ("vscode", "VSCode"),
 ];
 const DIGITS: &str = "2026";
-
-fn value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    args.iter()
-        .position(|a| a == flag)
-        .and_then(|at| args.get(at + 1))
-        .map(String::as_str)
-}
 
 fn hash(parts: &[&str]) -> u64 {
     let mut value = 0xcbf2_9ce4_8422_2325u64;
@@ -278,42 +269,24 @@ fn rank(engine: &Engine, expected: &str) -> i64 {
 }
 
 fn commit(engine: &mut Engine) -> String {
-    engine
-        .process(Key::Space)
-        .into_iter()
-        .filter_map(|event| match event {
-            Event::Commit(text) => Some(text),
-            _ => None,
-        })
-        .collect()
+    crate::harness::commit_text(&engine.process(Key::Space))
 }
 
 fn mixed_rank(engine: &mut Engine, mixed: &Mixed) -> (i64, i64, bool) {
     // 先打中文段,选中期望候选以隔离英文/数字段;期望中文不在候选里时按首选上屏,
     // 整段判定自然失败,不把中文错误算到英文直通头上。
-    for c in mixed.cn_input.chars() {
-        engine.process(Key::Letter(c));
-    }
+    crate::typing::type_input(engine, &mixed.cn_input);
     let cn_rank = rank(engine, &mixed.cn_expected);
     let index = engine.candidates_detailed().iter().position(|cand| {
         bench::matches_normalized(&cand.text, &bench::normalize(&mixed.cn_expected))
     });
     let picked = match index {
-        Some(index) => engine
-            .pick(index)
-            .into_iter()
-            .filter_map(|event| match event {
-                Event::Commit(text) => Some(text),
-                _ => None,
-            })
-            .collect::<String>(),
+        Some(index) => crate::harness::commit_text(&engine.pick(index)),
         None => commit(engine),
     };
     let cn_ok = picked == mixed.cn_expected;
 
-    for c in mixed.en_input.chars() {
-        engine.process(Key::Letter(c));
-    }
+    crate::typing::type_input(engine, &mixed.en_input);
     let en_rank = rank(engine, &mixed.en_expected);
     let en_top = commit(engine);
     let en_ok = en_top == mixed.en_expected;
@@ -339,32 +312,20 @@ pub fn run(args: &[String]) -> i32 {
     let per_group = value(args, "--per-group")
         .and_then(|text| text.parse().ok())
         .unwrap_or(DEFAULT_PER_GROUP);
-    let Ok((dict, _)) = Dictionary::from_path(Path::new(dict_path)) else {
+    let Some(dict) = shared::dict_or_exit(args) else {
         eprintln!("词典加载失败 {dict_path}");
         return 2;
     };
-    let gram =
-        value(args, "--gram").and_then(|path| Gram::open(Path::new(path)).ok().map(Arc::new));
-    let models: Option<Models> =
-        value(args, "--rerank-dir").and_then(|dir| match rerank::load(Path::new(dir)) {
-            Ok(models) => Some(models),
-            Err(error) => {
-                eprintln!("模型加载失败 {dir}: {error}");
-                None
-            }
-        });
-    let Ok(body) = std::fs::read_to_string(corpus_path) else {
-        eprintln!("读语料失败 {corpus_path}");
+    let gram = shared::gram_of(args);
+    let models: Option<Models> = shared::models_or_warn(args);
+    let Some((cases, malformed)) = shared::cases_or_exit(corpus_path) else {
         return 2;
     };
-    let leaked: &'static str = Box::leak(body.into_boxed_str());
-    let (cases, malformed) = shared::cases(leaked);
     if cases.is_empty() {
         eprintln!("语料没有可用条目 {corpus_path}");
         return 2;
     }
     let derived = derive(&cases, per_group);
-    let dict = Arc::new(dict);
     let mut four = models.as_ref().map(|models| Rerank::new(&models.four));
     let mut five = models.as_ref().map(|models| Rerank::new(&models.five));
     let mut buckets: Vec<(&'static str, Bucket)> = Vec::new();
@@ -377,12 +338,7 @@ pub fn run(args: &[String]) -> i32 {
     for case in &derived {
         let mut engine: Engine = bench::make_engine(&dict, &gram, Fuzzy::auto());
         engine.set_learning(false);
-        engine.process(Key::Esc);
-        if case.context.is_empty() {
-            engine.clear_context();
-        } else {
-            engine.set_context(&case.context);
-        }
+        typing::enter_context_fresh(&mut engine, &case.context);
         let (rank_engine, cn_rank, en_rank, ms) = if let Some(mixed) = &case.mixed {
             let started = Instant::now();
             let (cn_rank, en_rank, whole) = mixed_rank(&mut engine, mixed);
@@ -392,36 +348,15 @@ pub fn run(args: &[String]) -> i32 {
         } else {
             for c in case.input.chars() {
                 let started = Instant::now();
-                engine.process(Key::Letter(c));
+                engine.process(typing::key_of(c));
                 typing_ms.push(started.elapsed().as_secs_f64() * 1000.0);
             }
             let started = Instant::now();
             let mut engine_rank = rank(&engine, &case.expected);
             if let (Some(four), Some(five)) = (four.as_mut(), five.as_mut()) {
-                let snap = rerank::snapshot(&engine);
-                let texts: Vec<&str> = snap.texts.iter().map(String::as_str).collect();
-                let at = Instant::now();
-                let promote = (!snap.context.is_empty())
-                    .then(|| four.decide(&snap.context, &texts, &snap.facts))
-                    .flatten();
-                eight_ms.push(at.elapsed().as_secs_f64() * 1000.0);
-                if let Some(index) = promote {
-                    engine.promote(index);
-                }
-                let snap = rerank::snapshot(&engine);
-                let texts: Vec<&str> = snap.texts.iter().map(String::as_str).collect();
-                let at = Instant::now();
-                let promote = five.decide_settled_prefiltered(
-                    &snap.context,
-                    &texts,
-                    &snap.facts,
-                    None,
-                    Some(&mut *four),
-                );
-                five_ms.push(at.elapsed().as_secs_f64() * 1000.0);
-                if let Some(index) = promote {
-                    engine.promote(index);
-                }
+                // 与共享语料基准同一条产品链路:8M 同步 + 25M 停顿。
+                eight_ms.push(shared::apply_sync(&mut engine, four));
+                five_ms.push(shared::apply_settled(&mut engine, five, Some(&mut *four)));
                 engine_rank = rank(&engine, &case.expected);
             }
             (
@@ -509,20 +444,20 @@ pub fn run(args: &[String]) -> i32 {
         out,
         "\n## 延迟(逐键,不含重排)\n\n| 指标 | 毫秒 |\n|---|---:|\n| 按键数 | {} |\n| p50 | {:.2} |\n| p95 | {:.2} |\n| p99 | {:.2} |",
         typing_ms.len(),
-        shared::pct(&mut typing_ms, 50.0),
-        shared::pct(&mut typing_ms, 95.0),
-        shared::pct(&mut typing_ms, 99.0),
+        shared::triptych(&typing_ms).0,
+        shared::triptych(&typing_ms).1,
+        shared::triptych(&typing_ms).2,
     );
     if models.is_some() {
         let _ = writeln!(
             out,
             "\n| 重排 | p50 | p95 | p99 |\n|---|---:|---:|---:|\n| 8M 同步 | {:.2} | {:.2} | {:.2} |\n| 25M 停顿 | {:.2} | {:.2} | {:.2} |",
-            shared::pct(&mut eight_ms, 50.0),
-            shared::pct(&mut eight_ms, 95.0),
-            shared::pct(&mut eight_ms, 99.0),
-            shared::pct(&mut five_ms, 50.0),
-            shared::pct(&mut five_ms, 95.0),
-            shared::pct(&mut five_ms, 99.0),
+            shared::triptych(&eight_ms).0,
+            shared::triptych(&eight_ms).1,
+            shared::triptych(&eight_ms).2,
+            shared::triptych(&five_ms).0,
+            shared::triptych(&five_ms).1,
+            shared::triptych(&five_ms).2,
         );
     }
     let _ = std::fs::create_dir_all("target/bench");

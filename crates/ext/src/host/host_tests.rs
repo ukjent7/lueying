@@ -1,25 +1,8 @@
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-use crate::host::Registry;
+use std::time::Instant;
 
 use super::*;
-use crate::host::test_guest::{self, FIXTURE_ACCENT};
-
-const WAIT: Duration = Duration::from_secs(5);
-
-fn manifest(id: &str, appearance: bool, commands: &[(&str, &str)]) -> Arc<Manifest> {
-    let text = if appearance && commands.is_empty() {
-        test_guest::appearance_manifest(id)
-    } else {
-        test_guest::command_manifest(id, commands)
-    };
-    Arc::new(Manifest::parse(text.as_bytes()).expect("清单"))
-}
-
-fn worker(wasm: &[u8], manifest: Arc<Manifest>) -> Result<Worker, String> {
-    Worker::spawn(wasm.to_vec(), manifest, Arc::new(Registry::new()))
-}
+use crate::host::test_guest::{self, FIXTURE_ACCENT, WAIT, manifest, worker};
 
 #[test]
 fn runs_a_command() {

@@ -36,9 +36,11 @@ use lueying_dict::gram::Gram;
 use lueying_ext::host::{Done, Provider};
 use lueying_protocol::{KeyMsg, Reply, Request, SessionView, pipe_name};
 use lueying_rerank::LatencyMetrics;
+use lueying_server::active_session::ActiveSession;
 use lueying_server::config::{self, AppConfig};
 use lueying_server::ext_link::{ExtLink, Handler, Replier, Request as ExtRequest};
 use lueying_server::services::{OutputProvider, PanelProvider};
+use lueying_server::session_instance::Incarnations;
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -65,6 +67,8 @@ fn local_time() -> CivilTime {
 pub(super) struct Session {
     pub(super) engine: Engine,
     pub(super) view: SessionView,
+    /// 本会话实例的世代号;同线程号重连后换新号,旧实例的后台决策据此作废。
+    pub(super) incarnation: u64,
     /// 候选窗鼠标点选/翻页产生的待写回内容,TSF 的 `Sync` 取走。
     pub(super) ui_reply: Option<Reply>,
     /// 宿主已接管候选绘制;候选窗让位给宿主/读屏。
@@ -100,6 +104,14 @@ impl Published {
             composing: s.engine.composition().is_some(),
         }
     }
+
+    /// 不复制视图就能判断发布内容是否变化;候选列表只在真的变了才克隆。
+    fn matches(&self, s: &Session) -> bool {
+        self.private == s.private
+            && self.host_draws == s.host_draws
+            && self.composing == s.engine.composition().is_some()
+            && self.view == s.view
+    }
 }
 
 /// 一个会话:独占锁只护住引擎状态,发布视图走 RwLock,检索与读帧都不排队。
@@ -133,12 +145,12 @@ impl SessionHandle {
 
     /// 把会话当前状态发给只读读者;内容没变就返回 false,调用方不必重绘。
     pub(super) fn publish(&self, s: &Session) -> bool {
-        let next = Published::of(s);
         let mut current = self.published.write().unwrap_or_else(|p| p.into_inner());
-        if **current == next {
+        // 先比对再克隆:按键路径的每帧发布不必复制一整页候选。
+        if current.matches(s) {
             return false;
         }
-        *current = Arc::new(next);
+        *current = Arc::new(Published::of(s));
         true
     }
 
@@ -173,7 +185,9 @@ pub(super) struct State {
     /// Rune 本帧绘制的面板矩形(窗口逻辑点)，供回落钩子筛选鼠标事件。
     pub(super) candidate_drawn: rune::Live<[f32; 4]>,
     /// 最近收到按键/光标上报的会话,候选窗只跟它。
-    pub(super) active: AtomicU64,
+    pub(super) active: ActiveSession,
+    /// 每个新会话实例领一个世代号;同线程号重连不会复用旧号。
+    pub(super) incarnations: Incarnations,
     /// 三档降级后实际生效的主词典来源:`pyd`、`tsv` 或 `builtin`。
     pub(super) dict_source: &'static str,
     /// 候选重算后在此请求推理,收到结果后才能发布候选。
@@ -234,7 +248,8 @@ pub(crate) fn visual_state() -> Arc<State> {
         candidate_above: AtomicBool::new(false),
         candidate_rect: Mutex::new(None),
         candidate_drawn: rune::Live::new([0.0; 4]),
-        active: AtomicU64::new(0),
+        active: ActiveSession::new(),
+        incarnations: Incarnations::new(),
         sync_tx: None,
         rerank_sync_metrics: Arc::new(LatencyMetrics::default()),
         uia_tx: None,
@@ -300,14 +315,14 @@ impl State {
 
     /// 标记活动会话;换了会话就叫醒候选窗,窗口只跟一个宿主。
     pub(super) fn activate(&self, session: u64) {
-        if self.active.swap(session, Ordering::Relaxed) != session {
+        if self.active.activate(session) {
             touch_view(self);
         }
     }
 
     /// 当前活动会话的发布视图。
     pub(super) fn active_published(&self) -> Option<Arc<Published>> {
-        self.session(self.active.load(Ordering::Relaxed))
+        self.session(self.active.get())
             .map(|handle| handle.published())
     }
 
@@ -553,7 +568,8 @@ pub(super) fn real_main() {
         candidate_above: AtomicBool::new(false),
         candidate_rect: Mutex::new(None),
         candidate_drawn: rune::Live::new([0.0; 4]),
-        active: AtomicU64::new(0),
+        active: ActiveSession::new(),
+        incarnations: Incarnations::new(),
         rerank_sync_metrics,
         sync_tx,
         uia_tx: Some(uia_tx),
@@ -728,14 +744,15 @@ fn apply_context(s: &mut Session, text: &str) {
 
 /// UIA 线程读完左邻文本后调用;会话、代次或引擎上下文过期就丢弃。
 pub(super) fn apply_uia_context(state: &State, job: &crate::uia::Job, text: &str) {
-    if state.active.load(Ordering::Relaxed) != job.session {
+    if state.active.get() != job.session {
         return;
     }
     let Some(handle) = state.session(job.session) else {
         return;
     };
     let mut s = handle.lock();
-    if s.context_epoch != job.epoch
+    if s.incarnation != job.incarnation
+        || s.context_epoch != job.epoch
         || s.context_seq != job.seq
         || s.engine.context() != job.context.as_str()
     {
@@ -743,38 +760,14 @@ pub(super) fn apply_uia_context(state: &State, job: &crate::uia::Job, text: &str
     }
     // UIA 选区可能停在组句文本之后;组句还没上屏,不能混进左邻上下文。
     // Chrome 的文档选择还常把 U+FFFC 占位符/换行留在末尾,先清掉再比对预编辑。
-    let mut text = text.to_string();
-    trim_uia_tail(&mut text);
-    let preedit = s.view.preedit.as_str();
-    if !preedit.is_empty() {
-        while text.ends_with(preedit) {
-            text.truncate(text.len() - preedit.len());
-            trim_uia_tail(&mut text);
-        }
-    }
+    let text = lueying_server::uia_text::context_before_preedit(text, &s.view.preedit);
     apply_context(&mut s, &text);
-}
-
-/// 去掉 UIA 文本末尾的对象占位符(U+FFFC)和空白;它们不是左邻文字,
-/// 但足以让 `ends_with(preedit)` 失配,把当前拼音带进模型上下文。
-fn trim_uia_tail(text: &mut String) {
-    while let Some(c) = text.chars().next_back() {
-        if c == '\u{fffc}' || c.is_whitespace() {
-            text.pop();
-        } else {
-            break;
-        }
-    }
 }
 
 /// 待写回的鼠标点选/跨窗口切模式内容:只更新内联文本与模式,
 /// 已经取到的上屏文本保持不变。
 fn sync_ui_reply(s: &mut Session) {
-    if let Some(pending) = s.ui_reply.as_mut() {
-        pending.preedit = s.view.preedit.clone();
-        pending.chinese = s.view.chinese;
-        pending.fullwidth = s.view.fullwidth;
-    }
+    lueying_server::pending::sync(&mut s.ui_reply, &s.view);
 }
 
 /// 同步会话视图(候选窗渲染的数据源)。
@@ -783,7 +776,8 @@ pub(super) fn refresh_view(s: &mut Session) {
     s.view.expanded = s.expanded;
     // 展开棋盘的滚动起点:夹进可滚范围并保持整行对齐,高亮始终在窗口里。
     if s.view.expanded {
-        let grid = lueying_render::panel::GridLayout::new(s.view.candidates.iter().map(String::as_str));
+        let grid =
+            lueying_render::panel::GridLayout::new(s.view.candidates.iter().map(String::as_str));
         let window = grid.window(s.view.grid_scroll);
         s.view.grid_scroll = if window.contains(&s.view.highlight) {
             window.start

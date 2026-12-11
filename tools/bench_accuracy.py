@@ -404,19 +404,22 @@ def _kyss_stats(
 ) -> tuple[int, float, float, float, float, float, int, int]:
     # KySS 是语料级比值:总理想键 / 总实际键；不是每条用例比值的平均。
     rows = []
+    base_stuck = head_stuck = 0
     for c in scope:
         bp, bg = base[c.ref]["picks"], base[c.ref]["pages"]
         hp, hg = head[c.ref]["picks"], head[c.ref]["pages"]
+        base_stuck += bp < 0
+        head_stuck += hp < 0
         if bp >= 0 and hp >= 0:
             rows.append((bp, bg, hp, hg))
-    base_stuck = sum(base[c.ref]["picks"] < 0 for c in scope)
-    head_stuck = sum(head[c.ref]["picks"] < 0 for c in scope)
     if not rows:
         return 0, 0.0, 0.0, 0.0, 0.0, 0.0, base_stuck, head_stuck
-    base_keys = sum(r[0] for r in rows)
-    base_pages = sum(r[1] for r in rows)
-    head_keys = sum(r[2] for r in rows)
-    head_pages = sum(r[3] for r in rows)
+    base_keys = base_pages = head_keys = head_pages = 0
+    for base_keys_i, base_pages_i, head_keys_i, head_pages_i in rows:
+        base_keys += base_keys_i
+        base_pages += base_pages_i
+        head_keys += head_keys_i
+        head_pages += head_pages_i
     before = base_keys / (base_keys + base_pages)
     after = head_keys / (head_keys + head_pages)
     # 固定种子，报告可复现；bootstrap 单位是用例，不是独立用户。
@@ -426,10 +429,13 @@ def _kyss_stats(
     boot = []
     for _ in range(500):
         sample = [rows[rng.randrange(n)] for _ in range(n)]
-        bp = sum(r[0] for r in sample)
-        bg = sum(r[1] for r in sample)
-        hp = sum(r[2] for r in sample)
-        hg = sum(r[3] for r in sample)
+        # 同一份 sample 只走一次循环；整数求和对顺序不敏感，输出与逐列扫四遍完全一致。
+        bp = bg = hp = hg = 0
+        for base_keys, base_pages, head_keys, head_pages in sample:
+            bp += base_keys
+            bg += base_pages
+            hp += head_keys
+            hg += head_pages
         boot.append(hp / (hp + hg) - bp / (bp + bg))
     boot.sort()
     lo = boot[int(0.025 * (len(boot) - 1))]
@@ -645,6 +651,24 @@ def emit_report(args: argparse.Namespace, report: list[str]) -> None:
     print(text, end="")
 
 
+def merge_provenance(parts: list[dict]) -> dict[str, str]:
+    """Merged shards must come from one head binary and one base binary.
+
+    A per-shard binary mix is not a wider measurement of the same thing: rank
+    deltas, McNemar pairs, and the KySS bootstrap would compare different
+    engines. Keep the identity in the report and fail before computing stats.
+    """
+    result = {}
+    for field in ("head_binary", "base_binary"):
+        values = {part.get(field) for part in parts}
+        if None in values or "" in values:
+            raise ValueError(f"partial is missing {field}")
+        if len(values) != 1:
+            raise ValueError(f"mixed {field} identities: {sorted(values)}")
+        result[field] = next(iter(values))
+    return result
+
+
 def merge(args: argparse.Namespace) -> int:
     suite = args.suite
     t0 = time.monotonic()
@@ -652,13 +676,10 @@ def merge(args: argparse.Namespace) -> int:
         parts = [json.loads(path.read_text(encoding="utf-8")) for path in args.merge]
         if not parts:
             raise ValueError("no partial files")
+        binaries = merge_provenance(parts)
         contract = parts[0]["contract"]
         if contract.get("protocol") != PROTOCOL or contract.get("reference_revision") != BASE_REV:
             raise ValueError("partial contract has an unexpected protocol or reference revision")
-        for arm in ("base", "head"):
-            hashes = {part[f"{arm}_binary"] for part in parts}
-            if len(hashes) != 1 or not all(isinstance(value, str) and value for value in hashes):
-                raise ValueError(f"partial {arm} binary differs or is missing")
         total = parts[0]["shard"][1]
         seen = {}
         base = {}
@@ -688,7 +709,9 @@ def merge(args: argparse.Namespace) -> int:
         validate(base, expected)
         validate(head, expected)
         report = report_head(suite, cases, contract, overlap)
-        report += [f"- Shards: {total}; merged {len(base)} base / {len(head)} head rows.", ""]
+        report += [f"- Shards: {total}; merged {len(base)} base / {len(head)} head rows; "
+                   f"head binary `{binaries['head_binary']}`; "
+                   f"base binary `{binaries['base_binary']}`.", ""]
         stats, failures = compare(suite, cases, base, head)
         report.extend(stats)
         report.extend(report_footer(failures, time.monotonic() - t0, "merge only"))

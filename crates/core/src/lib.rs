@@ -11,6 +11,8 @@
 //! 内建功能在 [`features`],双拼与形码在 [`schemes`],输入会话同步在 [`session`]。
 
 mod address;
+#[cfg(test)]
+mod bug_property_tests;
 mod channel;
 #[cfg(test)]
 mod channel_invariants_tests;
@@ -41,6 +43,7 @@ mod search_tests;
 mod sentence_summary;
 pub mod session;
 mod state;
+pub use state::Applied;
 pub mod types;
 pub mod typing_log;
 mod user;

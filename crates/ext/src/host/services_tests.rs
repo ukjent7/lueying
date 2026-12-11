@@ -251,3 +251,157 @@ fn cancellation_returns_error() {
     let error = handle.join().unwrap().unwrap_err();
     assert!(error.contains("取消"), "{error}");
 }
+
+/// 历史 bug `43513430` 的属性网:完成句柄被丢弃、提前完成、同步失败与
+/// 慢派发都不能越过 deadline。
+mod deadline_properties {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use crate::manifest::Service;
+    use crate::test_support::Rng;
+
+    use super::{Done, Provider, Registry};
+
+    struct Dropped;
+
+    impl Provider for Dropped {
+        fn call(&self, _: &str, _: &str, _: &str, _done: Done) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct Immediate {
+        result: Result<String, String>,
+    }
+
+    impl Provider for Immediate {
+        fn call(&self, _: &str, _: &str, _: &str, done: Done) -> Result<(), String> {
+            done.complete(self.result.clone());
+            Ok(())
+        }
+    }
+
+    struct DispatchError(String);
+
+    impl Provider for DispatchError {
+        fn call(&self, _: &str, _: &str, _: &str, _done: Done) -> Result<(), String> {
+            Err(self.0.clone())
+        }
+    }
+
+    struct Slow {
+        delay: Duration,
+        result: Result<String, String>,
+    }
+
+    impl Provider for Slow {
+        fn call(&self, _: &str, _: &str, _: &str, done: Done) -> Result<(), String> {
+            std::thread::sleep(self.delay);
+            done.complete(self.result.clone());
+            Ok(())
+        }
+    }
+
+    struct SlowDispatchError {
+        delay: Duration,
+        error: String,
+    }
+
+    impl Provider for SlowDispatchError {
+        fn call(&self, _: &str, _: &str, _: &str, _done: Done) -> Result<(), String> {
+            std::thread::sleep(self.delay);
+            Err(self.error.clone())
+        }
+    }
+
+    fn registry(provider: Arc<dyn Provider>) -> Registry {
+        let registry = Registry::new();
+        registry.set(Service::Ocr, provider);
+        registry
+    }
+
+    #[test]
+    fn dropped_completion_times_out_at_deadline() {
+        for seed in 0..8 {
+            let mut rng = Rng::new(seed);
+            let timeout = Duration::from_millis(20 + rng.below(40) as u64);
+            let started = Instant::now();
+            let error = registry(Arc::new(Dropped))
+                .call("", "ocr", "recognize", "{}", timeout)
+                .unwrap_err();
+            assert!(error.contains("超时"), "{error}");
+            assert!(
+                started.elapsed() >= timeout / 2,
+                "提前返回: {error} after {:?}",
+                started.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn early_completion_returns_exact_result() {
+        for seed in 0..32 {
+            let mut rng = Rng::new(seed);
+            let payload = format!("结果-{}", rng.next());
+            let registry = registry(Arc::new(Immediate {
+                result: Ok(payload.clone()),
+            }));
+            assert_eq!(
+                registry
+                    .call("", "ocr", "recognize", "{}", Duration::from_secs(1))
+                    .unwrap(),
+                payload
+            );
+        }
+    }
+
+    #[test]
+    fn immediate_error_returns_without_waiting() {
+        for seed in 0..32 {
+            let mut rng = Rng::new(seed);
+            let payload = format!("同步失败-{}", rng.next());
+            let started = Instant::now();
+            let error = registry(Arc::new(DispatchError(payload.clone())))
+                .call("", "ocr", "recognize", "{}", Duration::from_secs(1))
+                .unwrap_err();
+            assert_eq!(error, payload);
+            assert!(started.elapsed() < Duration::from_millis(500));
+        }
+    }
+
+    #[test]
+    fn slow_dispatch_respects_deadline_captured_before_call() {
+        for seed in 0..4 {
+            let mut rng = Rng::new(seed);
+            let timeout = Duration::from_millis(20);
+            let delay = timeout + Duration::from_millis(20 + rng.below(20) as u64);
+            let started = Instant::now();
+            let error = registry(Arc::new(Slow {
+                delay,
+                result: Ok("迟到的结果".into()),
+            }))
+            .call("", "ocr", "recognize", "{}", timeout)
+            .unwrap_err();
+            assert!(error.contains("超时"), "{error}");
+            assert!(
+                started.elapsed() >= timeout,
+                "派发耗时应计入时限: {:?}",
+                started.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn slow_dispatch_error_after_deadline_reports_timeout() {
+        let timeout = Duration::from_millis(20);
+        let error = registry(Arc::new(SlowDispatchError {
+            delay: timeout + Duration::from_millis(30),
+            error: "同步失败但已经晚了".into(),
+        }))
+        .call("", "ocr", "recognize", "{}", timeout)
+        .unwrap_err();
+        assert!(error.contains("超时"), "{error}");
+        assert!(!error.contains("已经晚了"), "{error}");
+    }
+}

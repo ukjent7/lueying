@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
-use lueying_core::{Config, Engine, Event, SharedUser};
+use lueying_core::{Config, Engine, SharedUser};
 use lueying_dict::Dictionary;
 
-use crate::harness::{Checks, push};
+use crate::harness::Checks;
 
 fn engine(dict: &Arc<Dictionary>, user: &SharedUser) -> Engine {
     Engine::new(Arc::clone(dict), Config::default())
@@ -15,21 +15,9 @@ fn engine(dict: &Arc<Dictionary>, user: &SharedUser) -> Engine {
 }
 
 /// 翻到候选所在页并点选;用于重复学习同一个词。
+/// 翻到候选所在页并点选;与共享语料基准的选词路径是同一份。
 fn pick_word(engine: &mut Engine, word: &str) -> bool {
-    let Some(index) = engine.candidates().iter().position(|c| c == word) else {
-        return false;
-    };
-    let page_size = engine.page_size().max(1);
-    let page = index / page_size;
-    while engine.page() < page {
-        if !engine.page_by(1) {
-            return false;
-        }
-    }
-    engine
-        .pick_in_page(index % page_size)
-        .iter()
-        .any(|event| matches!(event, Event::Commit(text) if text.as_str() == word))
+    crate::bench::pick(engine, word)
 }
 
 mod memory;

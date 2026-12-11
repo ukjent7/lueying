@@ -2,7 +2,7 @@
 
 2026-12-08。所有数字都在本机 `data/main.pyd3`（14,112,950 字节 = 13.46 MiB）与
 `/home/kk/work/ext/quanpin-words-v1.tsv`（25,119 条）上实测，可用
-`scripts/experiments/pyd4_layout.py` 复现。
+当时用 `scripts/experiments/pyd4_layout.py` 复现；该原型已随实现定稿删除，现行编码器见 `scripts/experiments/pyd4_encode.py`。
 
 ---
 
@@ -111,8 +111,8 @@
 
 三项相加 9,053,812 B = 64.15%；D 比这个少省 1,747 B（头 +16、音节表 +1,723、词长表 +8），账是平的。
 
-D 已经真的写出来了，不是估算：`python3 scripts/experiments/pyd4_layout.py data/main.pyd3`，
-输出
+D 当时用原型 `scripts/experiments/pyd4_layout.py` 实测（该脚本已删除，现行编码器见
+`scripts/experiments/pyd4_encode.py`），输出
 
 ```
 [写出] 5,060,885 B = 4.83 MiB (64.1% 更小)
@@ -440,4 +440,4 @@ P@1        29/50 = 58.0%                （两份一致）
 | `crates/dict/examples/pyd4.rs` | PYD3/PYD4 等价性验证（精确键、简拼、前缀、剪枝） |
 | `crates/dict/examples/pyd4ws.rs` | 工作集探针（`smaps` 映射页 + 分阶段 RSS） |
 | `crates/rerank/src/lib.rs` | `SETTLE_BUDGET` 常量 → `settle_budget()`（`LY_SETTLE_MAX`/`LY_SETTLE_CHARS` 覆盖），`PREFILTER_POOL` → `prefilter_pool()`（`LY_PREFILTER_POOL` 覆盖）；不设环境变量时逐位不变 |
-| `../lueying-dict/scripts/experiments/pyd4_encode.py` | PYD4 编码器（`pool_kind=0`）+ 逐条校验 |
+| `scripts/experiments/pyd4_encode.py` | PYD4 编码器（`pool_kind=0`）+ 逐条校验 |

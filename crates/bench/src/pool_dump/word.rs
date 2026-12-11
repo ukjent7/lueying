@@ -17,15 +17,7 @@ fn typed(ctx: &Ctx, case: &shared::Case) -> Engine {
         second: 0,
         weekday: 1,
     });
-    e.set_context(case.context);
-    for ch in case.input.chars() {
-        let key = if ch == '\'' {
-            Key::Punct(ch)
-        } else {
-            Key::Letter(ch)
-        };
-        e.process(key);
-    }
+    crate::typing::type_with_context(&mut e, case.context, case.input);
     e
 }
 

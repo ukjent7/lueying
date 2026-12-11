@@ -113,41 +113,32 @@ fn anchor_viewport_translation_resize_and_reacquire() {
 }
 
 #[test]
-fn anchor_weak_sources_never_displace_precise() {
+fn anchor_line_never_displaces_precise() {
     let mut anchor = Anchor::default();
-    let view = Sample::new((100, 700, 100, 700), Source::View, Some(viewport()));
-    assert_eq!(
-        anchor.observe(Cause::Layout, view),
-        Some((100, 700, 100, 700))
-    );
     let line = Sample::new((420, 680, 420, 698), Source::Line, Some(viewport()));
-    assert_eq!(
-        anchor.observe(Cause::Layout, line),
-        Some((420, 680, 420, 698))
-    );
+    assert_eq!(anchor.observe(Cause::Layout, line), Some(line.rect));
     let caret = Sample::new((640, 680, 640, 698), Source::Caret, Some(viewport()));
-    assert_eq!(
-        anchor.observe(Cause::Layout, caret),
-        Some((640, 680, 640, 698))
-    );
-    assert_eq!(anchor.observe(Cause::Layout, view), None);
+    assert_eq!(anchor.observe(Cause::Layout, caret), Some(caret.rect));
     assert_eq!(anchor.observe(Cause::Layout, line), None);
-    assert_eq!(anchor.accepted(), Some((640, 680, 640, 698)));
+    assert_eq!(anchor.accepted(), Some(caret.rect));
 }
 
 #[test]
-fn anchor_weak_view_follows_viewport_relocation_until_precision_arrives() {
+fn anchor_missing_measurement_only_hides_a_caret_known_to_be_stale() {
     let mut anchor = Anchor::default();
-    let first_view = Some(viewport());
-    let first = Sample::new((100, 700, 100, 700), Source::View, first_view);
-    assert_eq!(anchor.observe(Cause::Layout, first), Some(first.rect));
-    let moved_viewport = (-200, 180, 600, 780);
-    let moved = Sample::new((-200, 780, -200, 780), Source::View, Some(moved_viewport));
-    assert_eq!(anchor.observe(Cause::Layout, moved), Some(moved.rect));
-    let precise = Sample::new((150, 700, 150, 718), Source::Caret, Some(moved_viewport));
-    assert_eq!(anchor.observe(Cause::Layout, precise), Some(precise.rect));
-    let stale_view = Sample::new((-200, 780, -200, 780), Source::View, Some(moved_viewport));
-    assert_eq!(anchor.observe(Cause::Layout, stale_view), None);
+    anchor.observe_missing(Some(viewport()), false);
+    assert_eq!(anchor.accepted(), None);
+
+    let caret = Sample::new((640, 680, 640, 698), Source::Caret, Some(viewport()));
+    assert_eq!(anchor.observe(Cause::Edit, caret), Some(caret.rect));
+    anchor.observe_missing(Some(viewport()), false);
+    assert_eq!(anchor.accepted(), Some(caret.rect));
+    anchor.observe_missing(Some(viewport()), true);
+    assert_eq!(anchor.accepted(), None);
+
+    assert_eq!(anchor.observe(Cause::Edit, caret), Some(caret.rect));
+    anchor.observe_missing(Some((200, 100, 1000, 700)), false);
+    assert_eq!(anchor.accepted(), None);
 }
 
 #[test]
@@ -179,10 +170,10 @@ fn anchor_new_composition_or_focus_reset_acquires_fresh() {
 }
 
 #[test]
-fn anchor_late_explicit_imm_can_upgrade_view_but_stays_guarded() {
+fn anchor_late_explicit_imm_can_seed_an_anchor_but_stays_guarded() {
     let mut anchor = Anchor::default();
-    let view = Sample::new((100, 700, 100, 700), Source::View, Some(viewport()));
-    assert_eq!(anchor.observe(Cause::Layout, view), Some(view.rect));
+    anchor.observe_missing(Some(viewport()), false);
+    assert_eq!(anchor.accepted(), None);
     let mut imm = Sample::new((660, 680, 661, 698), Source::TerminalCell, Some(viewport()));
     imm.layout_seed = true;
     assert_eq!(anchor.observe(Cause::Layout, imm), Some(imm.rect));
@@ -195,9 +186,8 @@ fn anchor_late_explicit_imm_can_upgrade_view_but_stays_guarded() {
 #[test]
 fn anchor_unflagged_imm_reanchor_scenario() {
     let mut anchor = Anchor::default();
-    // 冷启动只能由弱视口兜底;没有 credible TSF 几何时显式 IMM 可在布局中升级它。
-    let weak = Sample::new((100, 700, 100, 700), Source::View, Some(viewport()));
-    assert_eq!(anchor.observe(Cause::Layout, weak), Some(weak.rect));
+    let line = Sample::new((420, 680, 420, 698), Source::Line, Some(viewport()));
+    assert_eq!(anchor.observe(Cause::Layout, line), Some(line.rect));
     let mut imm = Sample::new((660, 680, 661, 698), Source::TerminalCell, Some(viewport()));
     imm.layout_seed = true;
     assert_eq!(anchor.observe(Cause::Layout, imm), Some(imm.rect));
@@ -362,7 +352,7 @@ fn classifier_guarded_inconsistent_stays_guarded_and_invalid_is_missing() {
 }
 
 #[test]
-fn selection_prioritizes_precise_explicit_imm_then_native_then_line_view() {
+fn selection_prioritizes_precise_explicit_imm_then_native_then_line() {
     let precise = (200, 200, 200, 218);
     let imm = (160, 680, 161, 698);
     let native = (300, 680, 300, 698);
@@ -429,16 +419,21 @@ fn selection_prioritizes_precise_explicit_imm_then_native_then_line_view() {
     .unwrap();
     assert_eq!((sample.source, sample.rect), (Source::Caret, native));
 
-    let sample = select_sample(
-        End::Missing,
-        None,
-        Some(native),
-        None,
-        Some(viewport()),
-        true,
-    )
-    .unwrap();
-    assert_eq!(sample.source, Source::View);
+    assert_eq!(
+        select_sample(
+            End::Missing,
+            None,
+            Some(native),
+            None,
+            Some(viewport()),
+            true
+        ),
+        None
+    );
+    assert_eq!(
+        select_sample(End::Missing, None, None, None, Some(viewport()), false),
+        None
+    );
 }
 
 #[test]
@@ -454,7 +449,7 @@ fn anchor_layout_recovery_cancels_far_pending_confirmation() {
 }
 
 #[test]
-fn anchor_resize_does_not_let_weak_view_replace_invalidated_pin() {
+fn anchor_resize_does_not_let_a_line_replace_an_invalidated_pin() {
     let mut anchor = Anchor::default();
     assert_eq!(edit(&mut anchor, cell(660, 680)), Some(cell(660, 680)));
     let resized = (100, 100, 700, 700);
@@ -468,7 +463,7 @@ fn anchor_resize_does_not_let_weak_view_replace_invalidated_pin() {
     assert_eq!(
         anchor.observe(
             Cause::Layout,
-            Sample::new((100, 700, 100, 700), Source::View, Some(resized)),
+            Sample::new((140, 380, 140, 398), Source::Line, Some(resized)),
         ),
         None
     );
@@ -485,15 +480,17 @@ fn anchor_resize_does_not_let_weak_view_replace_invalidated_pin() {
 #[test]
 fn delivery_retries_accepted_until_successful_send() {
     let rect = cell(660, 680);
-    assert_eq!(delivery_target(Some(rect), None), Some(rect));
+    assert_eq!(delivery_target(Some(rect), None), Some(Some(rect)));
     // 第一次发送失败:delivered 仍为 None;后续坏样本被拒绝也仍应重试。
-    assert_eq!(delivery_target(Some(rect), None), Some(rect));
+    assert_eq!(delivery_target(Some(rect), None), Some(Some(rect)));
     assert_eq!(delivery_target(Some(rect), Some(rect)), None);
     let corrected = cell(668, 680);
     assert_eq!(
         delivery_target(Some(corrected), Some(rect)),
-        Some(corrected)
+        Some(Some(corrected))
     );
+    assert_eq!(delivery_target(None, Some(rect)), Some(None));
+    assert_eq!(delivery_target(None, None), None);
 }
 
 #[test]

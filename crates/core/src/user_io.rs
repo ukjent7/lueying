@@ -127,7 +127,7 @@ impl UserDict {
             changed |= self.import_fields(&fields);
         }
         if changed {
-            self.rev = self.rev.wrapping_add(1);
+            self.touch();
         }
     }
 
@@ -177,24 +177,10 @@ impl UserDict {
                 }
                 let contexts = match rest {
                     [] => None,
-                    [encoded] => {
-                        let mut scope = BTreeSet::new();
-                        let mut chars = encoded.chars();
-                        while let Some(first) = chars.next() {
-                            if first == '*' {
-                                scope.insert(None);
-                                continue;
-                            }
-                            let Some(second) = chars.next() else {
-                                return false;
-                            };
-                            if !is_context_han(first) || !is_context_han(second) {
-                                return false;
-                            }
-                            scope.insert(Some([first, second]));
-                        }
-                        Some(scope)
-                    }
+                    [encoded] => match parse_scope(encoded) {
+                        Some(scope) => Some(scope),
+                        None => return false,
+                    },
                     _ => return false,
                 };
                 let entries = self.raw.entry(typed.to_string()).or_default();
@@ -241,24 +227,10 @@ impl UserDict {
                 };
                 let contexts = match rest {
                     [] => None,
-                    [encoded] => {
-                        let mut scope = BTreeSet::new();
-                        let mut chars = encoded.chars();
-                        while let Some(first) = chars.next() {
-                            if first == '*' {
-                                scope.insert(None);
-                                continue;
-                            }
-                            let Some(second) = chars.next() else {
-                                return false;
-                            };
-                            if !is_context_han(first) || !is_context_han(second) {
-                                return false;
-                            }
-                            scope.insert(Some([first, second]));
-                        }
-                        Some(scope)
-                    }
+                    [encoded] => match parse_scope(encoded) {
+                        Some(scope) => Some(scope),
+                        None => return false,
+                    },
                     _ => return false,
                 };
                 let habit = &mut self.typing.groups[index];
@@ -274,7 +246,7 @@ impl UserDict {
                 true
             }
             ["a", key, action, count, ts] => {
-                let (Ok(count), Ok(ts)) = (count.parse::<u32>(), ts.parse::<u64>()) else {
+                let Some((count, ts)) = parse_uint_pair(count, ts) else {
                     return false;
                 };
                 if key.is_empty() || action.is_empty() {
@@ -355,6 +327,29 @@ impl UserDict {
         }
         true
     }
+}
+
+/// 解析 `次数`/`时刻` 一类无符号整数对;坏行整行跳过。
+fn parse_uint_pair(count: &str, stamp: &str) -> Option<(u32, u64)> {
+    Some((count.parse().ok()?, stamp.parse().ok()?))
+}
+
+/// 解析 `r`/`g` 记录里的左邻串:两字一项,`*` 表示句首。
+fn parse_scope(encoded: &str) -> Option<BTreeSet<Option<[char; 2]>>> {
+    let mut scope = BTreeSet::new();
+    let mut chars = encoded.chars();
+    while let Some(first) = chars.next() {
+        if first == '*' {
+            scope.insert(None);
+            continue;
+        }
+        let second = chars.next()?;
+        if !is_context_han(first) || !is_context_han(second) {
+            return None;
+        }
+        scope.insert(Some([first, second]));
+    }
+    Some(scope)
 }
 
 /// 解析一条记忆;次数、稳定度或时刻不合法时返回 `None`。

@@ -166,3 +166,75 @@ fn any_composition_commits_the_typed_raw_verbatim() {
         "只验证了 {checked}/{attempts} 次,覆盖度不够,属性可能落空"
     );
 }
+
+/// 组合里有没有候选,原样落定都必须给出用户敲的原串。
+#[test]
+fn raw_settle_covers_empty_and_nonempty_candidate_lists() {
+    let mut nonempty = engine();
+    type_into(&mut nonempty, "nihao");
+    assert!(!nonempty.candidates().is_empty());
+    assert_eq!(
+        nonempty.process(Key::Enter),
+        [Event::Commit("nihao".into())]
+    );
+
+    for raw in ["qqqq", "zzzz", "vvvvv"] {
+        for arm in [Arm::Shift, Arm::Upper, Arm::Enter] {
+            let mut e = engine();
+            type_into(&mut e, raw);
+            assert!(
+                e.candidates().is_empty(),
+                "{raw} 本该没有候选:{:?}",
+                e.candidates()
+            );
+            let got = commit_first(raw, arm).unwrap();
+            assert_eq!(got, raw, "{arm:?} 下空候选没有原样上屏");
+        }
+    }
+}
+
+/// 先选一个前缀词上屏,剩余拼音再按 Shift / 大写 / Enter 原样落定。
+#[test]
+fn partial_commit_then_raw_settle_keeps_only_the_remainder() {
+    for arm in [Arm::Shift, Arm::Upper, Arm::Enter] {
+        let mut e = engine();
+        type_into(&mut e, "nihao");
+        let prefix = e
+            .candidates_detailed()
+            .iter()
+            .position(|cand| !cand.full && cand.text == "你")
+            .expect("词典应给出前缀「你」");
+        assert!(e.set_highlight(prefix));
+        assert_eq!(e.process(Key::Space), [Event::Commit("你".into())]);
+        assert_eq!(e.composition().unwrap().raw, "hao");
+        let events = match arm {
+            Arm::Shift => e.process(Key::Shift),
+            Arm::Upper => e.process(Key::Letter('A')),
+            Arm::Enter => e.process(Key::Enter),
+        };
+        let want = match arm {
+            Arm::Shift => vec![Event::Commit("hao".into()), Event::Mode(Mode::English)],
+            Arm::Upper => vec![Event::Commit("hao".into()), Event::Commit("A".into())],
+            Arm::Enter => vec![Event::Commit("hao".into())],
+        };
+        assert_eq!(events, want, "{arm:?} 下剩余输入没原样落定");
+        assert!(e.composition().is_none());
+    }
+}
+
+/// A-Z 每个大写字母都要走「先原文、再大写字符」这条路径,不能只抽样几个。
+#[test]
+fn every_uppercase_ascii_letter_settles_the_composition_raw() {
+    for byte in b'A'..=b'Z' {
+        let upper = byte as char;
+        let mut e = engine();
+        type_into(&mut e, "ni");
+        assert_eq!(
+            e.process(Key::Letter(upper)),
+            [Event::Commit("ni".into()), Event::Commit(upper.to_string())],
+            "{upper} 没有先原样落定"
+        );
+        assert!(e.composition().is_none());
+        assert_eq!(e.mode(), Mode::Chinese);
+    }
+}

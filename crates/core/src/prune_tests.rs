@@ -346,3 +346,202 @@ fn alternative_readings_stay_prunable() {
         );
     }
 }
+
+/// 随机排列;保证不是升序,否则重排的护栏会整批拒掉。
+fn permutation(rng: &mut Rng, count: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..count).collect();
+    for at in (1..count).rev() {
+        let swap = rng.below(at + 1);
+        order.swap(at, swap);
+    }
+    if order.is_sorted() {
+        order.swap(0, 1);
+    }
+    order
+}
+
+/// 与离线重放的「先重排、再按映射位置摘」逐条对表:两条路径必须从同一个决策
+/// 得到同一份候选表,否则 bench 上量到的收益在线上不成立。
+///
+/// 生成时排除 `order[0]`(决策自己的首位):真实决策从不剪掉重排后的第一名,
+/// 离线重放会连首位一起摘,那不是同一个决策。
+#[test]
+fn prune_first_equals_the_offline_reorder_first() {
+    let mut rng = Rng(0x5eed_0003);
+    for trial in 0..200 {
+        let count = 3 + rng.below(7);
+        let order = permutation(&mut rng, count);
+        let pruned: Vec<usize> = (1..count)
+            .filter(|&index| index != order[0] && rng.below(3) == 0)
+            .collect();
+        let mut fast = synthetic(count);
+        let mut slow = synthetic(count);
+        let before = fast.candidates();
+
+        let applied = fast.apply_decision(&order, &pruned);
+
+        // 离线重放:先重排,再把原始位置换算成重排后的位置。
+        assert!(slow.reorder_candidates_benchmark(&order), "第 {trial} 轮");
+        let mut slots = order.clone();
+        slots.sort_unstable();
+        let mapped: Vec<usize> = pruned
+            .iter()
+            .map(|&index| {
+                let at = order.iter().position(|&i| i == index).unwrap();
+                slots[at]
+            })
+            .collect();
+        if !mapped.is_empty() {
+            assert!(slow.remove_candidates_benchmark(&mapped), "第 {trial} 轮");
+        }
+
+        assert_eq!(
+            fast.candidates(),
+            slow.candidates(),
+            "第 {trial} 轮:先摘再排与先排再摘的结果不同"
+        );
+        assert_eq!(applied.removed, pruned.len(), "第 {trial} 轮摘除条数不对");
+        assert_eq!(fast.candidates().len(), before.len() - pruned.len());
+    }
+}
+
+/// 开了开局摘要窗口(候选一多,`arrange` 会二次整理前几名)也只摘该摘的:
+/// 候选集合的差集对得上,首位是模型点的那一条。
+#[test]
+fn apply_decision_survives_the_opening_window_shuffle() {
+    let mut rng = Rng(0x5eed_0004);
+    for trial in 0..120 {
+        let count = 4 + rng.below(5);
+        let mut engine = synthetic(count);
+        engine.sentence_summary_window = 1 + rng.below(3);
+        let before = engine.candidates();
+        let order = permutation(&mut rng, count);
+        let top = before[order[0]].clone();
+        let pruned: Vec<usize> = (1..count)
+            .filter(|&index| index != order[0] && rng.below(2) == 0)
+            .collect();
+
+        engine.apply_decision(&order, &pruned);
+
+        assert_eq!(
+            engine.candidates()[0],
+            top,
+            "第 {trial} 轮首位不是模型点的那条"
+        );
+        let mut want: Vec<String> = before
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| !pruned.contains(at))
+            .map(|(_, text)| text.clone())
+            .collect();
+        let mut got = engine.candidates();
+        want.sort_unstable();
+        got.sort_unstable();
+        assert_eq!(got, want, "第 {trial} 轮摘错或摘多了");
+    }
+}
+
+/// 不剪的时候,`apply_decision` 就是一次普通重排。
+#[test]
+fn apply_decision_without_pruning_is_just_the_reorder() {
+    let mut fast = synthetic(5);
+    let mut slow = synthetic(5);
+    let applied = fast.apply_decision(&[2, 0, 1], &[]);
+    assert_eq!(
+        applied,
+        crate::Applied {
+            removed: 0,
+            reordered: true
+        }
+    );
+    assert!(slow.reorder_candidates(&[2, 0, 1]));
+    assert_eq!(fast.candidates(), slow.candidates());
+}
+
+/// 剪枝被跳过(保护项)不能连累重排:顺序是模型的另一半结论。
+#[test]
+fn a_refused_prune_does_not_block_the_reorder() {
+    let mut engine = synthetic(4);
+    engine.cands[2].pinned = true;
+    let applied = engine.apply_decision(&[3, 1], &[2]);
+    assert_eq!(applied.removed, 0, "置顶项不该被摘");
+    assert!(applied.reordered, "剪枝被跳过后重排仍应落地");
+    assert_eq!(engine.candidates()[1], "词3");
+    assert_eq!(engine.candidates().len(), 4);
+}
+
+/// 稀疏排列:只点名一部分槽位,其余候选原位不动。真实 reranker 常这样返回。
+fn sparse_permutation(rng: &mut Rng, count: usize) -> Vec<usize> {
+    let mut pool: Vec<usize> = (0..count).collect();
+    let len = 2 + rng.below(count - 1);
+    for at in 0..len {
+        let swap = at + rng.below(count - at);
+        pool.swap(at, swap);
+    }
+    let mut order = pool[..len].to_vec();
+    if order.is_sorted() {
+        order.swap(0, 1);
+    }
+    order
+}
+
+/// 稀疏 order 也必须与「先重排、再按身份摘」逐条相同。
+///
+/// 反例:`[A,B,C,D]`、order `[3,0,1]`、prune `[1]`。旧实现把 order 里的
+/// 序号往前收成 `[2,0]`,得到 `[D,C,A]`;先重排再删 B 则是 `[D,A,C]`。
+#[test]
+fn sparse_order_matches_reorder_then_delete_by_identity() {
+    let mut rng = Rng(0x5eed_0005);
+    for trial in 0..400 {
+        let count = 3 + rng.below(7);
+        let order = sparse_permutation(&mut rng, count);
+        let pruned: Vec<usize> = (1..count).filter(|_| rng.below(3) == 0).collect();
+        if pruned.is_empty() {
+            continue;
+        }
+        let mut fast = synthetic(count);
+        let mut slow = synthetic(count);
+
+        let applied = fast.apply_decision(&order, &pruned);
+
+        // 离线对表:先重排,再按「候选原本的身份」换算到重排后的槽位删除。
+        assert!(slow.reorder_candidates_benchmark(&order), "第 {trial} 轮");
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        let mapped: Vec<usize> = pruned
+            .iter()
+            .map(
+                |index| match order.iter().position(|value| value == index) {
+                    Some(at) => sorted[at],
+                    None => *index,
+                },
+            )
+            .collect();
+        assert!(
+            slow.remove_candidates_benchmark(&mapped),
+            "第 {trial} 轮:{mapped:?}"
+        );
+
+        assert_eq!(
+            fast.candidates(),
+            slow.candidates(),
+            "第 {trial} 轮:order={order:?} pruned={pruned:?}"
+        );
+        assert_eq!(applied.removed, pruned.len(), "第 {trial} 轮");
+    }
+}
+
+/// 固定反例直接钉住目标结果,避免随机测试恰好没生成稀疏排列。
+#[test]
+fn sparse_order_example_keeps_reorder_then_delete_result() {
+    let mut engine = synthetic(4);
+    let applied = engine.apply_decision(&[3, 0, 1], &[1]);
+    assert_eq!(engine.candidates(), ["词3", "词0", "词2"]);
+    assert_eq!(
+        applied,
+        crate::Applied {
+            removed: 1,
+            reordered: true
+        }
+    );
+}

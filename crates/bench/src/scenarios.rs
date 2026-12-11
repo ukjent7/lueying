@@ -1,5 +1,16 @@
 //! E2E 场景规格:每个场景列出「它可能怎么坏」。分阶段推进,阶段末逐条断言。
 //! 全部基于内置迷你词库;主词典质量与性能探针见 [`probes`]。
+//!
+//! 场景写成表:一行一个场景,阶段用产品按键脚本语法。这样加一个场景只动一行,
+//! 同类检查(首选/包含/上屏/模式)不会再因为 Rust 嵌套而各写四行。
+//!
+//! 按键脚本:字母数字与标点照打;`<space>` `<enter>` `<esc>` `<back>` `<del>`
+//! `<home>` `<left>` `<right>` `<pgup>` `<pgdn>` `<shift>` `<segl>` `<segr>`
+//! `<segbs>` `<segdel>` 是功能键。`pick=候选` 前缀表示先按文本把高亮移过去。
+//!
+//! 断言(逗号分隔):`top=` `has=` `no=` `cands=a|b` `raw=` `cursor=` `nocomp`
+//! `nocommits` `commits=a|b` `mode=chinese|english|…` `pass` `hint=文本:注音`
+//! `user=键:词` `group=组:次数`。
 
 use lueying_core::{Key, Mode};
 
@@ -57,641 +68,460 @@ pub enum Check {
     },
 }
 
-/// 字母串转按键(小写字母;数字字符转数字键)。
-fn l(s: &str) -> Vec<Key> {
-    s.chars()
-        .map(|c| {
-            if c.is_ascii_digit() {
-                Key::Digit(c as u8 - b'0')
-            } else {
-                Key::Letter(c)
-            }
-        })
+/// 场景配置位。
+const PLAIN: u8 = 0;
+const OFF: u8 = 1;
+const WIDE: u8 = 2;
+
+/// 场景表:`(名字, 配置, 阶段)`。
+type Row = (&'static str, u8, &'static [&'static str]);
+
+static TABLE: &[Row] = &[
+    (
+        "全拼词组+空格上屏",
+        PLAIN,
+        &[
+            "nihao @ top=你好, nocommits",
+            "<space> @ commits=你好, nocomp",
+        ],
+    ),
+    (
+        "整句贪心转换",
+        PLAIN,
+        &["jintiantianqihenhao", "<space> @ commits=今天天气很好"],
+    ),
+    (
+        "简拼 nh→你好",
+        PLAIN,
+        &["nh @ top=你好", "<space> @ commits=你好"],
+    ),
+    (
+        "零声母简拼 eqh→而且还",
+        PLAIN,
+        &["eqh @ top=而且还", "<space> @ commits=而且还"],
+    ),
+    (
+        "ü 写作 ue:lue/nue 兼容",
+        PLAIN,
+        &[
+            "lue @ top=略",
+            "<space> @ commits=略, user=lve:略, nocomp",
+            "nue @ top=虐",
+            "<space> @ commits=虐, nocomp",
+        ],
+    ),
+    (
+        "隔音符消歧 xi'an→西安",
+        PLAIN,
+        &["xi'an @ top=西安", "<space> @ commits=西安"],
+    ),
+    (
+        "无隔音 xian→现",
+        PLAIN,
+        &["xian @ has=西安", "<space> @ commits=现"],
+    ),
+    (
+        "整词 xianzai→现在",
+        PLAIN,
+        &["xianzai", "<space> @ commits=现在"],
+    ),
+    (
+        "Backspace逐字母回删",
+        PLAIN,
+        &[
+            "nihao<back> @ raw=niha",
+            "<back><back> @ raw=ni",
+            "<space> @ commits=你, nocomp",
+        ],
+    ),
+    (
+        "Ctrl+Backspace/方向键按音节编辑",
+        PLAIN,
+        &[
+            "nihaoma @ raw=nihaoma, cursor=7",
+            "<segbs> @ raw=nihao, cursor=5",
+            "<segl> @ cursor=2",
+            "<segl> @ cursor=0",
+            "<segr> @ cursor=2",
+            "<segdel> @ raw=ni, cursor=2",
+            "<segdel> @ raw=ni",
+            "<esc> @ nocomp",
+            "xi'an @ raw=xi'an",
+            "<segbs> @ raw=xi, cursor=2",
+        ],
+    ),
+    (
+        "空组合态Backspace直通",
+        PLAIN,
+        &["<back> @ pass, nocommits, nocomp"],
+    ),
+    (
+        "Enter上屏原文",
+        PLAIN,
+        &["nihao", "<enter> @ commits=nihao, nocomp"],
+    ),
+    (
+        "Esc清空后重新起组",
+        PLAIN,
+        &[
+            "nihao",
+            "<esc> @ nocomp, nocommits",
+            "wo",
+            "<space> @ commits=我",
+        ],
+    ),
+    ("数字选词", PLAIN, &["wo @ top=我", "2 @ commits=握"]),
+    ("翻页后选词", PLAIN, &["yi<pgdn>", "1 @ commits=易"]),
+    (
+        "Shift切英文直通",
+        PLAIN,
+        &[
+            "<shift> @ mode=chinese|english",
+            "a, @ pass, nocommits",
+            "<shift> @ mode=chinese|english|chinese",
+        ],
+    ),
+    (
+        "组合中Shift原样上屏再切英",
+        PLAIN,
+        &["nihao", "<shift> @ commits=nihao, mode=chinese|english"],
+    ),
+    (
+        "组合中标点=上屏首选+全角标点",
+        PLAIN,
+        &["nihao", ", @ commits=你好|，"],
+    ),
+    (
+        "中文标点全表(含引号交替)",
+        PLAIN,
+        &[
+            ",.!?;:()<>[]{}$^_\\`~|\"\"'' @ commits=，|。|！|？|；|：|（|）|《|》|【|】|「|」|￥|……|——|、|·|～|｜|“|”|‘|’",
+        ],
+    ),
+    (
+        "全角模式:英文/数字/空格/标点",
+        WIDE,
+        &[
+            "<shift> @ mode=chinese|english",
+            "a @ commits=ａ",
+            "3 @ commits=３",
+            "<space> @ commits=　",
+            ". @ commits=．",
+            "; @ commits=；",
+            "/ @ commits=／",
+            "<shift> @ mode=chinese|english|chinese",
+            "1 @ commits=１",
+            // 全角数字后仍是小数点形态,不写成中文句号。
+            ". @ commits=．",
+            "A @ commits=Ａ",
+            "<space> @ commits=　",
+            // 中文标点优先于全角 ASCII:句号仍是「。」。
+            ". @ commits=。",
+        ],
+    ),
+    (
+        "数字后的句号保持半角",
+        PLAIN,
+        &[
+            "3 @ pass, nocommits",
+            // 数字后的第一个句点按小数点直通;之后的句点恢复中文句号。
+            ". @ pass, nocommits",
+            ". @ commits=。",
+        ],
+    ),
+    ("英文态标点直通", PLAIN, &["<shift>", ", @ pass, nocommits"]),
+    (
+        "选词学习提频",
+        PLAIN,
+        &[
+            "shi @ top=是",
+            "2 @ commits=事",
+            // 非首选位置主动选中一次即记一级纠正证据,下一次回到首位。
+            "shi @ top=事",
+            "<space> @ commits=事",
+        ],
+    ),
+    (
+        "前缀词逐段上屏",
+        PLAIN,
+        &[
+            "jintiantianqi @ top=今天天气",
+            // 整句备选先占首页,前缀词「今天」排在它们之后;按文本定位,
+            // 不绑定首页候选数。
+            "pick=今天 <space> @ commits=今天, raw=tianqi",
+            "<space> @ commits=天气, nocomp",
+        ],
+    ),
+    (
+        "非法起始字母不崩溃",
+        PLAIN,
+        &["i @ raw=i, cands=", "<esc> @ nocomp"],
+    ),
+    (
+        "Home+Delete逐字母前删",
+        PLAIN,
+        &["jintian<home><del> @ raw=intian"],
+    ),
+    (
+        "默认自动模糊:弱精确 si 保留纠错首位及精确候选",
+        PLAIN,
+        &["si @ top=是, has=四"],
+    ),
+    (
+        "默认自动模糊:shi首选是且含四",
+        PLAIN,
+        &["shi @ top=是, has=四"],
+    ),
+    ("显式关闭模糊:si不含是", OFF, &["si @ top=四, no=是"]),
+    (
+        "学习覆盖:si选非首选四后首选四",
+        PLAIN,
+        &[
+            "si @ top=是, has=四",
+            "pick=四 <space> @ commits=四",
+            // 同键在非首选位置选过一次,纠正证据把「四」带回首位。
+            "si @ top=四",
+            "<space> @ commits=四",
+            "si @ top=四",
+        ],
+    ),
+    (
+        "英文同键:一次点选不改变中文默认首位",
+        PLAIN,
+        &[
+            "bin @ top=斌, has=bin",
+            "2 @ commits=bin",
+            "bin @ top=斌, has=bin",
+            "<space> @ commits=斌",
+        ],
+    ),
+    (
+        "简拼首字母模糊:lh→你好",
+        PLAIN,
+        &["lh @ top=你好", "<space> @ commits=你好"],
+    ),
+    (
+        "整句模糊:zongguo→中国",
+        PLAIN,
+        &["zongguo @ top=中国", "<space> @ commits=中国"],
+    ),
+    ("模糊候选带注音", PLAIN, &["si @ hint=是:shi"]),
+    (
+        "相邻键纠正:nihap→你好",
+        PLAIN,
+        &[
+            "nihap @ top=你好, hint=你好:纠自 ni hao",
+            "<space> @ commits=你好, user=ni'hao:你好",
+        ],
+    ),
+    (
+        "相邻字母调换纠正:hoa→好",
+        PLAIN,
+        &[
+            "hoa @ top=好, hint=好:纠自 hao",
+            "<space> @ commits=好, user=hao:好",
+        ],
+    ),
+    (
+        "组级学习:同一模糊组连续选择计数",
+        PLAIN,
+        &[
+            "zongguo @ top=中国",
+            "<space> @ commits=中国",
+            "zongguo @ top=中国",
+            "<space> @ commits=中国",
+            "zongguo @ top=中国",
+            "<space> @ commits=中国",
+            "zongguo @ group=zcs:3",
+        ],
+    ),
+    (
+        "长简拼 zhrmghg→中华人民共和国",
+        PLAIN,
+        &[
+            "zhrmghg @ top=中华人民共和国",
+            "<space> @ commits=中华人民共和国",
+        ],
+    ),
+    (
+        "长输入不截断",
+        PLAIN,
+        &[
+            "gaodewohaihuaiyishibushizijidacuoguanjiancile @ raw=gaodewohaihuaiyishibushizijidacuoguanjiancile",
+        ],
+    ),
+    (
+        "方向键逐字母移动+回删",
+        PLAIN,
+        &["nihao<left> @ raw=nihao", "<back> @ raw=niho"],
+    ),
+];
+
+/// 场景阶段:键盘脚本 + 断言。
+fn stage_spec(spec: &'static str) -> Stage {
+    let (left, right) = spec.split_once('@').unwrap_or((spec, ""));
+    let left = left.trim_matches(' ');
+    let (select, keys) = match left.strip_prefix("pick=") {
+        Some(rest) => match rest.split_once(' ') {
+            Some((text, keys)) => (Some(text), keys),
+            None => (Some(rest), ""),
+        },
+        None => (None, left),
+    };
+    Stage {
+        keys: parse_keys(keys),
+        checks: parse_checks(right),
+        select,
+    }
+}
+
+/// 一个字符对应的场景按键:字母保留大小写(全角场景要验大写),数字走数字键,
+/// 其余按标点键。语料里的产品翻译另见 [`crate::typing::key_of`]。
+fn scenario_key(c: char) -> Key {
+    match c {
+        'a'..='z' | 'A'..='Z' => Key::Letter(c),
+        '0'..='9' => Key::Digit(c as u8 - b'0'),
+        c => Key::Punct(c),
+    }
+}
+
+fn parse_keys(spec: &str) -> Vec<Key> {
+    let mut keys = Vec::new();
+    let mut rest = spec.trim_matches(' ');
+    while let Some(c) = rest.chars().next() {
+        if c == '<'
+            && let Some(end) = rest.find('>')
+            && let Some(key) = special(&rest[1..end])
+        {
+            keys.push(key);
+            rest = &rest[end + 1..];
+            continue;
+        }
+        keys.push(scenario_key(c));
+        rest = &rest[c.len_utf8()..];
+    }
+    keys
+}
+
+/// `<功能键>` 名单;与服务端键位同名。`<` 后面不是已知名字时按标点处理。
+fn special(name: &str) -> Option<Key> {
+    Some(match name {
+        "space" => Key::Space,
+        "enter" => Key::Enter,
+        "esc" => Key::Esc,
+        "back" => Key::Backspace,
+        "del" => Key::Delete,
+        "home" => Key::Home,
+        "end" => Key::End,
+        "left" => Key::Left,
+        "right" => Key::Right,
+        "up" => Key::Up,
+        "down" => Key::Down,
+        "pgup" => Key::PageUp,
+        "pgdn" => Key::PageDown,
+        "shift" => Key::Shift,
+        "segl" => Key::SegmentLeft,
+        "segr" => Key::SegmentRight,
+        "segbs" => Key::SegmentBackspace,
+        "segdel" => Key::SegmentDelete,
+        _ => return None,
+    })
+}
+
+fn parse_checks(spec: &'static str) -> Vec<Check> {
+    spec.split(',')
+        .map(|token| token.trim_matches(' '))
+        .filter(|token| !token.is_empty())
+        .map(parse_check)
         .collect()
 }
 
-fn stage(keys: Vec<Key>, checks: Vec<Check>) -> Stage {
-    Stage {
-        keys,
-        checks,
-        select: None,
+/// 原文或列表:`a|b|c`。
+fn list(payload: &str) -> Vec<String> {
+    payload
+        .split('|')
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn pair(payload: &'static str, token: &str) -> (&'static str, &'static str) {
+    payload
+        .split_once(':')
+        .unwrap_or_else(|| panic!("{token} 需要 值:值,得到 {payload:?}"))
+}
+
+fn parse_check(token: &'static str) -> Check {
+    let (kind, payload) = match token.split_once('=') {
+        // 只去 ASCII 空格:全角空格(`　`)是场景要验的上屏内容。
+        Some((kind, payload)) => (kind.trim_matches(' '), payload.trim_matches(' ')),
+        None => (token, ""),
+    };
+    match kind {
+        "top" => Check::Top(payload.into()),
+        "has" => Check::Contains(payload.into()),
+        "no" => Check::NotContains(payload.into()),
+        "cands" => Check::Cands(list(payload)),
+        "raw" => Check::Raw(payload.into()),
+        "cursor" => Check::Cursor(
+            payload
+                .parse()
+                .unwrap_or_else(|_| panic!("cursor={payload}")),
+        ),
+        "nocomp" => Check::NoComp,
+        "nocommits" => Check::NoCommits,
+        "commits" => Check::Commits(list(payload)),
+        "pass" => Check::Passthrough,
+        "mode" => Check::ModeSeq(
+            payload
+                .split('|')
+                .map(|name| match name {
+                    "chinese" => Mode::Chinese,
+                    "english" => Mode::English,
+                    other => panic!("未知模式 {other:?}"),
+                })
+                .collect(),
+        ),
+        "hint" => {
+            let (text, hint) = pair(payload, "hint=");
+            Check::Hint {
+                text: text.into(),
+                hint: hint.into(),
+            }
+        }
+        "user" => {
+            let (key, word) = pair(payload, "user=");
+            Check::UserHas { key, word }
+        }
+        "group" => {
+            let (group, min) = pair(payload, "group=");
+            Check::GroupAtLeast {
+                group,
+                min: min.parse().unwrap_or_else(|_| panic!("group 次数 {min:?}")),
+            }
+        }
+        other => panic!("未知断言 {other:?}"),
     }
 }
 
-/// 先按文本选中候选,再按 `keys`(通常是空格);用于首页位置会变化的入口。
-fn pick(text: &'static str, keys: Vec<Key>, checks: Vec<Check>) -> Stage {
-    Stage {
-        keys,
-        checks,
-        select: Some(text),
-    }
-}
-
-fn s(name: &'static str, fuzzy_off: bool, stages: Vec<Stage>) -> Scenario {
-    sf(name, fuzzy_off, false, stages)
-}
-
-fn sf(name: &'static str, fuzzy_off: bool, fullwidth: bool, stages: Vec<Stage>) -> Scenario {
+fn scenario(row: &Row) -> Scenario {
+    let &(name, flags, stages) = row;
     Scenario {
         name,
-        fuzzy_off,
-        fullwidth,
-        stages,
+        fuzzy_off: flags & OFF != 0,
+        fullwidth: flags & WIDE != 0,
+        stages: stages.iter().map(|spec| stage_spec(spec)).collect(),
     }
-}
-
-fn commits(words: &[&str]) -> Check {
-    Check::Commits(words.iter().map(|w| w.to_string()).collect())
 }
 
 pub fn scenarios() -> Vec<Scenario> {
-    vec![
-        s(
-            "全拼词组+空格上屏",
-            false,
-            vec![
-                stage(
-                    l("nihao"),
-                    vec![Check::Top("你好".into()), Check::NoCommits],
-                ),
-                stage(vec![Key::Space], vec![commits(&["你好"]), Check::NoComp]),
-            ],
-        ),
-        s(
-            "整句贪心转换",
-            false,
-            vec![
-                stage(l("jintiantianqihenhao"), vec![]),
-                stage(vec![Key::Space], vec![commits(&["今天天气很好"])]),
-            ],
-        ),
-        s(
-            "简拼 nh→你好",
-            false,
-            vec![
-                stage(l("nh"), vec![Check::Top("你好".into())]),
-                stage(vec![Key::Space], vec![commits(&["你好"])]),
-            ],
-        ),
-        s(
-            "零声母简拼 eqh→而且还",
-            false,
-            vec![
-                stage(l("eqh"), vec![Check::Top("而且还".into())]),
-                stage(vec![Key::Space], vec![commits(&["而且还"])]),
-            ],
-        ),
-        s(
-            "ü 写作 ue:lue/nue 兼容",
-            false,
-            vec![
-                stage(l("lue"), vec![Check::Top("略".into())]),
-                stage(
-                    vec![Key::Space],
-                    vec![
-                        commits(&["略"]),
-                        Check::UserHas {
-                            key: "lve",
-                            word: "略",
-                        },
-                        Check::NoComp,
-                    ],
-                ),
-                stage(l("nue"), vec![Check::Top("虐".into())]),
-                stage(vec![Key::Space], vec![commits(&["虐"]), Check::NoComp]),
-            ],
-        ),
-        s(
-            "隔音符消歧 xi'an→西安",
-            false,
-            vec![
-                stage(
-                    vec![
-                        Key::Letter('x'),
-                        Key::Letter('i'),
-                        Key::Punct('\''),
-                        Key::Letter('a'),
-                        Key::Letter('n'),
-                    ],
-                    vec![Check::Top("西安".into())],
-                ),
-                stage(vec![Key::Space], vec![commits(&["西安"])]),
-            ],
-        ),
-        s(
-            "无隔音 xian→现",
-            false,
-            vec![
-                stage(l("xian"), vec![Check::Contains("西安".into())]),
-                stage(vec![Key::Space], vec![commits(&["现"])]),
-            ],
-        ),
-        s(
-            "整词 xianzai→现在",
-            false,
-            vec![
-                stage(l("xianzai"), vec![]),
-                stage(vec![Key::Space], vec![commits(&["现在"])]),
-            ],
-        ),
-        s(
-            "Backspace逐字母回删",
-            false,
-            vec![
-                stage(
-                    vec![
-                        Key::Letter('n'),
-                        Key::Letter('i'),
-                        Key::Letter('h'),
-                        Key::Letter('a'),
-                        Key::Letter('o'),
-                        Key::Backspace,
-                    ],
-                    vec![Check::Raw("niha".into())],
-                ),
-                stage(
-                    vec![Key::Backspace, Key::Backspace],
-                    vec![Check::Raw("ni".into())],
-                ),
-                stage(vec![Key::Space], vec![commits(&["你"]), Check::NoComp]),
-            ],
-        ),
-        s(
-            "Ctrl+Backspace/方向键按音节编辑",
-            false,
-            vec![
-                stage(
-                    l("nihaoma"),
-                    vec![Check::Raw("nihaoma".into()), Check::Cursor(7)],
-                ),
-                stage(
-                    vec![Key::SegmentBackspace],
-                    vec![Check::Raw("nihao".into()), Check::Cursor(5)],
-                ),
-                stage(vec![Key::SegmentLeft], vec![Check::Cursor(2)]),
-                stage(vec![Key::SegmentLeft], vec![Check::Cursor(0)]),
-                stage(vec![Key::SegmentRight], vec![Check::Cursor(2)]),
-                stage(
-                    vec![Key::SegmentDelete],
-                    vec![Check::Raw("ni".into()), Check::Cursor(2)],
-                ),
-                stage(vec![Key::SegmentDelete], vec![Check::Raw("ni".into())]),
-                stage(vec![Key::Esc], vec![Check::NoComp]),
-                stage(
-                    vec![
-                        Key::Letter('x'),
-                        Key::Letter('i'),
-                        Key::Punct('\''),
-                        Key::Letter('a'),
-                        Key::Letter('n'),
-                    ],
-                    vec![Check::Raw("xi'an".into())],
-                ),
-                stage(
-                    vec![Key::SegmentBackspace],
-                    vec![Check::Raw("xi".into()), Check::Cursor(2)],
-                ),
-            ],
-        ),
-        s(
-            "空组合态Backspace直通",
-            false,
-            vec![stage(
-                vec![Key::Backspace],
-                vec![Check::Passthrough, Check::NoCommits, Check::NoComp],
-            )],
-        ),
-        s(
-            "Enter上屏原文",
-            false,
-            vec![
-                stage(l("nihao"), vec![]),
-                stage(vec![Key::Enter], vec![commits(&["nihao"]), Check::NoComp]),
-            ],
-        ),
-        s(
-            "Esc清空后重新起组",
-            false,
-            vec![
-                stage(l("nihao"), vec![]),
-                stage(vec![Key::Esc], vec![Check::NoComp, Check::NoCommits]),
-                stage(l("wo"), vec![]),
-                stage(vec![Key::Space], vec![commits(&["我"])]),
-            ],
-        ),
-        s(
-            "数字选词",
-            false,
-            vec![
-                stage(l("wo"), vec![Check::Top("我".into())]),
-                stage(vec![Key::Digit(2)], vec![commits(&["握"])]),
-            ],
-        ),
-        s(
-            "翻页后选词",
-            false,
-            vec![
-                stage(
-                    vec![Key::Letter('y'), Key::Letter('i'), Key::PageDown],
-                    vec![],
-                ),
-                stage(vec![Key::Digit(1)], vec![commits(&["易"])]),
-            ],
-        ),
-        s(
-            "Shift切英文直通",
-            false,
-            vec![
-                stage(
-                    vec![Key::Shift],
-                    vec![Check::ModeSeq(vec![Mode::Chinese, Mode::English])],
-                ),
-                stage(
-                    vec![Key::Letter('a'), Key::Punct(',')],
-                    vec![Check::Passthrough, Check::NoCommits],
-                ),
-                stage(
-                    vec![Key::Shift],
-                    vec![Check::ModeSeq(vec![
-                        Mode::Chinese,
-                        Mode::English,
-                        Mode::Chinese,
-                    ])],
-                ),
-            ],
-        ),
-        s(
-            "组合中Shift原样上屏再切英",
-            false,
-            vec![
-                stage(l("nihao"), vec![]),
-                stage(
-                    vec![Key::Shift],
-                    vec![
-                        commits(&["nihao"]),
-                        Check::ModeSeq(vec![Mode::Chinese, Mode::English]),
-                    ],
-                ),
-            ],
-        ),
-        s(
-            "组合中标点=上屏首选+全角标点",
-            false,
-            vec![
-                stage(l("nihao"), vec![]),
-                stage(vec![Key::Punct(',')], vec![commits(&["你好", "，"])]),
-            ],
-        ),
-        s(
-            "中文标点全表(含引号交替)",
-            false,
-            vec![stage(
-                vec![
-                    Key::Punct(','),
-                    Key::Punct('.'),
-                    Key::Punct('!'),
-                    Key::Punct('?'),
-                    Key::Punct(';'),
-                    Key::Punct(':'),
-                    Key::Punct('('),
-                    Key::Punct(')'),
-                    Key::Punct('<'),
-                    Key::Punct('>'),
-                    Key::Punct('['),
-                    Key::Punct(']'),
-                    Key::Punct('{'),
-                    Key::Punct('}'),
-                    Key::Punct('$'),
-                    Key::Punct('^'),
-                    Key::Punct('_'),
-                    Key::Punct('\\'),
-                    Key::Punct('`'),
-                    Key::Punct('~'),
-                    Key::Punct('|'),
-                    Key::Punct('"'),
-                    Key::Punct('"'),
-                    Key::Punct('\''),
-                    Key::Punct('\''),
-                ],
-                vec![commits(&[
-                    "，", "。", "！", "？", "；", "：", "（", "）", "《", "》", "【", "】", "「",
-                    "」", "￥", "……", "——", "、", "·", "～", "｜", "“", "”", "‘", "’",
-                ])],
-            )],
-        ),
-        sf(
-            "全角模式:英文/数字/空格/标点",
-            false,
-            true,
-            vec![
-                stage(
-                    vec![Key::Shift],
-                    vec![Check::ModeSeq(vec![Mode::Chinese, Mode::English])],
-                ),
-                stage(vec![Key::Letter('a')], vec![commits(&["ａ"])]),
-                stage(vec![Key::Digit(3)], vec![commits(&["３"])]),
-                stage(vec![Key::Space], vec![commits(&["　"])]),
-                stage(vec![Key::Punct('.')], vec![commits(&["．"])]),
-                stage(vec![Key::Punct(';')], vec![commits(&["；"])]),
-                stage(vec![Key::Punct('/')], vec![commits(&["／"])]),
-                stage(
-                    vec![Key::Shift],
-                    vec![Check::ModeSeq(vec![
-                        Mode::Chinese,
-                        Mode::English,
-                        Mode::Chinese,
-                    ])],
-                ),
-                stage(vec![Key::Digit(1)], vec![commits(&["１"])]),
-                // 全角数字后仍是小数点形态,不写成中文句号。
-                stage(vec![Key::Punct('.')], vec![commits(&["．"])]),
-                stage(vec![Key::Letter('A')], vec![commits(&["Ａ"])]),
-                stage(vec![Key::Space], vec![commits(&["　"])]),
-                // 中文标点优先于全角 ASCII:句号仍是「。」。
-                stage(vec![Key::Punct('.')], vec![commits(&["。"])]),
-            ],
-        ),
-        s(
-            "数字后的句号保持半角",
-            false,
-            vec![
-                stage(
-                    vec![Key::Digit(3)],
-                    vec![Check::Passthrough, Check::NoCommits],
-                ),
-                // 数字后的第一个句点按小数点直通;之后的句点恢复中文句号。
-                stage(
-                    vec![Key::Punct('.')],
-                    vec![Check::Passthrough, Check::NoCommits],
-                ),
-                stage(vec![Key::Punct('.')], vec![commits(&["。"])]),
-            ],
-        ),
-        s(
-            "英文态标点直通",
-            false,
-            vec![
-                stage(vec![Key::Shift], vec![]),
-                stage(
-                    vec![Key::Punct(',')],
-                    vec![Check::Passthrough, Check::NoCommits],
-                ),
-            ],
-        ),
-        s(
-            "选词学习提频",
-            false,
-            vec![
-                stage(
-                    vec![Key::Letter('s'), Key::Letter('h'), Key::Letter('i')],
-                    vec![Check::Top("是".into())],
-                ),
-                stage(vec![Key::Digit(2)], vec![commits(&["事"])]),
-                // 非首选位置主动选中一次即记一级纠正证据,下一次回到首位。
-                stage(l("shi"), vec![Check::Top("事".into())]),
-                stage(vec![Key::Space], vec![commits(&["事"])]),
-            ],
-        ),
-        s(
-            "前缀词逐段上屏",
-            false,
-            vec![
-                stage(l("jintiantianqi"), vec![Check::Top("今天天气".into())]),
-                // 整句备选先占首页,前缀词「今天」排在它们之后;按文本定位,
-                // 不绑定首页候选数。
-                pick(
-                    "今天",
-                    vec![Key::Space],
-                    vec![commits(&["今天"]), Check::Raw("tianqi".into())],
-                ),
-                stage(vec![Key::Space], vec![commits(&["天气"]), Check::NoComp]),
-            ],
-        ),
-        s(
-            "非法起始字母不崩溃",
-            false,
-            vec![
-                stage(
-                    vec![Key::Letter('i')],
-                    vec![Check::Raw("i".into()), Check::Cands(vec![])],
-                ),
-                stage(vec![Key::Esc], vec![Check::NoComp]),
-            ],
-        ),
-        s(
-            "Home+Delete逐字母前删",
-            false,
-            vec![stage(
-                vec![
-                    Key::Letter('j'),
-                    Key::Letter('i'),
-                    Key::Letter('n'),
-                    Key::Letter('t'),
-                    Key::Letter('i'),
-                    Key::Letter('a'),
-                    Key::Letter('n'),
-                    Key::Home,
-                    Key::Delete,
-                ],
-                vec![Check::Raw("intian".into())],
-            )],
-        ),
-        s(
-            "默认自动模糊:弱精确 si 保留纠错首位及精确候选",
-            false,
-            vec![stage(
-                l("si"),
-                vec![Check::Top("是".into()), Check::Contains("四".into())],
-            )],
-        ),
-        s(
-            "默认自动模糊:shi首选是且含四",
-            false,
-            vec![stage(
-                l("shi"),
-                vec![Check::Top("是".into()), Check::Contains("四".into())],
-            )],
-        ),
-        s(
-            "显式关闭模糊:si不含是",
-            true,
-            vec![stage(
-                l("si"),
-                vec![Check::Top("四".into()), Check::NotContains("是".into())],
-            )],
-        ),
-        s(
-            "学习覆盖:si选非首选四后首选四",
-            false,
-            vec![
-                stage(
-                    l("si"),
-                    vec![Check::Top("是".into()), Check::Contains("四".into())],
-                ),
-                pick("四", vec![Key::Space], vec![commits(&["四"])]),
-                // 同键在非首选位置选过一次,纠正证据把「四」带回首位。
-                stage(l("si"), vec![Check::Top("四".into())]),
-                stage(vec![Key::Space], vec![commits(&["四"])]),
-                stage(l("si"), vec![Check::Top("四".into())]),
-            ],
-        ),
-        s(
-            "英文同键:一次点选不改变中文默认首位",
-            false,
-            vec![
-                stage(
-                    l("bin"),
-                    vec![Check::Top("斌".into()), Check::Contains("bin".into())],
-                ),
-                stage(vec![Key::Digit(2)], vec![commits(&["bin"])]),
-                stage(
-                    l("bin"),
-                    vec![Check::Top("斌".into()), Check::Contains("bin".into())],
-                ),
-                stage(vec![Key::Space], vec![commits(&["斌"])]),
-            ],
-        ),
-        s(
-            "简拼首字母模糊:lh→你好",
-            false,
-            vec![
-                stage(l("lh"), vec![Check::Top("你好".into())]),
-                stage(vec![Key::Space], vec![commits(&["你好"])]),
-            ],
-        ),
-        s(
-            "整句模糊:zongguo→中国",
-            false,
-            vec![
-                stage(l("zongguo"), vec![Check::Top("中国".into())]),
-                stage(vec![Key::Space], vec![commits(&["中国"])]),
-            ],
-        ),
-        s(
-            "模糊候选带注音",
-            false,
-            vec![stage(
-                l("si"),
-                vec![Check::Hint {
-                    text: "是".into(),
-                    hint: "shi".into(),
-                }],
-            )],
-        ),
-        s(
-            "相邻键纠正:nihap→你好",
-            false,
-            vec![
-                stage(
-                    l("nihap"),
-                    vec![
-                        Check::Top("你好".into()),
-                        Check::Hint {
-                            text: "你好".into(),
-                            hint: "纠自 ni hao".into(),
-                        },
-                    ],
-                ),
-                stage(
-                    vec![Key::Space],
-                    vec![
-                        commits(&["你好"]),
-                        Check::UserHas {
-                            key: "ni'hao",
-                            word: "你好",
-                        },
-                    ],
-                ),
-            ],
-        ),
-        s(
-            "相邻字母调换纠正:hoa→好",
-            false,
-            vec![
-                stage(
-                    l("hoa"),
-                    vec![
-                        Check::Top("好".into()),
-                        Check::Hint {
-                            text: "好".into(),
-                            hint: "纠自 hao".into(),
-                        },
-                    ],
-                ),
-                stage(
-                    vec![Key::Space],
-                    vec![
-                        commits(&["好"]),
-                        Check::UserHas {
-                            key: "hao",
-                            word: "好",
-                        },
-                    ],
-                ),
-            ],
-        ),
-        s(
-            "组级学习:同一模糊组连续选择计数",
-            false,
-            vec![
-                stage(l("zongguo"), vec![Check::Top("中国".into())]),
-                stage(vec![Key::Space], vec![commits(&["中国"])]),
-                stage(l("zongguo"), vec![Check::Top("中国".into())]),
-                stage(vec![Key::Space], vec![commits(&["中国"])]),
-                stage(l("zongguo"), vec![Check::Top("中国".into())]),
-                stage(vec![Key::Space], vec![commits(&["中国"])]),
-                stage(
-                    l("zongguo"),
-                    vec![Check::GroupAtLeast {
-                        group: "zcs",
-                        min: 3,
-                    }],
-                ),
-            ],
-        ),
-        s(
-            "长简拼 zhrmghg→中华人民共和国",
-            false,
-            vec![
-                stage(l("zhrmghg"), vec![Check::Top("中华人民共和国".into())]),
-                stage(vec![Key::Space], vec![commits(&["中华人民共和国"])]),
-            ],
-        ),
-        s(
-            "长输入不截断",
-            false,
-            vec![stage(
-                l("gaodewohaihuaiyishibushizijidacuoguanjiancile"),
-                vec![Check::Raw(
-                    "gaodewohaihuaiyishibushizijidacuoguanjiancile".into(),
-                )],
-            )],
-        ),
-        s(
-            "方向键逐字母移动+回删",
-            false,
-            vec![
-                stage(
-                    vec![
-                        Key::Letter('n'),
-                        Key::Letter('i'),
-                        Key::Letter('h'),
-                        Key::Letter('a'),
-                        Key::Letter('o'),
-                        Key::Left,
-                    ],
-                    vec![Check::Raw("nihao".into())],
-                ),
-                stage(vec![Key::Backspace], vec![Check::Raw("niho".into())]),
-            ],
-        ),
-    ]
+    TABLE.iter().map(scenario).collect()
 }
 
 /// 主词典质量探针的执行方式。
 ///
-/// `Top` 只用于高频、基本无歧义的词；同音词都成立时用 `Contains`，
-/// 只证明词典能给出这个词，不把某个产品偏好当客观事实。
+/// `Top` 只用于高频、基本无歧义的词；同音词都成立时用 `Contains`,
+/// 只证明词典能给出这个词,不把某个产品偏好当客观事实。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeKind {
     Top,
@@ -761,4 +591,45 @@ pub fn probes() -> Vec<Probe> {
         // 不把 zhonghe 当 top-1 门禁：「中和」和更常用的模糊词「综合」都成立。
         // 若产品要锁精确读音优先，应先改策略，再用带上下文的真实用例验收。
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_parses_every_row() {
+        assert_eq!(scenarios().len(), TABLE.len());
+        // 场景里没有空阶段:空按键又没有断言的行是写漏了。
+        for scenario in scenarios() {
+            assert!(!scenario.stages.is_empty(), "{}", scenario.name);
+            for stage in &scenario.stages {
+                assert!(
+                    !stage.keys.is_empty() || !stage.checks.is_empty(),
+                    "{} 有空阶段",
+                    scenario.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn key_script_maps_to_product_keys() {
+        assert_eq!(
+            parse_keys("ni'hao<space>"),
+            vec![
+                Key::Letter('n'),
+                Key::Letter('i'),
+                Key::Punct('\''),
+                Key::Letter('h'),
+                Key::Letter('a'),
+                Key::Letter('o'),
+                Key::Space,
+            ]
+        );
+        // 大写保留:全角场景要验大小写。
+        assert_eq!(parse_keys("A1"), vec![Key::Letter('A'), Key::Digit(1)]);
+        // 尖括号本身就是标点,不是功能键。
+        assert_eq!(parse_keys("<>"), vec![Key::Punct('<'), Key::Punct('>')]);
+    }
 }

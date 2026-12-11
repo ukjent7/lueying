@@ -9,13 +9,16 @@ use std::sync::{Arc, RwLock};
 
 use lueying_core::{Engine, Event, Fuzzy, Key, Script, UserDict, session, set_sim_now};
 use lueying_dict::{Dictionary, gram::Gram};
-use lueying_render::panel::{self, Estimate, Measure, Metrics, page_bounds};
+use lueying_render::panel::{self, page_bounds};
 use lueying_server::config::AppConfig;
 use serde_json::json;
 
 #[allow(dead_code)]
 #[path = "../src/bench.rs"]
 mod bench;
+#[allow(dead_code)]
+#[path = "../src/typing.rs"]
+mod typing;
 
 const USAGE: &str = "ui-order-eval --dict PATH [--gram PATH] [--corpus PATH] \
     [--page-size 1..9] [--adaptive-strip] [--sentence-summary] [--train PATH] [--suggestion-size 1..9] [--rows NEW_PATH]\n\
@@ -26,7 +29,6 @@ const USAGE: &str = "ui-order-eval --dict PATH [--gram PATH] [--corpus PATH] \
     --sentence-summary opts into the old first-window duplicate-sentence summary.\n\
     --train enables the hypothetical, unpaged NextWord bar; one key accepts any visible slot.";
 const DEFAULT_CORPUS: &str = "dicts/eval-shared-v1.tsv";
-const MAX_PICKS: usize = 16;
 const MAX_WORD: usize = 4;
 
 fn builtins() -> Arc<lueying_core::module::Modules> {
@@ -151,40 +153,24 @@ fn location(index: usize, page_size: usize, len: usize) -> (usize, usize) {
     (page, index - page_bounds(page, page_size, len).start)
 }
 
-/// 与产品固定条一致：按当前候选的自然宽度算 1..=9 条/页。
-fn strip_page_size(engine: &Engine) -> usize {
-    let metrics = Metrics::standard();
-    let estimate = Estimate;
-    panel::strip_capacity(
-        engine
-            .candidates()
-            .iter()
-            .map(|text| estimate.width(text, metrics.text)),
-        &metrics,
-    )
-    .max(1)
-}
-
 /// Type first, then mimic the shared benchmark's longest-prefix choice.
 /// Count a path only if the physical keys actually commit the expected text and finish.
 fn finish(engine: &mut Engine, expected: &str, adaptive_strip: bool) -> Option<(usize, usize)> {
     let mut remaining = expected;
     let mut flips = 0;
-    for pick in 1..=MAX_PICKS {
+    for pick in 1..=typing::MAX_PICKS {
         if adaptive_strip {
-            engine.set_page_size(strip_page_size(engine));
+            engine.set_page_size(typing::strip_page_size(engine));
         }
-        let candidates = engine.candidates_detailed();
-        let (index, prefix) = candidates
-            .iter()
-            .enumerate()
-            .filter(|(_, cand)| cand.action.is_none())
-            .filter_map(|(i, cand)| {
-                let text = bench::normalize(&cand.text);
-                (!text.is_empty() && remaining.starts_with(&text)).then_some((i, text))
-            })
-            .max_by_key(|(i, text)| (text.chars().count(), std::cmp::Reverse(*i)))?;
-        let (page, slot) = location(index, engine.page_size(), candidates.len());
+        let len = engine.candidates_detailed().len();
+        let (index, span) = typing::longest_prefix_where(engine, remaining, |at| {
+            engine
+                .candidates_detailed()
+                .get(at)
+                .is_some_and(|cand| cand.action.is_none())
+        })?;
+        let prefix = &remaining[..span];
+        let (page, slot) = location(index, engine.page_size(), len);
         let start = engine.page();
         let navigation = if page < start {
             Key::PageUp
@@ -204,10 +190,10 @@ fn finish(engine: &mut Engine, expected: &str, adaptive_strip: bool) -> Option<(
         let [Event::Commit(text)] = events.as_slice() else {
             return None;
         };
-        if !bench::matches_normalized(text, &prefix) {
+        if !bench::matches_normalized(text, prefix) {
             return None;
         }
-        remaining = &remaining[prefix.len()..];
+        remaining = &remaining[span..];
         if remaining.is_empty() {
             return engine.composition().is_none().then_some((pick, flips));
         }
@@ -239,42 +225,31 @@ fn format_opt(value: Option<usize>) -> String {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    /// 需要取值的开关;布尔开关另算。
+    const VALUED: [&str; 7] = [
+        "--dict",
+        "--gram",
+        "--corpus",
+        "--page-size",
+        "--train",
+        "--suggestion-size",
+        "--rows",
+    ];
     let mut args = std::env::args().skip(1);
     let mut flags = HashMap::new();
-    let mut adaptive_strip = false;
-    let mut sentence_summary = false;
-    let mut summary_flag_seen = false;
+    let mut toggles: HashMap<String, ()> = HashMap::new();
     while let Some(flag) = args.next() {
         if flag == "--help" || flag == "-h" {
             println!("{USAGE}");
             return Ok(());
         }
-        if flag == "--adaptive-strip" {
-            if adaptive_strip {
-                return Err("repeated option: --adaptive-strip".into());
+        if matches!(flag.as_str(), "--adaptive-strip" | "--sentence-summary") {
+            if toggles.insert(flag.clone(), ()).is_some() {
+                return Err(format!("repeated option: {flag}").into());
             }
-            adaptive_strip = true;
             continue;
         }
-        if flag == "--sentence-summary" {
-            if summary_flag_seen {
-                return Err("repeated option: --sentence-summary".into());
-            }
-            summary_flag_seen = true;
-            sentence_summary = true;
-            continue;
-        }
-        if !matches!(
-            flag.as_str(),
-            "--dict"
-                | "--gram"
-                | "--corpus"
-                | "--page-size"
-                | "--train"
-                | "--suggestion-size"
-                | "--rows"
-        ) || flags.contains_key(&flag)
-        {
+        if !VALUED.contains(&flag.as_str()) || flags.contains_key(&flag) {
             return Err(format!("unknown or repeated option: {flag}").into());
         }
         let value = args
@@ -283,6 +258,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .ok_or_else(|| format!("missing value: {flag}"))?;
         flags.insert(flag, value);
     }
+    let adaptive_strip = toggles.contains_key("--adaptive-strip");
+    let sentence_summary = toggles.contains_key("--sentence-summary");
     let size = |flag: &str, default| -> Result<usize, String> {
         flags.get(flag).map_or(Ok(default), |s| {
             s.parse::<usize>()
@@ -359,7 +336,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut input_keys = 0;
         let mut typed_without_commit = true;
         for c in case.input.chars() {
-            typed_without_commit &= engine.process(Key::Letter(c)).is_empty();
+            typed_without_commit &= engine.process(typing::key_of(c)).is_empty();
             input_keys += 1;
         }
         let expected = bench::normalize(case.expected);
@@ -367,7 +344,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         legacy.add(engine_index);
         ui.add(ui_index);
         let effective_page_size = if adaptive_strip {
-            strip_page_size(&engine)
+            typing::strip_page_size(&engine)
         } else {
             page_size
         };

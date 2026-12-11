@@ -88,6 +88,20 @@ impl Candidate {
         self.learned && !self.suppress_promotion && self.level >= crate::user::PROMOTE_LEVEL
     }
 
+    /// 学习与上下文使用的规范字形;没有简繁映射时就是显示文本。
+    pub(crate) fn learning_text(&self) -> &str {
+        self.learn_text.as_deref().unwrap_or(&self.text)
+    }
+
+    /// 合并另一条同文本候选丢掉的证据。分数与切分保持当前(更高分)那条,
+    /// 只把「词典/用户/完成度」这些用户看不见的事实取并集。
+    pub(crate) fn absorb_evidence(&mut self, other: &Self) {
+        self.trusted |= other.trusted;
+        self.learned |= other.learned;
+        self.freq = self.freq.max(other.freq);
+        self.level = self.level.max(other.level);
+    }
+
     /// 功能模块添加“整串上屏”候选的最小构造:一个区间覆盖整个原始输入,
     /// 上屏后组合结束。`quick` 保持 false,由模块按需改写。
     pub fn whole(raw_len: usize, text: impl Into<String>, score: f64) -> Self {

@@ -26,9 +26,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, BSTR, GUID, HSTRING, Interface, PCWSTR, Ref, Result, implement};
 
 use crate::apartment::ApartmentState;
-use crate::keys;
 use crate::log;
 use crate::service::{Shared, SharedClient, request_with};
+use lueying_win_keys as keys;
 
 const MENU_TOGGLE: u32 = 1;
 const MENU_PUNCT: u32 = 2;

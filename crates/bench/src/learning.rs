@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use lueying_core::{Engine, Fuzzy, Key};
+use lueying_core::{Engine, Fuzzy};
 use lueying_dict::Dictionary;
 use lueying_dict::gram::Gram;
 use lueying_rerank::Rerank;
@@ -16,6 +16,7 @@ use lueying_rerank::Rerank;
 use crate::bench;
 use crate::rerank::Models;
 use crate::shared::{self, Case};
+use crate::typing;
 
 const CORPUS: &str = include_str!("../../../dicts/eval-dev-v4.tsv");
 /// 目标数与最多扫描的用例数。
@@ -32,11 +33,7 @@ struct Rerankers {
 
 /// 在用例的上文里打完输入并跑完两档重排,返回答案名次(-1 表示不在候选里)。
 fn rank(engine: &mut Engine, models: &mut Rerankers, case: &Case, expected: &str) -> i64 {
-    engine.process(Key::Esc);
-    engine.set_context(case.context);
-    for c in case.input.chars() {
-        engine.process(Key::Letter(c));
-    }
+    typing::type_with_context(engine, case.context, case.input);
     shared::apply_rerank(engine, &mut models.four, &mut models.five, expected);
     shared::rank_of(engine, expected)
 }
@@ -51,7 +48,7 @@ fn choose(engine: &mut Engine, expected: &str) -> bool {
 }
 
 fn rate(part: usize, total: usize) -> f64 {
-    100.0 * part as f64 / total.max(1) as f64
+    shared::percent(part, total)
 }
 
 pub fn run(

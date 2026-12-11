@@ -55,17 +55,14 @@ pub fn draw_with_items(
     let body = Rect::from_xywh(0.5 * s, 0.5 * s, width - s, height - s);
     let radius = surface_radius(frame.spec.is_strip(), width, height, s);
     let glass = frame.surface == Surface::Glass;
-    // 材质背板上不透明色块会盖住材质,统一压成半透明。
-    let tint = |rgb: u32, alpha: u8| {
-        if glass {
-            Color::with_alpha(rgb, alpha)
-        } else {
-            Color::opaque(rgb)
-        }
-    };
     if glass {
         // 材质自带边缘,这里只留一道极淡的描边把轮廓点出来。
-        canvas.stroke_rrect(body, radius, s, tint(frame.palette.border_strong, 0x4d));
+        canvas.stroke_rrect(
+            body,
+            radius,
+            s,
+            tint(glass, frame.palette.border_strong, 0x4d),
+        );
     } else if frame.surface == Surface::Solid {
         canvas.shadow_rrect(
             Rect::from_xywh(2.0 * s, 3.0 * s, width - 4.0 * s, height - 6.0 * s),
@@ -128,18 +125,14 @@ pub fn draw_with_items(
         let grid = grid_rects(frame.spec, &frame.metrics, measure);
         for (cell, rect) in frame.spec.grid.iter().zip(&grid) {
             // 网格候选没有序号与注音;文字收进单元矩形,超宽按矩形截断。
-            let text = ellipsize(
-                &cell.text,
-                rect.width() - 8.0 * s,
-                frame.metrics.text,
-                measure,
-            );
+            let text_rect = grid_text_rect(*rect, s);
+            let text = ellipsize(&cell.text, text_rect.width(), frame.metrics.text, measure);
             canvas.text(
                 &text,
-                crate::paint::Point::new(rect.left + 8.0 * s, rect.center_y()),
+                crate::paint::Point::new(text_rect.left, text_rect.center_y()),
                 frame.metrics.text,
                 Color::opaque(frame.palette.text),
-                Some(rect.width() - 8.0 * s),
+                Some(text_rect.width()),
             );
         }
     }
@@ -165,8 +158,16 @@ pub fn draw_with_items(
         } else {
             (0x40, 0xbb)
         };
-        canvas.fill_rrect(track, radius, tint(frame.palette.text_tertiary, track_a));
-        canvas.fill_rrect(thumb, radius, tint(frame.palette.text_tertiary, thumb_a));
+        canvas.fill_rrect(
+            track,
+            radius,
+            tint(glass, frame.palette.text_tertiary, track_a),
+        );
+        canvas.fill_rrect(
+            thumb,
+            radius,
+            tint(glass, frame.palette.text_tertiary, thumb_a),
+        );
     }
 
     // 条尾箭头:悬停底色 + 矢量折线;展开且有滚动条时缩成顶帽里的小箭头,
@@ -194,7 +195,11 @@ pub fn draw_with_items(
                 Color::with_alpha(frame.palette.border, if frame.chev { 0x66 } else { 0x38 }),
             );
         } else if frame.chev {
-            canvas.fill_rrect(rect, rect.height() * 0.5, tint(frame.palette.border, 0x4d));
+            canvas.fill_rrect(
+                rect,
+                rect.height() * 0.5,
+                tint(glass, frame.palette.border, 0x4d),
+            );
         }
         if !arrow {
             return;
@@ -219,14 +224,19 @@ pub fn draw_with_items(
             Color::with_alpha(frame.palette.text_secondary, alpha),
             1.6 * s,
         );
-        let turn = if frame.spec.expand {
-            std::f32::consts::PI
-        } else {
-            0.0
-        };
-        let [a, b, c] = chevron_points_turn(glyph, turn, s);
+        let [a, b, c] = chevron_points_turn(glyph, chevron_turn(frame.spec.expand), s);
         canvas.line(a, b, width, color);
         canvas.line(b, c, width, color);
+    }
+}
+
+/// 材质背板上的不透明色块会盖住材质:玻璃面统一压成半透明,实底面保持不透明。
+/// 整张画布的底色、悬停与控件都走这一份判定。
+fn tint(glass: bool, rgb: u32, alpha: u8) -> Color {
+    if glass {
+        Color::with_alpha(rgb, alpha)
+    } else {
+        Color::opaque(rgb)
     }
 }
 
@@ -301,23 +311,17 @@ fn draw_cell(
     if selected {
         draw_selection(canvas, frame, rect, glass);
     } else if hovered {
-        let hover = if glass {
-            Color::with_alpha(frame.palette.hover, 0x66)
-        } else {
-            Color::opaque(frame.palette.hover)
-        };
-        canvas.fill_rrect(rect, rect.height() * 0.5, hover);
+        canvas.fill_rrect(
+            rect,
+            rect.height() * 0.5,
+            tint(glass, frame.palette.hover, 0x66),
+        );
     }
-    let budget = (rect.width() - 2.0 * GRID_TEXT_PAD * s).max(1.0);
-    let shown = ellipsize(text, budget, frame.metrics.text, measure);
+    let text_rect = grid_text_rect(rect, s);
+    let shown = ellipsize(text, text_rect.width(), frame.metrics.text, measure);
     canvas.text_centered(
         &shown,
-        Rect::from_xywh(
-            rect.left + GRID_TEXT_PAD * s,
-            rect.top,
-            budget,
-            rect.height(),
-        ),
+        text_rect,
         frame.metrics.text,
         Color::opaque(if selected {
             frame.palette.selected_text
@@ -339,17 +343,14 @@ fn draw_item(
     glass: bool,
 ) {
     let s = frame.metrics.scale();
-    let tint = |rgb: u32, alpha: u8| {
-        if glass {
-            Color::with_alpha(rgb, alpha)
-        } else {
-            Color::opaque(rgb)
-        }
-    };
     if item.selected {
         draw_selection(canvas, frame, rect, glass);
     } else if frame.hover == Some(index) {
-        canvas.fill_rrect(rect, rect.height() * 0.5, tint(frame.palette.hover, 0x66));
+        canvas.fill_rrect(
+            rect,
+            rect.height() * 0.5,
+            tint(glass, frame.palette.hover, 0x66),
+        );
     }
     canvas.text(
         &format!("{}", index + 1),

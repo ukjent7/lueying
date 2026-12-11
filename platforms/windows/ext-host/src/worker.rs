@@ -107,6 +107,7 @@ pub fn run(inbox: Receiver<ToHost>, out: Outbound, pending: Pending) -> i32 {
             host.handle(message);
         }
         let now = Instant::now();
+        host.pending.expire(now);
         if now >= next_consent {
             next_consent = now + CONSENT;
             let stamp = consent_fingerprint();
@@ -189,13 +190,15 @@ impl Host {
     fn reload(&mut self) {
         #[cfg(windows)]
         self.hotkey.reset();
+        // 旧运行期里的调用已经作废,等不到应答的条目当场结算。
+        self.pending.cancel_all("扩展运行期重建");
         let (runtime, skipped) = self.load();
         self.runtime = runtime;
         self.skipped = skipped;
         self.reported = None;
         self.last_metrics = None;
         // 换扩展后旧外观作废:先清空效果,等新扩展的补丁。
-        self.out.send(&ToServer::Patch {
+        let _ = self.out.send(&ToServer::Patch {
             seq: self.last_seq,
             patch: None,
         });
@@ -303,7 +306,7 @@ impl Host {
             .runtime
             .as_mut()
             .and_then(|runtime| runtime.dispatch(&scene, to.as_deref()));
-        self.out.send(&ToServer::Patch { seq, patch });
+        let _ = self.out.send(&ToServer::Patch { seq, patch });
     }
 
     /// 轮询目录热重载与空闲卸载;运行期出错时只报一次。
@@ -325,7 +328,7 @@ impl Host {
             }
         }
         if removed > 0 {
-            self.out.send(&ToServer::Patch {
+            let _ = self.out.send(&ToServer::Patch {
                 seq: self.last_seq,
                 patch: None,
             });
@@ -354,7 +357,7 @@ impl Host {
             .unwrap_or_default();
         titles.sort();
         if titles != self.titles {
-            self.out.send(&ToServer::Titles {
+            let _ = self.out.send(&ToServer::Titles {
                 commands: titles.clone(),
             });
             self.titles = titles;

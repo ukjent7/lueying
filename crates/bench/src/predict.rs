@@ -15,19 +15,12 @@ use std::sync::{Arc, RwLock};
 use lueying_core::{Config, Engine, UserDict, set_sim_now};
 use lueying_dict::Dictionary;
 
-use crate::shared;
+use crate::shared::{self, value};
 
 /// 切词时一个词最多几个字;更长短语留给整句，不作为下一词建议。
 const MAX_WORD: usize = 4;
 /// 训练遍数:两遍后转移层级达到联想门槛。
 const TRAIN_PASSES: usize = 2;
-
-fn value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    args.iter()
-        .position(|a| a == flag)
-        .and_then(|at| args.get(at + 1))
-        .map(String::as_str)
-}
 
 fn values<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
     args.iter()
@@ -119,11 +112,7 @@ fn pairs(case: &shared::Case<'_>, keys: &HashMap<String, (String, u64)>) -> Vec<
 }
 
 fn read_cases(path: &str) -> Vec<shared::Case<'static>> {
-    let Ok(body) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let leaked: &'static str = Box::leak(body.into_boxed_str());
-    shared::cases(leaked).0
+    shared::load_cases(path).map_or_else(|_| Vec::new(), |(cases, _)| cases)
 }
 
 pub fn run(args: &[String]) -> i32 {
@@ -213,19 +202,18 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
     }
-    let pct = |part: usize, whole: usize| 100.0 * part as f64 / whole.max(1) as f64;
     let mut out = format!(
         "# 上屏后联想与按键节省\n\n训练 {} 句 / 测试 {} 句,{pair_count} 个相邻词对;切词最长 {MAX_WORD} 字。\n\n| 指标 | 数值 |\n|---|---:|\n| 建议命中 P@1 | {:.1}% |\n| 建议命中 P@3 | {:.1}% |\n| 建议命中 P@5 | {:.1}% |\n| 继续打完整拼音 | {} 键 |\n| 接受 P@1 建议 | {} 键 |\n| 接受 P@5 建议 | {} 键 |\n| P@1 按键节省 | {:.1}% |\n| P@5 按键节省 | {:.1}% |\n| 无建议词对 | {} 对 |\n",
         train.len(),
         test.len().min(limit),
-        pct(hit1, pair_count),
-        pct(hit3, pair_count),
-        pct(hit5, pair_count),
+        shared::percent(hit1, pair_count),
+        shared::percent(hit3, pair_count),
+        shared::percent(hit5, pair_count),
         baseline_keys,
         baseline_keys - saved_top1,
         baseline_keys - saved_top5,
-        pct(saved_top1, baseline_keys),
-        pct(saved_top5, baseline_keys),
+        shared::percent(saved_top1, baseline_keys),
+        shared::percent(saved_top5, baseline_keys),
         no_suggestion,
     );
     out.push_str("\n> 建议栏内命中按一次按键上屏计;未命中时按继续打完整拼音计。训练只构造用户词序与读音键，不读上屏链路。\n");

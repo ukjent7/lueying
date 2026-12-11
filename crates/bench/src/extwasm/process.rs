@@ -16,7 +16,7 @@ use lueying_ext::host::ConsentBook;
 use crate::extwasm::harness::{
     ACCENT_A, ACCENT_B, command_manifest, fixture_a, fixture_b, raw_manifest, write_pack,
 };
-use crate::harness::{Temp, push};
+use crate::harness::Temp;
 
 /// 测试包的 id。
 const PACK: &str = "loopdemo";
@@ -27,12 +27,7 @@ const CALL_LIMIT: Duration = Duration::from_millis(50);
 pub fn run(report: &mut String) -> usize {
     let mut checks: Vec<(&'static str, bool, String)> = Vec::new();
     let Some(fixture) = fixture_a() else {
-        push(
-            &mut checks,
-            "扩展宿主进程 E2E 有组件测试客人",
-            true,
-            "缺 LUEYING_FIXTURE_WASM,跳过".into(),
-        );
+        check! {checks, "扩展宿主进程 E2E 有组件测试客人", true, "缺 LUEYING_FIXTURE_WASM,跳过".into()}
         return crate::harness::write(report, "扩展宿主进程", checks);
     };
     let temp = Temp::new("ext-host");
@@ -72,23 +67,11 @@ pub fn run(report: &mut String) -> usize {
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    push(
-        &mut checks,
-        "宿主进程加载包并上报命令标题",
-        loaded,
-        format!("titles={:?}", link.titles()),
-    );
-
+    check! {checks, "宿主进程加载包并上报命令标题", loaded, format!("titles={:?}", link.titles())}
     // 2. 正常时补丁能回来,并且是当前序号。
     let seq = link.submit_scene(SceneIn::default());
     let patch = wait_patch(&link, Duration::from_secs(10), Some(seq));
-    push(
-        &mut checks,
-        "正常外观补丁回到服务端",
-        patch.as_ref().is_some_and(|(got, _)| *got == seq),
-        format!("seq={seq} patch={patch:?}"),
-    );
-
+    check! {checks, "正常外观补丁回到服务端", patch.as_ref().is_some_and(|(got, _)| *got == seq), format!("seq={seq} patch={patch:?}")}
     // 3. 扩展死循环:宿主派发被卡住。
     link.invoke(&format!("{PACK}.spin"), "e2e");
     std::thread::sleep(Duration::from_millis(300));
@@ -101,24 +84,14 @@ pub fn run(report: &mut String) -> usize {
     });
     link.publish_candidates(CandidateState::default());
     let calls = started.elapsed();
-    push(
-        &mut checks,
-        "宿主死循环时服务端调用立即返回",
-        calls < CALL_LIMIT,
-        format!("提交+上下文+候选 耗时 {calls:?}(上限 {CALL_LIMIT:?})"),
-    );
+    check! {checks, "宿主死循环时服务端调用立即返回", calls < CALL_LIMIT, format!("提交+上下文+候选 耗时 {calls:?}(上限 {CALL_LIMIT:?})")}
     // 宿主忙时外观直接跳过(回空补丁),或干脆没有回应;两种都不能带主题色。
     let stuck = wait_patch(&link, PATCH_WAIT, None);
     let accent = stuck
         .as_ref()
         .and_then(|(_, patch)| patch.as_ref())
         .and_then(|patch| patch.accent);
-    push(
-        &mut checks,
-        "宿主死循环时没有外观主题色回来,候选窗照常",
-        accent.is_none(),
-        format!("seq={seq} patch={stuck:?}"),
-    );
+    check! {checks, "宿主死循环时没有外观主题色回来,候选窗照常", accent.is_none(), format!("seq={seq} patch={stuck:?}")}
     private_routing(&mut checks);
     crate::harness::write(report, "扩展宿主进程", checks)
 }
@@ -127,12 +100,7 @@ pub fn run(report: &mut String) -> usize {
 /// 私密使用之前收不到,确认之后才收到。外观主题色区分两个包:A 只有不联网的包、B 是联网包。
 fn private_routing(checks: &mut Vec<(&'static str, bool, String)>) {
     let (Some(plain_wasm), Some(net_wasm)) = (fixture_a(), fixture_b()) else {
-        push(
-            checks,
-            "私密路由有两个组件测试客人",
-            true,
-            "缺 LUEYING_FIXTURE_WASM / LUEYING_FIXTURE_B_WASM,跳过".into(),
-        );
+        check! {checks, "私密路由有两个组件测试客人", true, "缺 LUEYING_FIXTURE_WASM / LUEYING_FIXTURE_B_WASM,跳过".into()}
         return;
     };
     let temp = Temp::new("ext-private");
@@ -158,14 +126,14 @@ fn private_routing(checks: &mut Vec<(&'static str, bool, String)>) {
     );
     let order = vec!["plain".to_string(), "net".to_string()];
     let Ok(net_manifest) = lueying_ext::host::manifest_at(&net) else {
-        push(checks, "私密路由的联网包清单可读", false, String::new());
+        check! {checks, "私密路由的联网包清单可读", false, String::new()}
         return;
     };
     let mut book = ConsentBook::default();
     if book.approve(&net, &net_manifest, 1).is_err()
         || book.save(&root.join("consent.json")).is_err()
     {
-        push(checks, "私密路由的同意记录写入", false, String::new());
+        check! {checks, "私密路由的同意记录写入", false, String::new()}
         return;
     }
     let exe = std::env::current_exe().unwrap_or_default();
@@ -191,36 +159,16 @@ fn private_routing(checks: &mut Vec<(&'static str, bool, String)>) {
     if book.set_private(&net, &net_manifest, true).is_err()
         || book.save(&root.join("consent.json")).is_err()
     {
-        push(checks, "私密确认写入", false, String::new());
+        check! {checks, "私密确认写入", false, String::new()}
         return;
     }
     link.set_config(order.clone(), Vec::new(), false, recipients(&book));
     let confirmed = scene_accent(&link, private_scene);
 
-    push(
-        checks,
-        "普通场景两个外观都收到",
-        normal == Some(ACCENT_B),
-        format!("{normal:?}"),
-    );
-    push(
-        checks,
-        "私密场景到达不联网扩展",
-        private == Some(ACCENT_A),
-        format!("{private:?}"),
-    );
-    push(
-        checks,
-        "私密场景不到达未确认私密使用的联网扩展",
-        private != Some(ACCENT_B),
-        format!("{private:?}"),
-    );
-    push(
-        checks,
-        "确认私密使用后私密场景到达联网扩展",
-        confirmed == Some(ACCENT_B),
-        format!("{confirmed:?}"),
-    );
+    check! {checks, "普通场景两个外观都收到", normal == Some(ACCENT_B), format!("{normal:?}")}
+    check! {checks, "私密场景到达不联网扩展", private == Some(ACCENT_A), format!("{private:?}")}
+    check! {checks, "私密场景不到达未确认私密使用的联网扩展", private != Some(ACCENT_B), format!("{private:?}")}
+    check! {checks, "确认私密使用后私密场景到达联网扩展", confirmed == Some(ACCENT_B), format!("{confirmed:?}")}
 }
 
 /// 提交一帧场景并等它的补丁,返回主题色;补丁超过新鲜期会被丢弃,所以超时后重交。

@@ -19,20 +19,14 @@ use lueying_dict::gram::Gram;
 use lueying_rerank::Rerank;
 
 use crate::bench;
-use crate::rerank;
-use crate::shared;
+use crate::rerank::{self, Models};
+use crate::shared::{self, value};
+use crate::typing;
 
 const DEV: &str = include_str!("../../../dicts/eval-dev-v4.tsv");
 const CLOCK_TICKS_PER_SEC: f64 = 100.0;
 const DEFAULT_ROUNDS: usize = 6;
 const DEFAULT_CASES: usize = 300;
-
-fn value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    args.iter()
-        .position(|a| a == flag)
-        .and_then(|at| args.get(at + 1))
-        .map(String::as_str)
-}
 
 /// 本线程到目前为止的 CPU 时间(毫秒)。
 ///
@@ -85,27 +79,35 @@ fn thread_cpu_clock_ms() -> Option<f64> {
     None
 }
 
+/// 探针的共用输入:主词典 + 可选搭配表 + 两档模型。
+type ProbeInputs = (Arc<Dictionary>, Option<Arc<Gram>>, Models);
+
+/// `latency-probe` 与 `keys` 的共用输入。
+fn probe_inputs(args: &[String], dict_path: &str) -> Result<ProbeInputs, String> {
+    let dict =
+        shared::load_dict(args).map_err(|error| format!("词典加载失败 {dict_path}: {error}"))?;
+    let gram = shared::gram_of(args);
+    let dir = value(args, "--rerank-dir").unwrap_or_default();
+    let models = shared::models_of(args)?.ok_or_else(|| format!("模型加载失败 {dir}"))?;
+    Ok((dict, gram, models))
+}
+
 /// 被测的一次运行:加载模型之后,逐条跑产品链路(8M 与 25M 两档重排),报告这段的线程 CPU 时间。
 pub fn probe(args: &[String]) -> i32 {
-    let (Some(dict_path), Some(rerank_dir)) = (value(args, "--dict"), value(args, "--rerank-dir"))
-    else {
+    let (Some(dict_path), Some(_)) = (value(args, "--dict"), value(args, "--rerank-dir")) else {
         eprintln!("latency-probe 需要 --dict 与 --rerank-dir");
         return 2;
     };
     let cases = value(args, "--cases")
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_CASES);
-    let Ok((dict, _)) = Dictionary::from_path(Path::new(dict_path)) else {
-        eprintln!("词典加载失败 {dict_path}");
-        return 2;
+    let (dict, gram, models) = match probe_inputs(args, dict_path) {
+        Ok(inputs) => inputs,
+        Err(error) => {
+            eprintln!("{error}");
+            return 2;
+        }
     };
-    let gram =
-        value(args, "--gram").and_then(|path| Gram::open(Path::new(path)).ok().map(Arc::new));
-    let Ok(models) = rerank::load(Path::new(rerank_dir)) else {
-        eprintln!("模型加载失败 {rerank_dir}");
-        return 2;
-    };
-    let dict = Arc::new(dict);
     let mut engine = bench::make_engine(&dict, &gram, Fuzzy::auto());
     engine.set_learning(false);
     let mut four = Rerank::new(&models.four);
@@ -116,15 +118,7 @@ pub fn probe(args: &[String]) -> i32 {
         return 2;
     };
     for case in &picked {
-        engine.process(Key::Esc);
-        if case.context.is_empty() {
-            engine.clear_context();
-        } else {
-            engine.set_context(case.context);
-        }
-        for c in case.input.chars() {
-            engine.process(Key::Letter(c));
-        }
+        typing::type_fresh(&mut engine, case.context, case.input);
         let expected = bench::normalize(case.expected);
         shared::apply_rerank(&mut engine, &mut four, &mut five, &expected);
     }
@@ -155,6 +149,11 @@ fn measure(bin: &str, args: &[String]) -> Result<f64, String> {
                 String::from_utf8_lossy(&output.stderr).trim()
             )
         })
+}
+
+/// 报告单元格:统一两位小数。
+fn show(ms: f64) -> String {
+    format!("{ms:.2}")
 }
 
 fn median(values: &mut [f64]) -> f64 {
@@ -215,8 +214,7 @@ pub fn run(args: &[String]) -> i32 {
 /// 上下文,这样上屏后的前缀缓存与候选续跑能跨句复用;对照改前/改后时只看同一
 /// 语料、同一模型与同一门控。
 pub fn keys(args: &[String]) -> i32 {
-    let (Some(dict_path), Some(rerank_dir)) = (value(args, "--dict"), value(args, "--rerank-dir"))
-    else {
+    let (Some(dict_path), Some(_)) = (value(args, "--dict"), value(args, "--rerank-dir")) else {
         eprintln!("keys 需要 --dict 与 --rerank-dir(可选 --gram、--corpus、--cases)");
         return 2;
     };
@@ -224,23 +222,16 @@ pub fn keys(args: &[String]) -> i32 {
     let limit = value(args, "--cases")
         .and_then(|text| text.parse().ok())
         .unwrap_or(usize::MAX);
-    let Ok((dict, _)) = Dictionary::from_path(Path::new(dict_path)) else {
-        eprintln!("词典加载失败 {dict_path}");
+    let (dict, gram, models) = match probe_inputs(args, dict_path) {
+        Ok(inputs) => inputs,
+        Err(error) => {
+            eprintln!("{error}");
+            return 2;
+        }
+    };
+    let Some((cases, malformed)) = shared::cases_or_exit(corpus_path) else {
         return 2;
     };
-    let gram =
-        value(args, "--gram").and_then(|path| Gram::open(Path::new(path)).ok().map(Arc::new));
-    let Ok(models) = rerank::load(Path::new(rerank_dir)) else {
-        eprintln!("模型加载失败 {rerank_dir}");
-        return 2;
-    };
-    let Ok(body) = std::fs::read_to_string(corpus_path) else {
-        eprintln!("读语料失败 {corpus_path}");
-        return 2;
-    };
-    let leaked: &'static str = Box::leak(body.into_boxed_str());
-    let (cases, malformed) = shared::cases(leaked);
-    let dict = Arc::new(dict);
     let mut engine = bench::make_engine(&dict, &gram, Fuzzy::auto());
     engine.set_learning(false);
     if let Some(context) = cases.iter().find(|case| !case.context.is_empty()) {
@@ -266,7 +257,7 @@ pub fn keys(args: &[String]) -> i32 {
         for c in case.input.chars() {
             let cpu_before = thread_cpu_ms().unwrap_or(0.0);
             let started = Instant::now();
-            engine.process(Key::Letter(c));
+            engine.process(typing::key_of(c));
             let core = started.elapsed().as_secs_f64() * 1000.0;
             let cpu_after_engine = thread_cpu_ms().unwrap_or(cpu_before);
             let mut eight = 0.0;
@@ -323,44 +314,36 @@ pub fn keys(args: &[String]) -> i32 {
         "# 逐键延迟({corpus_path})\n\n{} 句(坏行 {malformed}),学习关闭;句间保留已上屏上下文。\n\n| 指标 | 引擎墙钟 | 8M 墙钟 | 合计墙钟 | 引擎 CPU | 8M CPU | 合计 CPU |\n|---|---:|---:|---:|---:|---:|---:|\n",
         total
     );
-    let (p50_core, p50_eight, p50_total) = (
-        shared::pct(&mut core_ms.clone(), 50.0),
-        shared::pct(&mut eight_ms.clone(), 50.0),
-        shared::pct(&mut total_ms.clone(), 50.0),
-    );
-    let (p95_core, p95_eight, p95_total) = (
-        shared::pct(&mut core_ms.clone(), 95.0),
-        shared::pct(&mut eight_ms.clone(), 95.0),
-        shared::pct(&mut total_ms.clone(), 95.0),
-    );
-    let (p99_core, p99_eight, p99_total) = (
-        shared::pct(&mut core_ms.clone(), 99.0),
-        shared::pct(&mut eight_ms.clone(), 99.0),
-        shared::pct(&mut total_ms.clone(), 99.0),
-    );
-    let (c50_core, c50_eight, c50_total) = (
-        shared::pct(&mut core_cpu, 50.0),
-        shared::pct(&mut eight_cpu, 50.0),
-        shared::pct(&mut total_cpu, 50.0),
-    );
-    let (c95_core, c95_eight, c95_total) = (
-        shared::pct(&mut core_cpu, 95.0),
-        shared::pct(&mut eight_cpu, 95.0),
-        shared::pct(&mut total_cpu, 95.0),
-    );
-    let (c99_core, c99_eight, c99_total) = (
-        shared::pct(&mut core_cpu, 99.0),
-        shared::pct(&mut eight_cpu, 99.0),
-        shared::pct(&mut total_cpu, 99.0),
-    );
+    // 四列 × 三个分位:各列排序一次,按行输出。
+    let wall = [
+        shared::triptych(&core_ms),
+        shared::triptych(&eight_ms),
+        shared::triptych(&total_ms),
+    ];
+    let cpu = [
+        shared::triptych(&core_cpu),
+        shared::triptych(&eight_cpu),
+        shared::triptych(&total_cpu),
+    ];
+    for (row, at) in [("p50", 0), ("p95", 1), ("p99", 2)] {
+        let [(w0, w1, w2), (c0, c1, c2)] = [wall[at], cpu[at]];
+        let _ = writeln!(
+            out,
+            "| {row} | {} | {} | {} | {} | {} | {} |",
+            show(w0),
+            show(w1),
+            show(w2),
+            show(c0),
+            show(c1),
+            show(c2)
+        );
+    }
     let total_wall: f64 = total_ms.iter().sum();
     let _ = writeln!(
         out,
-        "| p50 | {p50_core:.2} | {p50_eight:.2} | {p50_total:.2} | {c50_core:.2} | {c50_eight:.2} | {c50_total:.2} |\n| p95 | {p95_core:.2} | {p95_eight:.2} | {p95_total:.2} | {c95_core:.2} | {c95_eight:.2} | {c95_total:.2} |\n| p99 | {p99_core:.2} | {p99_eight:.2} | {p99_total:.2} | {c99_core:.2} | {c99_eight:.2} | {c99_total:.2} |\n\n按键 {} 个,P@1 {}/{} = {:.1}%。合计墙钟 {total_wall:.1} ms。",
+        "\n按键 {} 个,P@1 {top1}/{total} = {:.1}%。合计墙钟 {total_wall:.1} ms。",
         total_ms.len(),
-        top1,
-        total,
-        100.0 * top1 as f64 / total.max(1) as f64,
+        shared::percent(top1, total),
     );
     let _ = std::fs::create_dir_all("target/bench");
     let _ = std::fs::write("target/bench/keys.tsv", rows);
@@ -405,8 +388,7 @@ pub fn prefix(args: &[String]) -> i32 {
         eprintln!("读语料失败 {corpus_path}");
         return 2;
     };
-    let leaked: &'static str = Box::leak(body.into_boxed_str());
-    let (cases, _) = shared::cases(leaked);
+    let (cases, _) = shared::cases(Box::leak(body.into_boxed_str()));
     let mut text = String::new();
     for case in &cases {
         let expected = bench::normalize(case.expected);

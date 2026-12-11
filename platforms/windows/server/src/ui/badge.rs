@@ -301,7 +301,7 @@ fn start_anchor(s: &mut BadgeHud, hud: ModeHud, now: f64) {
     } else {
         window_rect(info.hwndFocus)
     };
-    let session_pid = (s.state.active.load(Ordering::Relaxed) >> 32) as u32;
+    let session_pid = (s.state.active.get() >> 32) as u32;
     // 组句光标就是候选窗正在用的那一份。焦点控件的窗口矩形经常包不住它，
     // 再滤掉就会掉到屏幕中间。
     let session_caret = hud
@@ -418,7 +418,7 @@ fn placement(state: &State, window: usize, caret: Option<Rect>) -> Option<(Rect,
         ),
         |(l, t, r, b)| (l + (r - l) / 2, t + (b - t) / 2),
     );
-    let host_pid = (state.active.load(Ordering::Relaxed) >> 32) as u32;
+    let host_pid = (state.active.get() >> 32) as u32;
     if place::foreground_fullscreen_at(anchor.0, anchor.1, host_pid) {
         return None;
     }

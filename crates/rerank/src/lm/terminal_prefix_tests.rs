@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+use super::fixtures::bits;
 use super::*;
 
 // 固定 03b3b5d 的物化恢复；只适配私有终末行参数和 Prefix 新字段。
@@ -67,10 +68,6 @@ fn materialized_resume<'a>(
         },
         run.cumulative[taken - 1],
     )
-}
-
-fn bits(values: &[f32]) -> Vec<u32> {
-    values.iter().map(|value| value.to_bits()).collect()
 }
 
 fn equal_runs(actual: &TailRun, expected: &TailRun) {
@@ -145,23 +142,50 @@ fn check_continuations(model: &SentenceModel, prefix_rows: usize, original_rows:
     }
 }
 
-#[test]
-fn segmented_terminal_prefix_preserves_complete_continuations() {
-    for width in [4, 12, 64] {
-        for heads in [1, 2] {
-            for layers in [0, 1, 3] {
+fn continuation_sweep(
+    widths: &[usize],
+    heads: &[usize],
+    layers: &[usize],
+    shapes: &[(usize, usize)],
+) {
+    for &width in widths {
+        for &heads in heads {
+            for &layers in layers {
                 for quantized in [false, true] {
                     let model =
                         super::prefix_final_row_tests::model(width, heads, layers, quantized);
-                    for prefix in [1, 4, 12] {
-                        for original in [1, 3, 8] {
-                            check_continuations(&model, prefix, original);
-                        }
+                    for &(prefix, original) in shapes {
+                        check_continuations(&model, prefix, original);
                     }
                 }
             }
         }
     }
+}
+
+#[test]
+fn segmented_terminal_prefix_preserves_complete_continuations() {
+    // Widths that exercise a single lane, an odd split and a multi-lane row; the wide sweep below
+    // stays release-budget so the default suite keeps its fraction of a second.
+    let shapes = [
+        (1, 1),
+        (1, 3),
+        (1, 8),
+        (4, 1),
+        (4, 3),
+        (4, 8),
+        (12, 1),
+        (12, 3),
+        (12, 8),
+    ];
+    continuation_sweep(&[4, 12], &[1, 2], &[0, 1, 3], &shapes);
+}
+
+#[test]
+#[ignore = "宽模型 release 预算扫描:64/192/768 宽在 debug 下要几十秒"]
+fn wide_segmented_terminal_prefix_preserves_complete_continuations() {
+    let shapes = [(1, 1), (4, 3), (12, 8)];
+    continuation_sweep(&[64, 192, 768], &[1, 2], &[0, 1], &shapes);
 }
 
 #[test]

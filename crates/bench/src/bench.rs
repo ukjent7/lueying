@@ -26,37 +26,14 @@ use lueying_dict::Dictionary;
 use lueying_dict::gram::Gram;
 use lueying_dict::syllables::is_syllable;
 
+use crate::typing::Score;
+
+pub(crate) use crate::typing::{eval_texts, matches_normalized, normalize};
+
 const LONG_TERM_WORDS: usize = 60;
 const LONG_TERM_ROUNDS: usize = 6;
 /// 长期学习从主词典高频词里选可学会的歧义词;准确率套件仍用外部语料。
 const LEARN_WORD_LIMIT: usize = 2000;
-
-#[derive(Clone, Copy, Default)]
-struct Score {
-    total: usize,
-    top1: usize,
-    top5: usize,
-}
-
-impl Score {
-    fn add(&mut self, rank: Option<usize>) {
-        self.total += 1;
-        if rank == Some(0) {
-            self.top1 += 1;
-        }
-        if rank.is_some_and(|i| i < 5) {
-            self.top5 += 1;
-        }
-    }
-
-    fn top1_rate(self) -> f64 {
-        self.top1 as f64 * 100.0 / self.total.max(1) as f64
-    }
-
-    fn top5_rate(self) -> f64 {
-        self.top5 as f64 * 100.0 / self.total.max(1) as f64
-    }
-}
 
 struct Miss {
     typed: String,
@@ -66,22 +43,20 @@ struct Miss {
     alternatives: Vec<String>,
 }
 
-/// 与 rime-schema-compare 对齐的同义写法归一化。
-fn normalize_char(c: char) -> char {
-    match c {
-        '她' | '它' => '他',
-        '地' | '得' => '的',
-        _ => c,
+impl Miss {
+    /// 一次未命中:期望、当前首选与候选前 8 条(判断是分词、词频还是模糊扩展)。
+    fn new(typed: &str, want: &str, cands: &[&str]) -> Self {
+        Self {
+            typed: typed.to_string(),
+            want: want.to_string(),
+            got: cands.first().copied().unwrap_or_default().to_string(),
+            alternatives: cands
+                .iter()
+                .take(8)
+                .map(|text| (*text).to_string())
+                .collect(),
+        }
     }
-}
-
-pub(crate) fn normalize(text: &str) -> String {
-    text.chars().map(normalize_char).collect()
-}
-
-/// 期望已归一化时逐字比较,避免给每条候选分配一个 String。
-pub(crate) fn matches_normalized(candidate: &str, expected: &str) -> bool {
-    candidate.chars().map(normalize_char).eq(expected.chars())
 }
 
 /// 两列 `输入<TAB>期望`,跳过注释与空行。
@@ -239,33 +214,16 @@ fn run_suite(
     for (typed, want) in corpus {
         engine.process(Key::Esc);
         engine.clear_context();
-        for c in typed.chars() {
-            engine.process(Key::Letter(c));
-        }
+        crate::typing::type_input(&mut engine, typed);
         let cands = eval_texts(&engine);
         let want_norm = normalize(want);
         let rank = cands.iter().position(|c| matches_normalized(c, &want_norm));
-        score.add(rank);
+        score.add(rank.map_or(-1, |at| at as i64));
         if rank != Some(0) && misses.len() < 5 {
-            misses.push(Miss {
-                typed: typed.clone(),
-                want: want.clone(),
-                got: cands.first().copied().unwrap_or_default().to_string(),
-                alternatives: cands.iter().take(8).copied().map(str::to_string).collect(),
-            });
+            misses.push(Miss::new(typed, want, &cands));
         }
     }
     (score, misses)
-}
-
-/// 准确率只统计中文候选:表情、符号与英文直通项不占前五名额。
-pub(crate) fn eval_texts(engine: &Engine) -> Vec<&str> {
-    engine
-        .candidates_detailed()
-        .iter()
-        .filter(|cand| !cand.no_learn && !cand.quick)
-        .map(|cand| cand.text.as_str())
-        .collect()
 }
 
 /// 翻到候选所在页并点选;用于模拟用户纠正。
@@ -306,19 +264,12 @@ fn long_term(
         for (typed, want) in corpus {
             engine.process(Key::Esc);
             engine.clear_context();
-            for c in typed.chars() {
-                engine.process(Key::Letter(c));
-            }
+            crate::typing::type_input(&mut engine, typed);
             let cands = eval_texts(&engine);
             let rank = cands.iter().position(|c| *c == want.as_str());
-            score.add(rank);
+            score.add(rank.map_or(-1, |at| at as i64));
             if round == 1 && rank != Some(0) {
-                stuck.push(Miss {
-                    typed: typed.clone(),
-                    want: want.clone(),
-                    got: cands.first().copied().unwrap_or_default().to_string(),
-                    alternatives: cands.into_iter().take(8).map(str::to_string).collect(),
-                });
+                stuck.push(Miss::new(typed, want, &cands));
             }
             if !pick(&mut engine, want) {
                 engine.process(Key::Esc);
@@ -340,9 +291,7 @@ fn ambiguous_corpus(
     let mut out = Vec::new();
     for (typed, want) in corpus {
         engine.process(Key::Esc);
-        for c in typed.chars() {
-            engine.process(Key::Letter(c));
-        }
+        crate::typing::type_input(&mut engine, typed);
         let rank = eval_texts(&engine).iter().position(|c| *c == want.as_str());
         if rank.is_some_and(|i| i > 0 && i < 40) {
             out.push((typed.clone(), want.clone()));
@@ -391,6 +340,30 @@ fn misses_titled(text: &mut String, title: &str, misses: &[Miss]) {
             miss.alternatives.join(" / ")
         );
     }
+}
+
+/// 一份语料的固定三档表格与未命中示例;`base` 是首行标签(难例表叫「引擎原序」)。
+fn section(
+    text: &mut String,
+    title: &str,
+    base: &str,
+    gram: bool,
+    scores: (Score, Score, Score),
+    miss: &[Miss],
+) {
+    let _ = write!(
+        text,
+        "\n## {title}\n\n| 配置 | top-1 | top-5 | 样本 |\n|---|---|---|---|\n"
+    );
+    row(text, base, scores.0);
+    row(text, "模糊自动/语法关", scores.1);
+    let default = if gram {
+        "当前默认(模糊自动/语法开)"
+    } else {
+        "当前默认(模糊自动/无语法模型)"
+    };
+    row(text, default, scores.2);
+    misses(text, miss);
 }
 
 fn change(before: Score, after: Score) -> (f64, f64) {
@@ -534,75 +507,50 @@ pub fn run(
         "跨 CI 对比同一张表即可量化改动。判定沿用 rime-schema-compare 的归一化:",
         "其它→其他、他/她/它→他、的/地/得→的。神经重排另见同次 E2E 的「神经重排」节。\n\n"
     ));
-    text.push_str("## 词级(外部微软词表)\n\n| 配置 | top-1 | top-5 | 样本 |\n|---|---|---|---|\n");
-    row(&mut text, "精确基线(模糊关/语法关)", word_base);
-    row(&mut text, "模糊自动/语法关", word_fuzzy);
-    row(
+    section(
         &mut text,
-        if gram.is_some() {
-            "当前默认(模糊自动/语法开)"
-        } else {
-            "当前默认(模糊自动/无语法模型)"
-        },
-        word_default,
+        "词级(外部微软词表)",
+        "精确基线(模糊关/语法关)",
+        gram.is_some(),
+        (word_base, word_fuzzy, word_default),
+        &word_miss,
     );
-    misses(&mut text, &word_miss);
 
-    text.push_str("\n## 句级(项目内手写)\n\n| 配置 | top-1 | top-5 | 样本 |\n|---|---|---|---|\n");
-    row(&mut text, "精确基线(模糊关/语法关)", clean_base);
-    row(&mut text, "模糊自动/语法关", clean_fuzzy);
-    row(
+    section(
         &mut text,
-        if gram.is_some() {
-            "当前默认(模糊自动/语法开)"
-        } else {
-            "当前默认(模糊自动/无语法模型)"
-        },
-        clean_default,
+        "句级(项目内手写)",
+        "精确基线(模糊关/语法关)",
+        gram.is_some(),
+        (clean_base, clean_fuzzy, clean_default),
+        &clean_miss,
     );
-    misses(&mut text, &clean_miss);
 
-    text.push_str("\n## 句级(外部手写)\n\n| 配置 | top-1 | top-5 | 样本 |\n|---|---|---|---|\n");
-    row(&mut text, "精确基线(模糊关/语法关)", extra_base);
-    row(&mut text, "模糊自动/语法关", extra_fuzzy);
-    row(
+    section(
         &mut text,
-        if gram.is_some() {
-            "当前默认(模糊自动/语法开)"
-        } else {
-            "当前默认(模糊自动/无语法模型)"
-        },
-        extra_default,
+        "句级(外部手写)",
+        "精确基线(模糊关/语法关)",
+        gram.is_some(),
+        (extra_base, extra_fuzzy, extra_default),
+        &extra_miss,
     );
-    misses(&mut text, &extra_miss);
 
-    text.push_str("\n## 句级(白霜脚本)\n\n| 配置 | top-1 | top-5 | 样本 |\n|---|---|---|---|\n");
-    row(&mut text, "精确基线(模糊关/语法关)", frost_base);
-    row(&mut text, "模糊自动/语法关", frost_fuzzy);
-    row(
+    section(
         &mut text,
-        if gram.is_some() {
-            "当前默认(模糊自动/语法开)"
-        } else {
-            "当前默认(模糊自动/无语法模型)"
-        },
-        frost_default,
+        "句级(白霜脚本)",
+        "精确基线(模糊关/语法关)",
+        gram.is_some(),
+        (frost_base, frost_fuzzy, frost_default),
+        &frost_miss,
     );
-    misses(&mut text, &frost_miss);
 
-    text.push_str("\n## 句级难例(中立收割,只用于比较模型)\n\n| 配置 | top-1 | top-5 | 样本 |\n|---|---|---|---|\n");
-    row(&mut text, "引擎原序(模糊关/语法关)", neutral_base);
-    row(&mut text, "模糊自动/语法关", neutral_fuzzy);
-    row(
+    section(
         &mut text,
-        if gram.is_some() {
-            "当前默认(模糊自动/语法开)"
-        } else {
-            "当前默认(模糊自动/无语法模型)"
-        },
-        neutral_default,
+        "句级难例(中立收割,只用于比较模型)",
+        "引擎原序(模糊关/语法关)",
+        gram.is_some(),
+        (neutral_base, neutral_fuzzy, neutral_default),
+        &neutral_miss,
     );
-    misses(&mut text, &neutral_miss);
 
     text.push_str(
         "\n## 口音召回(同一份语料,按口音改写输入)\n\n| 配置 | top-1 | top-5 | 样本 |\n|---|---|---|---|\n",

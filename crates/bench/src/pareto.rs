@@ -66,7 +66,7 @@ fn typed(dict: &Arc<Dictionary>, gram: &Option<Arc<Gram>>, case: &shared::Case<'
         engine.set_context(case.context);
     }
     for c in case.input.chars() {
-        engine.process(Key::Letter(c));
+        engine.process(crate::typing::key_of(c));
     }
     engine
 }
@@ -764,7 +764,7 @@ fn unified_latency(
             }
             for c in case.input.chars() {
                 let total_start = Instant::now();
-                engine.process(Key::Letter(c));
+                engine.process(crate::typing::key_of(c));
                 if !session::pinned_candidates(&engine)
                     && let Some(snap) = session::snapshot(&engine)
                     && !snap.texts.is_empty()
@@ -820,7 +820,7 @@ fn unified_latency(
             }
             for c in case.input.chars() {
                 let total_start = Instant::now();
-                engine.process(Key::Letter(c));
+                engine.process(crate::typing::key_of(c));
                 if !session::pinned_candidates(&engine)
                     && let Some(snap) = session::snapshot(&engine)
                     && !snap.texts.is_empty()
@@ -862,7 +862,7 @@ fn unified_latency(
             }
             for c in case.input.chars() {
                 let total_start = Instant::now();
-                engine.process(Key::Letter(c));
+                engine.process(crate::typing::key_of(c));
                 if !session::pinned_candidates(&engine)
                     && let Some(snap) = session::snapshot(&engine)
                     && !snap.texts.is_empty()
@@ -1263,7 +1263,7 @@ fn latency(args: &[String]) -> Result<(), String> {
             for c in case.input.chars() {
                 let wall_start = Instant::now();
                 let cpu_start = crate::latency::thread_cpu_ms().unwrap_or(0.0);
-                engine.process(Key::Letter(c));
+                engine.process(crate::typing::key_of(c));
                 let engine_wall = wall_start.elapsed().as_secs_f64() * 1000.0;
                 let engine_cpu = crate::latency::thread_cpu_ms().unwrap_or(cpu_start) - cpu_start;
                 let mut decision_wall = 0.0;

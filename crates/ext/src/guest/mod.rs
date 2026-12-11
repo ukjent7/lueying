@@ -42,6 +42,58 @@ pub trait Extension: Send + Default {
     }
 }
 
+/// 生成 WIT record → proto record 的逐字段转换函数。
+///
+/// 只在 wasm32 目标生成;宿主侧测试不需要这些函数。
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __lueying_conv {
+    ($( fn $name:ident($from:ty) -> $to:ident { $($field:ident),* $(,)? } )*) => {
+        $(
+            #[cfg(target_arch = "wasm32")]
+            fn $name(v: $from) -> $crate::guest::$to {
+                $crate::guest::$to { $($field: v.$field),* }
+            }
+        )*
+    };
+}
+
+/// 生成作者面的服务外观函数:host 上一律返回「没有宿主服务」。
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __lueying_guest_fn {
+    ($(#[$meta:meta])* $name:ident ( $( $arg:ident : $ty:ty ),* $(,)? ) -> $ret:ident = $call:expr => $conv:ident ; $($rest:tt)*) => {
+        $(#[$meta])*
+        pub fn $name($($arg: $ty),*) -> ::std::result::Result<$crate::guest::$ret, ::std::string::String> {
+            #[cfg(target_arch = "wasm32")]
+            {
+                ::std::result::Result::Ok($conv($call?))
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                ::std::result::Result::Err(::std::string::String::from("非 wasm 目标没有宿主服务"))
+            }
+        }
+        $crate::__lueying_guest_fn!($($rest)*);
+    };
+    ($(#[$meta:meta])* $name:ident ( $( $arg:ident : $ty:ty ),* $(,)? ) -> () = $call:expr ; $($rest:tt)*) => {
+        $(#[$meta])*
+        pub fn $name($($arg: $ty),*) -> ::std::result::Result<(), ::std::string::String> {
+            #[cfg(target_arch = "wasm32")]
+            {
+                $call?;
+                ::std::result::Result::Ok(())
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                ::std::result::Result::Err(::std::string::String::from("非 wasm 目标没有宿主服务"))
+            }
+        }
+        $crate::__lueying_guest_fn!($($rest)*);
+    };
+    () => {};
+}
+
 /// 组件 ABI 的扩展导出(WASI 0.3 Component Model)。
 ///
 /// 用法:`lueying_ext::export_component!(MyExt, commands: [show])`。
@@ -77,86 +129,54 @@ macro_rules! __lueying_export_component {
             ::std::sync::Mutex::new(::std::option::Option::None);
 
         // —— 生成 record ↔ proto record,字段逐一对位 ——
-        #[cfg(target_arch = "wasm32")]
-        fn __lueying_conv_shot(
-            v: lueying::ext::capture::ShotResult,
-        ) -> $crate::guest::Shot {
-            $crate::guest::Shot { file: v.file, width: v.width, height: v.height }
+        $crate::__lueying_conv! {
+            fn __lueying_conv_shot(lueying::ext::capture::ShotResult) -> Shot {
+                file, width, height
+            }
+            fn __lueying_conv_ocr(lueying::ext::ocr::RecognizeResult) -> OcrText {
+                text, lang
+            }
+            fn __lueying_conv_deliver(lueying::ext::output::DeliverResult) -> Delivered {
+                delivered
+            }
+            fn __lueying_conv_panel(lueying::ext::panel::ShowResult) -> PanelResult {
+                selected
+            }
+            fn __lueying_conv_clipboard_text(lueying::ext::clipboard::ReadResult) -> ClipboardText {
+                text
+            }
+            fn __lueying_conv_audio(lueying::ext::audio::RecordResult) -> AudioRecording {
+                file, seconds
+            }
+            fn __lueying_conv_asr(lueying::ext::asr::RecognizeResult) -> AsrText {
+                text
+            }
+            fn __lueying_conv_store_value(lueying::ext::store::GetResult) -> StoreValue {
+                value
+            }
+            fn __lueying_conv_store_keys(lueying::ext::store::ListResult) -> StoreKeys {
+                keys
+            }
+            fn __lueying_conv_fetch(lueying::ext::network::FetchResult) -> FetchResult {
+                status, body
+            }
+            fn __lueying_conv_selected(lueying::ext::context::SelectionResult) -> SelectedText {
+                text
+            }
         }
 
-        #[cfg(target_arch = "wasm32")]
-        fn __lueying_conv_ocr(v: lueying::ext::ocr::RecognizeResult) -> $crate::guest::OcrText {
-            $crate::guest::OcrText { text: v.text, lang: v.lang }
-        }
-
-        #[cfg(target_arch = "wasm32")]
-        fn __lueying_conv_deliver(
-            v: lueying::ext::output::DeliverResult,
-        ) -> $crate::guest::Delivered {
-            $crate::guest::Delivered { delivered: v.delivered }
-        }
-
-        #[cfg(target_arch = "wasm32")]
-        fn __lueying_conv_panel(
-            v: lueying::ext::panel::ShowResult,
-        ) -> $crate::guest::PanelResult {
-            $crate::guest::PanelResult { selected: v.selected }
-        }
-
-        #[cfg(target_arch = "wasm32")]
-        fn __lueying_conv_clipboard_text(
-            v: lueying::ext::clipboard::ReadResult,
-        ) -> $crate::guest::ClipboardText {
-            $crate::guest::ClipboardText { text: v.text }
-        }
-
+        // 列表项要逐项转换,单独手写。
         #[cfg(target_arch = "wasm32")]
         fn __lueying_conv_clipboard_history(
             v: lueying::ext::clipboard::HistoryResult,
         ) -> $crate::guest::ClipboardHistory {
             $crate::guest::ClipboardHistory {
-                items: v
-                    .items
-                    .into_iter()
-                    .map(|item| $crate::guest::ClipboardHistoryItem {
-                        text: item.text,
-                        time: item.time,
-                        tag: item.tag,
-                    })
-                    .collect(),
+                items: v.items.into_iter().map(|item| $crate::guest::ClipboardHistoryItem {
+                    text: item.text,
+                    time: item.time,
+                    tag: item.tag,
+                }).collect(),
             }
-        }
-
-        #[cfg(target_arch = "wasm32")]
-        fn __lueying_conv_audio(v: lueying::ext::audio::RecordResult) -> $crate::guest::AudioRecording {
-            $crate::guest::AudioRecording { file: v.file, seconds: v.seconds }
-        }
-
-        #[cfg(target_arch = "wasm32")]
-        fn __lueying_conv_asr(v: lueying::ext::asr::RecognizeResult) -> $crate::guest::AsrText {
-            $crate::guest::AsrText { text: v.text }
-        }
-
-        #[cfg(target_arch = "wasm32")]
-        fn __lueying_conv_store_value(v: lueying::ext::store::GetResult) -> $crate::guest::StoreValue {
-            $crate::guest::StoreValue { value: v.value }
-        }
-
-        #[cfg(target_arch = "wasm32")]
-        fn __lueying_conv_store_keys(v: lueying::ext::store::ListResult) -> $crate::guest::StoreKeys {
-            $crate::guest::StoreKeys { keys: v.keys }
-        }
-
-        #[cfg(target_arch = "wasm32")]
-        fn __lueying_conv_fetch(v: lueying::ext::network::FetchResult) -> $crate::guest::FetchResult {
-            $crate::guest::FetchResult { status: v.status, body: v.body }
-        }
-
-        #[cfg(target_arch = "wasm32")]
-        fn __lueying_conv_selected(
-            v: lueying::ext::context::SelectionResult,
-        ) -> $crate::guest::SelectedText {
-            $crate::guest::SelectedText { text: v.text }
         }
 
         // —— 导出面:init / command / appearance,委托给作者扩展 ——
@@ -218,320 +238,95 @@ macro_rules! __lueying_export_component {
         export!(__LueyingEntry);
 
         // —— 作者面的服务外观:签名与 v1 相同,作者代码零改动 ——
-        pub fn capture_shot() -> ::std::result::Result<$crate::guest::Shot, ::std::string::String> {
-            #[cfg(target_arch = "wasm32")]
-            {
-                Ok(__lueying_conv_shot(lueying::ext::capture::shot(lueying::ext::capture::ShotOptions { region: None })?))
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                Err(::std::string::String::from("非 wasm 目标没有宿主服务"))
-            }
-        }
-
-        pub fn ocr_recognize(
-            file: &str,
-            lang: Option<&str>,
-        ) -> ::std::result::Result<$crate::guest::OcrText, ::std::string::String> {
-            #[cfg(target_arch = "wasm32")]
-            {
-                Ok(__lueying_conv_ocr(lueying::ext::ocr::recognize(
-                    &lueying::ext::ocr::RecognizeOptions {
-                        file: file.to_string(),
-                        lang: lang.map(str::to_string),
-                        engine: None,
-                    },
-                )?))
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                Err(::std::string::String::from("非 wasm 目标没有宿主服务"))
-            }
-        }
-
-        pub fn output_deliver(
-            text: &str,
-        ) -> ::std::result::Result<$crate::guest::Delivered, ::std::string::String> {
-            #[cfg(target_arch = "wasm32")]
-            {
-                Ok(__lueying_conv_deliver(lueying::ext::output::deliver(
-                    &lueying::ext::output::DeliverOptions { text: text.to_string() },
-                )?))
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                Err(::std::string::String::from("非 wasm 目标没有宿主服务"))
-            }
-        }
-
-        pub fn panel_show(
-            title: &str,
-            items: &[::std::string::String],
-        ) -> ::std::result::Result<$crate::guest::PanelResult, ::std::string::String> {
-            #[cfg(target_arch = "wasm32")]
-            {
-                Ok(__lueying_conv_panel(lueying::ext::panel::show(
-                    &lueying::ext::panel::ShowOptions {
-                        title: title.to_string(),
-                        items: items.to_vec(),
-                    },
-                )?))
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                Err(::std::string::String::from("非 wasm 目标没有宿主服务"))
-            }
-        }
-
-        pub fn clipboard_read() -> ::std::result::Result<$crate::guest::ClipboardText, ::std::string::String> {
-            #[cfg(target_arch = "wasm32")]
-            {
-                Ok(__lueying_conv_clipboard_text(lueying::ext::clipboard::read()?))
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                Err(::std::string::String::from("非 wasm 目标没有宿主服务"))
-            }
-        }
-
-        pub fn clipboard_write(text: &str) -> ::std::result::Result<(), ::std::string::String> {
-            #[cfg(target_arch = "wasm32")]
-            {
+        $crate::__lueying_guest_fn! {
+            capture_shot() -> Shot =
+                lueying::ext::capture::shot(lueying::ext::capture::ShotOptions { region: None })
+                => __lueying_conv_shot;
+            ocr_recognize(file: &str, lang: Option<&str>) -> OcrText =
+                lueying::ext::ocr::recognize(&lueying::ext::ocr::RecognizeOptions {
+                    file: file.to_string(),
+                    lang: lang.map(str::to_string),
+                    engine: None,
+                }) => __lueying_conv_ocr;
+            output_deliver(text: &str) -> Delivered =
+                lueying::ext::output::deliver(&lueying::ext::output::DeliverOptions {
+                    text: text.to_string(),
+                }) => __lueying_conv_deliver;
+            panel_show(title: &str, items: &[::std::string::String]) -> PanelResult =
+                lueying::ext::panel::show(&lueying::ext::panel::ShowOptions {
+                    title: title.to_string(),
+                    items: items.to_vec(),
+                }) => __lueying_conv_panel;
+            clipboard_read() -> ClipboardText =
+                lueying::ext::clipboard::read() => __lueying_conv_clipboard_text;
+            clipboard_write(text: &str) -> () =
                 lueying::ext::clipboard::write(&lueying::ext::clipboard::WriteOptions {
                     text: text.to_string(),
-                })?;
-                Ok(())
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                Err(::std::string::String::from("非 wasm 目标没有宿主服务"))
-            }
-        }
-
-        pub fn clipboard_history(
-            limit: usize,
-        ) -> ::std::result::Result<$crate::guest::ClipboardHistory, ::std::string::String> {
-            #[cfg(target_arch = "wasm32")]
-            {
-                Ok(__lueying_conv_clipboard_history(lueying::ext::clipboard::history(
-                    lueying::ext::clipboard::HistoryOptions { limit: Some(limit as u32) },
-                )?))
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                Err(::std::string::String::from("非 wasm 目标没有宿主服务"))
-            }
-        }
-
-        pub fn clipboard_remember(
-            text: &str,
-            tag: &str,
-        ) -> ::std::result::Result<(), ::std::string::String> {
-            #[cfg(target_arch = "wasm32")]
-            {
+                });
+            clipboard_history(limit: usize) -> ClipboardHistory =
+                lueying::ext::clipboard::history(lueying::ext::clipboard::HistoryOptions {
+                    limit: Some(limit as u32),
+                }) => __lueying_conv_clipboard_history;
+            clipboard_remember(text: &str, tag: &str) -> () =
                 lueying::ext::clipboard::remember(&lueying::ext::clipboard::RememberOptions {
                     text: text.to_string(),
                     tag: Some(tag.to_string()),
-                })?;
-                Ok(())
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                Err(::std::string::String::from("非 wasm 目标没有宿主服务"))
-            }
-        }
-
-        pub fn clipboard_history_clear() -> ::std::result::Result<(), ::std::string::String> {
-            #[cfg(target_arch = "wasm32")]
-            {
-                lueying::ext::clipboard::clear()?;
-                Ok(())
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                Err(::std::string::String::from("非 wasm 目标没有宿主服务"))
-            }
-        }
-
-        pub fn audio_record(
-            seconds: u32,
-        ) -> ::std::result::Result<$crate::guest::AudioRecording, ::std::string::String> {
-            #[cfg(target_arch = "wasm32")]
-            {
-                Ok(__lueying_conv_audio(lueying::ext::audio::record(
-                    lueying::ext::audio::RecordOptions { seconds: Some(seconds) },
-                )?))
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                Err(::std::string::String::from("非 wasm 目标没有宿主服务"))
-            }
-        }
-
-        pub fn asr_recognize(
-            file: &str,
-        ) -> ::std::result::Result<$crate::guest::AsrText, ::std::string::String> {
-            #[cfg(target_arch = "wasm32")]
-            {
-                Ok(__lueying_conv_asr(lueying::ext::asr::recognize(
-                    &lueying::ext::asr::RecognizeOptions { file: file.to_string() },
-                )?))
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                Err(::std::string::String::from("非 wasm 目标没有宿主服务"))
-            }
-        }
-
-        pub fn store_get(
-            key: &str,
-        ) -> ::std::result::Result<$crate::guest::StoreValue, ::std::string::String> {
-            #[cfg(target_arch = "wasm32")]
-            {
-                Ok(__lueying_conv_store_value(lueying::ext::store::get(
-                    &lueying::ext::store::GetOptions { key: key.to_string() },
-                )?))
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                Err(::std::string::String::from("非 wasm 目标没有宿主服务"))
-            }
-        }
-
-        pub fn store_set(key: &str, value: &str) -> ::std::result::Result<(), ::std::string::String> {
-            #[cfg(target_arch = "wasm32")]
-            {
+                });
+            clipboard_history_clear() -> () = lueying::ext::clipboard::clear();
+            audio_record(seconds: u32) -> AudioRecording =
+                lueying::ext::audio::record(lueying::ext::audio::RecordOptions {
+                    seconds: Some(seconds),
+                }) => __lueying_conv_audio;
+            asr_recognize(file: &str) -> AsrText =
+                lueying::ext::asr::recognize(&lueying::ext::asr::RecognizeOptions {
+                    file: file.to_string(),
+                }) => __lueying_conv_asr;
+            store_get(key: &str) -> StoreValue =
+                lueying::ext::store::get(&lueying::ext::store::GetOptions {
+                    key: key.to_string(),
+                }) => __lueying_conv_store_value;
+            store_set(key: &str, value: &str) -> () =
                 lueying::ext::store::set(&lueying::ext::store::SetOptions {
                     key: key.to_string(),
                     value: value.to_string(),
-                })?;
-                Ok(())
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                Err(::std::string::String::from("非 wasm 目标没有宿主服务"))
-            }
-        }
-
-        pub fn store_remove(key: &str) -> ::std::result::Result<(), ::std::string::String> {
-            #[cfg(target_arch = "wasm32")]
-            {
+                });
+            store_remove(key: &str) -> () =
                 lueying::ext::store::remove(&lueying::ext::store::RemoveOptions {
                     key: key.to_string(),
-                })?;
-                Ok(())
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                Err(::std::string::String::from("非 wasm 目标没有宿主服务"))
-            }
-        }
-
-        pub fn store_list() -> ::std::result::Result<$crate::guest::StoreKeys, ::std::string::String> {
-            #[cfg(target_arch = "wasm32")]
-            {
-                Ok(__lueying_conv_store_keys(lueying::ext::store::list()?))
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                Err(::std::string::String::from("非 wasm 目标没有宿主服务"))
-            }
-        }
-
-        pub fn network_fetch(
-            options: &$crate::guest::FetchArgs,
-        ) -> ::std::result::Result<$crate::guest::FetchResult, ::std::string::String> {
-            #[cfg(target_arch = "wasm32")]
-            {
-                let args = lueying::ext::network::FetchOptions {
+                });
+            store_list() -> StoreKeys = lueying::ext::store::list() => __lueying_conv_store_keys;
+            network_fetch(options: &$crate::guest::FetchArgs) -> FetchResult =
+                lueying::ext::network::fetch(&lueying::ext::network::FetchOptions {
                     url: options.url.clone(),
                     method: options.method.clone(),
                     headers: options.headers.clone(),
                     body: options.body.clone(),
                     limit: options.limit,
                     timeout_ms: options.timeout_ms,
-                };
-                Ok(__lueying_conv_fetch(lueying::ext::network::fetch(&args)?))
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                Err(::std::string::String::from("非 wasm 目标没有宿主服务"))
-            }
-        }
-
-        pub fn context_selection() -> ::std::result::Result<$crate::guest::SelectedText, ::std::string::String> {
-            #[cfg(target_arch = "wasm32")]
-            {
-                Ok(__lueying_conv_selected(lueying::ext::context::selection()?))
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                Err(::std::string::String::from("非 wasm 目标没有宿主服务"))
-            }
-        }
-
-        pub fn notify_show(title: &str, body: &str) -> ::std::result::Result<(), ::std::string::String> {
-            #[cfg(target_arch = "wasm32")]
-            {
+                }) => __lueying_conv_fetch;
+            context_selection() -> SelectedText =
+                lueying::ext::context::selection() => __lueying_conv_selected;
+            notify_show(title: &str, body: &str) -> () =
                 lueying::ext::notify::show(&lueying::ext::notify::ShowOptions {
                     title: title.to_string(),
                     body: body.to_string(),
-                })?;
-                Ok(())
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                Err(::std::string::String::from("非 wasm 目标没有宿主服务"))
-            }
-        }
-
-        pub fn hotkey_register(
-            id: &str,
-            modifiers: &[&str],
-            key: &str,
-        ) -> ::std::result::Result<(), ::std::string::String> {
-            #[cfg(target_arch = "wasm32")]
-            {
+                });
+            hotkey_register(id: &str, modifiers: &[&str], key: &str) -> () =
                 lueying::ext::hotkey::register(&lueying::ext::hotkey::RegisterOptions {
                     id: id.to_string(),
                     modifiers: modifiers.iter().map(|m| m.to_string()).collect(),
                     key: key.to_string(),
-                })?;
-                Ok(())
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                Err(::std::string::String::from("非 wasm 目标没有宿主服务"))
-            }
-        }
-
-        pub fn hotkey_unregister(id: &str) -> ::std::result::Result<(), ::std::string::String> {
-            #[cfg(target_arch = "wasm32")]
-            {
+                });
+            hotkey_unregister(id: &str) -> () =
                 lueying::ext::hotkey::unregister(&lueying::ext::hotkey::UnregisterOptions {
                     id: id.to_string(),
-                })?;
-                Ok(())
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                Err(::std::string::String::from("非 wasm 目标没有宿主服务"))
-            }
-        }
-
-        pub fn hotkey_press(id: &str) -> ::std::result::Result<(), ::std::string::String> {
-            #[cfg(target_arch = "wasm32")]
-            {
+                });
+            hotkey_press(id: &str) -> () =
                 lueying::ext::hotkey::press(&lueying::ext::hotkey::PressOptions {
                     id: id.to_string(),
-                })?;
-                Ok(())
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                Err(::std::string::String::from("非 wasm 目标没有宿主服务"))
-            }
+                });
         }
+
     };
 }
 

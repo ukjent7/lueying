@@ -7,11 +7,12 @@ use std::time::{Duration, Instant};
 use lueying_core::session;
 use lueying_rerank::decision::DecisionHead;
 use lueying_rerank::{LatencyMetrics, Model, Rerank, UNIFIED_MONDRIAN_DEFAULT, UnifiedDecision};
+use lueying_server::session_instance::{Gate, Lease, Live};
 
 use crate::imp::{Session, State};
 
 pub(super) struct Job {
-    session: u64,
+    lease: Lease,
     snapshot: session::Snapshot,
     result: mpsc::Sender<UnifiedDecision>,
 }
@@ -76,15 +77,25 @@ pub(super) fn apply(state: &State, session: u64, s: &mut Session) {
     let Some(snapshot) = session::snapshot(&s.engine) else {
         return;
     };
+    // 发起时那个会话实例与输入范围;等待期间重连/换输入框就作废这份结果。
+    let lease = Lease::new(session, s.incarnation);
+    let gate = Gate::new(lease, s.context_seq, snapshot.revision);
     let (result, rx) = mpsc::channel();
     if tx
         .send(Job {
-            session,
+            lease,
             snapshot,
             result,
         })
         .is_ok()
         && let Ok(decision) = rx.recv()
+        && gate.applies(Live {
+            session,
+            incarnation: s.incarnation,
+            expanded: s.expanded,
+            context_seq: s.context_seq,
+            engine: &s.engine,
+        })
     {
         s.engine
             .apply_unified_decision(&decision.order, &decision.pruned, decision.promote);
@@ -115,7 +126,7 @@ pub(super) fn spawn(
                         match catch_unwind(AssertUnwindSafe(|| {
                             let mut decide = || {
                                 session::decide_unified(
-                                    worker.rerank(job.session),
+                                    worker.rerank(job.lease.session()),
                                     head.as_deref(),
                                     &job.snapshot,
                                     UNIFIED_MONDRIAN_DEFAULT,

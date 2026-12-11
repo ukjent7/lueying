@@ -3,7 +3,8 @@
 //!
 //! 扩展是一个目录(`%APPDATA%\lueying\extensions\<id>\`),里面一份
 //! `manifest.json` 与一个 `extension.wasm` 组件。运行期不加载 DLL:
-//! Cranelift 编译与线性内存隔离由 wasmtime 提供。宿主为 Wasm 回调设置执行时限。
+//! Cranelift 编译与线性内存隔离由 wasmtime 提供。guest 的每次入口调用有
+//! 有限的 epoch 执行预算,死循环会在预算耗尽时被 trap。
 //!
 //! 每个已加载扩展占一个 worker 线程,线程内持有引擎、存储与类型化绑定。
 //! 命令在 worker 上串行执行,截图/识别/面板这类宿主服务是阻塞调用:宿主
@@ -32,6 +33,9 @@ mod runtime;
 mod services;
 mod worker;
 
+#[cfg(test)]
+#[path = "property_tests.rs"]
+mod property_tests;
 #[cfg(test)]
 mod test_guest;
 

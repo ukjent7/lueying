@@ -1,6 +1,6 @@
 //! Pure-Rust Set-Transformer decision head used by the experimental zero-settle engine.
 
-use crate::lm::math::{HALF_BLOCK, ROW_BLOCK, dot, dot_block, row_blocks};
+use crate::lm::math::{HALF_BLOCK, ROW_BLOCK, dot_block, row_blocks};
 use std::collections::HashMap;
 
 use crate::lm::ModelError;
@@ -48,6 +48,11 @@ impl MondrianThresholds {
     }
 }
 
+/// Width of every residual row. The exported head is a fixed geometry, so the loader checks it.
+const HEAD_DIM: usize = 64;
+const ATTENTION_HEADS: usize = 4;
+const FEED_FORWARD_DIM: usize = 2 * HEAD_DIM;
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DecisionCandidate {
     pub lp: f32,
@@ -68,59 +73,99 @@ fn engine_term(c: &DecisionCandidate) -> f32 {
     c.score + c.channel - c.personal
 }
 
+/// Fold overflow and NaN back into the finite `f32` range.
+///
+/// Every feature and every head output goes through this: a candidate with an infinite score or
+/// a `NaN` from `∞ - ∞` must not be able to poison the ranking, and `f32::MAX` itself has to
+/// survive as a value the head can process.
+fn finite(value: f32) -> f32 {
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(-f32::MAX, f32::MAX)
+    }
+}
+
 pub fn feature_matrix(candidates: &[DecisionCandidate], context: &str) -> Vec<[f32; INPUT_DIM]> {
     if candidates.is_empty() {
         return Vec::new();
     }
-    let lp: Vec<f32> = candidates.iter().map(|c| c.lp).collect();
-    let length: Vec<f32> = candidates.iter().map(|c| c.len.max(1) as f32).collect();
-    let total: Vec<f32> = lp.iter().zip(&length).map(|(l, n)| l * n).collect();
-    let fused: Vec<f32> = candidates.iter().map(|c| c.fused).collect();
-    let max_lp = lp.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let max_total = total.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let max_fused = fused.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut sorted = fused.clone();
-    sorted.sort_by(|a, b| b.total_cmp(a));
-    let gap = if sorted.len() > 1 {
-        sorted[0] - sorted[1]
+    let length = |c: &DecisionCandidate| c.len.max(1) as f32;
+    // `lp * len` can overflow to `∞`, and `∞ - ∞` is `NaN`; keeping the product finite is what
+    // makes every derived feature finite as well.
+    let total = |c: &DecisionCandidate| finite(c.lp * length(c));
+    let fused = |c: &DecisionCandidate| finite(c.fused);
+
+    // One pass for the maxima and for the margin between the two best fused scores. The margin
+    // used to come from a full sort, which allocated a copy and cost O(K log K) for two values.
+    let mut max_lp = f32::NEG_INFINITY;
+    let mut max_total = f32::NEG_INFINITY;
+    let mut max_fused = f32::NEG_INFINITY;
+    let mut best = f32::NEG_INFINITY;
+    let mut second = f32::NEG_INFINITY;
+    for c in candidates {
+        max_lp = max_lp.max(finite(c.lp));
+        max_total = max_total.max(total(c));
+        let value = fused(c);
+        if value > best {
+            second = best;
+            best = value;
+        } else if value > second {
+            second = value;
+        }
+        max_fused = max_fused.max(value);
+    }
+    let gap = if candidates.len() > 1 {
+        finite(best - second)
     } else {
         0.0
     };
-    let zmax = max_total;
-    let mut probs: Vec<f32> = total.iter().map(|v| (v - zmax).exp()).collect();
-    let sum: f32 = probs.iter().sum();
-    for p in &mut probs {
-        *p /= sum;
+
+    // Exponentiate against the maxima so the sums cannot overflow, and accumulate in `f64`. The
+    // passes are O(K) and allocate nothing: the window is at most a few hundred candidates, while
+    // the old version copied four vectors and sorted one of them.
+    let mut total_sum = 0.0f64;
+    for c in candidates {
+        total_sum += (f64::from(total(c)) - f64::from(max_total)).exp();
     }
-    let entropy: f32 = -probs.iter().map(|&p| p * p.max(1e-30).ln()).sum::<f32>();
-    let mut fp: Vec<f32> = fused.iter().map(|v| (v - max_fused).exp()).collect();
-    let fsum: f32 = fp.iter().sum();
-    for p in &mut fp {
-        *p /= fsum;
+    let mut entropy = 0.0f32;
+    for c in candidates {
+        let probability = ((f64::from(total(c)) - f64::from(max_total)).exp() / total_sum) as f32;
+        entropy += probability * probability.max(1e-30).ln();
     }
+    let entropy = -entropy;
+    let mut fused_sum = 0.0f64;
+    for c in candidates {
+        fused_sum += (f64::from(fused(c)) - f64::from(max_fused)).exp();
+    }
+
     let has_ctx = if context.is_empty() { 0.0 } else { 1.0 };
     let ctx_norm = (context.chars().count().min(64) as f32) / 64.0;
-    let e0 = candidates.first().map(engine_term).unwrap_or(0.0);
+    let first_total = total(&candidates[0]);
+    let first_fused = fused(&candidates[0]);
+    let e0 = engine_term(&candidates[0]);
     candidates
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let eng = engine_term(c);
+            let total = total(c);
+            let fused = fused(c);
+            let eng = c.score + c.channel - c.personal;
             [
-                c.lp.clamp(-20.0, 5.0) / 5.0,
-                total[i] / 20.0,
-                (c.lp - max_lp) / 5.0,
-                (total[i] - max_total) / 10.0,
-                (total[i] - total[0]) / 10.0,
-                c.fused / 20.0,
-                (c.fused - max_fused) / 10.0,
-                (c.fused - fused[0]) / 10.0,
-                gap / 10.0,
-                entropy / 4.0,
-                fp[i],
-                eng * 0.05,
-                (eng - e0) * 0.05,
-                c.channel / 5.0,
+                finite(c.lp.clamp(-20.0, 5.0) / 5.0),
+                finite(total / 20.0),
+                finite((c.lp - max_lp) / 5.0),
+                finite((total - max_total) / 10.0),
+                finite((total - first_total) / 10.0),
+                finite(fused / 20.0),
+                finite((fused - max_fused) / 10.0),
+                finite((fused - first_fused) / 10.0),
+                finite(gap / 10.0),
+                finite(entropy / 4.0),
+                ((f64::from(fused) - f64::from(max_fused)).exp() / fused_sum) as f32,
+                finite(eng * 0.05),
+                finite((eng - e0) * 0.05),
+                finite(c.channel / 5.0),
                 c.edited as u8 as f32,
                 c.composed as u8 as f32,
                 c.charwise as u8 as f32,
@@ -245,7 +290,12 @@ impl Dense {
         debug_assert_eq!(out.len(), self.rows);
         for (row, out) in out.iter_mut().enumerate() {
             let start = row * self.cols;
-            *out = dot(&self.weight[start..start + self.cols], input) + self.bias[row];
+            let weights = &self.weight[start..start + self.cols];
+            let mut total = 0.0f64;
+            for (&weight, &value) in weights.iter().zip(input) {
+                total += f64::from(weight) * f64::from(value);
+            }
+            *out = finite(total as f32 + self.bias[row]);
         }
     }
     fn apply_batch(&self, input: &[f32], rows: usize, out: &mut [f32], transposed: &mut Vec<f32>) {
@@ -274,7 +324,7 @@ impl Dense {
                     }
                 }
                 for (row, value) in dots[..size].iter().enumerate() {
-                    out[(start + row) * self.rows + index] = *value + self.bias[index];
+                    out[(start + row) * self.rows + index] = finite(*value + self.bias[index]);
                 }
             }
         }
@@ -294,15 +344,27 @@ struct LayerNorm {
 
 impl LayerNorm {
     fn apply(&self, input: &[f32], out: &mut [f32]) {
-        let mean = input.iter().sum::<f32>() / input.len() as f32;
-        let var = input.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / input.len() as f32;
-        let inv = 1.0 / (var + 1e-5).sqrt();
+        debug_assert_eq!(out.len(), input.len());
+        debug_assert_eq!(self.weight.len(), input.len());
+        debug_assert_eq!(self.bias.len(), input.len());
+        let count = input.len() as f64;
+        let mean = input.iter().map(|&x| f64::from(x)).sum::<f64>() / count;
+        let variance = input
+            .iter()
+            .map(|&x| {
+                let centred = f64::from(x) - mean;
+                centred * centred
+            })
+            .sum::<f64>()
+            / count;
+        let inverse = 1.0 / (variance + 1e-5).sqrt();
         for ((out, &x), (&w, &b)) in out
             .iter_mut()
             .zip(input)
             .zip(self.weight.iter().zip(&self.bias))
         {
-            *out = (x - mean) * inv * w + b;
+            let normalised = ((f64::from(x) - mean) * inverse) as f32;
+            *out = finite(normalised * w + b);
         }
     }
 }
@@ -319,12 +381,33 @@ struct EncoderLayer {
 
 #[derive(Clone)]
 pub struct DecisionHead {
+    /// Row width and feed-forward width; the loader pins both to the exported geometry, while the
+    /// tests build narrower heads so a window sweep does not cost a full model's arithmetic.
+    dim: usize,
+    feed_forward: usize,
     in_proj: Dense,
     in_norm: LayerNorm,
     layers: Vec<EncoderLayer>,
     out_norm: LayerNorm,
     rank_head: Dense,
     veto_head: Dense,
+}
+
+/// Buffers reused across layers and across calls to one head.
+///
+/// The old implementation allocated every intermediate once per layer, and the attention row
+/// buffer was a fixed `[f32; 96]`, which panicked for a window deeper than 96 candidates.
+#[derive(Default)]
+struct HeadScratch {
+    hidden: Vec<f32>,
+    normalized: Vec<f32>,
+    qkv: Vec<f32>,
+    attended: Vec<f32>,
+    projected: Vec<f32>,
+    feed_forward: Vec<f32>,
+    back: Vec<f32>,
+    logits: Vec<f32>,
+    transposed: Vec<f32>,
 }
 
 struct TensorInfo {
@@ -360,19 +443,61 @@ fn tensor_f32(
     let info = tensors
         .get(name)
         .ok_or_else(|| ModelError::Header(format!("{name}: missing")))?;
-    let raw = &bytes[data_base + info.begin..data_base + info.end];
-    let count = info.shape.iter().product::<usize>();
-    let values = match info.dtype.as_str() {
+    let width = match info.dtype.as_str() {
+        "F16" => 2,
+        "F32" => 4,
+        "I8" => 1,
+        other => return Err(ModelError::Header(format!("{name}: dtype {other}"))),
+    };
+    let count = info
+        .shape
+        .iter()
+        .try_fold(1usize, |total, &dimension| total.checked_mul(dimension))
+        .ok_or_else(|| ModelError::Header(format!("{name}: shape overflows")))?;
+    let start = data_base
+        .checked_add(info.begin)
+        .ok_or_else(|| ModelError::Header(format!("{name}: offset overflows")))?;
+    let end = data_base
+        .checked_add(info.end)
+        .ok_or_else(|| ModelError::Header(format!("{name}: offset overflows")))?;
+    let raw = bytes
+        .get(start..end)
+        .ok_or_else(|| ModelError::Header(format!("{name}: outside the file")))?;
+    let expected = count
+        .checked_mul(width)
+        .ok_or_else(|| ModelError::Header(format!("{name}: shape overflows")))?;
+    if raw.len() != expected {
+        return Err(ModelError::Header(format!(
+            "{name}: {} bytes for a {count}-value {} tensor",
+            raw.len(),
+            info.dtype
+        )));
+    }
+    let values: Vec<f32> = match info.dtype.as_str() {
         "F16" => (0..count)
             .map(|i| f16(u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]])))
             .collect(),
         "F32" => (0..count)
             .map(|i| f32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap()))
             .collect(),
-        "I8" => raw[..count].iter().map(|&v| (v as i8) as f32).collect(),
-        other => return Err(ModelError::Header(format!("{name}: dtype {other}"))),
+        _ => raw[..count].iter().map(|&v| (v as i8) as f32).collect(),
     };
+    if values.iter().any(|value| !value.is_finite()) {
+        return Err(ModelError::Header(format!("{name}: non-finite weight")));
+    }
     Ok(values)
+}
+
+fn shape2(name: &str, info: &TensorInfo) -> Result<(usize, usize), ModelError> {
+    let rows = *info
+        .shape
+        .first()
+        .ok_or_else(|| ModelError::Header(format!("{name}: no shape")))?;
+    let cols = info.shape.get(1).copied().unwrap_or(1);
+    if rows == 0 || cols == 0 {
+        return Err(ModelError::Header(format!("{name}: empty shape")));
+    }
+    Ok((rows, cols))
 }
 
 fn dense_parts(
@@ -384,19 +509,26 @@ fn dense_parts(
 ) -> Result<Dense, ModelError> {
     let int8 = format!("{weight_name}.int8");
     let (weight, rows, cols) = if let Some(info) = tensors.get(&int8) {
-        let rows = info.shape[0];
-        let cols = info.shape[1];
-        let mut w = tensor_f32(&int8, bytes, tensors, data_base)?;
+        let (rows, cols) = shape2(&int8, info)?;
+        let mut weight = tensor_f32(&int8, bytes, tensors, data_base)?;
         let scales = tensor_f32(&format!("{weight_name}.scale"), bytes, tensors, data_base)?;
+        if scales.len() != rows {
+            return Err(ModelError::Header(format!(
+                "{int8}: {} scales for {rows} rows",
+                scales.len()
+            )));
+        }
         for row in 0..rows {
             for col in 0..cols {
-                w[row * cols + col] *= scales[row];
+                weight[row * cols + col] *= scales[row];
             }
         }
-        (w, rows, cols)
+        if weight.iter().any(|value| !value.is_finite()) {
+            return Err(ModelError::Header(format!("{int8}: scale overflow")));
+        }
+        (weight, rows, cols)
     } else if let Some(info) = tensors.get(weight_name) {
-        let rows = info.shape[0];
-        let cols = info.shape.get(1).copied().unwrap_or(1);
+        let (rows, cols) = shape2(weight_name, info)?;
         (
             tensor_f32(weight_name, bytes, tensors, data_base)?,
             rows,
@@ -441,15 +573,19 @@ fn norm(
     })
 }
 
+/// Finite logits make this safe even for extreme candidates: `f32::MAX - f32::MAX` is zero and
+/// the opposite extreme underflows to `-∞`, whose exponential is zero, never `NaN`.
 fn softmax(values: &mut [f32]) {
     let max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut sum = 0.0;
-    for v in values.iter_mut() {
-        *v = (*v - max).exp();
-        sum += *v;
+    let mut sum = 0.0f32;
+    for value in values.iter_mut() {
+        *value = (*value - max).exp();
+        sum += *value;
     }
-    for v in values {
-        *v /= sum;
+    if sum > 0.0 && sum.is_finite() {
+        for value in values {
+            *value /= sum;
+        }
     }
 }
 
@@ -467,37 +603,72 @@ fn erf(x: f32) -> f32 {
 }
 
 fn gelu(x: f32) -> f32 {
-    0.5 * x * (1.0 + erf(x / std::f32::consts::SQRT_2))
+    finite(0.5 * x * (1.0 + erf(x / std::f32::consts::SQRT_2)))
 }
 
+/// Geometry the exported head must have: every layer is the same width, and the loader checks
+/// these shapes so a malformed file cannot reach the indexing in [`DecisionHead::score`].
+fn expect_dense(name: &str, dense: &Dense, rows: usize, cols: usize) -> Result<(), ModelError> {
+    if dense.rows != rows
+        || dense.cols != cols
+        || dense.weight.len() != rows * cols
+        || dense.bias.len() != rows
+    {
+        return Err(ModelError::Header(format!(
+            "{name}: {}x{} weights and {} biases, wanted {rows}x{cols} and {rows}",
+            dense.weight.len(),
+            dense.cols,
+            dense.bias.len()
+        )));
+    }
+    Ok(())
+}
+
+fn expect_norm(name: &str, norm: &LayerNorm, width: usize) -> Result<(), ModelError> {
+    if norm.weight.len() != width || norm.bias.len() != width {
+        return Err(ModelError::Header(format!(
+            "{name}: {} weight and {} bias values, wanted {width}",
+            norm.weight.len(),
+            norm.bias.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Scalar attention loop, kept as the fallback and as the AVX2 target body.
 #[inline(always)]
-fn attn_head_loop(qkv: &[f32], k: usize, attn_out: &mut [f32]) {
-    let d = 64usize;
-    let heads = 4usize;
-    let hd = 16usize;
-    let scale = 0.25f32;
-    let mut weights = [0.0f32; 96];
+fn attn_head_loop(
+    qkv: &[f32],
+    k: usize,
+    dim: usize,
+    heads: usize,
+    attn_out: &mut [f32],
+    weights: &mut [f32],
+) {
+    let head_width = dim / heads;
+    let stride = 3 * dim;
+    let scale = 1.0 / (head_width as f32).sqrt();
     for head in 0..heads {
-        let q_off = head * hd;
-        let k_off = 64 + q_off;
-        let v_off = 128 + q_off;
-        for i in 0..k {
-            let qi = &qkv[i * 192 + q_off..i * 192 + q_off + hd];
-            for j in 0..k {
-                let kj = &qkv[j * 192 + k_off..j * 192 + k_off + hd];
+        let q_off = head * head_width;
+        let k_off = dim + q_off;
+        let v_off = 2 * dim + q_off;
+        for row in 0..k {
+            let query = &qkv[row * stride + q_off..row * stride + q_off + head_width];
+            for other in 0..k {
+                let key = &qkv[other * stride + k_off..other * stride + k_off + head_width];
                 let mut sum = 0.0f32;
-                for e in 0..hd {
-                    sum += qi[e] * kj[e];
+                for at in 0..head_width {
+                    sum += query[at] * key[at];
                 }
-                weights[j] = sum * scale;
+                weights[other] = finite(sum * scale);
             }
             softmax(&mut weights[..k]);
-            let dst = &mut attn_out[i * d + q_off..i * d + q_off + hd];
-            for j in 0..k {
-                let w = weights[j];
-                let vj = &qkv[j * 192 + v_off..j * 192 + v_off + hd];
-                for e in 0..hd {
-                    dst[e] += w * vj[e];
+            let dst = &mut attn_out[row * dim + q_off..row * dim + q_off + head_width];
+            for other in 0..k {
+                let weight = weights[other];
+                let value = &qkv[other * stride + v_off..other * stride + v_off + head_width];
+                for at in 0..head_width {
+                    dst[at] += weight * value[at];
                 }
             }
         }
@@ -505,19 +676,33 @@ fn attn_head_loop(qkv: &[f32], k: usize, attn_out: &mut [f32]) {
 }
 
 #[allow(unsafe_code)]
-fn attn_heads(qkv: &[f32], k: usize, attn_out: &mut [f32]) {
+fn attn_heads(
+    qkv: &[f32],
+    k: usize,
+    dim: usize,
+    heads: usize,
+    attn_out: &mut [f32],
+    weights: &mut [f32],
+) {
     #[cfg(target_arch = "x86_64")]
     {
         #[target_feature(enable = "avx2")]
-        fn avx2(qkv: &[f32], k: usize, attn_out: &mut [f32]) {
-            attn_head_loop(qkv, k, attn_out);
+        fn avx2(
+            qkv: &[f32],
+            k: usize,
+            dim: usize,
+            heads: usize,
+            attn_out: &mut [f32],
+            weights: &mut [f32],
+        ) {
+            attn_head_loop(qkv, k, dim, heads, attn_out, weights);
         }
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 support checked above.
-            return unsafe { avx2(qkv, k, attn_out) };
+            return unsafe { avx2(qkv, k, dim, heads, attn_out, weights) };
         }
     }
-    attn_head_loop(qkv, k, attn_out);
+    attn_head_loop(qkv, k, dim, heads, attn_out, weights);
 }
 
 impl DecisionHead {
@@ -531,9 +716,13 @@ impl DecisionHead {
         if bytes.len() < 8 {
             return Err(ModelError::Header("short safetensors".into()));
         }
-        let header_len = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+        let header_len = usize::try_from(u64::from_le_bytes(bytes[..8].try_into().unwrap()))
+            .map_err(|_| ModelError::Header("short safetensors".into()))?;
+        let header_end = header_len
+            .checked_add(8)
+            .ok_or_else(|| ModelError::Header("short header".into()))?;
         let header_bytes = bytes
-            .get(8..8 + header_len)
+            .get(8..header_end)
             .ok_or_else(|| ModelError::Header("short header".into()))?;
         let header: serde_json::Value =
             serde_json::from_slice(header_bytes).map_err(|e| ModelError::Header(e.to_string()))?;
@@ -546,29 +735,57 @@ impl DecisionHead {
                 let offsets = value["data_offsets"]
                     .as_array()
                     .ok_or_else(|| ModelError::Header(format!("{name}: offsets")))?;
+                if offsets.len() != 2 {
+                    return Err(ModelError::Header(format!("{name}: offsets")));
+                }
+                let offset = |index: usize| {
+                    offsets[index]
+                        .as_u64()
+                        .map(|value| value as usize)
+                        .ok_or_else(|| ModelError::Header(format!("{name}: offsets")))
+                };
+                let (begin, end) = (offset(0)?, offset(1)?);
+                if begin > end {
+                    return Err(ModelError::Header(format!("{name}: reversed offsets")));
+                }
+                let shape = match value["shape"].as_array() {
+                    Some(shape) => shape
+                        .iter()
+                        .map(|dimension| {
+                            dimension
+                                .as_u64()
+                                .map(|value| value as usize)
+                                .ok_or_else(|| ModelError::Header(format!("{name}: shape")))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                    None => return Err(ModelError::Header(format!("{name}: shape"))),
+                };
                 tensors.insert(
                     name.clone(),
                     TensorInfo {
                         dtype: value["dtype"].as_str().unwrap_or("").to_string(),
-                        shape: value["shape"]
-                            .as_array()
-                            .unwrap_or(&Vec::new())
-                            .iter()
-                            .filter_map(|v| v.as_u64().map(|x| x as usize))
-                            .collect(),
-                        begin: offsets[0].as_u64().unwrap_or(0) as usize,
-                        end: offsets[1].as_u64().unwrap_or(0) as usize,
+                        shape,
+                        begin,
+                        end,
                     },
                 );
             }
         }
-        let base = 8 + header_len;
+        let base = header_end;
         let in_proj = dense("in_proj", bytes, &tensors, base)?;
+        if in_proj.cols != INPUT_DIM && in_proj.cols != INPUT_DIM_V2 {
+            return Err(ModelError::Header(format!(
+                "in_proj: {} columns, wanted {INPUT_DIM} or {INPUT_DIM_V2}",
+                in_proj.cols
+            )));
+        }
+        expect_dense("in_proj", &in_proj, HEAD_DIM, in_proj.cols)?;
         let in_norm = norm("in_norm", bytes, &tensors, base)?;
+        expect_norm("in_norm", &in_norm, HEAD_DIM)?;
         let mut layers = Vec::new();
         for index in 0..2 {
             let p = format!("encoder.layers.{index}");
-            layers.push(EncoderLayer {
+            let layer = EncoderLayer {
                 norm1: norm(&format!("{p}.norm1"), bytes, &tensors, base)?,
                 norm2: norm(&format!("{p}.norm2"), bytes, &tensors, base)?,
                 in_proj: dense_parts(
@@ -581,15 +798,50 @@ impl DecisionHead {
                 out_proj: dense(&format!("{p}.self_attn.out_proj"), bytes, &tensors, base)?,
                 linear1: dense(&format!("{p}.linear1"), bytes, &tensors, base)?,
                 linear2: dense(&format!("{p}.linear2"), bytes, &tensors, base)?,
-            });
+            };
+            expect_norm(&format!("{p}.norm1"), &layer.norm1, HEAD_DIM)?;
+            expect_norm(&format!("{p}.norm2"), &layer.norm2, HEAD_DIM)?;
+            expect_dense(
+                &format!("{p}.self_attn.in_proj"),
+                &layer.in_proj,
+                3 * HEAD_DIM,
+                HEAD_DIM,
+            )?;
+            expect_dense(
+                &format!("{p}.self_attn.out_proj"),
+                &layer.out_proj,
+                HEAD_DIM,
+                HEAD_DIM,
+            )?;
+            expect_dense(
+                &format!("{p}.linear1"),
+                &layer.linear1,
+                FEED_FORWARD_DIM,
+                HEAD_DIM,
+            )?;
+            expect_dense(
+                &format!("{p}.linear2"),
+                &layer.linear2,
+                HEAD_DIM,
+                FEED_FORWARD_DIM,
+            )?;
+            layers.push(layer);
         }
+        let out_norm = norm("out_norm", bytes, &tensors, base)?;
+        expect_norm("out_norm", &out_norm, HEAD_DIM)?;
+        let rank_head = dense("rank_head", bytes, &tensors, base)?;
+        expect_dense("rank_head", &rank_head, 1, HEAD_DIM)?;
+        let veto_head = dense("veto_head", bytes, &tensors, base)?;
+        expect_dense("veto_head", &veto_head, 1, HEAD_DIM)?;
         Ok(Self {
+            dim: HEAD_DIM,
+            feed_forward: FEED_FORWARD_DIM,
             in_proj,
             in_norm,
             layers,
-            out_norm: norm("out_norm", bytes, &tensors, base)?,
-            rank_head: dense("rank_head", bytes, &tensors, base)?,
-            veto_head: dense("veto_head", bytes, &tensors, base)?,
+            out_norm,
+            rank_head,
+            veto_head,
         })
     }
 
@@ -612,80 +864,121 @@ impl DecisionHead {
         }
     }
 
+    /// Rank deltas and removal probabilities, one row per feature row.
+    ///
+    /// An empty window returns empty vectors; no window size can panic, because every workspace
+    /// grows with the window instead of living in a fixed-size array.
     pub fn score(&self, features: &[[f32; INPUT_DIM]]) -> (Vec<f32>, Vec<f32>) {
-        let rows: Vec<&[f32]> = features.iter().map(|r| r.as_slice()).collect();
+        let rows: Vec<&[f32]> = features.iter().map(|row| row.as_slice()).collect();
         self.score_rows(&rows)
     }
 
     fn score_rows(&self, features: &[&[f32]]) -> (Vec<f32>, Vec<f32>) {
-        let k = features.len();
-        if k == 0 {
+        let mut scratch = HeadScratch::default();
+        self.score_into(features, &mut scratch)
+    }
+
+    fn score_into(&self, features: &[&[f32]], scratch: &mut HeadScratch) -> (Vec<f32>, Vec<f32>) {
+        let rows = features.len();
+        if rows == 0 {
             return (Vec::new(), Vec::new());
         }
-        let d = 64;
-        let mut h = vec![0.0; k * d];
-        let mut projected = [0.0f32; 64];
-        let mut normed = [0.0f32; 64];
-        for row in 0..k {
-            self.in_proj.apply(features[row], &mut projected);
-            self.in_norm.apply(&projected, &mut normed);
-            h[row * d..(row + 1) * d].copy_from_slice(&normed);
+        let d = self.dim;
+        let feed_forward = self.feed_forward;
+        debug_assert_eq!(d % ATTENTION_HEADS, 0);
+        scratch.hidden.clear();
+        scratch.hidden.resize(rows * d, 0.0);
+        let mut projected = [0.0f32; HEAD_DIM];
+        let mut normed = [0.0f32; HEAD_DIM];
+        for row in 0..rows {
+            self.in_proj.apply(&features[row], &mut projected[..d]);
+            self.in_norm.apply(&projected[..d], &mut normed[..d]);
+            scratch.hidden[row * d..(row + 1) * d].copy_from_slice(&normed[..d]);
         }
-        let mut dense_scratch = Vec::new();
         for layer in &self.layers {
             // Pre-norm self attention.
-            let mut xn = vec![0.0; k * d];
-            for row in 0..k {
-                let mut out = [0.0f32; 64];
-                layer.norm1.apply(&h[row * d..(row + 1) * d], &mut out);
-                xn[row * d..(row + 1) * d].copy_from_slice(&out);
+            scratch.normalized.clear();
+            scratch.normalized.resize(rows * d, 0.0);
+            for row in 0..rows {
+                layer
+                    .norm1
+                    .apply(&scratch.hidden[row * d..(row + 1) * d], &mut normed[..d]);
+                scratch.normalized[row * d..(row + 1) * d].copy_from_slice(&normed[..d]);
             }
-            let mut qkv = vec![0.0; k * 192];
-            layer
-                .in_proj
-                .apply_batch(&xn, k, &mut qkv, &mut dense_scratch);
-            let mut attn_out = vec![0.0; k * d];
-            attn_heads(&qkv, k, &mut attn_out);
-            let mut projected_attn = vec![0.0; k * d];
-            layer
-                .out_proj
-                .apply_batch(&attn_out, k, &mut projected_attn, &mut dense_scratch);
-            for e in 0..k * d {
-                h[e] += projected_attn[e];
+            scratch.qkv.clear();
+            scratch.qkv.resize(rows * 3 * d, 0.0);
+            layer.in_proj.apply_batch(
+                &scratch.normalized,
+                rows,
+                &mut scratch.qkv,
+                &mut scratch.transposed,
+            );
+            scratch.attended.clear();
+            scratch.attended.resize(rows * d, 0.0);
+            scratch.logits.clear();
+            scratch.logits.resize(rows, 0.0);
+            attn_heads(
+                &scratch.qkv,
+                rows,
+                d,
+                ATTENTION_HEADS,
+                &mut scratch.attended,
+                &mut scratch.logits,
+            );
+            scratch.projected.clear();
+            scratch.projected.resize(rows * d, 0.0);
+            layer.out_proj.apply_batch(
+                &scratch.attended,
+                rows,
+                &mut scratch.projected,
+                &mut scratch.transposed,
+            );
+            for (hidden, &value) in scratch.hidden.iter_mut().zip(&scratch.projected) {
+                *hidden = finite(*hidden + value);
             }
             // Pre-norm feed-forward.
-            let mut xn2 = vec![0.0; k * d];
-            for row in 0..k {
-                let mut out = [0.0f32; 64];
-                layer.norm2.apply(&h[row * d..(row + 1) * d], &mut out);
-                xn2[row * d..(row + 1) * d].copy_from_slice(&out);
+            scratch.normalized.clear();
+            scratch.normalized.resize(rows * d, 0.0);
+            for row in 0..rows {
+                layer
+                    .norm2
+                    .apply(&scratch.hidden[row * d..(row + 1) * d], &mut normed[..d]);
+                scratch.normalized[row * d..(row + 1) * d].copy_from_slice(&normed[..d]);
             }
-            let mut ff = vec![0.0; k * 128];
-            layer
-                .linear1
-                .apply_batch(&xn2, k, &mut ff, &mut dense_scratch);
-            for v in &mut ff {
-                *v = gelu(*v);
+            scratch.feed_forward.clear();
+            scratch.feed_forward.resize(rows * feed_forward, 0.0);
+            layer.linear1.apply_batch(
+                &scratch.normalized,
+                rows,
+                &mut scratch.feed_forward,
+                &mut scratch.transposed,
+            );
+            for value in &mut scratch.feed_forward {
+                *value = gelu(*value);
             }
-            let mut back = vec![0.0; k * d];
-            layer
-                .linear2
-                .apply_batch(&ff, k, &mut back, &mut dense_scratch);
-            for e in 0..k * d {
-                h[e] += back[e];
+            scratch.back.clear();
+            scratch.back.resize(rows * d, 0.0);
+            layer.linear2.apply_batch(
+                &scratch.feed_forward,
+                rows,
+                &mut scratch.back,
+                &mut scratch.transposed,
+            );
+            for (hidden, &value) in scratch.hidden.iter_mut().zip(&scratch.back) {
+                *hidden = finite(*hidden + value);
             }
         }
-        let mut rank = Vec::with_capacity(k);
-        let mut veto = Vec::with_capacity(k);
-        for row in 0..k {
-            let mut out = [0.0f32; 64];
-            self.out_norm.apply(&h[row * d..(row + 1) * d], &mut out);
+        let mut rank = Vec::with_capacity(rows);
+        let mut veto = Vec::with_capacity(rows);
+        for row in 0..rows {
+            self.out_norm
+                .apply(&scratch.hidden[row * d..(row + 1) * d], &mut normed[..d]);
             let mut r = [0.0];
             let mut v = [0.0];
-            self.rank_head.apply(&out, &mut r);
-            self.veto_head.apply(&out, &mut v);
-            rank.push(r[0]);
-            veto.push(1.0 / (1.0 + (-v[0]).exp()));
+            self.rank_head.apply(&normed[..d], &mut r);
+            self.veto_head.apply(&normed[..d], &mut v);
+            rank.push(finite(r[0]));
+            veto.push(finite(1.0 / (1.0 + (-v[0]).exp())));
         }
         (rank, veto)
     }
@@ -694,18 +987,418 @@ impl DecisionHead {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lm::fixtures::Stream;
+
+    fn candidate(lp: f32, fused: f32, len: usize) -> DecisionCandidate {
+        DecisionCandidate {
+            lp,
+            fused,
+            len,
+            ..Default::default()
+        }
+    }
 
     #[test]
     fn feature_shape() {
-        let c = DecisionCandidate {
-            lp: -1.0,
-            fused: -2.0,
-            len: 2,
-            ..Default::default()
-        };
+        let c = candidate(-1.0, -2.0, 2);
         let x = feature_matrix(&[c, c], "上下文");
         assert_eq!(x.len(), 2);
         assert_eq!(x[0].len(), INPUT_DIM);
+    }
+
+    /// Deterministic weights, narrow enough that sweeping every window size stays cheap.
+    fn head(dim: usize, layers: usize) -> DecisionHead {
+        let feed_forward = 2 * dim;
+        let dense = |rows: usize, cols: usize, salt: usize| Dense {
+            weight: (0..rows * cols)
+                .map(|i| (((i * 7 + salt) % 23) as f32 - 11.0) / 64.0)
+                .collect(),
+            bias: (0..rows)
+                .map(|i| (((i * 3 + salt) % 19) as f32 - 9.0) / 64.0)
+                .collect(),
+            rows,
+            cols,
+        };
+        let norm = |salt: usize| LayerNorm {
+            weight: (0..dim)
+                .map(|i| 1.0 + (((i + salt) % 5) as f32 - 2.0) / 16.0)
+                .collect(),
+            bias: (0..dim)
+                .map(|i| (((i * 3 + salt) % 19) as f32 - 9.0) / 128.0)
+                .collect(),
+        };
+        let layer = |index: usize| EncoderLayer {
+            norm1: norm(index),
+            norm2: norm(index + 3),
+            in_proj: dense(3 * dim, dim, index + 5),
+            out_proj: dense(dim, dim, index + 7),
+            linear1: dense(feed_forward, dim, index + 9),
+            linear2: dense(dim, feed_forward, index + 11),
+        };
+        DecisionHead {
+            dim,
+            feed_forward,
+            in_proj: dense(dim, INPUT_DIM, 1),
+            in_norm: norm(2),
+            layers: (0..layers).map(layer).collect(),
+            out_norm: norm(13),
+            rank_head: dense(1, dim, 17),
+            veto_head: dense(1, dim, 19),
+        }
+    }
+
+    fn features(rows: usize, seed: u64) -> Vec<[f32; INPUT_DIM]> {
+        let mut state = seed;
+        (0..rows)
+            .map(|_| {
+                let mut row = [0.0f32; INPUT_DIM];
+                for value in &mut row {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    *value = (state % 2001) as f32 / 1000.0 - 1.0;
+                }
+                row
+            })
+            .collect()
+    }
+
+    #[test]
+    fn score_never_panics_for_any_window_up_to_130() {
+        // One attention layer is where the old fixed 96-row buffer panicked; a narrow width keeps
+        // the whole sweep inside the default test budget.
+        let head = head(4, 1);
+        for rows in 0..=130 {
+            let (rank, veto) = head.score(&features(rows, rows as u64 + 1));
+            assert_eq!(rank.len(), rows);
+            assert_eq!(veto.len(), rows);
+            assert!(rank.iter().chain(&veto).all(|value| value.is_finite()));
+        }
+    }
+
+    #[test]
+    fn extreme_finite_features_produce_finite_scores() {
+        let head = head(HEAD_DIM, 2);
+        for extreme in [f32::MAX, f32::MIN, -f32::MAX] {
+            let mut values = Vec::new();
+            for index in 0..7 {
+                let sign = if index % 2 == 0 { 1.0 } else { -1.0 };
+                values.push(DecisionCandidate {
+                    lp: extreme,
+                    fused: sign * extreme,
+                    score: sign * extreme,
+                    channel: extreme,
+                    personal: -extreme,
+                    len: usize::MAX,
+                    ..Default::default()
+                });
+            }
+            let x = feature_matrix(&values, "很长很长的上文");
+            assert!(
+                x.iter().flatten().all(|value| value.is_finite()),
+                "features escaped the finite range"
+            );
+            let (rank, veto) = head.score(&x);
+            assert!(rank.iter().chain(&veto).all(|value| value.is_finite()));
+        }
+    }
+
+    #[test]
+    fn permuting_rows_permutes_head_outputs() {
+        let head = head(8, 2);
+        let input = features(9, 17);
+        let (rank, veto) = head.score(&input);
+        let mut order: Vec<usize> = (0..input.len()).collect();
+        // A fixed derangement-free shuffle is enough; the head has no positional input.
+        order.rotate_left(4);
+        let shuffled: Vec<_> = order.iter().map(|&index| input[index]).collect();
+        let (shuffled_rank, shuffled_veto) = head.score(&shuffled);
+        for (slot, &index) in order.iter().enumerate() {
+            assert!((rank[index] - shuffled_rank[slot]).abs() < 1e-4);
+            assert!((veto[index] - shuffled_veto[slot]).abs() < 1e-4);
+        }
+    }
+
+    fn safetensors(tensors: Vec<(String, String, Vec<usize>, Vec<u8>)>) -> Vec<u8> {
+        let mut header = serde_json::Map::new();
+        let mut data = Vec::new();
+        for (name, dtype, shape, bytes) in tensors {
+            let start = data.len();
+            data.extend_from_slice(&bytes);
+            header.insert(
+                name,
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [start, data.len()],
+                }),
+            );
+        }
+        let mut header = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+        header.resize(header.len().next_multiple_of(8), b' ');
+        let mut out = (header.len() as u64).to_le_bytes().to_vec();
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&data);
+        out
+    }
+
+    /// A complete head file whose tensors are F32, with one tensor overridable per test.
+    fn head_file(overrides: &[(&str, Vec<usize>, Vec<f32>)]) -> Vec<u8> {
+        let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+        let mut push = |name: &str, shape: Vec<usize>, values: Vec<f32>| {
+            tensors.push((name.to_owned(), shape, values));
+        };
+        let filled = |count: usize, salt: usize| {
+            (0..count)
+                .map(|i| (((i * 7 + salt) % 23) as f32 - 11.0) / 64.0)
+                .collect::<Vec<_>>()
+        };
+        push(
+            "in_proj.weight",
+            vec![HEAD_DIM, INPUT_DIM],
+            filled(HEAD_DIM * INPUT_DIM, 1),
+        );
+        push("in_proj.bias", vec![HEAD_DIM], filled(HEAD_DIM, 2));
+        for (name, width) in [("in_norm.weight", HEAD_DIM), ("in_norm.bias", HEAD_DIM)] {
+            push(name, vec![width], vec![1.0; width]);
+        }
+        for index in 0..2 {
+            let p = |suffix: &str| format!("encoder.layers.{index}.{suffix}");
+            push(&p("norm1.weight"), vec![HEAD_DIM], vec![1.0; HEAD_DIM]);
+            push(&p("norm1.bias"), vec![HEAD_DIM], vec![0.0; HEAD_DIM]);
+            push(&p("norm2.weight"), vec![HEAD_DIM], vec![1.0; HEAD_DIM]);
+            push(&p("norm2.bias"), vec![HEAD_DIM], vec![0.0; HEAD_DIM]);
+            push(
+                &p("self_attn.in_proj_weight"),
+                vec![3 * HEAD_DIM, HEAD_DIM],
+                filled(3 * HEAD_DIM * HEAD_DIM, index + 3),
+            );
+            push(
+                &p("self_attn.in_proj_bias"),
+                vec![3 * HEAD_DIM],
+                filled(3 * HEAD_DIM, index + 4),
+            );
+            push(
+                &p("self_attn.out_proj.weight"),
+                vec![HEAD_DIM, HEAD_DIM],
+                filled(HEAD_DIM * HEAD_DIM, index + 5),
+            );
+            push(
+                &p("self_attn.out_proj.bias"),
+                vec![HEAD_DIM],
+                filled(HEAD_DIM, index + 6),
+            );
+            push(
+                &p("linear1.weight"),
+                vec![FEED_FORWARD_DIM, HEAD_DIM],
+                filled(FEED_FORWARD_DIM * HEAD_DIM, index + 7),
+            );
+            push(
+                &p("linear1.bias"),
+                vec![FEED_FORWARD_DIM],
+                filled(FEED_FORWARD_DIM, index + 8),
+            );
+            push(
+                &p("linear2.weight"),
+                vec![HEAD_DIM, FEED_FORWARD_DIM],
+                filled(HEAD_DIM * FEED_FORWARD_DIM, index + 9),
+            );
+            push(
+                &p("linear2.bias"),
+                vec![HEAD_DIM],
+                filled(HEAD_DIM, index + 10),
+            );
+        }
+        push("out_norm.weight", vec![HEAD_DIM], vec![1.0; HEAD_DIM]);
+        push("out_norm.bias", vec![HEAD_DIM], vec![0.0; HEAD_DIM]);
+        push("rank_head.weight", vec![1, HEAD_DIM], filled(HEAD_DIM, 21));
+        push("rank_head.bias", vec![1], vec![0.0]);
+        push("veto_head.weight", vec![1, HEAD_DIM], filled(HEAD_DIM, 22));
+        push("veto_head.bias", vec![1], vec![0.0]);
+        for (name, shape, values) in overrides {
+            match tensors.iter_mut().find(|(existing, _, _)| existing == name) {
+                Some(entry) => {
+                    entry.1 = shape.clone();
+                    entry.2 = values.clone();
+                }
+                None => tensors.push(((*name).to_owned(), shape.clone(), values.clone())),
+            }
+        }
+        safetensors(
+            tensors
+                .into_iter()
+                .map(|(name, shape, values)| {
+                    (
+                        name,
+                        "F32".to_owned(),
+                        shape,
+                        values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn loader_accepts_the_expected_geometry_and_rejects_mismatches() {
+        let bytes = head_file(&[]);
+        let head = DecisionHead::load(&bytes).expect("synthetic head loads");
+        let (rank, veto) = head.score(&features(5, 3));
+        assert!(rank.iter().chain(&veto).all(|value| value.is_finite()));
+
+        let bad = head_file(&[(
+            "in_proj.weight",
+            vec![HEAD_DIM, INPUT_DIM - 1],
+            vec![0.0; HEAD_DIM * (INPUT_DIM - 1)],
+        )]);
+        assert!(
+            DecisionHead::load(&bad).is_err(),
+            "wrong in_proj width accepted"
+        );
+
+        let bad = head_file(&[("rank_head.bias", vec![1], vec![0.0, 0.0])]);
+        assert!(
+            DecisionHead::load(&bad).is_err(),
+            "bias of the wrong length accepted"
+        );
+
+        let bad = head_file(&[("out_norm.weight", vec![HEAD_DIM], vec![1.0; HEAD_DIM - 1])]);
+        assert!(DecisionHead::load(&bad).is_err(), "short norm accepted");
+
+        let bad = head_file(&[(
+            "encoder.layers.1.linear2.weight",
+            vec![HEAD_DIM, FEED_FORWARD_DIM / 2],
+            vec![0.0; HEAD_DIM * FEED_FORWARD_DIM / 2],
+        )]);
+        assert!(
+            DecisionHead::load(&bad).is_err(),
+            "wrong linear2 width accepted"
+        );
+
+        let bad = head_file(&[("veto_head.weight", vec![], vec![0.0])]);
+        assert!(
+            DecisionHead::load(&bad).is_err(),
+            "shapeless weight accepted"
+        );
+    }
+
+    #[test]
+    fn loader_rejects_truncated_and_non_finite_tensors() {
+        let bytes = head_file(&[]);
+        assert!(DecisionHead::load(&bytes[..bytes.len() - 4]).is_err());
+        assert!(DecisionHead::load(&bytes[..3]).is_err());
+        let mut huge = bytes.clone();
+        huge[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(
+            DecisionHead::load(&huge).is_err(),
+            "overflowing header length accepted"
+        );
+
+        let mut raw = head_file(&[]);
+        // Overwrite the final four bytes, which are the last bias value, with a NaN.
+        let end = raw.len();
+        raw[end - 4..].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(DecisionHead::load(&raw).is_err(), "NaN weight accepted");
+    }
+
+    /// The original vector-and-sort feature construction, kept as an oracle for the single-pass
+    /// version so the refactor cannot silently change a feature.
+    fn feature_oracle(candidates: &[DecisionCandidate], context: &str) -> Vec<[f32; INPUT_DIM]> {
+        let lp: Vec<f32> = candidates.iter().map(|c| c.lp).collect();
+        let length: Vec<f32> = candidates.iter().map(|c| c.len.max(1) as f32).collect();
+        let total: Vec<f32> = lp.iter().zip(&length).map(|(l, n)| l * n).collect();
+        let fused: Vec<f32> = candidates.iter().map(|c| c.fused).collect();
+        let max_lp = lp.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let max_total = total.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let max_fused = fused.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut sorted = fused.clone();
+        sorted.sort_by(|a, b| b.total_cmp(a));
+        let gap = if sorted.len() > 1 {
+            sorted[0] - sorted[1]
+        } else {
+            0.0
+        };
+        let mut probs: Vec<f32> = total.iter().map(|v| (v - max_total).exp()).collect();
+        let sum: f32 = probs.iter().sum();
+        for p in &mut probs {
+            *p /= sum;
+        }
+        let entropy: f32 = -probs.iter().map(|&p| p * p.max(1e-30).ln()).sum::<f32>();
+        let mut fp: Vec<f32> = fused.iter().map(|v| (v - max_fused).exp()).collect();
+        let fsum: f32 = fp.iter().sum();
+        for p in &mut fp {
+            *p /= fsum;
+        }
+        let has_ctx = if context.is_empty() { 0.0 } else { 1.0 };
+        let ctx_norm = (context.chars().count().min(64) as f32) / 64.0;
+        let e0 = candidates.first().map(engine_term).unwrap_or(0.0);
+        candidates
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let eng = engine_term(c);
+                [
+                    c.lp.clamp(-20.0, 5.0) / 5.0,
+                    total[i] / 20.0,
+                    (c.lp - max_lp) / 5.0,
+                    (total[i] - max_total) / 10.0,
+                    (total[i] - total[0]) / 10.0,
+                    c.fused / 20.0,
+                    (c.fused - max_fused) / 10.0,
+                    (c.fused - fused[0]) / 10.0,
+                    gap / 10.0,
+                    entropy / 4.0,
+                    fp[i],
+                    eng * 0.05,
+                    (eng - e0) * 0.05,
+                    c.channel / 5.0,
+                    c.edited as u8 as f32,
+                    c.composed as u8 as f32,
+                    c.charwise as u8 as f32,
+                    c.trusted as u8 as f32,
+                    c.lexical_evidence as u8 as f32,
+                    (i == 0) as u8 as f32,
+                    (c.len.min(20) as f32) / 10.0,
+                    has_ctx,
+                    ctx_norm,
+                ]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn single_pass_features_match_the_sorting_oracle() {
+        let mut stream = Stream(0x0dec_1510);
+        for round in 0..48 {
+            let count = 1 + stream.below(12);
+            let candidates: Vec<DecisionCandidate> = (0..count)
+                .map(|_| DecisionCandidate {
+                    lp: stream.unit() * 3.0 - 1.0,
+                    fused: stream.unit() * 12.0,
+                    score: stream.unit() * 8.0,
+                    channel: stream.unit() * 2.0,
+                    personal: stream.unit(),
+                    edited: stream.below(3) == 0,
+                    composed: stream.below(3) == 0,
+                    charwise: stream.below(4) == 0,
+                    trusted: stream.below(5) == 0,
+                    lexical_evidence: stream.below(4) == 0,
+                    len: stream.below(9),
+                    ..Default::default()
+                })
+                .collect();
+            let context = if round % 3 == 0 { "" } else { "上下文" };
+            let actual = feature_matrix(&candidates, context);
+            let expected = feature_oracle(&candidates, context);
+            for (row, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+                for (feature, (left, right)) in actual.iter().zip(expected).enumerate() {
+                    assert!(
+                        (left - right).abs() <= 2e-5,
+                        "round {round} row {row} feature {feature}: {left} != {right}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

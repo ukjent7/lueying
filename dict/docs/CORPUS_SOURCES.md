@@ -270,4 +270,4 @@ PYD3 字符串池借用了 LLVM 链接器的词尾共享。若一个词正好是
 
 准确率用 25,119 条微软全拼金标按完整读音回放。630k 在原 600k 的文件预算内多收 30,000 个词形。正式构建核对所有完整读音、桶内排序、词频、遗漏与多出项。Rust 旧读取器在 1M 档回查了全部 1,008,667 条词形和读音，全部可达。 [微软 SampleIME 全拼词典](https://github.com/microsoft/Windows-classic-samples/blob/main/Samples/IME/cpp/SampleIME/Dictionary/SampleIMESimplifiedQuanPin.txt)
 
-MiniMax Code 通过 TinyFish MCP 调研了压缩搜索索引、内容寻址构建和预算化词表选择。用 [压缩原型](../scripts/experiments/compact_layout.py) 实测，MARISA 字典配合位打包词形编号和词频编号，把新 600k 进一步压到 **7.33 MiB**、新 1M 到 **11.18 MiB**。两档逐条解码核对成功。原型保留桶和读音段，词形读取需要一次反查。收益能否上线取决于原生读取器的逐键 p99 和工作集实测。 [MARISA](https://www.s-yata.jp/marisa-trie/docs/readme.en.html) · [压缩字符串词典](https://arxiv.org/abs/1101.5506)
+MiniMax Code 通过 TinyFish MCP 调研了压缩搜索索引、内容寻址构建和预算化词表选择。用当时的压缩原型 `scripts/experiments/compact_layout.py` 实测（原型已删除），MARISA 字典配合位打包词形编号和词频编号，把新 600k 进一步压到 **7.33 MiB**、新 1M 到 **11.18 MiB**。两档逐条解码核对成功。原型保留桶和读音段，词形读取需要一次反查。收益能否上线取决于原生读取器的逐键 p99 和工作集实测。 [MARISA](https://www.s-yata.jp/marisa-trie/docs/readme.en.html) · [压缩字符串词典](https://arxiv.org/abs/1101.5506)

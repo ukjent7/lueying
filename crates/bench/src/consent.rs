@@ -69,50 +69,32 @@ pub fn run(report: &mut String) -> usize {
     let registry = Arc::new(Registry::new());
 
     let denied = Pack::load_with_gate(&dir, registry.clone(), Some(gate(&consent)));
-    checks.push((
-        "未同意不加载",
-        denied
-            .as_ref()
-            .err()
-            .is_some_and(|error| error.contains("需在设置里同意")),
-        format!("{:?}", denied.err()),
-    ));
-
+    check! {checks, "未同意不加载", denied.as_ref().err().is_some_and(|error| error.contains("需在设置里同意")), format!("{:?}", denied.err())}
     approve(&dir, &consent);
     let mut pack = match Pack::load_with_gate(&dir, registry.clone(), Some(gate(&consent))) {
         Ok(pack) => pack,
         Err(error) => {
-            checks.push(("同意后加载", false, error));
-            return write(report, &checks);
+            check! {checks, "同意后加载", false, error}
+            return crate::harness::write(report, "扩展授权与审计", checks);
         }
     };
     let loaded = run_command(&mut pack);
-    checks.push(("同意后加载", loaded == ARGS, loaded));
-
+    check! {checks, "同意后加载", loaded == ARGS, loaded}
     // 撤销同意并更新模块:热重载必须拒绝,旧版本继续可用。
     ConsentBook::default().save(&consent).expect("清空同意");
     write_pack(&dir, &v2);
     let polled = pack.poll();
-    checks.push((
-        "更新需重新同意",
-        matches!(&polled, Poll::Failed(error) if error.contains("更新未生效")),
-        format!("{polled:?}"),
-    ));
+    check! {checks, "更新需重新同意", matches!(&polled, Poll::Failed(error) if error.contains("更新未生效")), format!("{polled:?}")}
     let old = run_command(&mut pack);
-    checks.push(("拒绝更新保留旧版本", old == ARGS, old));
-
+    check! {checks, "拒绝更新保留旧版本", old == ARGS, old}
     approve(&dir, &consent);
     match Pack::load_with_gate(&dir, registry, Some(gate(&consent))) {
         Ok(mut updated) => {
             let version = run_command(&mut updated);
-            checks.push(("重新同意后换新版本", version == ARGS_B, version));
+            check! {checks, "重新同意后换新版本", version == ARGS_B, version}
         }
-        Err(error) => checks.push(("重新同意后换新版本", false, error)),
+        Err(error) => check! {checks, "重新同意后换新版本", false, error},
     }
 
-    write(report, &checks)
-}
-
-fn write(report: &mut String, checks: &[(&'static str, bool, String)]) -> usize {
-    crate::harness::write(report, "扩展授权与审计", checks.to_vec())
+    crate::harness::write(report, "扩展授权与审计", checks)
 }

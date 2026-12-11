@@ -14,6 +14,7 @@ use std::{fs::File, ops::Range, sync::Arc};
 use serde::{Deserialize, Serialize};
 
 use crate::lm::ModelError;
+use crate::lm::math::Matrix;
 
 #[derive(Deserialize, Serialize)]
 struct Entry {
@@ -264,6 +265,13 @@ impl Weights {
             .ok_or_else(|| ModelError::MissingTensor(name.to_owned()))
     }
 
+    /// A weight matrix, kept in the precision the file stored it in.
+    pub(crate) fn take_matrix(&mut self, name: &str) -> Result<Matrix, ModelError> {
+        Ok(Matrix {
+            inner: self.take_tensor(name)?,
+        })
+    }
+
     pub fn take_optional(&mut self, name: &str) -> Result<Option<Vec<f32>>, ModelError> {
         self.tensors
             .contains_key(name)
@@ -367,19 +375,30 @@ fn slice<'a>(data: &'a [u8], entry: &Entry) -> Result<&'a [u8], ModelError> {
         .ok_or(ModelError::Truncated)
 }
 
-fn read_f32(data: &[u8], entry: &Entry) -> Result<Vec<f32>, ModelError> {
+/// The bytes of a float tensor, after checking that the dtype and element count agree with the
+/// shape the header declared.
+fn float_bytes<'a>(
+    data: &'a [u8],
+    entry: &Entry,
+    dtype: &str,
+    width: usize,
+) -> Result<&'a [u8], ModelError> {
     let bytes = slice(data, entry)?;
-    if entry.dtype != "F32" || !bytes.len().is_multiple_of(4) {
-        return Err(ModelError::Header("invalid float32 tensor".into()));
+    if entry.dtype != dtype || !bytes.len().is_multiple_of(width) {
+        return Err(ModelError::Header(format!("invalid {dtype} tensor")));
     }
-    Ok(bytes
+    Ok(bytes)
+}
+
+fn read_f32(data: &[u8], entry: &Entry) -> Result<Vec<f32>, ModelError> {
+    Ok(float_bytes(data, entry, "F32", 4)?
         .chunks_exact(4)
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect())
 }
 
 fn read_f16(data: &[u8], entry: &Entry) -> Result<Vec<f32>, ModelError> {
-    Ok(slice(data, entry)?
+    Ok(float_bytes(data, entry, "F16", 2)?
         .chunks_exact(2)
         .map(|b| half_to_f32(u16::from_le_bytes([b[0], b[1]])))
         .collect())

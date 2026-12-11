@@ -96,19 +96,29 @@ pub(crate) fn commit_latency(edit: HWND, thread_mgr: &ITfThreadMgr) -> Result<St
     Ok(summary)
 }
 
-/// 每键延迟:逐键等 TSF 日志里的「应用 vk=」行前进(每键恰好一行,
-/// 键事件已被 DLL 交给 Server 并把组句写回)。BeginUIElement 与首次
-/// 候选更新不保证触发 UpdateUIElement,不能拿 UI 元素更新当观测点。
+/// 数某个虚拟键真正走完「应用 + 编辑会话」的次数。
+///
+/// 按键的异步编辑会话完成日志带 `vk=<vk>`(轮询/失焦写回不带),所以只有
+/// 这个键自己的完成行会前进;别的键、布局同步、轮询写回或上一轮遗留的
+/// 完成都不能算到它头上。
+fn completed_keys(log: &str, vk: u16) -> usize {
+    log.lines()
+        .filter_map(|line| line.split_once("编辑会话完成 vk="))
+        .filter_map(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .filter_map(|digits| digits.parse::<u16>().ok())
+        .filter(|completed| *completed == vk)
+        .count()
+}
+
+/// 每键延迟:逐键等 TSF 日志里这个键自己的「编辑会话完成 vk=」(每键
+/// 恰好一次),不是只数全局 `应用 vk=` 行数。
+/// BeginUIElement 与首次候选更新不保证触发 UpdateUIElement,不能拿 UI 元素更新当观测点。
 /// 引擎门限在 lueying-bench 卡,这里只抓组合通道整体停摆或秒级回归。
 pub(crate) fn key_latency(edit: HWND, tsf_log: &std::path::Path) -> Result<String, String> {
     const ROUNDS: usize = 3;
     const KEYS: [char; 5] = ['w', 'o', 'a', 'i', 'n'];
-    let applied = || {
-        std::fs::read_to_string(tsf_log)
-            .unwrap_or_default()
-            .matches("应用 vk=")
-            .count()
-    };
+    let completed =
+        |vk: u16| completed_keys(&std::fs::read_to_string(tsf_log).unwrap_or_default(), vk);
     let mut samples = Vec::with_capacity(ROUNDS * KEYS.len());
     for round in 0..ROUNDS {
         unsafe {
@@ -116,14 +126,15 @@ pub(crate) fn key_latency(edit: HWND, tsf_log: &std::path::Path) -> Result<Strin
         }
         pump_for(Duration::from_millis(80));
         for (i, ch) in KEYS.iter().enumerate() {
-            let before = applied();
+            let vk = vk_of(*ch);
+            let before = completed(vk);
             let start = Instant::now();
-            tap(vk_of(*ch))?;
+            tap(vk)?;
             let deadline = start + Duration::from_millis(800);
-            while applied() == before {
+            while completed(vk) == before {
                 if Instant::now() >= deadline {
                     return Err(format!(
-                        "第 {} 轮第 {} 键 `{}` 后 800ms 组合通道无响应",
+                        "第 {} 轮第 {} 键 `{}` 后 800ms 没有完成应用+编辑会话(vk={vk})",
                         round + 1,
                         i + 1,
                         ch

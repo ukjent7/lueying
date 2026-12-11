@@ -9,42 +9,17 @@
 //! `lueying-bench conversion --dict <主词典> [--gram <搭配表>] [--rerank-dir <模型目录>]
 //!  --corpus <语料.tsv> [--limit <条数>]`
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Instant;
 
-use lueying_core::{Fuzzy, Key};
-use lueying_dict::Dictionary;
-use lueying_dict::gram::Gram;
+use lueying_core::{Engine, Fuzzy};
 use lueying_rerank::Rerank;
 
 use crate::bench;
-use crate::rerank::{self, Models};
-use crate::shared;
-
-#[derive(Clone, Copy, Default)]
-struct Score {
-    total: usize,
-    top1: usize,
-    top5: usize,
-}
-
-impl Score {
-    fn add(&mut self, rank: i64) {
-        self.total += 1;
-        self.top1 += usize::from(rank == 0);
-        self.top5 += usize::from((0..5).contains(&rank));
-    }
-
-    fn top1_rate(self) -> f64 {
-        100.0 * self.top1 as f64 / self.total.max(1) as f64
-    }
-
-    fn top5_rate(self) -> f64 {
-        100.0 * self.top5 as f64 / self.total.max(1) as f64
-    }
-}
+use crate::shared::{self, Score};
+use crate::typing;
 
 pub(crate) fn group_of(category: &str) -> (&'static str, &'static str) {
     let mut parts = category.split('-');
@@ -63,7 +38,7 @@ pub(crate) fn group_of(category: &str) -> (&'static str, &'static str) {
     (unit, reading)
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Bucket {
     engine: Score,
     eight: Score,
@@ -85,142 +60,113 @@ struct Row {
     ms_25m: f64,
 }
 
-fn value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    args.iter()
-        .position(|a| a == flag)
-        .and_then(|at| args.get(at + 1))
-        .map(String::as_str)
-}
-
-fn write_group(out: &mut String, title: &str, groups: &[(String, Bucket)], with_rerank: bool) {
+fn write_group(out: &mut String, title: &str, groups: &[(&str, Bucket)], with_rerank: bool) {
     let _ = writeln!(
         out,
         "## {title}\n\n| 分组 | 样本 | 引擎 P@1 | 引擎 P@5 | 8M P@1 | 8M P@5 | 25M P@1 | 25M P@5 |"
     );
     let _ = writeln!(out, "|---|---:|---:|---:|---:|---:|---:|---:|");
-    for (name, bucket) in groups {
+    // 没有模型时后四列是「-」,不能写成 0%(会读成测得 0 分)。
+    let cell = |score: f64| {
         if with_rerank {
-            let _ = writeln!(
-                out,
-                "| {name} | {} | {:.1}% | {:.1}% | {:.1}% | {:.1}% | {:.1}% | {:.1}% |",
-                bucket.engine.total,
-                bucket.engine.top1_rate(),
-                bucket.engine.top5_rate(),
-                bucket.eight.top1_rate(),
-                bucket.eight.top5_rate(),
-                bucket.settled.top1_rate(),
-                bucket.settled.top5_rate(),
-            );
+            format!("{score:.1}%")
         } else {
-            let _ = writeln!(
-                out,
-                "| {name} | {} | {:.1}% | {:.1}% | - | - | - | - |",
-                bucket.engine.total,
-                bucket.engine.top1_rate(),
-                bucket.engine.top5_rate(),
-            );
+            "-".to_string()
         }
+    };
+    for (name, bucket) in groups {
+        let _ = writeln!(
+            out,
+            "| {name} | {} | {:.1}% | {:.1}% | {} | {} | {} | {} |",
+            bucket.engine.total,
+            bucket.engine.top1_rate(),
+            bucket.engine.top5_rate(),
+            cell(bucket.eight.top1_rate()),
+            cell(bucket.eight.top5_rate()),
+            cell(bucket.settled.top1_rate()),
+            cell(bucket.settled.top5_rate()),
+        );
     }
     out.push('\n');
 }
 
+/// 每档的计时序列,报告末尾统一取分位数。
+#[derive(Default)]
+struct Timings {
+    typing: Vec<f64>,
+    eight: Vec<f64>,
+    settled: Vec<f64>,
+}
+
+/// 一条用例的三档名次与计时;`four/five` 为 `None` 时只报引擎原序。
+fn measure(
+    engine: &mut Engine,
+    case: &shared::Case,
+    four: &mut Option<Rerank>,
+    five: &mut Option<Rerank>,
+    timings: &mut Timings,
+) -> (i64, i64, i64, f64, f64, f64) {
+    typing::enter_context_fresh(engine, case.context);
+    let typing_started = Instant::now();
+    for c in case.input.chars() {
+        let started = Instant::now();
+        engine.process(typing::key_of(c));
+        timings
+            .typing
+            .push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    let ms_typing = typing_started.elapsed().as_secs_f64() * 1000.0;
+    let expected = bench::normalize(case.expected);
+    let rank_engine = shared::rank_of(engine, &expected);
+    let (Some(four), Some(five)) = (four.as_mut(), five.as_mut()) else {
+        return (rank_engine, rank_engine, rank_engine, ms_typing, 0.0, 0.0);
+    };
+    let ms_8m = shared::apply_sync(engine, four);
+    let rank_8m = shared::rank_of(engine, &expected);
+    let ms_25m = shared::apply_settled(engine, five, Some(four));
+    let rank_settled = shared::rank_of(engine, &expected);
+    timings.eight.push(ms_8m);
+    timings.settled.push(ms_25m);
+    (rank_engine, rank_8m, rank_settled, ms_typing, ms_8m, ms_25m)
+}
+
 pub fn run(args: &[String]) -> i32 {
-    let (Some(dict_path), Some(corpus_path)) = (value(args, "--dict"), value(args, "--corpus"))
-    else {
+    let (Some(dict_path), Some(corpus_path)) = (
+        shared::value(args, "--dict"),
+        shared::value(args, "--corpus"),
+    ) else {
         eprintln!("conversion 需要 --dict 与 --corpus(可选 --gram、--rerank-dir、--limit)");
         return 2;
     };
-    let limit = value(args, "--limit")
+    let limit = shared::value(args, "--limit")
         .and_then(|text| text.parse().ok())
         .unwrap_or(usize::MAX);
-    let (dict, _) = match Dictionary::from_path(Path::new(dict_path)) {
-        Ok(value) => value,
-        Err(error) => {
-            eprintln!("词典加载失败 {dict_path}: {error}");
-            return 2;
-        }
+    let Some(dict) = shared::dict_or_exit(args) else {
+        eprintln!("词典加载失败 {dict_path}");
+        return 2;
     };
-    let gram =
-        value(args, "--gram").and_then(|path| Gram::open(Path::new(path)).ok().map(Arc::new));
-    let models: Option<Models> =
-        value(args, "--rerank-dir").and_then(|dir| match rerank::load(Path::new(dir)) {
-            Ok(models) => Some(models),
-            Err(error) => {
-                eprintln!("模型加载失败 {dir}: {error}");
-                None
-            }
-        });
-    let body = match std::fs::read_to_string(corpus_path) {
-        Ok(body) => body,
+    let models = shared::models_or_warn(args);
+    let gram = shared::gram_of(args);
+    let (cases, malformed) = match shared::load_cases(corpus_path) {
+        Ok(loaded) => loaded,
         Err(error) => {
             eprintln!("读语料失败 {corpus_path}: {error}");
             return 2;
         }
     };
-    let leaked: &'static str = Box::leak(body.into_boxed_str());
-    let (cases, malformed) = shared::cases(leaked);
     if cases.is_empty() {
         eprintln!("语料没有可用条目 {corpus_path}");
         return 2;
     }
-    let dict = Arc::new(dict);
-    let mut rows = Vec::with_capacity(cases.len().min(limit));
-    let mut typing_ms = Vec::new();
-    let mut eight_ms = Vec::new();
-    let mut five_ms = Vec::new();
+    let mut timings = Timings::default();
     let mut four = models.as_ref().map(|models| Rerank::new(&models.four));
     let mut five = models.as_ref().map(|models| Rerank::new(&models.five));
+    let mut rows = Vec::with_capacity(cases.len().min(limit));
     for case in cases.iter().take(limit) {
         let mut engine = bench::make_engine(&dict, &gram, Fuzzy::auto());
         engine.set_learning(false);
-        engine.process(Key::Esc);
-        if case.context.is_empty() {
-            engine.clear_context();
-        } else {
-            engine.set_context(case.context);
-        }
-        let typing_started = Instant::now();
-        for c in case.input.chars() {
-            let started = Instant::now();
-            engine.process(Key::Letter(c));
-            typing_ms.push(started.elapsed().as_secs_f64() * 1000.0);
-        }
-        let ms_typing = typing_started.elapsed().as_secs_f64() * 1000.0;
-        let expected = bench::normalize(case.expected);
-        let rank_engine = shared::rank_of(&engine, &expected);
-        let (rank_8m, rank_settled, ms_8m, ms_25m) = match (four.as_mut(), five.as_mut()) {
-            (Some(four), Some(five)) => {
-                let started = Instant::now();
-                let gated = crate::rerank::snapshot(&engine);
-                let texts: Vec<&str> = gated.texts.iter().map(String::as_str).collect();
-                let promote = (!gated.context.is_empty())
-                    .then(|| four.decide(&gated.context, &texts, &gated.facts))
-                    .flatten();
-                let ms_8m = started.elapsed().as_secs_f64() * 1000.0;
-                if let Some(index) = promote {
-                    engine.promote(index);
-                }
-                let rank_8m = shared::rank_of(&engine, &expected);
-                let snap = crate::rerank::snapshot(&engine);
-                let texts: Vec<&str> = snap.texts.iter().map(String::as_str).collect();
-                let started = Instant::now();
-                let promote = five.decide_settled_prefiltered(
-                    &snap.context,
-                    &texts,
-                    &snap.facts,
-                    None,
-                    Some(&mut *four),
-                );
-                let ms_25m = started.elapsed().as_secs_f64() * 1000.0;
-                if let Some(index) = promote {
-                    engine.promote(index);
-                }
-                eight_ms.push(ms_8m);
-                five_ms.push(ms_25m);
-                (rank_8m, shared::rank_of(&engine, &expected), ms_8m, ms_25m)
-            }
-            _ => (rank_engine, rank_engine, 0.0, 0.0),
-        };
+        let (rank_engine, rank_8m, rank_settled, ms_typing, ms_8m, ms_25m) =
+            measure(&mut engine, case, &mut four, &mut five, &mut timings);
         rows.push(Row {
             category: case.category.to_string(),
             input: case.input.to_string(),
@@ -236,10 +182,10 @@ pub fn run(args: &[String]) -> i32 {
         });
     }
 
-    // 三套分组:单元、阅读形态、单元 × 上文。
-    let mut by_unit: Vec<(String, Bucket)> = Vec::new();
-    let mut by_reading: Vec<(String, Bucket)> = Vec::new();
-    let mut by_context: Vec<(String, Bucket)> = Vec::new();
+    // 三套分组:单元、阅读形态、单元 × 上文;外加总数。
+    let mut by_unit: BTreeMap<String, Bucket> = BTreeMap::new();
+    let mut by_reading: BTreeMap<String, Bucket> = BTreeMap::new();
+    let mut by_context: BTreeMap<String, Bucket> = BTreeMap::new();
     let mut all = Bucket::default();
     for row in &rows {
         let (unit, reading) = group_of(&row.category);
@@ -254,13 +200,7 @@ pub fn run(args: &[String]) -> i32 {
             (&mut by_context, format!("{unit}/{context}")),
         ];
         for (groups, name) in keys {
-            let bucket = match groups.iter_mut().find(|(key, _)| *key == name) {
-                Some((_, bucket)) => bucket,
-                None => {
-                    groups.push((name, Bucket::default()));
-                    &mut groups.last_mut().expect("刚插入").1
-                }
-            };
+            let bucket = groups.entry(name).or_default();
             bucket.engine.add(row.rank_engine);
             bucket.eight.add(row.rank_8m);
             bucket.settled.add(row.rank_settled);
@@ -269,9 +209,6 @@ pub fn run(args: &[String]) -> i32 {
         all.eight.add(row.rank_8m);
         all.settled.add(row.rank_settled);
     }
-    by_unit.sort_by(|a, b| a.0.cmp(&b.0));
-    by_reading.sort_by(|a, b| a.0.cmp(&b.0));
-    by_context.sort_by(|a, b| a.0.cmp(&b.0));
 
     let name = Path::new(corpus_path)
         .file_stem()
@@ -280,34 +217,28 @@ pub fn run(args: &[String]) -> i32 {
         "# 转换准确率实验({name})\n\n语料 {corpus_path},{} 条,坏行 {malformed};学习关闭,固定分词与重排门控。\n\n",
         rows.len()
     );
-    let all_group = ("全部".to_string(), all);
-    write_group(
-        &mut out,
-        "按单元",
-        std::slice::from_ref(&all_group),
-        models.is_some(),
-    );
-    write_group(&mut out, "按单元细类", &by_unit, models.is_some());
-    write_group(&mut out, "按阅读形态", &by_reading, models.is_some());
-    write_group(&mut out, "按单元 × 上文", &by_context, models.is_some());
+    let with_rerank = models.is_some();
+    write_group(&mut out, "按单元", &[("全部", all)], with_rerank);
+    for (title, map) in [
+        ("按单元细类", &by_unit),
+        ("按阅读形态", &by_reading),
+        ("按单元 × 上文", &by_context),
+    ] {
+        let groups: Vec<(&str, Bucket)> = map.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        write_group(&mut out, title, &groups, with_rerank);
+    }
+    let (p50, p95, p99) = shared::triptych(&timings.typing);
     let _ = writeln!(
         out,
-        "## 延迟(逐键,不含重排)\n\n| 指标 | 毫秒 |\n|---|---:|\n| 按键数 | {} |\n| p50 | {:.2} |\n| p95 | {:.2} |\n| p99 | {:.2} |",
-        typing_ms.len(),
-        shared::pct(&mut typing_ms, 50.0),
-        shared::pct(&mut typing_ms, 95.0),
-        shared::pct(&mut typing_ms, 99.0),
+        "## 延迟(逐键,不含重排)\n\n| 指标 | 毫秒 |\n|---|---:|\n| 按键数 | {} |\n| p50 | {p50:.2} |\n| p95 | {p95:.2} |\n| p99 | {p99:.2} |",
+        timings.typing.len(),
     );
-    if models.is_some() {
+    if with_rerank {
+        let (e50, e95, e99) = shared::triptych(&timings.eight);
+        let (f50, f95, f99) = shared::triptych(&timings.settled);
         let _ = writeln!(
             out,
-            "\n| 重排 | p50 | p95 | p99 |\n|---|---:|---:|---:|\n| 8M 同步 | {:.2} | {:.2} | {:.2} |\n| 25M 停顿 | {:.2} | {:.2} | {:.2} |",
-            shared::pct(&mut eight_ms, 50.0),
-            shared::pct(&mut eight_ms, 95.0),
-            shared::pct(&mut eight_ms, 99.0),
-            shared::pct(&mut five_ms, 50.0),
-            shared::pct(&mut five_ms, 95.0),
-            shared::pct(&mut five_ms, 99.0),
+            "\n| 重排 | p50 | p95 | p99 |\n|---|---:|---:|---:|\n| 8M 同步 | {e50:.2} | {e95:.2} | {e99:.2} |\n| 25M 停顿 | {f50:.2} | {f95:.2} | {f99:.2} |"
         );
     }
     let _ = std::fs::create_dir_all("target/bench");
@@ -316,9 +247,10 @@ pub fn run(args: &[String]) -> i32 {
         "category\tinput\texpected\tcontext_chars\tcontext_empty\trank_engine\trank_8m\trank_settled\tms_typing\tms_8m\tms_25m\n",
     );
     for row in &rows {
+        let (ms_8m, ms_25m) = (row.ms_8m, row.ms_25m);
         let _ = writeln!(
             raw,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.3}\t{:.3}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{ms_8m:.3}\t{ms_25m:.3}",
             row.category,
             row.input.replace(['\t', '\n'], " "),
             row.expected.replace(['\t', '\n'], " "),
@@ -328,8 +260,6 @@ pub fn run(args: &[String]) -> i32 {
             row.rank_8m,
             row.rank_settled,
             row.ms_typing,
-            row.ms_8m,
-            row.ms_25m,
         );
     }
     if let Err(error) = std::fs::write(&raw_path, raw) {

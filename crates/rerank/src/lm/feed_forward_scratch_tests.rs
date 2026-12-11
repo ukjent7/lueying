@@ -1,9 +1,9 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;
 
+use super::fixtures::{bits, input, matrix};
 use super::*;
 use crate::lm::math::ROW_BLOCK;
 
@@ -183,82 +183,8 @@ fn reference_run_tail_states(
             .collect(),
     }
 }
-fn matrix(rows: usize, width: usize, quantized: bool, salt: usize) -> Matrix {
-    Matrix {
-        inner: if quantized {
-            Tensor::Quantized {
-                values: (0..rows * width)
-                    .map(|i| ((i * 7 + salt) % 23) as i8 - 11)
-                    .collect::<Vec<_>>()
-                    .into(),
-                scales: (0..rows).map(|i| ((i % 7 + 1) as f32) / 128.0).collect(),
-            }
-        } else {
-            Tensor::Float(
-                (0..rows * width)
-                    .map(|i| (((i * 7 + salt) % 23) as f32 - 11.0) / 64.0)
-                    .collect(),
-            )
-        },
-    }
-}
-
 fn model(width: usize, layers: usize, quantized: bool) -> SentenceModel {
-    let vector = |count, salt| {
-        (0..count)
-            .map(|i| (((i * 3 + salt) % 19) as f32 - 9.0) / 32.0)
-            .collect()
-    };
-    SentenceModel {
-        config: Config {
-            vocab: 3,
-            n_layer: layers,
-            n_head: 1,
-            n_embd: width,
-            context: 64,
-        },
-        index: HashMap::new(),
-        token: matrix(3, width, quantized, 1),
-        position: vec![0.0; 64 * width],
-        blocks: (0..layers)
-            .map(|layer| Block {
-                ln1_weight: vec![1.0; width],
-                ln1_bias: vec![0.0; width],
-                qkv_weight: matrix(0, width, quantized, 0),
-                qkv_bias: Vec::new(),
-                proj_weight: matrix(0, width, quantized, 0),
-                proj_bias: Vec::new(),
-                ln2_weight: vector(width, layer),
-                ln2_bias: vector(width, layer + 5),
-                fc_weight: matrix(4 * width, width, quantized, layer),
-                fc_bias: vector(4 * width, layer + 3),
-                out_weight: matrix(width, 4 * width, quantized, layer + 9),
-                out_bias: vector(width, layer + 7),
-            })
-            .collect(),
-        final_weight: vec![1.0; width],
-        final_bias: vec![0.0; width],
-        segment: None,
-        variant: Default::default(),
-        attribution: String::new(),
-        license: String::new(),
-    }
-}
-
-fn input(width: usize, rows: usize) -> Vec<f32> {
-    (0..width * rows)
-        .map(|i| {
-            if i % 11 == 0 {
-                -0.0
-            } else {
-                ((i * 11 % 31) as f32 - 15.0) / 16.0
-            }
-        })
-        .collect()
-}
-
-fn bits(values: &[f32]) -> Vec<u32> {
-    values.iter().map(|v| v.to_bits()).collect()
+    super::fixtures::model(&super::fixtures::Spec::simple(width, 1, layers, quantized))
 }
 
 #[test]
@@ -380,13 +306,14 @@ fn query_split_reuses_normalized_buffer() {
     assert_eq!(pointer, scratch.normalized.as_ptr());
 }
 
-#[test]
-fn complete_feed_forward_matches_legacy_bits() {
+/// Every lane boundary around the eight-row kernel block: below, at, one past and both sides of
+/// it, in both weight types, with the row count growing and shrinking between iterations.
+fn feed_forward_sweep(widths: &[usize], rows: &[usize]) {
     for quantized in [false, true] {
-        for width in [1, 7, 8, 9, 192, 768] {
+        for &width in widths {
             let model = model(width, 3, quantized);
             let mut scratch = FeedForwardScratch::default();
-            for rows in [0, 1, 4, 12, 4, 1, 0] {
+            for &rows in rows {
                 let mut old = input(width, rows);
                 let mut new = old.clone();
                 for block in &model.blocks {
@@ -403,6 +330,20 @@ fn complete_feed_forward_matches_legacy_bits() {
             }
         }
     }
+}
+
+#[test]
+fn complete_feed_forward_matches_legacy_bits() {
+    feed_forward_sweep(
+        &[1, 3, 7, 8, 9, 16, 24],
+        &[0, 1, 3, 4, 8, 9, 12, 8, 3, 1, 0],
+    );
+}
+
+#[test]
+#[ignore = "宽层 release 预算扫描:192/768 宽在 debug 下要十几秒"]
+fn wide_feed_forward_matches_legacy_bits() {
+    feed_forward_sweep(&[192, 768], &[0, 1, 4, 12, 4, 1, 0]);
 }
 
 #[test]

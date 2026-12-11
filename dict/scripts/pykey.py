@@ -4,7 +4,6 @@
 ai'guo'zhu'yi 不是 ai|guo|zhu|yi 的最小音节数解，但它才是词典里的键。
 所以把词典所有键的音节拆出来当词表，用 DP 找「存在于词典里的切分」。
 """
-import collections
 
 
 def key_syllables(keyed):
@@ -18,41 +17,26 @@ def key_syllables(keyed):
 
 
 def to_key(pinyin, keyed, syllables=None, maxlen=None):
-    """全拼串 → 词典键。只认词典里确实存在的键，不构造新键。"""
+    """全拼串 → 词典键。只认词典里确实存在的键，不构造新键。
+
+    判定必须直接对着 `keyed` 做：切分的**后缀不要求本身是键**。例如
+    `keyed = {"ni'hao"}` 时，`ni` 和 `hao` 只是音节碎片，`hao` 不是独立键，
+    但 `ni'hao` 就是 `nihao` 唯一对应的键。旧 DP 在每个位置都要求片段拼出的
+    键存在于 `keyed`，于是这种词返回 None。
+
+    同一拼写对应多个键时返回 None，交给 `all_keys` 逐个查；直接命中的整键
+    优先（调用方传进来的拼写已经带撇号时同样只认整键）。
+
+    `syllables` / `maxlen` 保留给已经预计算音节表的调用方；判定仍以 `keyed`
+    本身为准，过期的缓存不会让一个真实存在的唯一键变成 None。
+    """
     plain = pinyin.lower().replace(" ", "")
     if "'" in pinyin:
-        cand = pinyin.lower().replace(" ", "")
-        return cand if cand in keyed else None
+        return plain if plain in keyed else None
     if plain in keyed:
         return plain
-    sylls = syllables if syllables is not None else key_syllables(keyed)
-    ml = maxlen if maxlen is not None else (max(len(s) for s in sylls) if sylls else 6)
-    n = len(plain)
-    # dp[i] = 从 i 到末尾能切成多少个合法键（截断到 2 就够判断歧义）
-    best = [None] * (n + 1)
-    ways = [0] * (n + 1)
-    best[n] = []
-    ways[n] = 1
-    for i in range(n - 1, -1, -1):
-        for L in range(1, min(ml, n - i) + 1):
-            piece = plain[i:i + L]
-            if piece not in sylls or best[i + L] is None:
-                continue
-            cand = [piece] + best[i + L]
-            key = "'".join(cand)
-            if key not in keyed:
-                continue
-            if best[i] is None:
-                best[i] = cand
-                ways[i] = ways[i + L]
-            else:
-                ways[i] = min(2, ways[i] + ways[i + L])
-    if best[0] is None:
-        return None
-    if ways[0] > 1:
-        # 多解：只接受其中恰好一个在词典桶里有期望词的情况，由调用方处理
-        return None
-    return "'".join(best[0])
+    matches = [key for key in keyed if key.replace("'", "") == plain]
+    return matches[0] if len(matches) == 1 else None
 
 
 def all_keys(pinyin, keyed, syllables=None, maxlen=None, limit=8):

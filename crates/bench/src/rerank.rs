@@ -18,14 +18,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::shared::pct;
-use lueying_core::{Candidate, Config, Engine, Event, Key};
+use lueying_core::{Candidate, Config, Engine, Key};
 use lueying_dict::Dictionary;
 use lueying_dict::gram::Gram;
 use lueying_rerank::debounce::Debounce;
 use lueying_rerank::settle::result_is_current;
 use lueying_rerank::{Fact, Model, Rerank};
-
-use crate::harness::push;
 
 pub struct Models {
     pub four: Model,
@@ -110,6 +108,23 @@ fn hit(cands: &[Candidate], gold: &str) -> (bool, bool) {
     (top1, top5)
 }
 
+/// 停顿决定的最终首位:`None` 表示「已在首位、不需要移动」。
+///
+/// 旧断言要求 `decide_settled` 返回 `Some(0)`,候选本来就在首位时必然失败
+/// (0b3007d4);现在统一按「应用提升后的最终首选」判断。
+pub(crate) fn settled_top(texts: &[String], promote: Option<usize>) -> Option<&str> {
+    texts.get(promote.unwrap_or(0)).map(String::as_str)
+}
+
+/// 只关心两个门控位的候选事实;其余字段按默认。
+fn fact(answers_key: bool, trusted: bool) -> Fact {
+    Fact {
+        answers_key,
+        trusted_dictionary_hit: trusted,
+        ..Fact::default()
+    }
+}
+
 fn argmax(scores: &[f32]) -> usize {
     let mut best = 0;
     for (index, score) in scores.iter().enumerate() {
@@ -137,205 +152,92 @@ pub fn run(
         engine
     };
 
-    push(
-        &mut checks,
-        "8M 体积",
-        models.four_size == 8_229_264,
-        format!("{} 字节", models.four_size),
-    );
-    push(
-        &mut checks,
-        "25M 体积",
-        models.five_size == 30_847_096,
-        format!("{} 字节", models.five_size),
-    );
-    push(
-        &mut checks,
-        "8M 几何",
-        models.four.context_length() == 64,
-        format!("context={}", models.four.context_length()),
-    );
-    push(
-        &mut checks,
-        "25M 几何",
-        models.five.context_length() == 64,
-        format!("context={}", models.five.context_length()),
-    );
-    push(
-        &mut checks,
-        "权重许可",
-        models.four.license() == "Apache-2.0" && models.five.license() == "Apache-2.0",
-        format!("{} / {}", models.four.license(), models.five.license()),
-    );
-    push(
-        &mut checks,
-        "训练语料署名",
-        models.four.attribution().contains("C4")
-            && models.four.attribution().contains("LCCC")
-            && models.four.attribution().contains("DeepSeek")
-            && models.five.attribution().contains("C4")
-            && models.five.attribution().contains("LCCC")
-            && models.five.attribution().contains("DeepSeek"),
-        "C4 + LCCC + DeepSeek".into(),
-    );
-    push(
-        &mut checks,
-        "损坏模型被拒",
-        models.rejects_bad,
-        "截断一半与空文件".into(),
-    );
+    // 发布包元数据:体积、几何、许可与训练语料署名一项不符就 FAIL。
+    let attributed = |model: &Model| {
+        ["C4", "LCCC", "DeepSeek"]
+            .iter()
+            .all(|name| model.attribution().contains(name))
+    };
+    let metadata = [
+        (
+            "8M 体积",
+            models.four_size == 8_229_264,
+            format!("{} 字节", models.four_size),
+        ),
+        (
+            "25M 体积",
+            models.five_size == 30_847_096,
+            format!("{} 字节", models.five_size),
+        ),
+        (
+            "8M 几何",
+            models.four.context_length() == 64,
+            format!("context={}", models.four.context_length()),
+        ),
+        (
+            "25M 几何",
+            models.five.context_length() == 64,
+            format!("context={}", models.five.context_length()),
+        ),
+        (
+            "权重许可",
+            models.four.license() == "Apache-2.0" && models.five.license() == "Apache-2.0",
+            format!("{} / {}", models.four.license(), models.five.license()),
+        ),
+        (
+            "训练语料署名",
+            attributed(&models.four) && attributed(&models.five),
+            "C4 + LCCC + DeepSeek".into(),
+        ),
+        (
+            "损坏模型被拒",
+            models.rejects_bad,
+            "截断一半与空文件".into(),
+        ),
+    ];
+    checks.extend(metadata.map(|(name, ok, note)| (name, ok, note)));
 
     let pair = ["她听到了这话", "他听到了这话"];
     let mut four = Rerank::new(&models.four);
     let mut five = Rerank::new(&models.five);
 
     let scores = four.scores("", &pair);
-    push(
-        &mut checks,
-        "8M 门控样本有效",
-        argmax(&scores) == 1,
-        format!("{scores:?}"),
-    );
-    let trusted = [
-        Fact {
-            answers_key: true,
-            trusted_dictionary_hit: true,
-            ..Fact::default()
-        },
-        Fact {
-            answers_key: true,
-            trusted_dictionary_hit: false,
-            ..Fact::default()
-        },
-    ];
-    push(
-        &mut checks,
-        "可信整键命中不被覆盖",
-        four.decide("", &pair, &trusted).is_none(),
-        "模型偏好第二条但首条可信".into(),
-    );
-    let untrusted = [
-        Fact {
-            answers_key: true,
-            trusted_dictionary_hit: false,
-            ..Fact::default()
-        },
-        Fact {
-            answers_key: true,
-            trusted_dictionary_hit: false,
-            ..Fact::default()
-        },
-    ];
+    check! {checks, "8M 门控样本有效", argmax(&scores) == 1, format!("{scores:?}")}
+    let trusted = [fact(true, true), fact(true, false)];
+    check! {checks, "可信整键命中不被覆盖", four.decide("", &pair, &trusted).is_none(), "模型偏好第二条但首条可信".into()}
+    let untrusted = [fact(true, false), fact(true, false)];
     let untrusted_pick = four.decide("", &pair, &untrusted);
-    push(
-        &mut checks,
-        "非可信首条允许重排",
-        untrusted_pick == Some(1),
-        format!("{untrusted_pick:?}"),
-    );
+    check! {checks, "非可信首条允许重排", untrusted_pick == Some(1), format!("{untrusted_pick:?}")}
     let short = ["她听到了这话", "他听到了这话", "她听到"];
-    let mixed = [
-        Fact {
-            answers_key: true,
-            trusted_dictionary_hit: false,
-            ..Fact::default()
-        },
-        Fact {
-            answers_key: true,
-            trusted_dictionary_hit: false,
-            ..Fact::default()
-        },
-        Fact {
-            answers_key: false,
-            trusted_dictionary_hit: false,
-            ..Fact::default()
-        },
-    ];
+    let mixed = [fact(true, false), fact(true, false), fact(false, false)];
     let picked = four.decide("", &short, &mixed);
-    push(
-        &mut checks,
-        "前缀词不参与比较",
-        picked == Some(1),
-        format!("{picked:?}"),
-    );
-    let one_full = [
-        Fact {
-            answers_key: true,
-            trusted_dictionary_hit: false,
-            ..Fact::default()
-        },
-        Fact {
-            answers_key: false,
-            trusted_dictionary_hit: false,
-            ..Fact::default()
-        },
-        Fact {
-            answers_key: false,
-            trusted_dictionary_hit: false,
-            ..Fact::default()
-        },
-    ];
-    push(
-        &mut checks,
-        "不足两条整键候选不决策",
-        four.decide("", &short, &one_full).is_none(),
-        "只有首条覆盖整键".into(),
-    );
-
+    check! {checks, "前缀词不参与比较", picked == Some(1), format!("{picked:?}")}
+    let one_full = [fact(true, false), fact(false, false), fact(false, false)];
+    check! {checks, "不足两条整键候选不决策", four.decide("", &short, &one_full).is_none(), "只有首条覆盖整键".into()}
     // 纠错候选由另一条音节串生成,不能把它的词典命中当成用户实际键入的内容。
     let mut correction = fresh();
-    for c in "hoa".chars() {
-        correction.process(Key::Letter(c));
-    }
+    crate::typing::type_input(&mut correction, "hoa");
     let details = correction.candidates_detailed();
     let corrected = details.iter().find(|cand| cand.text == "好");
-    push(
-        &mut checks,
-        "纠错候选标记为非可信",
-        corrected.is_some_and(|cand| {
-            cand.full && !cand.trusted && cand.edits == 1 && cand.hint.is_some()
-        }),
-        corrected
-            .map(|cand| {
-                format!(
-                    "full={} trusted={} edits={} hint={:?}",
-                    cand.full, cand.trusted, cand.edits, cand.hint
-                )
-            })
-            .unwrap_or_else(|| "缺少「好」".into()),
-    );
-
+    check! {checks, "纠错候选标记为非可信", corrected.is_some_and(|cand| {cand.full && !cand.trusted && cand.edits == 1 && cand.hint.is_some()}), corrected.map(|cand| {format!("full={} trusted={} edits={} hint={:?}", cand.full, cand.trusted, cand.edits, cand.hint)}).unwrap_or_else(|| "缺少「好」".into())}
     let four_empty = four.scores("", &pair);
     let four_context = four.scores("她说：", &pair);
     let changed = four_empty
         .iter()
         .zip(&four_context)
         .any(|(a, b)| (a - b).abs() > 1e-6);
-    push(
-        &mut checks,
-        "8M 上下文进入模型",
-        changed,
-        format!("{four_empty:?} → {four_context:?}"),
-    );
+    check! {checks, "8M 上下文进入模型", changed, format!("{four_empty:?} → {four_context:?}")}
     let five_empty = five.scores("", &pair);
     let five_context = five.scores("她说：", &pair);
     let five_changed = five_empty
         .iter()
         .zip(&five_context)
         .any(|(a, b)| (a - b).abs() > 1e-6);
-    push(
-        &mut checks,
-        "25M 上下文进入模型",
-        five_changed,
-        format!("{five_empty:?} → {five_context:?}"),
-    );
-
+    check! {checks, "25M 上下文进入模型", five_changed, format!("{five_empty:?} → {five_context:?}")}
     // 纠错与切分探针(eval-probes-v1):16 条标准 probe,回答纠错候选重排、跨字数切分与词典保护。
     const PROBES: &str = include_str!("../../../dicts/eval-probes-v1.jsonl");
-    let (mut hits_a, mut total_a) = (0usize, 0usize);
-    let (mut hits_b, mut total_b) = (0usize, 0usize);
-    let (mut hits_c, mut total_c) = (0usize, 0usize);
-    let (mut hits_d, mut total_d) = (0usize, 0usize);
+    // 每组一项:`(命中, 总数)`;C 组的「命中」是模型正确让位。
+    let mut groups = [(0usize, 0usize); 4];
 
     for line in PROBES.lines() {
         if line.trim().is_empty() {
@@ -356,10 +258,11 @@ pub fn run(
             .collect();
         let facts: Vec<Fact> = cands
             .iter()
-            .map(|c| Fact {
-                answers_key: c["answers_key"].as_bool().unwrap_or(true),
-                trusted_dictionary_hit: c["trusted_dictionary_hit"].as_bool().unwrap_or(false),
-                ..Fact::default()
+            .map(|c| {
+                fact(
+                    c["answers_key"].as_bool().unwrap_or(true),
+                    c["trusted_dictionary_hit"].as_bool().unwrap_or(false),
+                )
             })
             .collect();
 
@@ -367,60 +270,33 @@ pub fn run(
         let pick = five.decide_with_margin(context, &texts, &facts, 0.0);
         let top = pick.map_or(texts[0], |i| texts[i]);
 
-        match group {
-            "A" => {
-                total_a += 1;
-                hits_a += usize::from(top == gold);
-            }
-            "B" => {
-                total_b += 1;
-                hits_b += usize::from(top == gold);
-            }
-            "C" => {
-                total_c += 1;
-                // C 组:首条是可信命中,模型应让位(不重排)。
-                hits_c += usize::from(pick.is_none());
-            }
-            "D" => {
-                total_d += 1;
-                // D 组:引擎声明不背书,模型应重排选对候选。
-                hits_d += usize::from(top == gold);
-            }
-            _ => {}
-        }
+        let Some(slot) = ["A", "B", "C", "D"].iter().position(|name| *name == group) else {
+            continue;
+        };
+        let hit = if group == "C" {
+            // C 组:首条是可信命中,模型应让位(不重排)。
+            pick.is_none()
+        } else {
+            top == gold
+        };
+        groups[slot].0 += usize::from(hit);
+        groups[slot].1 += 1;
     }
+    let [
+        (hits_a, total_a),
+        (hits_b, total_b),
+        (hits_c, total_c),
+        (hits_d, total_d),
+    ] = groups;
 
-    push(
-        &mut checks,
-        "探针A: 纠错候选重排 (≥6/8)",
-        total_a == 8 && hits_a >= 6,
-        format!("{hits_a}/{total_a} 对"),
-    );
-    push(
-        &mut checks,
-        "探针B: 跨字数切分歧义 (3/3)",
-        total_b == 3 && hits_b == 3,
-        format!("{hits_b}/{total_b} 对"),
-    );
-    push(
-        &mut checks,
-        "探针C: 可信词典命中防护 (2/2)",
-        total_c == 2 && hits_c == 2,
-        format!("{hits_c}/{total_c} 未被覆盖"),
-    );
-    push(
-        &mut checks,
-        "探针D: 纠错声明不背书时重排 (≥2/3)",
-        total_d == 3 && hits_d >= 2,
-        format!("{hits_d}/{total_d} 对"),
-    );
-
+    check! {checks, "探针A: 纠错候选重排 (≥6/8)", total_a == 8 && hits_a >= 6, format!("{hits_a}/{total_a} 对")}
+    check! {checks, "探针B: 跨字数切分歧义 (3/3)", total_b == 3 && hits_b == 3, format!("{hits_b}/{total_b} 对")}
+    check! {checks, "探针C: 可信词典命中防护 (2/2)", total_c == 2 && hits_c == 2, format!("{hits_c}/{total_c} 未被覆盖")}
+    check! {checks, "探针D: 纠错声明不背书时重排 (≥2/3)", total_d == 3 && hits_d >= 2, format!("{hits_d}/{total_d} 对")}
     // 停顿重载:上下文明确时,模糊候选可以越过可信精确首位。
     let mut fuzzy_engine = fresh();
     fuzzy_engine.set_context("我");
-    for c in "si".chars() {
-        fuzzy_engine.process(Key::Letter(c));
-    }
+    crate::typing::type_input(&mut fuzzy_engine, "si");
     let snap = snapshot(&fuzzy_engine);
     let texts: Vec<&str> = snap.texts.iter().map(String::as_str).collect();
     let promoted = five.decide_settled(&snap.context, &texts, &snap.facts);
@@ -428,20 +304,10 @@ pub fn run(
         .candidates_detailed()
         .iter()
         .position(|c| c.text.as_str() == "是");
-    // 引擎可能已经把模糊候选排在首位;此时 decide_settled 返回 None 表示
-    // 不需要移动,不能要求它返回 Some(0)。按「应用提升后的最终首选」判断。
-    let top = promoted.unwrap_or(0);
-    push(
-        &mut checks,
-        "25M 上下文让模糊候选成为首选",
-        snap.texts.get(top).is_some_and(|text| text == "是"),
-        format!("{:?} / 是={shi:?} / 提升={promoted:?}", snap.texts),
-    );
+    check! {checks, "25M 上下文让模糊候选成为首选", settled_top(&snap.texts, promoted) == Some("是"), format!("{:?} / 是={shi:?} / 提升={promoted:?}", snap.texts)}
     let mut ordinal = fresh();
     ordinal.set_context("第");
-    for c in "si".chars() {
-        ordinal.process(Key::Letter(c));
-    }
+    crate::typing::type_input(&mut ordinal, "si");
     let snap = snapshot(&ordinal);
     let texts: Vec<&str> = snap.texts.iter().map(String::as_str).collect();
     let promoted = five.decide_settled(&snap.context, &texts, &snap.facts);
@@ -449,134 +315,47 @@ pub fn run(
         .candidates_detailed()
         .iter()
         .position(|c| c.text.as_str() == "是");
-    push(
-        &mut checks,
-        "25M 上下文保留序数首选",
-        shi.is_some() && promoted != shi,
-        format!("{:?} / 是={shi:?} / 提升={promoted:?}", snap.texts),
-    );
-
+    check! {checks, "25M 上下文保留序数首选", shi.is_some() && promoted != shi, format!("{:?} / 是={shi:?} / 提升={promoted:?}", snap.texts)}
     // 去抖：同一会话只保留最后一次提交，多会话互不拖累，取消后不再执行。
     let mut debounce = Debounce::new(120);
     debounce.submit(1, 0, "a");
     debounce.submit(1, 50, "b");
-    push(
-        &mut checks,
-        "去抖未到期不执行",
-        debounce.take_due(169).is_empty(),
-        "169ms".into(),
-    );
-    push(
-        &mut checks,
-        "去抖只执行最后一次",
-        debounce.take_due(170) == vec!["b"],
-        "170ms".into(),
-    );
+    check! {checks, "去抖未到期不执行", debounce.take_due(169).is_empty(), "169ms".into()}
+    check! {checks, "去抖只执行最后一次", debounce.take_due(170) == vec!["b"], "170ms".into()}
     debounce.submit(1, 0, "a");
     debounce.submit(2, 50, "b");
-    push(
-        &mut checks,
-        "去抖按会话独立",
-        debounce.take_due(120) == vec!["a"] && debounce.take_due(170) == vec!["b"],
-        "两个会话".into(),
-    );
+    check! {checks, "去抖按会话独立", debounce.take_due(120) == vec!["a"] && debounce.take_due(170) == vec!["b"], "两个会话".into()}
     debounce.submit(1, 0, "a");
     debounce.cancel(1);
-    push(
-        &mut checks,
-        "取消的停顿任务不执行",
-        debounce.take_due(500).is_empty(),
-        "cancel".into(),
-    );
+    check! {checks, "取消的停顿任务不执行", debounce.take_due(500).is_empty(), "cancel".into()}
     debounce.submit(1, 100, "x");
-    push(
-        &mut checks,
-        "下一到期时间",
-        debounce.next_due_ms() == Some(220),
-        "100 + 120".into(),
-    );
-
+    check! {checks, "下一到期时间", debounce.next_due_ms() == Some(220), "100 + 120".into()}
     // 左邻上下文 + 组合内上屏，超长裁剪，清空后归零。
     let mut engine = fresh();
     engine.process(Key::Esc);
     engine.set_context("她说：");
-    for c in "nihao".chars() {
-        engine.process(Key::Letter(c));
-    }
-    let committed: String = engine
-        .process(Key::Space)
-        .into_iter()
-        .filter_map(|event| match event {
-            Event::Commit(text) => Some(text),
-            _ => None,
-        })
-        .collect();
-    push(
-        &mut checks,
-        "左邻上下文 + 上屏",
-        !committed.is_empty() && engine.context() == format!("她说：{committed}"),
-        format!("context={:?}", engine.context()),
-    );
+    crate::typing::type_input(&mut engine, "nihao");
+    let committed = crate::harness::commit_text(&engine.process(Key::Space));
+    check! {checks, "左邻上下文 + 上屏", !committed.is_empty() && engine.context() == format!("她说：{committed}"), format!("context={:?}", engine.context())}
     engine.set_context(&format!("{}{}", "旧".repeat(100), "新".repeat(100)));
     let kept = engine.context();
-    push(
-        &mut checks,
-        "左邻上下文只留末尾 128 字",
-        kept.chars().count() == lueying_core::CONTEXT_KEEP
-            && kept.chars().filter(|&c| c == '旧').count() == 28
-            && kept.ends_with(&"新".repeat(100)),
-        format!("{} 字", kept.chars().count()),
-    );
+    check! {checks, "左邻上下文只留末尾 128 字", kept.chars().count() == lueying_core::CONTEXT_KEEP && kept.chars().filter(|&c| c == '旧').count() == 28 && kept.ends_with(&"新".repeat(100)), format!("{} 字", kept.chars().count())}
     engine.set_context("她说：");
-    push(
-        &mut checks,
-        "左邻上下文整体替换",
-        engine.context() == "她说：",
-        format!("context={:?}", engine.context()),
-    );
+    check! {checks, "左邻上下文整体替换", engine.context() == "她说：", format!("context={:?}", engine.context())}
     engine.clear_context();
-    push(
-        &mut checks,
-        "清空上下文",
-        engine.context().is_empty(),
-        String::new(),
-    );
-
+    check! {checks, "清空上下文", engine.context().is_empty(), String::new()}
     // 分段上屏后,当前组合的左邻文本不再包含已上屏的词。
     let mut engine = fresh();
-    for c in "nihaoma".chars() {
-        engine.process(Key::Letter(c));
-    }
+    crate::typing::type_input(&mut engine, "nihaoma");
     // 首页优先放整句,前缀词「你好」不一定在前两条;按文本找到它再上屏。
     let slot = engine.candidates().iter().position(|c| c == "你好");
     if let Some(index) = slot {
         engine.set_highlight(index);
     }
-    let partial: String = engine
-        .process(Key::Space)
-        .into_iter()
-        .filter_map(|event| match event {
-            Event::Commit(text) => Some(text),
-            _ => None,
-        })
-        .collect();
-    push(
-        &mut checks,
-        "分段上屏标记组合已提交",
-        slot.is_some()
-            && partial == "你好"
-            && engine.composition().is_some()
-            && engine.composition_committed(),
-        format!("上屏 {partial:?}"),
-    );
+    let partial = crate::harness::commit_text(&engine.process(Key::Space));
+    check! {checks, "分段上屏标记组合已提交", slot.is_some() && partial == "你好" && engine.composition().is_some() && engine.composition_committed(), format!("上屏 {partial:?}")}
     engine.process(Key::Esc);
-    push(
-        &mut checks,
-        "清空组合重置标记",
-        !engine.composition_committed(),
-        String::new(),
-    );
-
+    check! {checks, "清空组合重置标记", !engine.composition_committed(), String::new()}
     // 真实输入：逐条跑 8M 同步与 25M 停顿，检查候选集合、可信门控、上屏与质量。
     let mut total = 0usize;
     let (mut base1, mut base5) = (0usize, 0usize);
@@ -602,9 +381,7 @@ pub fn run(
         let mut engine = fresh();
         engine.process(Key::Esc);
         engine.clear_context();
-        for c in raw.chars() {
-            engine.process(Key::Letter(c));
-        }
+        crate::typing::type_input(&mut engine, raw);
         if engine.composition().is_none() {
             continue;
         }
@@ -660,49 +437,17 @@ pub fn run(
         let top = engine.candidates().first().cloned();
         let events = engine.process(Key::Space);
         if let Some(top) = top {
-            let committed: String = events
-                .into_iter()
-                .filter_map(|event| match event {
-                    Event::Commit(text) => Some(text),
-                    _ => None,
-                })
-                .collect();
+            let committed = crate::harness::commit_text(&events);
             commit_ok &= committed == top;
         }
         engine.clear_context();
     }
 
-    push(
-        &mut checks,
-        "真实输入覆盖",
-        total > 0,
-        format!("{total} 条"),
-    );
-    push(
-        &mut checks,
-        "重排只换顺序",
-        set_ok,
-        "候选集合与 consume 不变".into(),
-    );
-    push(
-        &mut checks,
-        "只提升整键候选",
-        full_ok,
-        format!("{promotions} 次提升"),
-    );
-    push(
-        &mut checks,
-        "可信命中全部跳过",
-        trusted_skips > 0,
-        format!("{trusted_skips} 条首条可信，其中模型想改 {trusted_disagreements} 条"),
-    );
-    push(
-        &mut checks,
-        "空格上屏新首选",
-        commit_ok && total > 0,
-        String::new(),
-    );
-
+    check! {checks, "真实输入覆盖", total > 0, format!("{total} 条")}
+    check! {checks, "重排只换顺序", set_ok, "候选集合与 consume 不变".into()}
+    check! {checks, "只提升整键候选", full_ok, format!("{promotions} 次提升")}
+    check! {checks, "可信命中全部跳过", trusted_skips > 0, format!("{trusted_skips} 条首条可信，其中模型想改 {trusted_disagreements} 条")}
+    check! {checks, "空格上屏新首选", commit_ok && total > 0, String::new()}
     let rate = |n: usize| n as f64 * 100.0 / total.max(1) as f64;
     // 默认包无语法模型,基线按实测 90%;带模型仍是 92%。
     let (base_name, base_gate) = if gram.is_some() {
@@ -710,96 +455,36 @@ pub fn run(
     } else {
         ("基线 top-1 ≥ 90%", 90.0)
     };
-    push(
-        &mut checks,
-        base_name,
-        rate(base1) >= base_gate,
-        format!("{base1}/{total} = {:.1}%", rate(base1)),
-    );
-    push(
-        &mut checks,
-        "8M 后 top-1 ≥ 92%",
-        rate(four1) >= 92.0,
-        format!("{four1}/{total} = {:.1}%", rate(four1)),
-    );
-    push(
-        &mut checks,
-        "8M 后 top-5 ≥ 95%",
-        rate(four5) >= 95.0,
-        format!("{four5}/{total} = {:.1}%", rate(four5)),
-    );
-    push(
-        &mut checks,
-        "25M 后 top-1 ≥ 92%",
-        rate(five1) >= 92.0,
-        format!("{five1}/{total} = {:.1}%", rate(five1)),
-    );
-    push(
-        &mut checks,
-        "25M 后 top-5 ≥ 95%",
-        rate(five5) >= 95.0,
-        format!("{five5}/{total} = {:.1}%", rate(five5)),
-    );
-    push(
-        &mut checks,
-        "8M 不显著拖低基线",
-        four1 + 2 >= base1,
-        format!("{base1} → {four1}"),
-    );
-
+    check! {checks, base_name, rate(base1) >= base_gate, format!("{base1}/{total} = {:.1}%", rate(base1))}
+    check! {checks, "8M 后 top-1 ≥ 92%", rate(four1) >= 92.0, format!("{four1}/{total} = {:.1}%", rate(four1))}
+    check! {checks, "8M 后 top-5 ≥ 95%", rate(four5) >= 95.0, format!("{four5}/{total} = {:.1}%", rate(four5))}
+    check! {checks, "25M 后 top-1 ≥ 92%", rate(five1) >= 92.0, format!("{five1}/{total} = {:.1}%", rate(five1))}
+    check! {checks, "25M 后 top-5 ≥ 95%", rate(five5) >= 95.0, format!("{five5}/{total} = {:.1}%", rate(five5))}
+    check! {checks, "8M 不显著拖低基线", four1 + 2 >= base1, format!("{base1} → {four1}")}
     let four_p95 = pct(&mut four_ms, 95.0);
     let four_p99 = pct(&mut four_ms, 99.0);
     let five_p95 = pct(&mut five_ms, 95.0);
-    push(
-        &mut checks,
-        "8M 决策 p95 ≤ 40ms",
-        four_p95 <= 40.0,
-        format!("{four_p95:.2} ms"),
-    );
-    push(
-        &mut checks,
-        "8M 决策 p99 ≤ 80ms",
-        four_p99 <= 80.0,
-        format!("{four_p99:.2} ms"),
-    );
-    push(
-        &mut checks,
-        "25M 停顿 p95 ≤ 800ms",
-        five_p95 <= 800.0,
-        format!("{five_p95:.2} ms"),
-    );
-
+    check! {checks, "8M 决策 p95 ≤ 40ms", four_p95 <= 40.0, format!("{four_p95:.2} ms")}
+    check! {checks, "8M 决策 p99 ≤ 80ms", four_p99 <= 80.0, format!("{four_p99:.2} ms")}
+    check! {checks, "25M 停顿 p95 ≤ 800ms", five_p95 <= 800.0, format!("{five_p95:.2} ms")}
     // 异步落地条件：输入版本、页码、高亮、组合态任一变化都必须丢弃。
     let mut engine = fresh();
-    for c in "nihao".chars() {
-        engine.process(Key::Letter(c));
-    }
+    crate::typing::type_input(&mut engine, "nihao");
     let revision = engine.revision();
-    push(
-        &mut checks,
-        "同版本结果可落地",
-        result_is_current(revision, revision, 0, 0, true),
-        String::new(),
-    );
-    push(
-        &mut checks,
-        "按键后旧结果丢弃",
-        !result_is_current(revision, revision.saturating_add(1), 0, 0, true),
-        String::new(),
-    );
-    push(
-        &mut checks,
-        "翻页/移动高亮丢弃",
-        !result_is_current(revision, revision, 1, 0, true)
-            && !result_is_current(revision, revision, 0, 1, true),
-        String::new(),
-    );
-    push(
-        &mut checks,
-        "组合结束后丢弃",
-        !result_is_current(revision, revision, 0, 0, false),
-        String::new(),
-    );
+    // 落地条件:版本、页、高亮、组合态四项,任一变化都丢弃。
+    let current = |now, page, highlight, composing| {
+        result_is_current(revision, now, page, highlight, composing)
+    };
+    let landing = [
+        ("同版本结果可落地", current(revision, 0, 0, true), true),
+        ("按键后旧结果丢弃", current(revision + 1, 0, 0, true), false),
+        ("翻页丢弃", current(revision, 1, 0, true), false),
+        ("移动高亮丢弃", current(revision, 0, 1, true), false),
+        ("组合结束后丢弃", current(revision, 0, 0, false), false),
+    ];
+    for (name, got, want) in landing {
+        check! {checks, name, got == want, String::new()}
+    }
 
     let failures = checks.iter().filter(|(_, ok, _)| !*ok).count();
     report.push_str(&format!(

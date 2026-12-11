@@ -1,10 +1,11 @@
 //! 从 GitHub 查询更新，验证发布资源并下载安装包。
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use lueying_ext::manifest::sha256::{self, Digest, Sha256};
 use lueying_protocol::version::is_newer;
 
 use crate::net;
@@ -251,53 +252,109 @@ pub fn download_installer(release: &Release) -> Result<(tempfile::TempDir, PathB
         .map_err(|e| format!("创建下载目录: {e}"))?;
     let name = format!("lueying-{}-setup.exe", release.version);
     let dest = dir.path().join(name);
-    download(&release.installer_url, &dest, release.size)?;
-    if sha256_file(&dest)? != release.sha256 {
-        return Err("安装包 SHA-256 校验失败".into());
+    let limit = if release.size > 0 {
+        release.size + 1024 * 1024
+    } else {
+        512 * 1024 * 1024
+    };
+    let checked = (|| -> Result<(), String> {
+        let (status, written, digest) = download_to(
+            &release.installer_url,
+            &dest,
+            limit,
+            Duration::from_secs(60),
+        )?;
+        if !(200..300).contains(&status) {
+            return Err(format!("下载安装包返回 HTTP {status}"));
+        }
+        if release.size > 0 && written != release.size {
+            return Err(format!("安装包大小不符: {written} != {}", release.size));
+        }
+        if !digest.eq_ignore_ascii_case(&release.sha256) {
+            return Err("安装包 SHA-256 校验失败".into());
+        }
+        Ok(())
+    })();
+    match checked {
+        Ok(()) => Ok((dir, dest)),
+        Err(error) => {
+            let _ = std::fs::remove_file(&dest);
+            Err(error)
+        }
     }
-    Ok((dir, dest))
 }
 
 pub fn download(url: &str, dest: &Path, expected: u64) -> Result<(), String> {
-    let agent = net::agent(url, Duration::from_secs(60))?;
-    let response = match agent.get(url).call() {
-        Ok(response) => response,
-        Err(ureq::Error::StatusCode(code)) => {
-            return Err(format!("下载更新包返回 HTTP {code}"));
-        }
-        Err(error) => return Err(format!("请求 {url} 失败: {error}")),
-    };
     // 清单带大小时按它卡上限;没带就给安装包留足余量。
     let limit = if expected > 0 {
         expected
     } else {
         512 * 1024 * 1024
     };
-    let written = (|| -> Result<u64, String> {
-        let mut file = File::create(dest).map_err(|e| format!("创建 {}: {e}", dest.display()))?;
-        let mut reader = response
-            .into_body()
-            .into_with_config()
-            .limit(limit)
-            .reader();
-        let written =
-            std::io::copy(&mut reader, &mut file).map_err(|e| format!("写入更新包: {e}"))?;
-        file.flush().map_err(|e| format!("写入更新包: {e}"))?;
-        Ok(written)
+    let checked = (|| -> Result<(), String> {
+        let (status, written, _) = download_to(url, dest, limit, Duration::from_secs(60))?;
+        if !(200..300).contains(&status) {
+            return Err(format!("下载更新包返回 HTTP {status}"));
+        }
+        if expected > 0 && written != expected {
+            return Err(format!("更新包大小不符: {written} != {expected}"));
+        }
+        Ok(())
     })();
-    match written {
-        Ok(written) => {
-            if expected > 0 && written != expected {
-                let _ = std::fs::remove_file(dest);
-                return Err(format!("更新包大小不符: {written} != {expected}"));
-            }
-            Ok(())
-        }
-        Err(error) => {
-            let _ = std::fs::remove_file(dest);
-            Err(error)
-        }
+    if checked.is_err() {
+        let _ = std::fs::remove_file(dest);
     }
+    checked
+}
+
+/// 把 URL 的响应体流式写到 `dest`,同一遍计数并算 SHA-256。
+///
+/// 返回 HTTP 状态、写入字节数与摘要;非 2xx 不创建文件。安装包与更新
+/// 共用这一条下载路径,大文件不经过内存缓冲。
+pub(crate) fn download_to(
+    url: &str,
+    dest: &Path,
+    limit: u64,
+    timeout: Duration,
+) -> Result<(u16, u64, String), String> {
+    let agent = net::agent(url, timeout)?;
+    let response = match agent.get(url).call() {
+        Ok(response) => response,
+        Err(ureq::Error::StatusCode(code)) => return Ok((code, 0, String::new())),
+        Err(error) => return Err(format!("请求 {url} 失败: {error}")),
+    };
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Ok((status, 0, String::new()));
+    }
+    let mut file = File::create(dest).map_err(|e| format!("创建 {}: {e}", dest.display()))?;
+    let mut reader = response
+        .into_body()
+        .into_with_config()
+        .limit(limit)
+        .reader();
+    let (written, digest) =
+        write_hashed(&mut reader, &mut file).map_err(|e| format!("下载 {url}: {e}"))?;
+    file.flush()
+        .map_err(|e| format!("写入 {}: {e}", dest.display()))?;
+    Ok((status, written, digest))
+}
+
+/// 把 `reader` 的全部字节写进 `writer`,同一遍计数并算 SHA-256。
+fn write_hashed(reader: &mut impl Read, writer: &mut impl Write) -> std::io::Result<(u64, String)> {
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut written = 0u64;
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        writer.write_all(&buffer[..read])?;
+        hasher.update(&buffer[..read]);
+        written += read as u64;
+    }
+    Ok((written, sha256::hex(&hasher.finalize())))
 }
 
 /// 供官方扩展中心读取小文件(目录/校验文件)。返回 HTTP 状态与响应体。
@@ -396,6 +453,21 @@ mod tests {
         })
         .unwrap_err();
         assert!(error.contains("校验") || error.contains("SHA-256"));
+    }
+
+    /// 流式写盘、计数与哈希必须与 `sha256sum` 的已知答案一致。
+    #[test]
+    fn hashed_copy_counts_and_digests_in_one_pass() {
+        let data = b"abc";
+        let mut output = Vec::new();
+        let (written, digest) =
+            write_hashed(&mut &data[..], &mut output).expect("内存写入不会失败");
+        assert_eq!(written, data.len() as u64);
+        assert_eq!(output, data);
+        assert_eq!(
+            digest,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     #[test]

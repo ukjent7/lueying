@@ -151,11 +151,11 @@ impl BarHud {
             Action::ToggleMode => {
                 // active 为 0(焦点落在没有掠影会话的窗口)也照发:
                 // 分发端没有会话就只翻全局位,按钮不能静默无效。
-                let session = self.state.active.load(Ordering::Relaxed);
+                let session = self.state.active.get();
                 let _ = handle(&self.state, Request::ToggleMode { session });
             }
             Action::ToggleFullWidth => {
-                let session = self.state.active.load(Ordering::Relaxed);
+                let session = self.state.active.get();
                 let _ = handle(&self.state, Request::ToggleFullwidth { session });
             }
             Action::TogglePunct => {

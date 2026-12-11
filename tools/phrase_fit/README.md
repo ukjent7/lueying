@@ -83,6 +83,8 @@ python3 tools/phrase_fit/replay.py "$D/counts.sqlite" "$D/nightly.jsonl" "$D/nig
 
 可选的 BERT 对照仅用于研究。模型为 `Xenova/bert-base-chinese`（量化填空模型），两个回放仍使用完全相同的冻结候选，仅对新增组评分：
 
+`numpy` 与 `onnxruntime` 钉在具体版本：新版会改变同一模型的分数，复现已有报告时不要升级。
+
 ```sh
 M=https://huggingface.co/Xenova/bert-base-chinese/resolve/18b8e1c8e40928dbaa1f7e7f49a4c64c94f6785b
 curl -fsSL "$M/onnx/model_quantized.onnx" -o "$D/masked.onnx"

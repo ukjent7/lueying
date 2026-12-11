@@ -28,13 +28,9 @@ pub fn run(report: &mut String) -> usize {
     );
     let order = vec!["demo".to_string()];
     let (mut runtime, errors) = Runtime::open(&temp.root, &order);
-    checks.push(("指标包打开", errors.is_empty(), format!("{errors:?}")));
+    check! {checks, "指标包打开", errors.is_empty(), format!("{errors:?}")}
     let idle = runtime.stats();
-    checks.push((
-        "未加载时显示空闲",
-        idle.len() == 1 && idle[0].state == ExtState::Idle,
-        format!("{idle:?}"),
-    ));
+    check! {checks, "未加载时显示空闲", idle.len() == 1 && idle[0].state == ExtState::Idle, format!("{idle:?}")}
     let ran = runtime.invoke("demo.run", "{}");
     loop {
         if !runtime.take_results().is_empty() {
@@ -43,26 +39,12 @@ pub fn run(report: &mut String) -> usize {
         std::thread::sleep(Duration::from_millis(10));
     }
     let loaded = runtime.stats();
-    checks.push((
-        "加载后有派发计数",
-        ran.is_ok() && loaded[0].state == ExtState::Loaded && loaded[0].dispatches >= 1,
-        format!("run={ran:?} stat={:?}", loaded.first()),
-    ));
+    check! {checks, "加载后有派发计数", ran.is_ok() && loaded[0].state == ExtState::Loaded && loaded[0].dispatches >= 1, format!("run={ran:?} stat={:?}", loaded.first())}
     runtime.deactivate("demo");
     let idle = runtime.stats();
-    checks.push((
-        "卸载后回到空闲",
-        idle.first()
-            .is_some_and(|stat| stat.state == ExtState::Idle),
-        format!("stat={:?}", idle.first()),
-    ));
+    check! {checks, "卸载后回到空闲", idle.first().is_some_and(|stat| stat.state == ExtState::Idle), format!("stat={:?}", idle.first())}
     let gone = runtime.unload("demo") && runtime.stats().is_empty();
-    checks.push((
-        "移除扩展后不再列出",
-        gone,
-        "unload 移除槽位,指标里不应留下旧行".to_string(),
-    ));
-
+    check! {checks, "移除扩展后不再列出", gone, "unload 移除槽位,指标里不应留下旧行".to_string()}
     // 2. 快照往返、设置页摘要与 CLI 表格/JSON。
     let path = temp.root.join("ext-metrics.json");
     let loaded_stat = ExtStat {
@@ -91,30 +73,9 @@ pub fn run(report: &mut String) -> usize {
         .as_ref()
         .ok()
         .and_then(|metrics| render_json(metrics).ok());
-    checks.push((
-        "快照往返与 CLI 表格",
-        loaded.as_ref().is_ok_and(|loaded| loaded == &metrics)
-            && table.contains("demo")
-            && table.contains("运行")
-            && table.contains("待同意")
-            && table.contains("1.5 ms")
-            && summary.contains("运行 1")
-            && summary.contains("待同意 1"),
-        format!("loaded={loaded:?} table={table:?}"),
-    ));
-    checks.push((
-        "CLI JSON 可解析",
-        json.as_deref()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
-            .is_some_and(|value| value["extensions"][0]["id"] == "demo"),
-        format!("{json:?}"),
-    ));
-    checks.push((
-        "CLI 缺文件报错",
-        read_metrics(&temp.root.join("missing.json")).is_err(),
-        "缺快照应给出可操作错误".to_string(),
-    ));
-
+    check! {checks, "快照往返与 CLI 表格", loaded.as_ref().is_ok_and(|loaded| loaded == &metrics) && table.contains("demo") && table.contains("运行") && table.contains("待同意") && table.contains("1.5 ms") && summary.contains("运行 1") && summary.contains("待同意 1"), format!("loaded={loaded:?} table={table:?}")}
+    check! {checks, "CLI JSON 可解析", json.as_deref().and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok()).is_some_and(|value| value["extensions"][0]["id"] == "demo"), format!("{json:?}")}
+    check! {checks, "CLI 缺文件报错", read_metrics(&temp.root.join("missing.json")).is_err(), "缺快照应给出可操作错误".to_string()}
     // 3. 参数解析:正式入口是 `lueying ext top`。
     let file = temp.root.join("custom.json");
     let parsed = parse_args([
@@ -124,21 +85,6 @@ pub fn run(report: &mut String) -> usize {
         file.display().to_string(),
         "--json".to_string(),
     ]);
-    checks.push((
-        "CLI 参数解析",
-        parsed
-            == Ok(Invocation::Top(TopOptions {
-                file: Some(file),
-                json: true,
-                watch: false,
-            }))
-            && parse_args(["ext".to_string(), "nope".to_string()]).is_err(),
-        format!("{parsed:?}"),
-    ));
-
-    write(report, &checks)
-}
-
-fn write(report: &mut String, checks: &[(&'static str, bool, String)]) -> usize {
-    crate::harness::write(report, "运行可见性", checks.to_vec())
+    check! {checks, "CLI 参数解析", parsed == Ok(Invocation::Top(TopOptions {file: Some(file), json: true, watch: false,})) && parse_args(["ext".to_string(), "nope".to_string()]).is_err(), format!("{parsed:?}")}
+    crate::harness::write(report, "运行可见性", checks)
 }

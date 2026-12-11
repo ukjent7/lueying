@@ -7,6 +7,13 @@ mod anchor_tests;
 use super::*;
 use anchor::Sample;
 
+struct Measurement {
+    sample: Option<Sample>,
+    viewport: Option<anchor::Bounds>,
+    clipped: bool,
+    range_aware: bool,
+}
+
 /// 量组句的屏幕矩形,报给 Server 摆候选窗。
 pub(super) fn report_caret(
     shared: &Shared,
@@ -19,58 +26,59 @@ pub(super) fn report_caret(
     // COM 查询可能重入布局/组句回调。先记代次, Anchor 变更与投递前都复核,
     // 防止串行测量里的旧数据改写新组合。
     let generation = shared.caret_generation.get();
-    let measured = measure_sample(shared, context, ec);
+    let Some(measured) = measure_sample(shared, context, ec) else {
+        return;
+    };
     if generation != shared.caret_generation.get() {
         return;
     }
-    let mut actually_measured = false;
-    if let Some((sample, positive_range_aware)) = measured {
-        actually_measured = true;
-        if let Some(sample) = sample {
-            let mut anchor = shared.caret_anchor.borrow_mut();
-            if positive_range_aware {
-                anchor.note_range_aware();
-            }
-            let _ = anchor.observe(cause, sample);
+    let accepted = {
+        let mut anchor = shared.caret_anchor.borrow_mut();
+        if measured.range_aware {
+            anchor.note_range_aware();
         }
-    }
-    if !actually_measured || generation != shared.caret_generation.get() {
+        if let Some(sample) = measured.sample {
+            anchor.observe(cause, sample);
+        } else {
+            anchor.observe_missing(measured.viewport, measured.clipped);
+        }
+        anchor.accepted_rect()
+    };
+    let Some(next) = anchor::delivery_target(accepted, shared.caret_delivered.get()) else {
         return;
-    }
-    let accepted = shared.caret_anchor.borrow().accepted_rect();
-    let Some((left, top, right, bottom)) =
-        anchor::delivery_target(accepted, shared.caret_delivered.get())
-    else {
+    };
+    // 协议暂无「光标已不可用」请求:清掉本机投递记录，下一份测量再报。
+    let Some((left, top, right, bottom)) = next else {
+        shared.caret_delivered.set(None);
         return;
+    };
+    let request = Request::Caret {
+        session,
+        left,
+        top,
+        right,
+        bottom,
     };
     let mut guard = client.borrow_mut();
     if let Some(c) = guard.as_mut()
-        && c.round_trip(&Request::Caret {
-            session,
-            left,
-            top,
-            right,
-            bottom,
-        })
-        .is_some()
+        && c.round_trip(&request).is_some()
     {
-        shared.caret_delivered.set(Some((left, top, right, bottom)));
+        shared.caret_delivered.set(next);
     }
 }
 
 /// 做一次真实测量并选出来源。返回布尔表示本次见过 positive range-aware
 /// 几何(或 confirmed range-aware 宿主的一份连续终点),用于后续 fast path。
-fn measure_sample(
-    shared: &Shared,
-    context: &ITfContext,
-    ec: u32,
-) -> Option<(Option<Sample>, bool)> {
+fn measure_sample(shared: &Shared, context: &ITfContext, ec: u32) -> Option<Measurement> {
     let composition = composition_for(shared, context)?;
-    let range = unsafe { composition.GetRange().ok()? };
+    let range = unsafe { composition.GetRange() }.ok();
     // `GetRange` 可能返回组合内部持有的活范围;先克隆再折叠,避免把组句
     // 本身收到串尾,后续内联文本写入就会丢掉整段。
-    let caret = unsafe { range.Clone().ok()? };
-    unsafe { caret.Collapse(ec, TF_ANCHOR_END).ok()? };
+    let caret = range.as_ref().and_then(|range| {
+        let caret = unsafe { range.Clone().ok()? };
+        unsafe { caret.Collapse(ec, TF_ANCHOR_END).ok()? };
+        Some(caret)
+    });
     let view = unsafe { context.GetActiveView().ok() };
     // DPI 换算的 HWND 每次测量只取一回;per-monitor 宿主无需换算时
     // 不为每个 range 反复查询 GetWnd/DPI。
@@ -91,10 +99,10 @@ fn measure_sample(
             .or_else(|| client_viewport(view))
     });
 
-    let mut caret_ext = None;
-    if let Some(view) = view.as_ref() {
-        caret_ext = text_ext(view, ec, &caret);
-    }
+    let caret_ext = view
+        .as_ref()
+        .zip(caret.as_ref())
+        .and_then(|(view, caret)| text_ext(view, ec, caret));
     let physical = |extent: Extent| {
         conversion_hwnd.map(|hwnd| {
             let mut rect = extent.rect;
@@ -132,12 +140,13 @@ fn measure_sample(
     let mut comp_ext = None;
     if fast_end.is_none()
         && let Some(view) = view.as_ref()
+        && let Some(range) = range.as_ref()
     {
         start_ext = unsafe { range.Clone() }.ok().and_then(|start| {
             unsafe { start.Collapse(ec, TF_ANCHOR_START) }.ok()?;
             text_ext(view, ec, &start)
         });
-        comp_ext = text_ext(view, ec, &range);
+        comp_ext = text_ext(view, ec, range);
     }
     let start_physical = start_ext.and_then(physical);
     let comp_physical = comp_ext.and_then(physical);
@@ -194,6 +203,7 @@ fn measure_sample(
         && !gui_caret_unreliable()
     {
         gui_caret()
+            .filter(|rect| viewport.is_none_or(|viewport| anchor::inside_viewport(*rect, viewport)))
     } else {
         None
     };
@@ -205,8 +215,17 @@ fn measure_sample(
     } else {
         None
     };
-    let sample = anchor::select_sample(end, imm, native, line, viewport, guarded);
-    Some((sample, positive_range_aware))
+    let clipped = caret_physical.is_some_and(|(rect, clipped)| {
+        clipped
+            || !caret_on_screen
+            || viewport.is_some_and(|viewport| !anchor::inside_viewport(rect, viewport))
+    });
+    Some(Measurement {
+        sample: anchor::select_sample(end, imm, native, line, viewport, guarded),
+        viewport,
+        clipped,
+        range_aware: positive_range_aware,
+    })
 }
 
 #[derive(Clone, Copy, PartialEq)]

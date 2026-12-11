@@ -27,6 +27,7 @@ use rune::{
 };
 use rune_text::TextSystem;
 
+use lueying_server::candidate_panel::GlassInk;
 use lueying_server::config::{UiLayout, UiMaterial};
 
 use crate::imp;
@@ -35,7 +36,6 @@ use crate::ui::place;
 // 与设置页候选预览共用同一份 CJK 墨迹基准(lueying_render::panel::ink_y)。
 pub(super) use lueying_render::panel::ink_y;
 
-mod glass_ink;
 mod placement;
 mod sentence_diff;
 #[cfg(debug_assertions)]
@@ -207,7 +207,7 @@ struct Candidate {
     /// 一起更新;没有来源时保持中灰兜底,不凭空上光。
     glass_env: f32,
     /// 面板内部背板的分区亮度;只驱动候选字墨色,不驱动 rim。
-    glass_ink: glass_ink::GlassInk,
+    glass_ink: GlassInk,
     /// 外观扩展的主题色覆盖;None 用系统主题。
     script_accent: Option<u32>,
     /// 上一次见到的视图版本号。
@@ -245,7 +245,7 @@ impl Candidate {
             backdrop_read: None,
             backdrop_spare: Vec::new(),
             glass_env: 0.5,
-            glass_ink: glass_ink::GlassInk::default(),
+            glass_ink: GlassInk::default(),
             script_accent: None,
             version: 0,
             material: UiMaterial::Glass,
@@ -264,7 +264,7 @@ impl Candidate {
 
     /// 命中交互是否可用:激活会话且候选窗在显示。
     fn interactive(&self) -> bool {
-        self.state.active.load(Ordering::Relaxed) != 0
+        self.state.active.get() != 0
             && self
                 .state
                 .active_published()
@@ -601,7 +601,7 @@ impl Candidate {
         if !self.interactive() {
             return;
         }
-        let session = self.state.active.load(Ordering::Relaxed);
+        let session = self.state.active.get();
         self.request(Request::Pick { session, slot });
     }
 
@@ -609,7 +609,7 @@ impl Candidate {
         if !self.interactive() {
             return;
         }
-        let session = self.state.active.load(Ordering::Relaxed);
+        let session = self.state.active.get();
         self.request(Request::PickIndex { session, index });
     }
 
@@ -617,7 +617,7 @@ impl Candidate {
         if !self.interactive() {
             return;
         }
-        let session = self.state.active.load(Ordering::Relaxed);
+        let session = self.state.active.get();
         self.request(Request::Expand { session });
     }
 
@@ -629,7 +629,7 @@ impl Candidate {
         let Menu::Open { gidx, .. } = self.fx.menu else {
             return;
         };
-        let session = self.state.active.load(Ordering::Relaxed);
+        let session = self.state.active.get();
         let req = if item == 0 {
             Request::PinIndex { session, gidx }
         } else {
@@ -640,7 +640,7 @@ impl Candidate {
     }
 
     fn scroll_to(&mut self, offset: usize) {
-        let session = self.state.active.load(Ordering::Relaxed);
+        let session = self.state.active.get();
         let _ = imp::handle(&self.state, Request::ScrollTo { session, offset });
     }
 
@@ -650,7 +650,7 @@ impl Candidate {
         if !self.interactive() {
             return false;
         }
-        let session = self.state.active.load(Ordering::Relaxed);
+        let session = self.state.active.get();
         let Some(published) = self.state.active_published() else {
             return false;
         };
@@ -713,7 +713,7 @@ impl Candidate {
         };
         let text = text.clone();
         if strip {
-            let session = self.state.active.load(Ordering::Relaxed);
+            let session = self.state.active.get();
             let _ = imp::handle(&self.state, Request::Expand { session });
         }
         self.fx.menu = Menu::Open { gidx, text };

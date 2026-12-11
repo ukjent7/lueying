@@ -9,7 +9,7 @@ use lueying_render::paint::{Canvas, Color, Point};
 use lueying_render::panel::{Estimate, Measure, Rect};
 use lueying_render::picker;
 
-use crate::harness::{palette, push};
+use crate::harness::palette;
 
 /// 一条绘制指令。
 #[derive(Clone, Debug, PartialEq)]
@@ -169,61 +169,20 @@ fn picker_checks(checks: &mut Vec<(&'static str, bool, String)>) {
     };
     let layout = picker::layout(&spec, 1.0);
     let expect_h = picker::TITLE_H + 3.0 * picker::ROW_H + picker::FOOTER_H;
-    push(
-        checks,
-        "选择面板尺寸",
-        (layout.size.0 - picker::WIDTH).abs() < 0.5 && (layout.size.1 - expect_h).abs() < 0.5,
-        format!("{:?} 期望 ({}, {expect_h})", layout.size, picker::WIDTH),
-    );
+    check! {checks, "选择面板尺寸", (layout.size.0 - picker::WIDTH).abs() < 0.5 && (layout.size.1 - expect_h).abs() < 0.5, format!("{:?} 期望 ({}, {expect_h})", layout.size, picker::WIDTH)}
     let row = layout.rows[1];
     let row_hit = picker::hit(&layout, &spec, row.center_x(), row.center_y());
-    push(
-        checks,
-        "选择面板行命中",
-        row_hit == picker::Hit::Row(1),
-        format!("{row_hit:?}"),
-    );
+    check! {checks, "选择面板行命中", row_hit == picker::Hit::Row(1), format!("{row_hit:?}")}
     let outside = picker::hit(&layout, &spec, picker::WIDTH + 10.0, 10.0);
-    push(
-        checks,
-        "选择面板外部不命中",
-        outside == picker::Hit::Nothing,
-        format!("{outside:?}"),
-    );
-
+    check! {checks, "选择面板外部不命中", outside == picker::Hit::Nothing, format!("{outside:?}")}
     let mut recorder = Recorder::new(layout.size.0, layout.size.1);
     picker::draw(&mut recorder, &spec, &layout, &palette, 1.0);
-    push(
-        checks,
-        "选择面板底色",
-        background(&recorder, &palette),
-        format!("首条指令 {:?}", recorder.ops.first()),
-    );
+    check! {checks, "选择面板底色", background(&recorder, &palette), format!("首条指令 {:?}", recorder.ops.first())}
     let selected = Rect::from_ltrb(row.left, row.top + 2.0, row.right, row.bottom - 2.0);
     let rrects = recorder.rrects(palette.selected_bg);
-    push(
-        checks,
-        "选择面板选中行底色",
-        rrects.len() == 1 && *rrects[0].0 == selected,
-        format!("{rrects:?} 期望 {selected:?}"),
-    );
-    push(
-        checks,
-        "选择面板标题与选中行文字",
-        recorder.text("选择语言").is_some()
-            && matches!(
-                recorder.text("English"),
-                Some(Op::Text { color, .. }) if color.rgb == palette.selected_text
-            ),
-        "标题与选中行各有一条文字指令".into(),
-    );
-    push(
-        checks,
-        "选择面板绘制不越界",
-        recorder.inside(),
-        format!("{} 条指令", recorder.ops.len()),
-    );
-
+    check! {checks, "选择面板选中行底色", rrects.len() == 1 && *rrects[0].0 == selected, format!("{rrects:?} 期望 {selected:?}")}
+    check! {checks, "选择面板标题与选中行文字", recorder.text("选择语言").is_some() && matches!(recorder.text("English"), Some(Op::Text {color,..}) if color.rgb == palette.selected_text), "标题与选中行各有一条文字指令".into()}
+    check! {checks, "选择面板绘制不越界", recorder.inside(), format!("{} 条指令", recorder.ops.len())}
     let empty = picker::Spec {
         title: "选择".into(),
         total: 0,
@@ -231,20 +190,10 @@ fn picker_checks(checks: &mut Vec<(&'static str, bool, String)>) {
     };
     let empty_layout = picker::layout(&empty, 1.0);
     let expect_empty = picker::TITLE_H + picker::ROW_H + picker::FOOTER_H;
-    push(
-        checks,
-        "选择面板空状态尺寸",
-        (empty_layout.size.1 - expect_empty).abs() < 0.5,
-        format!("{:.1} 期望 {expect_empty:.1}", empty_layout.size.1),
-    );
+    check! {checks, "选择面板空状态尺寸", (empty_layout.size.1 - expect_empty).abs() < 0.5, format!("{:.1} 期望 {expect_empty:.1}", empty_layout.size.1)}
     let mut empty_recorder = Recorder::new(empty_layout.size.0, empty_layout.size.1);
     picker::draw(&mut empty_recorder, &empty, &empty_layout, &palette, 1.0);
-    push(
-        checks,
-        "选择面板空状态提示",
-        empty_recorder.text("没有可选项").is_some(),
-        format!("{:?}", empty_recorder.ops.len()),
-    );
+    check! {checks, "选择面板空状态提示", empty_recorder.text("没有可选项").is_some(), format!("{:?}", empty_recorder.ops.len())}
 }
 
 /// 模式徽标:卡片底色、圆角、投影与淡入淡出的透明度。
@@ -267,29 +216,9 @@ fn badge_checks(checks: &mut Vec<(&'static str, bool, String)>) {
         },
     );
     let rrects = recorder.rrects(palette.bg);
-    push(
-        checks,
-        "徽标卡片底色",
-        rrects.len() == 1 && *rrects[0].0 == card && rrects[0].1 > 0.0,
-        format!("{rrects:?} 期望 {card:?}"),
-    );
-    push(
-        checks,
-        "徽标文字居中",
-        matches!(
-            recorder.text("中"),
-            Some(Op::TextCentered { rect, color, .. })
-                if *rect == card && color.rgb == palette.text
-        ),
-        "标签在卡片矩形内居中且用正文色".into(),
-    );
-    push(
-        checks,
-        "徽标绘制不越界",
-        recorder.inside(),
-        format!("{} 条指令", recorder.ops.len()),
-    );
-
+    check! {checks, "徽标卡片底色", rrects.len() == 1 && *rrects[0].0 == card && rrects[0].1 > 0.0, format!("{rrects:?} 期望 {card:?}")}
+    check! {checks, "徽标文字居中", matches!(recorder.text("中"), Some(Op::TextCentered {rect, color,..}) if *rect == card && color.rgb == palette.text), "标签在卡片矩形内居中且用正文色".into()}
+    check! {checks, "徽标绘制不越界", recorder.inside(), format!("{} 条指令", recorder.ops.len())}
     let mut fading = Recorder::new(width, height);
     badge::draw(
         &mut fading,
@@ -310,13 +239,7 @@ fn badge_checks(checks: &mut Vec<(&'static str, bool, String)>) {
         | Op::TextCentered { color, .. } => color.alpha == 128,
         _ => false,
     });
-    push(
-        checks,
-        "徽标淡出统一透明度",
-        faded && !fading.ops.is_empty(),
-        format!("{:?}", fading.ops.len()),
-    );
-
+    check! {checks, "徽标淡出统一透明度", faded && !fading.ops.is_empty(), format!("{:?}", fading.ops.len())}
     // 高对比度主题不画投影;投影只由一次指令给出,由后端展开。
     let mut plain = Recorder::new(width, height);
     badge::draw(
@@ -331,15 +254,7 @@ fn badge_checks(checks: &mut Vec<(&'static str, bool, String)>) {
             shadow: true,
         },
     );
-    push(
-        checks,
-        "徽标投影",
-        plain
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::Shadow(rect, ..) if *rect == card)),
-        format!("{} 条指令", plain.ops.len()),
-    );
+    check! {checks, "徽标投影", plain.ops.iter().any(|op| matches!(op, Op::Shadow(rect,..) if *rect == card)), format!("{} 条指令", plain.ops.len())}
 }
 
 pub(crate) fn ui_checks(checks: &mut Vec<(&'static str, bool, String)>) {

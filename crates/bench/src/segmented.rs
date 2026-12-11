@@ -42,9 +42,7 @@ fn write_sentence(
     let mut written = String::new();
     let mut trace = Vec::new();
     for segment in segments {
-        for c in segment.chars() {
-            engine.process(Key::Letter(c));
-        }
+        crate::typing::type_input(&mut engine, segment);
         for _ in 0..MAX_COMMITS {
             if engine.composition().is_none() {
                 break;

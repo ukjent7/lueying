@@ -150,8 +150,15 @@ impl Registry {
         // 保留一个 Sender 直到调用结算:提供者返回 Ok 后可以不立即完成,
         // 若这里只传临时值,接收端会提前看到断连而误报"没有回传结果"。
         let done = Done { result: sender };
-        provider.call(caller, method, args, done.clone())?;
+        // 截止时刻在派发之前取:提供者即使同步跑很久,调用也只能拿到
+        // 剩余的预算,不会把派发耗时算在时限之外。
         let deadline = Instant::now() + timeout;
+        let dispatched = provider.call(caller, method, args, done.clone());
+        // 派发本身也可能同步耗时;先按原截止时刻结算,再看派发结果。
+        if deadline.saturating_duration_since(Instant::now()).is_zero() {
+            return Err(format!("服务 {service} 调用超时({} s)", timeout.as_secs()));
+        }
+        dispatched?;
         loop {
             if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                 return Err(format!("服务 {service} 调用已取消"));
@@ -175,20 +182,7 @@ impl Registry {
 ///
 /// 没开放的接口是空表:清单里声明了也调不到。
 pub fn methods(service: Service) -> &'static [&'static str] {
-    match service {
-        Service::Capture => &["shot"],
-        Service::Ocr => &["recognize"],
-        Service::Clipboard => &["read", "write", "history", "remember", "clear"],
-        Service::Store => &["get", "set", "remove", "list"],
-        Service::Output => &["deliver"],
-        Service::Panel => &["show"],
-        Service::Hotkey => &["register", "unregister", "press"],
-        Service::Notify => &["show"],
-        Service::Network => &["fetch"],
-        Service::Context => &["selection"],
-        Service::Audio => &["record"],
-        Service::Asr => &["recognize"],
-    }
+    service.methods()
 }
 
 #[cfg(test)]

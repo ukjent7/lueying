@@ -8,6 +8,9 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(any(windows, test))]
+mod status;
+
 fn main() {
     #[cfg(windows)]
     imp::run();
@@ -113,9 +116,12 @@ mod imp {
                 let result = app_dir().and_then(|dir| {
                     lueying_protocol::spawn_detached(&dir.join("lueying-server.exe"), Some(&dir))
                 });
-                if let Err(error) = result {
+                if let Err(error) = &result {
                     trace(&format!("start_server: 失败: {error}"));
-                    std::process::exit(1);
+                }
+                let code = crate::status::start_server_exit_code(&result);
+                if code != 0 {
+                    std::process::exit(code);
                 }
                 trace("start_server: done");
             }

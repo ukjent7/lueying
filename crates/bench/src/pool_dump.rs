@@ -11,10 +11,9 @@
 //! `--word-pages` records complete-target ranks and checks direct selection for non-public-suite probes.
 
 use std::fmt::Write as _;
-use std::path::Path;
 use std::sync::Arc;
 
-use lueying_core::{Engine, Fuzzy, Key};
+use lueying_core::{Engine, Fuzzy};
 use lueying_dict::Dictionary;
 use lueying_dict::gram::Gram;
 use lueying_rerank::Rerank;
@@ -22,17 +21,11 @@ use serde_json::json;
 
 use crate::bench;
 use crate::rerank;
-use crate::shared;
+use crate::shared::{self, value};
+use crate::typing;
 
 mod prefix;
 mod word;
-
-fn value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    args.iter()
-        .position(|a| a == flag)
-        .and_then(|at| args.get(at + 1))
-        .map(String::as_str)
-}
 
 fn json_escape(text: &str, out: &mut String) {
     out.push('"');
@@ -68,13 +61,9 @@ fn dump_case(ctx: &Ctx, case: &shared::Case) -> String {
     if ctx.mode == Mode::PrefixEndings {
         return prefix::endings(ctx, case).to_string();
     }
+    // 与 learn-sim 同口径:先 Esc 再设上文(空上文也走 set_context)。
     let mut engine = ctx.engine();
-    // 与 learn-sim 的 type_key 同口径:先 Esc 再设上文。
-    engine.process(Key::Esc);
-    engine.set_context(case.context);
-    for c in case.input.chars() {
-        engine.process(Key::Letter(c));
-    }
+    typing::type_with_context(&mut engine, case.context, case.input);
     if ctx.mode == Mode::PageOrders {
         let page = |engine: &Engine| {
             engine
@@ -207,22 +196,16 @@ pub fn run(args: &[String]) -> i32 {
         .and_then(|text| text.parse().ok())
         .unwrap_or(usize::MAX);
     let out_path = value(args, "--out").unwrap_or("target/pool-dump.jsonl");
-    let Ok((dict, _)) = Dictionary::from_path(Path::new(dict_path)) else {
-        eprintln!("词典加载失败 {dict_path}");
+    let inputs = match shared::Inputs::load(args) {
+        Ok(inputs) => inputs,
+        Err(error) => {
+            eprintln!("词典或模型加载失败 {dict_path} / {rerank_dir}: {error}");
+            return 2;
+        }
+    };
+    let Some((cases, malformed)) = shared::cases_or_exit(corpus_path) else {
         return 2;
     };
-    let gram =
-        value(args, "--gram").and_then(|path| Gram::open(Path::new(path)).ok().map(Arc::new));
-    let Ok(models) = rerank::load(Path::new(rerank_dir)) else {
-        eprintln!("模型加载失败 {rerank_dir}");
-        return 2;
-    };
-    let Ok(body) = std::fs::read_to_string(corpus_path) else {
-        eprintln!("读语料失败 {corpus_path}");
-        return 2;
-    };
-    let leaked: &'static str = Box::leak(body.into_boxed_str());
-    let (cases, malformed) = shared::cases(leaked);
     let modes: Vec<_> = args
         .iter()
         .filter_map(|arg| match arg.as_str() {
@@ -243,51 +226,25 @@ pub fn run(args: &[String]) -> i32 {
         eprintln!("use one output mode and an isolated engine for prefix experiments");
         return 2;
     }
-    if mode != Mode::Scores && (malformed != 0 || cases.is_empty() || gram.is_none()) {
+    if mode != Mode::Scores && (malformed != 0 || cases.is_empty() || inputs.gram.is_none()) {
         eprintln!("page capture requires valid cases and a readable collocation table");
         return 2;
     }
     let cases: Vec<shared::Case> = cases.into_iter().take(limit).collect();
-    let ctx = Arc::new(Ctx {
-        dict: Arc::new(dict),
-        gram,
-        models,
+    let ctx = Ctx {
+        dict: inputs.dict,
+        gram: inputs.gram,
+        models: inputs.models.expect("入口已校验模型"),
         mode,
         profile: value(args, "--side-profile")
             .and_then(|path| std::fs::read_to_string(path).ok())
             .map(Arc::from),
+    };
+    let lines = shared::parallel(&cases, shared::cores(), |part| {
+        part.iter().map(|case| dump_case(&ctx, case)).collect()
     });
-    let threads = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .max(1);
-    let chunk = cases.len().div_ceil(threads).max(1);
-    let mut lines: Vec<String> = vec![String::new(); cases.len()];
-    std::thread::scope(|scope| {
-        let mut spans = lines.as_mut_slice();
-        let mut rest_cases = cases.as_slice();
-        let mut handles = Vec::new();
-        while !rest_cases.is_empty() {
-            let take = rest_cases.len().min(chunk);
-            let (part_cases, tail_cases) = rest_cases.split_at(take);
-            let (part_lines, tail_lines) = spans.split_at_mut(take);
-            rest_cases = tail_cases;
-            spans = tail_lines;
-            let ctx = Arc::clone(&ctx);
-            handles.push(scope.spawn(move || {
-                for (case, line) in part_cases.iter().zip(part_lines.iter_mut()) {
-                    *line = dump_case(&ctx, case);
-                }
-            }));
-        }
-        for handle in handles {
-            handle.join().expect("pool-dump 分片线程");
-        }
-    });
-    let mut text = String::new();
-    for line in &lines {
-        text.push_str(line);
-        text.push('\n');
-    }
+    let mut text = lines.join("\n");
+    text.push('\n');
     match std::fs::write(out_path, text) {
         Ok(()) => {
             eprintln!(

@@ -14,7 +14,9 @@ pub struct RgbImage {
 }
 
 impl RgbImage {
-    /// 取一块矩形(左闭右开);越界部分裁掉。
+    /// 取一块矩形(左闭右开);越界部分裁掉。生产路径直接按区域采样,
+    /// 这里只保留给单元测试做基准。
+    #[cfg(test)]
     pub(crate) fn crop(
         &self,
         left: usize,
@@ -128,28 +130,43 @@ fn i32_at(bytes: &[u8], at: usize) -> Option<i32> {
 mod tests {
     use super::*;
 
-    fn bmp(width: i32, height: i32, bits: u16, top_down: bool, pixels: &[[u8; 3]]) -> Vec<u8> {
+    fn bmp_with_layout(
+        width: i32,
+        height: i32,
+        bits: u16,
+        top_down: bool,
+        offset_extra: usize,
+        pad: u8,
+        pixels: &[[u8; 3]],
+    ) -> Vec<u8> {
         let stride = (width as usize * (bits as usize / 8)).div_ceil(4) * 4;
-        let mut out = vec![0u8; 54 + stride * height.unsigned_abs() as usize];
+        let offset = 54 + offset_extra;
+        let mut out = vec![0u8; offset + stride * height.unsigned_abs() as usize];
         let size = out.len() as u32;
         out[0..2].copy_from_slice(b"BM");
         out[2..6].copy_from_slice(&size.to_le_bytes());
-        out[10..14].copy_from_slice(&54u32.to_le_bytes());
+        out[10..14].copy_from_slice(&(offset as u32).to_le_bytes());
         out[14..18].copy_from_slice(&40u32.to_le_bytes());
         out[18..22].copy_from_slice(&width.to_le_bytes());
         out[22..26].copy_from_slice(&(if top_down { -height } else { height }).to_le_bytes());
         out[26..28].copy_from_slice(&1u16.to_le_bytes());
         out[28..30].copy_from_slice(&bits.to_le_bytes());
+        out[54..offset].fill(pad);
+        out[offset..].fill(pad);
         for (index, rgb) in pixels.iter().enumerate() {
             let x = index % width as usize;
             let y = index / width as usize;
             let row = if top_down { y } else { height as usize - 1 - y };
-            let at = 54 + row * stride + x * (bits as usize / 8);
+            let at = offset + row * stride + x * (bits as usize / 8);
             out[at] = rgb[2];
             out[at + 1] = rgb[1];
             out[at + 2] = rgb[0];
         }
         out
+    }
+
+    fn bmp(width: i32, height: i32, bits: u16, top_down: bool, pixels: &[[u8; 3]]) -> Vec<u8> {
+        bmp_with_layout(width, height, bits, top_down, 0, 0, pixels)
     }
 
     #[test]
@@ -194,5 +211,39 @@ mod tests {
         assert_eq!((crop.width, crop.height), (2, 2));
         assert_eq!(crop.pixels, vec![1, 1, 1, 2, 2, 2, 4, 4, 4, 5, 5, 5]);
         assert!(image.crop(2, 0, 2, 1).is_none());
+    }
+
+    #[test]
+    fn generated_bmps_decode_to_identical_top_down_rgb() {
+        let mut rng = crate::test_support::Rng::new(0x4e0c_913e);
+        for bits in [24u16, 32] {
+            for width in 1..=9 {
+                for height in 1..=6 {
+                    let pixels: Vec<[u8; 3]> = (0..width * height)
+                        .map(|_| [rng.byte(), rng.byte(), rng.byte()])
+                        .collect();
+                    let expected: Vec<u8> = pixels.iter().flatten().copied().collect();
+                    let pad = rng.byte();
+                    let offset_extra = rng.below(8);
+                    for top_down in [true, false] {
+                        let data = bmp_with_layout(
+                            width as i32,
+                            height as i32,
+                            bits,
+                            top_down,
+                            offset_extra,
+                            pad,
+                            &pixels,
+                        );
+                        let image = decode_bmp(&data).unwrap();
+                        assert_eq!((image.width, image.height), (width, height));
+                        assert_eq!(
+                            image.pixels, expected,
+                            "{width}x{height} {bits}-bit top_down={top_down}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

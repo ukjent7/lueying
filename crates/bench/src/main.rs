@@ -1,6 +1,8 @@
 //! E2E 运行器:跑场景规格与主词典探针,产出可复查的 Markdown 报告并按结果设退出码。
 //! 用法:`lueying-bench [--dict 主词典.tsv] [--gram 语法模型.gram] [--bench|--bench-fast] [--bench-shared]`
 
+#[macro_use]
+mod harness;
 mod actions;
 mod address;
 mod attribution;
@@ -13,7 +15,6 @@ mod extensions;
 #[cfg(feature = "product-e2e")]
 mod extwasm;
 mod features;
-mod harness;
 mod import_typing;
 mod latency;
 mod learn_sim;
@@ -28,6 +29,8 @@ mod personalize;
 mod pool_dump;
 #[cfg(feature = "product-e2e")]
 mod predict;
+#[cfg(test)]
+mod property_tests;
 mod quick;
 mod render;
 mod rerank;
@@ -36,6 +39,7 @@ mod segmented;
 mod settings;
 mod settle;
 mod shared;
+mod typing;
 mod typing_log;
 mod ui;
 mod user_dict;
@@ -59,72 +63,58 @@ pub(crate) fn builtins() -> Arc<lueying_core::module::Modules> {
 
 /// 二进制物化 → 重新加载 → 查询结果逐条一致;字段/查询三条路径都要对上。
 fn binary_roundtrip() -> Vec<(&'static str, bool, String)> {
-    let mut out = Vec::new();
     let (dict, _) = Dictionary::from_text(include_str!("../../../dicts/mini.txt"));
     let bytes = dict.to_binary();
     let reloaded = Dictionary::from_binary(&bytes);
-    out.push((
+    let mut out = vec![(
         "二进制可解析",
         reloaded.is_some(),
         format!("{} 字节", bytes.len()),
-    ));
+    )];
     let Some(re) = reloaded else {
         return out;
     };
-    out.push((
-        "条数一致",
-        re.len() == dict.len(),
-        format!("{} / {}", re.len(), dict.len()),
-    ));
+    check! {out, "条数一致", re.len() == dict.len(), format!("{} / {}", re.len(), dict.len())}
     // 逐条比对:首个差异带下标与双方字段,一次 CI 就能定位问题。
-    let mut diff = None;
-    for (i, (a, b)) in dict.iter().zip(re.iter()).enumerate() {
-        if a.word != b.word || a.key != b.key || a.freq != b.freq {
-            diff = Some(format!(
+    let diff = dict
+        .iter()
+        .zip(re.iter())
+        .enumerate()
+        .find(|(_, (a, b))| a.word != b.word || a.key != b.key || a.freq != b.freq)
+        .map(|(i, (a, b))| {
+            format!(
                 "#{i}: ({},{},{}) vs ({},{},{})",
                 a.word, a.key, a.freq, b.word, b.key, b.freq
-            ));
-            break;
-        }
-    }
-    out.push((
-        "全部词条一致",
-        diff.is_none(),
-        diff.unwrap_or_else(|| format!("{} 条", dict.len())),
-    ));
-    out.push((
-        "再导出字节稳定",
-        dict.to_binary() == re.to_binary(),
-        "to_binary 幂等".into(),
-    ));
-    let a = dict.lookup_exact("ni'hao");
-    let b = re.lookup_exact("ni'hao");
-    let same_entries = a.len() == b.len()
-        && a.iter()
-            .zip(&b)
-            .all(|(x, y)| x.word == y.word && x.key == y.key && x.freq == y.freq);
-    out.push((
-        "精确查询一致",
-        same_entries,
-        format!("{} / {}", a.len(), b.len()),
-    ));
-    let (sa, sb) = (dict.lookup_sig("nh", 64), re.lookup_sig("nh", 64));
-    out.push((
-        "签名查询一致",
-        sa.len() == sb.len() && sa.iter().zip(&sb).all(|(a, b)| a.word == b.word),
-        format!("{} / {}", sa.len(), sb.len()),
-    ));
-    let (pa, pb) = (dict.lookup_prefix("ni'", 64), re.lookup_prefix("ni'", 64));
-    out.push((
-        "前缀查询一致",
-        pa.len() == pb.len() && pa.iter().zip(&pb).all(|(a, b)| a.word == b.word),
-        format!("{} / {}", pa.len(), pb.len()),
-    ));
-    out.push((
-        "损坏文件被拒",
-        Dictionary::from_binary(&bytes[..bytes.len() / 2]).is_none(),
-        "截断到一半".into(),
-    ));
+            )
+        });
+    check! {out, "全部词条一致", diff.is_none(), diff.unwrap_or_else(|| format!("{} 条", dict.len()))}
+    check! {out, "再导出字节稳定", dict.to_binary() == re.to_binary(), "to_binary 幂等".into()}
+    // 三条查询路径各比一次:字段、签名、前缀。
+    let fields = |d: &Dictionary| -> Vec<(String, String, u64)> {
+        d.lookup_exact("ni'hao")
+            .iter()
+            .map(|e| (e.word.to_string(), e.key.to_string(), e.freq))
+            .collect()
+    };
+    let (a, b) = (fields(&dict), fields(&re));
+    check! {out, "精确查询一致", a == b, format!("{} / {}", a.len(), b.len())}
+    let sig = |d: &Dictionary| -> Vec<String> {
+        d.lookup_sig("nh", 64)
+            .iter()
+            .map(|e| e.word.to_string())
+            .collect()
+    };
+    let (sa, sb) = (sig(&dict), sig(&re));
+    check! {out, "签名查询一致", sa == sb, format!("{} / {}", sa.len(), sb.len())}
+    let prefix = |d: &Dictionary| -> Vec<String> {
+        d.lookup_prefix("ni'", 64)
+            .iter()
+            .map(|e| e.word.to_string())
+            .collect()
+    };
+    let (pa, pb) = (prefix(&dict), prefix(&re));
+    check! {out, "前缀查询一致", pa == pb, format!("{} / {}", pa.len(), pb.len())}
+    check! {out, "损坏文件被拒", Dictionary::from_binary(&bytes[..bytes.len() / 2]).is_none(), "截断到一半".into()}
     out
 }
 
@@ -152,6 +142,29 @@ lueying-bench: 拼音引擎的 E2E 与基准运行器
 公开测试集由发版准确率作业过滤重合后评估;私有测试另行验收。
 ";
 
+/// 子命令入口:参数、退出码。
+type Command = fn(&[String]) -> i32;
+
+/// 固定输入套件:场景 + 功能区回归,返回 `(场景数, 失败数)`。
+///
+/// 公开的 `--accuracy-smoke` 与 `cargo test` 都走这一份,免得两边漏跑。
+pub(crate) fn smoke(report: &mut String) -> (usize, usize) {
+    let dict = Arc::new(Dictionary::builtin());
+    let scenarios = scenarios();
+    let mut failures = 0;
+    for sc in &scenarios {
+        if let Err(error) = run_scenario(sc, &dict) {
+            failures += 1;
+            eprintln!("{}: {error}", sc.name);
+        }
+    }
+    failures += features::run(report);
+    failures += extensions::run(report);
+    failures += ui::run(report);
+    failures += user_dict::run(report);
+    (scenarios.len(), failures)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     // 扩展宿主进程:服务端拉起的本可执行文件副本(见 extwasm::process)。
@@ -176,75 +189,40 @@ fn main() {
         return;
     }
     if args.iter().any(|a| a == "--accuracy-smoke") {
-        let dict = Arc::new(Dictionary::builtin());
         let mut report = String::new();
-        let scenarios = scenarios();
-        let mut failures = 0;
-        for sc in &scenarios {
-            if let Err(error) = run_scenario(sc, &dict) {
-                failures += 1;
-                eprintln!("{}: {error}", sc.name);
-            }
-        }
-        failures += features::run(&mut report);
-        failures += extensions::run(&mut report);
-        failures += ui::run(&mut report);
-        failures += user_dict::run(&mut report);
-        println!(
-            "{} fixed input scenarios; {} total failures",
-            scenarios.len(),
-            failures
-        );
+        let (count, failures) = smoke(&mut report);
+        println!("{count} fixed input scenarios; {failures} total failures");
         if failures > 0 {
             eprintln!("{report}");
         }
         std::process::exit(i32::from(failures > 0));
     }
-    if args.get(1).map(String::as_str) == Some("import-typing") {
-        std::process::exit(import_typing::run(&args));
-    }
-    if args.get(1).map(String::as_str) == Some("learn-sim") {
-        std::process::exit(learn_sim::run(&args));
-    }
-    if args.get(1).map(String::as_str) == Some("personal") {
-        std::process::exit(personal::run(&args));
-    }
-    if args.get(1).map(String::as_str) == Some("conversion") {
-        std::process::exit(conversion::run(&args));
-    }
-    if args.get(1).map(String::as_str) == Some("personalize") {
-        std::process::exit(personalize::run(&args));
-    }
-    if args.get(1).map(String::as_str) == Some("attribution") {
-        std::process::exit(attribution::run(&args));
-    }
-    if args.get(1).map(String::as_str) == Some("pool-dump") {
-        std::process::exit(pool_dump::run(&args));
-    }
-    if args.get(1).map(String::as_str) == Some("pareto") {
-        std::process::exit(pareto::run(&args));
-    }
-    if args.get(1).map(String::as_str) == Some("settle") {
-        std::process::exit(settle::run(&args));
-    }
-    if args.get(1).map(String::as_str) == Some("noise") {
-        std::process::exit(noise::run(&args));
+    // 子命令分发:名字 → 入口,一行一个。
+    let commands: [(&str, Command); 14] = [
+        ("import-typing", import_typing::run),
+        ("learn-sim", learn_sim::run),
+        ("personal", personal::run),
+        ("conversion", conversion::run),
+        ("personalize", personalize::run),
+        ("attribution", attribution::run),
+        ("pool-dump", pool_dump::run),
+        ("pareto", pareto::run),
+        ("settle", settle::run),
+        ("noise", noise::run),
+        ("latency", latency::run),
+        ("latency-probe", latency::probe),
+        ("keys", latency::keys),
+        ("prefix", latency::prefix),
+    ];
+    if let Some(&(_, run)) = commands
+        .iter()
+        .find(|(name, _)| args.get(1).map(String::as_str) == Some(*name))
+    {
+        std::process::exit(run(&args));
     }
     #[cfg(feature = "product-e2e")]
     if args.get(1).map(String::as_str) == Some("predict") {
         std::process::exit(predict::run(&args));
-    }
-    if args.get(1).map(String::as_str) == Some("latency") {
-        std::process::exit(latency::run(&args));
-    }
-    if args.get(1).map(String::as_str) == Some("latency-probe") {
-        std::process::exit(latency::probe(&args));
-    }
-    if args.get(1).map(String::as_str) == Some("keys") {
-        std::process::exit(latency::keys(&args));
-    }
-    if args.get(1).map(String::as_str) == Some("prefix") {
-        std::process::exit(latency::prefix(&args));
     }
     let dict_path = args
         .iter()
@@ -450,9 +428,7 @@ fn main() {
         // 100-200ms,是测量伪影。歇一拍,再用 niha 预热三条查询路径
         // (n=签名、ni=精确、nih=前缀)后才开始计时,阈值反映稳态打字延迟。
         std::thread::sleep(std::time::Duration::from_millis(800));
-        for c in "niha".chars() {
-            engine.process(Key::Letter(c));
-        }
+        crate::typing::type_input(&mut engine, "niha");
         // 单次采样在共享 runner 上被调度噪声支配,门限必须看分布而不是最大值。
         // 每轮都重打全部探针:第 1 轮是冷页/冷缓存,单列报告;第 2 轮起是稳态,
         // 分位数门限只卡稳态。这样既保留「首键真实开销」这一可观察量,
@@ -466,7 +442,7 @@ fn main() {
                 engine.process(Key::Esc);
                 for c in probe.input.chars() {
                     let t = Instant::now();
-                    engine.process(Key::Letter(c));
+                    engine.process(typing::key_of(c));
                     let ms = t.elapsed().as_secs_f64() * 1000.0;
                     if round == 0 {
                         cold.push(ms);
@@ -531,9 +507,7 @@ fn main() {
         // 手误纠正探针:同一个手误可能有多条可切分的纠正串(`hoa` 既能补成
         // `oha` 也能调换成 `hao`);必须取打分更高的整句,不能先到先得。
         engine.process(Key::Esc);
-        for c in "hoa".chars() {
-            engine.process(Key::Letter(c));
-        }
+        crate::typing::type_input(&mut engine, "hoa");
         let typo_top = engine.candidates().first().cloned().unwrap_or_default();
         let typo_hint = engine
             .candidates_detailed()
@@ -689,11 +663,8 @@ fn sentence_eval(engine: &mut Engine) -> (usize, usize, usize, Vec<(String, Stri
         let (Some(raw), Some(want)) = (parts.next(), parts.next()) else {
             continue;
         };
-        engine.process(Key::Esc);
         engine.clear_context();
-        for c in raw.chars() {
-            engine.process(Key::Letter(c));
-        }
+        typing::type_fresh(engine, "", raw);
         let cands: Vec<&str> = engine
             .candidates_detailed()
             .iter()
@@ -766,6 +737,7 @@ fn run_scenario(sc: &Scenario, dict: &Arc<Dictionary>) -> Result<(), String> {
     Ok(())
 }
 
+/// 阶段末的逐条断言:通过返回 `Ok`,否则带上实际值,报告里能直接看出差在哪。
 fn check_one(
     check: &Check,
     engine: &Engine,
@@ -773,89 +745,54 @@ fn check_one(
     modes: &[Mode],
     passed: bool,
 ) -> Result<(), String> {
+    let ensure = |ok: bool, note: String| if ok { Ok(()) } else { Err(note) };
     let cands = engine.candidates();
+    let composition = engine.composition();
     match check {
-        Check::Commits(want) => {
-            if commits != want.as_slice() {
-                return Err(format!("上屏 {:?} ≠ 期望 {want:?}", commits));
-            }
-        }
-        Check::NoCommits => {
-            if !commits.is_empty() {
-                return Err(format!("不应上屏,实际 {commits:?}"));
-            }
-        }
-        Check::Top(w) => {
-            if cands.first() != Some(w) {
-                return Err(format!("首选 {:?} ≠ {w:?}", cands.first()));
-            }
-        }
-        Check::Contains(w) => {
-            if !cands.contains(w) {
-                return Err(format!("候选缺 {w:?}: {cands:?}"));
-            }
-        }
-        Check::NotContains(w) => {
-            if cands.contains(w) {
-                return Err(format!("候选不应含 {w:?}"));
-            }
-        }
-        Check::Cands(want) => {
-            if &cands != want {
-                return Err(format!("候选 {cands:?} ≠ {want:?}"));
-            }
-        }
+        Check::Commits(want) => ensure(
+            commits == want.as_slice(),
+            format!("上屏 {commits:?} ≠ 期望 {want:?}"),
+        ),
+        Check::NoCommits => ensure(commits.is_empty(), format!("不应上屏,实际 {commits:?}")),
+        Check::Top(w) => ensure(
+            cands.first() == Some(w),
+            format!("首选 {:?} ≠ {w:?}", cands.first()),
+        ),
+        Check::Contains(w) => ensure(cands.contains(w), format!("候选缺 {w:?}: {cands:?}")),
+        Check::NotContains(w) => ensure(!cands.contains(w), format!("候选不应含 {w:?}")),
+        Check::Cands(want) => ensure(&cands == want, format!("候选 {cands:?} ≠ {want:?}")),
         Check::Raw(w) => {
-            let raw = engine.composition().map(|c| c.raw.clone());
-            if raw.as_deref() != Some(w.as_str()) {
-                return Err(format!("组合 {raw:?} ≠ {w:?}"));
-            }
+            let raw = composition.map(|comp| comp.raw.as_str());
+            ensure(raw == Some(w.as_str()), format!("组合 {raw:?} ≠ {w:?}"))
         }
         Check::Cursor(want) => {
-            let cursor = engine.composition().map(|c| c.cursor);
-            if cursor != Some(*want) {
-                return Err(format!("光标 {cursor:?} ≠ {want:?}"));
-            }
+            let cursor = composition.map(|comp| comp.cursor);
+            ensure(cursor == Some(*want), format!("光标 {cursor:?} ≠ {want:?}"))
         }
-        Check::NoComp => {
-            if engine.composition().is_some() {
-                return Err("组合应已清空".into());
-            }
-        }
-        Check::ModeSeq(want) => {
-            if modes != want.as_slice() {
-                return Err(format!("模式 {modes:?} ≠ {want:?}"));
-            }
-        }
-        Check::Passthrough => {
-            if !passed {
-                return Err("应有直通事件".into());
-            }
-        }
+        Check::NoComp => ensure(composition.is_none(), "组合应已清空".into()),
+        Check::ModeSeq(want) => ensure(
+            modes == want.as_slice(),
+            format!("模式 {modes:?} ≠ {want:?}"),
+        ),
+        Check::Passthrough => ensure(passed, "应有直通事件".into()),
         Check::Hint { text, hint } => {
             let found = engine
                 .candidates_detailed()
                 .iter()
-                .find(|c| c.text.as_str() == text.as_str());
-            match found {
-                Some(c) if c.hint.as_deref() == Some(hint.as_str()) => {}
-                _ => {
-                    return Err(format!(
-                        "候选 {text:?} 注音 {:?} ≠ {hint:?}",
-                        found.and_then(|c| c.hint.clone())
-                    ));
-                }
-            }
+                .find(|cand| cand.text.as_str() == text.as_str());
+            let actual = found.and_then(|cand| cand.hint.clone());
+            ensure(
+                actual.as_deref() == Some(hint.as_str()),
+                format!("候选 {text:?} 注音 {actual:?} ≠ {hint:?}"),
+            )
         }
         Check::UserHas { key, word } => {
             let prefix = format!("w\t{key}\t{word}\t");
-            if !engine
+            let found = engine
                 .export_user()
                 .lines()
-                .any(|line| line.starts_with(prefix.as_str()))
-            {
-                return Err(format!("用户词库缺少 {key} → {word}"));
-            }
+                .any(|line| line.starts_with(prefix.as_str()));
+            ensure(found, format!("用户词库缺少 {key} → {word}"))
         }
         Check::GroupAtLeast { group, min } => {
             let count = engine
@@ -863,10 +800,10 @@ fn check_one(
                 .into_iter()
                 .find_map(|(name, count)| (name == *group).then_some(count))
                 .unwrap_or(0);
-            if count < *min {
-                return Err(format!("组 {group} 学习次数 {count} < {min}"));
-            }
+            ensure(
+                count >= *min,
+                format!("组 {group} 学习次数 {count} < {min}"),
+            )
         }
     }
-    Ok(())
 }

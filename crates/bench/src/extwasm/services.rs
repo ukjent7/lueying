@@ -13,7 +13,7 @@ use lueying_ext::host::bindings::{BindingTable, Input};
 use lueying_ext::host::{Done, Pack, Provider, Registry, Runtime, Service, When};
 
 use crate::extwasm::harness::{command_manifest, fixture_a, fixture_or_skip, write_pack};
-use crate::harness::{Temp, push};
+use crate::harness::Temp;
 
 /// 服务缝:调用放行与缺提供者的错误回传。
 fn services(checks: &mut Vec<(&'static str, bool, String)>) {
@@ -34,13 +34,7 @@ fn services(checks: &mut Vec<(&'static str, bool, String)>) {
             .unwrap_or_default(),
         Err(error) => error,
     };
-    push(
-        checks,
-        "未声明的服务调用不再拦截",
-        error.contains("没有提供者") && !error.contains("needs"),
-        error,
-    );
-
+    check! {checks, "未声明的服务调用不再拦截", error.contains("没有提供者") && !error.contains("needs"), error}
     // 声明了 notify 但注册表没装提供者:命令结算为错误。
     let svc_dir = temp.pack("svc");
     write_pack(
@@ -51,7 +45,7 @@ fn services(checks: &mut Vec<(&'static str, bool, String)>) {
     let registry = Arc::new(Registry::new());
     let (mut runtime, errors) = Runtime::open_with(&temp.root, &["svc".to_string()], registry);
     if !errors.is_empty() {
-        push(checks, "服务包打开", false, format!("{errors:?}"));
+        check! {checks, "服务包打开", false, format!("{errors:?}")}
         return;
     }
     let _ = runtime.invoke("svc.notify", "{}");
@@ -67,24 +61,14 @@ fn services(checks: &mut Vec<(&'static str, bool, String)>) {
         .find_map(|(_, finished)| finished.result.as_ref().err())
         .cloned()
         .unwrap_or_default();
-    push(
-        checks,
-        "缺提供者的服务报错",
-        error.contains("没有提供者") && error.contains("notify"),
-        error,
-    );
+    check! {checks, "缺提供者的服务报错", error.contains("没有提供者") && error.contains("notify"), error}
 }
 
 /// 用户绑定表:解析归一、语法与保留组合拒绝、表内冲突、when 过滤。
 fn hotkey_bindings(checks: &mut Vec<(&'static str, bool, String)>) {
     let parse = |combo: &str| lueying_ext::host::bindings::parse(combo);
     let canonical = parse("alt+CTRL+o").map(|hotkey| hotkey.canonical()).ok();
-    push(
-        checks,
-        "组合串归一",
-        canonical.as_deref() == Some("Ctrl+Alt+O"),
-        format!("{canonical:?}"),
-    );
+    check! {checks, "组合串归一", canonical.as_deref() == Some("Ctrl+Alt+O"), format!("{canonical:?}")}
     for (combo, why) in [
         ("Ctrl+O", "单修饰键"),
         ("Ctrl+Alt+O+P", "多主键"),
@@ -92,12 +76,7 @@ fn hotkey_bindings(checks: &mut Vec<(&'static str, bool, String)>) {
         ("Ctrl+Shift+F13", "F 键越界"),
     ] {
         let error = parse(combo).err().unwrap_or_default();
-        push(
-            checks,
-            "语法拒绝",
-            !error.is_empty(),
-            format!("{why}:{error:?}"),
-        );
+        check! {checks, "语法拒绝", !error.is_empty(), format!("{why}:{error:?}")}
     }
     let mut reserved_ok = true;
     let mut reserved_note = String::new();
@@ -115,7 +94,7 @@ fn hotkey_bindings(checks: &mut Vec<(&'static str, bool, String)>) {
             Err(error) => reserved_note.push_str(&error),
         }
     }
-    push(checks, "保留组合被拒", reserved_ok, reserved_note);
+    check! {checks, "保留组合被拒", reserved_ok, reserved_note}
     let mut table = BindingTable::default();
     table
         .insert("Ctrl+Alt+O", "shot.run".to_string(), When::Any)
@@ -123,12 +102,7 @@ fn hotkey_bindings(checks: &mut Vec<(&'static str, bool, String)>) {
     let conflict = table
         .insert("alt+ctrl+o", "clip.search".to_string(), When::Any)
         .err();
-    push(
-        checks,
-        "表内冲突带占用者",
-        conflict.as_deref() == Some("热键 Ctrl+Alt+O 已绑定 shot.run"),
-        conflict.unwrap_or_default(),
-    );
+    check! {checks, "表内冲突带占用者", conflict.as_deref() == Some("热键 Ctrl+Alt+O 已绑定 shot.run"), conflict.unwrap_or_default()}
     let mut table = BindingTable::default();
     table
         .insert("Ctrl+Alt+C", "shot.run".to_string(), When::Composing)
@@ -145,12 +119,7 @@ fn hotkey_bindings(checks: &mut Vec<(&'static str, bool, String)>) {
             },
         )
         .map(|binding| binding.command.as_str());
-    push(
-        checks,
-        "when 过滤:组句态命中 composing",
-        hit == Some("shot.run"),
-        format!("{hit:?}"),
-    );
+    check! {checks, "when 过滤:组句态命中 composing", hit == Some("shot.run"), format!("{hit:?}")}
     let missed = table.hit(
         "ctrl+alt+c",
         Input {
@@ -158,12 +127,7 @@ fn hotkey_bindings(checks: &mut Vec<(&'static str, bool, String)>) {
             composing: false,
         },
     );
-    push(
-        checks,
-        "when 过滤:非组句态放过 composing",
-        missed.is_none(),
-        "None".to_string(),
-    );
+    check! {checks, "when 过滤:非组句态放过 composing", missed.is_none(), "None".to_string()}
     let hit = table
         .hit(
             "ctrl+alt+e",
@@ -173,12 +137,7 @@ fn hotkey_bindings(checks: &mut Vec<(&'static str, bool, String)>) {
             },
         )
         .map(|binding| binding.command.as_str());
-    push(
-        checks,
-        "when 过滤:可编辑态命中 editable",
-        hit == Some("clip.search"),
-        format!("{hit:?}"),
-    );
+    check! {checks, "when 过滤:可编辑态命中 editable", hit == Some("clip.search"), format!("{hit:?}")}
 }
 
 /// 官方 shot-ocr 包:仓库里随安装包分发的同一份清单与 guest,配假提供者跑通。
@@ -190,15 +149,7 @@ fn official_shot_ocr(checks: &mut Vec<(&'static str, bool, String)>) {
     let wasm_path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extensions/shot-ocr/extension.wasm");
     let Ok(wasm) = std::fs::read(&wasm_path) else {
-        push(
-            checks,
-            "shot-ocr guest 已构建",
-            false,
-            format!(
-                "没有 {};先 cargo build -p shot-ocr --target wasm32-unknown-unknown --release",
-                wasm_path.display()
-            ),
-        );
+        check! {checks, "shot-ocr guest 已构建", false, format!("没有 {};先 cargo build -p shot-ocr --target wasm32-unknown-unknown --release", wasm_path.display())}
         return;
     };
 
@@ -262,12 +213,7 @@ fn official_shot_ocr(checks: &mut Vec<(&'static str, bool, String)>) {
     registry.set(Service::Notify, Arc::new(NotifyStub));
     let order = vec!["shot-ocr".to_string()];
     let (mut runtime, errors) = Runtime::open_with(&temp.root, &order, registry);
-    push(
-        checks,
-        "官方 shot-ocr 清单与 guest 加载",
-        errors.is_empty(),
-        format!("{errors:?}"),
-    );
+    check! {checks, "官方 shot-ocr 清单与 guest 加载", errors.is_empty(), format!("{errors:?}")}
     if !errors.is_empty() {
         return;
     }
@@ -291,17 +237,7 @@ fn official_shot_ocr(checks: &mut Vec<(&'static str, bool, String)>) {
         .first()
         .and_then(|(_, finished)| finished.result.as_ref().ok())
         .and_then(|json| serde_json::from_str(json).ok());
-    push(
-        checks,
-        "官方 shot-ocr 截图→识别→上屏",
-        submitted
-            && settled.len() == 1
-            && result.as_ref().is_some_and(|value| {
-                value["chars"] == 6 && value["delivered"] == true && value["lang"] == "fake"
-            })
-            && calls == expected,
-        format!("{settled:?} {calls:?}"),
-    );
+    check! {checks, "官方 shot-ocr 截图→识别→上屏", submitted && settled.len() == 1 && result.as_ref().is_some_and(|value| {value["chars"] == 6 && value["delivered"] == true && value["lang"] == "fake"}) && calls == expected, format!("{settled:?} {calls:?}")}
 }
 
 /// 占位通知提供者;链路里不该被调到。

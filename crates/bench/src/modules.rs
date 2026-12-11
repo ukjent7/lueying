@@ -50,9 +50,7 @@ fn engine(modules: Modules) -> Engine {
 }
 
 fn type_hao(engine: &mut Engine) {
-    for c in "hao".chars() {
-        engine.process(Key::Letter(c));
-    }
+    crate::typing::type_input(engine, "hao");
 }
 
 pub fn run(report: &mut String) -> usize {
@@ -65,24 +63,18 @@ pub fn run(report: &mut String) -> usize {
     let injected = candidates
         .get(1)
         .is_some_and(|text| text.as_str() == "扩展");
-    checks.push((
-        "模块候选注入",
-        injected,
-        format!("第 2 条 = {:?}", candidates.get(1)),
-    ));
+    check! {checks, "模块候选注入", injected, format!("第 2 条 = {:?}", candidates.get(1))}
     let commits = extended.process(Key::Space);
     let transformed = commits
         .iter()
         .any(|event| matches!(event, Event::Commit(text) if text.as_str() == "好！"));
-    checks.push(("模块上屏转换", transformed, format!("{commits:?}")));
-
+    check! {checks, "模块上屏转换", transformed, format!("{commits:?}")}
     // 空注册表:核心行为与未接入模块时一致。
     let mut plain = engine(Modules::new());
     type_hao(&mut plain);
     let plain_commits = plain.process(Key::Space);
     let untouched = plain_commits.len() == 1
         && matches!(&plain_commits[0], Event::Commit(text) if text.as_str() == "好");
-    checks.push(("默认路径不受影响", untouched, format!("{plain_commits:?}")));
-
+    check! {checks, "默认路径不受影响", untouched, format!("{plain_commits:?}")}
     crate::harness::write(report, "功能模块扩展点", checks)
 }

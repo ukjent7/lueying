@@ -50,6 +50,8 @@ type SharedClient = Rc<RefCell<Option<Client>>>;
 pub(crate) struct Write {
     pub(crate) commit: Option<String>,
     pub(crate) preedit: String,
+    /// 触发这次写回的虚拟键;E2E 用它在完成日志里对号。轮询/失焦为 `None`。
+    pub(crate) key: Option<u32>,
     /// 轮询写回发出时的状态;按键路径为 `None`。
     pub(crate) guard: Option<Guard>,
     /// 失焦落定:允许写回已经切走的旧输入框,只上屏、不再碰新输入框的组句。
@@ -146,8 +148,12 @@ impl ITfEditSession_Impl for UpdateSession_Impl {
                     ec,
                     cause,
                 );
+                let key = state
+                    .write
+                    .key
+                    .map_or_else(String::new, |vk| format!(" vk={vk}"));
                 log(&format!(
-                    "编辑会话完成 commit={:?} preedit={:?}",
+                    "编辑会话完成{key} commit={:?} preedit={:?}",
                     state.write.commit, state.write.preedit
                 ));
                 Ok(())
@@ -659,7 +665,7 @@ fn gui_caret() -> Option<(i32, i32, i32, i32)> {
         }
     }
     let rect = info.rcCaret;
-    if rect.right <= rect.left || rect.bottom <= rect.top {
+    if rect.right < rect.left || rect.bottom <= rect.top {
         return None;
     }
     // GUITHREADINFO.rcCaret 是 hwndCaret 的客户区坐标,不是屏幕坐标;
@@ -686,7 +692,12 @@ fn gui_caret() -> Option<(i32, i32, i32, i32)> {
         bottom: bottom_right.y,
     };
     to_physical_hwnd(info.hwndCaret, &mut screen);
-    on_screen(&screen).then_some((screen.left, screen.top, screen.right, screen.bottom))
+    let bounds = (screen.left, screen.top, screen.right, screen.bottom);
+    if on_screen(&screen) {
+        caret::anchor::usable_caret_rect(bounds, false)
+    } else {
+        None
+    }
 }
 
 fn move_selection_to_end(context: &ITfContext, ec: u32, range: &ITfRange) -> Result<()> {

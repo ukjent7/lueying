@@ -33,6 +33,11 @@ impl UserDict {
         self.rev
     }
 
+    /// 用户词库内容发生变化:所有写入路径共用一次版本号推进。
+    pub(crate) fn touch(&mut self) {
+        self.rev = self.rev.wrapping_add(1);
+    }
+
     fn entry(&self, key: &str, word: &str) -> Option<&WordEntry> {
         self.words.get(key)?.iter().find(|e| e.word == word)
     }
@@ -119,7 +124,7 @@ impl UserDict {
         {
             self.word_keys.insert(word.to_string(), key.to_string());
         }
-        self.rev = self.rev.wrapping_add(1);
+        self.touch();
     }
 
     /// 一次纠正证据:用户在本键的非首选位置主动选了 `word`。
@@ -129,7 +134,7 @@ impl UserDict {
         if let Some(entry) = self.entry_mut(key, word) {
             entry.corrected.count = entry.corrected.count.saturating_add(1);
             entry.corrected.last = now;
-            self.rev = self.rev.wrapping_add(1);
+            self.touch();
         }
     }
 
@@ -141,7 +146,7 @@ impl UserDict {
             // 直接改掉的一次纠正不再算数:不能靠一次误选永久占首位。
             entry.corrected.count = entry.corrected.count.saturating_sub(1);
             entry.miss = Some(now);
-            self.rev = self.rev.wrapping_add(1);
+            self.touch();
         }
     }
 
@@ -151,7 +156,7 @@ impl UserDict {
             && let Some(entry) = entries.iter_mut().find(|entry| entry.word == word)
         {
             entry.memory.weaken();
-            self.rev = self.rev.wrapping_add(1);
+            self.touch();
         }
     }
 
@@ -161,7 +166,7 @@ impl UserDict {
         if let Some(entry) = self.entry_mut(key, word) {
             entry.memory.weaken();
             entry.corrected.count = entry.corrected.count.saturating_sub(1);
-            self.rev = self.rev.wrapping_add(1);
+            self.touch();
         }
     }
 
@@ -195,7 +200,7 @@ impl UserDict {
                 });
             }
         }
-        self.rev = self.rev.wrapping_add(1);
+        self.touch();
     }
 
     /// 击键串 `typed` 上屏过的词:(词, 缓存层级, 使用次数)。只在见过的左邻下命中。
@@ -244,7 +249,7 @@ impl UserDict {
             prev = Some(word.clone());
         }
         if changed {
-            self.rev = self.rev.wrapping_add(1);
+            self.touch();
         }
     }
 
@@ -293,11 +298,15 @@ impl UserDict {
             .map(|(word, memory)| (memory.level(now), word.as_str()))
             .filter(|(level, _)| *level > 0.0)
             .collect();
-        out.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-        out.into_iter()
-            .take(limit)
-            .map(|(_, word)| word.to_string())
-            .collect()
+        let by_rank =
+            |a: &(f64, &str), b: &(f64, &str)| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1));
+        let keep = limit.min(out.len());
+        if keep < out.len() {
+            out.select_nth_unstable_by(keep, by_rank);
+            out.truncate(keep);
+        }
+        out.sort_by(by_rank);
+        out.into_iter().map(|(_, word)| word.to_string()).collect()
     }
 
     /// 词对应的最完整拼音键;联想据此判断用户当前输入是否在打这个词。
@@ -312,7 +321,7 @@ impl UserDict {
             return;
         }
         self.pinned.insert(key.to_string(), word.to_string());
-        self.rev = self.rev.wrapping_add(1);
+        self.touch();
     }
 
     /// `key` 下的置顶词。
@@ -376,7 +385,7 @@ impl UserDict {
         };
         if self.correction_half_life != days {
             self.correction_half_life = days;
-            self.rev = self.rev.wrapping_add(1);
+            self.touch();
         }
     }
 
@@ -392,7 +401,7 @@ impl UserDict {
         self.word_keys.clear();
         self.pinned.clear();
         self.typing = Typing::default();
-        self.rev = self.rev.wrapping_add(1);
+        self.touch();
     }
 
     /// 词条总数。
@@ -404,7 +413,7 @@ impl UserDict {
     /// 左邻,习惯只在这些左邻下回放(旧档案不限作用域,与 `learn_raw` 同规)。
     pub fn learn_groups(&mut self, mask: u8, context: &str) {
         self.typing.learn_groups(mask, group_scope(context), now());
-        self.rev = self.rev.wrapping_add(1);
+        self.touch();
     }
 
     /// 命中这些模糊组时给候选的加分;只在见过的左邻下降低模糊代价,
@@ -421,7 +430,7 @@ impl UserDict {
     /// 用户在快捷触发键下选了字面原文而不是动作候选。
     pub fn learn_literal(&mut self, key: &str, action: &str) {
         self.typing.learn_literal(key, action, now());
-        self.rev = self.rev.wrapping_add(1);
+        self.touch();
     }
 
     /// 快捷词被选择字面原文的有效次数;够多了就不再注入动作候选。

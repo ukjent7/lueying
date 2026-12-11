@@ -1,15 +1,65 @@
 //! E2E 公共件:检查记录与报告表格、临时目录与渲染夹具。
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use lueying_core::{Config, Engine, Event};
+use lueying_dict::Dictionary;
 use lueying_render::panel::{Item, Layout, Palette, PanelSpec};
+
+/// 内置迷你词库 + 生产内置模块的引擎:E2E 套件共用的起点。
+pub fn mini() -> Engine {
+    Engine::new(Arc::new(Dictionary::builtin()), Config::default()).with_modules(crate::builtins())
+}
+
+/// 第一个候选文本。
+pub fn first(engine: &Engine) -> String {
+    engine.candidates().first().cloned().unwrap_or_default()
+}
+
+/// 候选里有没有这个词。
+pub fn has(engine: &Engine, word: &str) -> bool {
+    engine.candidates().iter().any(|text| text.as_str() == word)
+}
 
 /// 一条区域检查表:`(检查名, 是否通过, 说明)`。
 pub type Checks = Vec<(&'static str, bool, String)>;
 
-/// 记一条检查结果。
+/// 记一条检查:一份检查表就是一张表,一行一条。
+///
+/// 宏体只转发到 [`Checks::push`];用花括号调用是为了让一条检查在源码里也占一行,
+/// 名字和说明再长也不把表打散。
+macro_rules! check {
+    ($checks:expr, $name:expr, $ok:expr, $note:expr) => {
+        $checks.push(($name, $ok, $note))
+    };
+}
+
+/// 旧式函数入口:给未迁到 [`check!`] 的调用方保留同一条记录路径。
 pub fn push(checks: &mut Checks, name: &'static str, ok: bool, note: String) {
     checks.push((name, ok, note));
+}
+
+/// 只取事件流里的上屏文本(按上屏顺序)。
+pub fn commits<'a>(events: impl IntoIterator<Item = &'a Event>) -> Vec<String> {
+    events
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Commit(text) => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 上屏文本拼成一串,用于断言上下文或整串上屏。
+pub fn commit_text<'a>(events: impl IntoIterator<Item = &'a Event>) -> String {
+    events
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Commit(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// 把一张检查表写成 Markdown 表格;`|` 与换行转义后进报告,返回失败数。

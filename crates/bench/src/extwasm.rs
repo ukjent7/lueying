@@ -22,7 +22,7 @@ use crate::extwasm::harness::{
     ACCENT_A, ACCENT_B, appearance_manifest, command_manifest, fixture_a, fixture_b,
     fixture_or_skip, load_or_fail, plain_manifest, raw_manifest, write_pack,
 };
-use crate::harness::{Temp, push};
+use crate::harness::Temp;
 
 /// 包校验:坏清单与坏模块在加载期就拒绝,错误文本能定位到字段。
 fn bad_packs(checks: &mut Vec<(&'static str, bool, String)>) {
@@ -84,12 +84,7 @@ fn bad_packs(checks: &mut Vec<(&'static str, bool, String)>) {
         let dir = temp.pack(dir_name);
         write_pack(&dir, &manifest, source);
         let error = Pack::load(&dir).err().unwrap_or_default();
-        push(
-            checks,
-            name,
-            !error.is_empty() && error.contains(needle),
-            error,
-        );
+        check! {checks, name, !error.is_empty() && error.contains(needle), error}
     }
 }
 
@@ -104,13 +99,7 @@ fn scene(checks: &mut Vec<(&'static str, bool, String)>) {
     };
     let patch = pack.dispatch(&SceneIn::default());
     let accent = patch.as_ref().and_then(|p| p.accent);
-    push(
-        checks,
-        "正常包返回主题色",
-        accent == Some(ACCENT_A),
-        format!("{accent:?}"),
-    );
-
+    check! {checks, "正常包返回主题色", accent == Some(ACCENT_A), format!("{accent:?}")}
     let state = SceneIn {
         candidates: 3,
         selected: 1,
@@ -135,13 +124,7 @@ fn scene(checks: &mut Vec<(&'static str, bool, String)>) {
     ];
     let fixed = keys.iter().all(|key| json.contains(&format!("\"{key}\":")));
     let no_text = !json.contains("你好") && !json.contains("text") && !json.contains("host");
-    push(
-        checks,
-        "状态字段固定且不含文字/宿主",
-        fixed && no_text,
-        json,
-    );
-
+    check! {checks, "状态字段固定且不含文字/宿主", fixed && no_text, json}
     let state = SceneIn {
         page: 9,
         pages: 3,
@@ -158,7 +141,7 @@ fn scene(checks: &mut Vec<(&'static str, bool, String)>) {
         && json.contains("\"accent\":16777215")
         && json.contains("\"time\":0.0")
         && json.contains("\"anim\":1.0");
-    push(checks, "越界状态被规整", clean, json);
+    check! {checks, "越界状态被规整", clean, json}
 }
 
 /// 隐私与高对比度。私密场景只派发给收件人,没有收件人就什么都不派发。
@@ -188,18 +171,8 @@ fn privacy(checks: &mut Vec<(&'static str, bool, String)>) {
         None,
     );
     let high_accent = high.as_ref().and_then(|p| p.accent);
-    push(
-        checks,
-        "私密场景只派发给收件人",
-        nobody.is_none() && recipient == Some(ACCENT_A) && normal == Some(ACCENT_A),
-        format!("{nobody:?} {recipient:?} {normal:?}"),
-    );
-    push(
-        checks,
-        "高对比度仍返回主题色",
-        high_accent == Some(ACCENT_A),
-        format!("{high_accent:?}"),
-    );
+    check! {checks, "私密场景只派发给收件人", nobody.is_none() && recipient == Some(ACCENT_A) && normal == Some(ACCENT_A), format!("{nobody:?} {recipient:?} {normal:?}")}
+    check! {checks, "高对比度仍返回主题色", high_accent == Some(ACCENT_A), format!("{high_accent:?}")}
 }
 
 /// 热重载:换新、写坏保留上一版、删除清单后卸载。
@@ -222,29 +195,10 @@ fn reload(checks: &mut Vec<(&'static str, bool, String)>) {
     std::fs::write(dir.join("extension.wasm"), &v1).expect("写 V3");
     let fixed = pack.poll();
     let a4 = pack.invoke_wait("run", "x", Duration::from_secs(30));
-    push(
-        checks,
-        "热重载换新且写坏时保留上一版",
-        a1.as_deref() == Ok("x")
-            && polled == Poll::Reloaded
-            && a2.as_deref() == Ok("[b]x")
-            && matches!(&broken, Poll::Failed(_))
-            && a3.as_deref() == Ok("[b]x")
-            && fixed == Poll::Reloaded
-            && a4.as_deref() == Ok("x"),
-        format!("{a1:?} {polled:?} {a2:?} {broken:?} {a3:?} {fixed:?} {a4:?}"),
-    );
+    check! {checks, "热重载换新且写坏时保留上一版", a1.as_deref() == Ok("x") && polled == Poll::Reloaded && a2.as_deref() == Ok("[b]x") && matches!(&broken, Poll::Failed(_)) && a3.as_deref() == Ok("[b]x") && fixed == Poll::Reloaded && a4.as_deref() == Ok("x"), format!("{a1:?} {polled:?} {a2:?} {broken:?} {a3:?} {fixed:?} {a4:?}")}
     std::fs::remove_file(dir.join("manifest.json")).expect("删清单");
     let removed = pack.poll();
-    push(
-        checks,
-        "清单删除后卸载",
-        removed == Poll::Removed
-            && pack
-                .invoke_wait("run", "x", Duration::from_secs(30))
-                .is_err(),
-        format!("{removed:?}"),
-    );
+    check! {checks, "清单删除后卸载", removed == Poll::Removed && pack.invoke_wait("run", "x", Duration::from_secs(30)).is_err(), format!("{removed:?}")}
 }
 
 /// 多扩展运行期:有序加载、懒加载、命令作用域、空闲卸载与 Scope 回收。
@@ -271,17 +225,7 @@ fn runtime(checks: &mut Vec<(&'static str, bool, String)>) {
     let listed = commands.len() == 2
         && commands.iter().any(|command| command.id == "alpha.run")
         && commands.iter().any(|command| command.id == "beta.run");
-    push(
-        checks,
-        "多扩展命令按清单列出且不加载 Wasm",
-        errors.is_empty() && listed && runtime.loaded_count() == 0,
-        format!(
-            "{errors:?} {:?} loaded={}",
-            commands,
-            runtime.loaded_count()
-        ),
-    );
-
+    check! {checks, "多扩展命令按清单列出且不加载 Wasm", errors.is_empty() && listed && runtime.loaded_count() == 0, format!("{errors:?} {:?} loaded={}", commands, runtime.loaded_count())}
     let invoked = runtime.invoke("alpha.run", "ping");
     let only_alpha = runtime.loaded("alpha") && !runtime.loaded("beta");
     let results = loop {
@@ -291,30 +235,9 @@ fn runtime(checks: &mut Vec<(&'static str, bool, String)>) {
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    push(
-        checks,
-        "命令按需加载且只拉起被调用的扩展",
-        invoked.is_ok()
-            && only_alpha
-            && results.len() == 1
-            && results[0].1.result.as_deref() == Ok("ping"),
-        format!(
-            "{invoked:?} {results:?} alpha={} beta={}",
-            runtime.loaded("alpha"),
-            runtime.loaded("beta")
-        ),
-    );
-
+    check! {checks, "命令按需加载且只拉起被调用的扩展", invoked.is_ok() && only_alpha && results.len() == 1 && results[0].1.result.as_deref() == Ok("ping"), format!("{invoked:?} {results:?} alpha={} beta={}", runtime.loaded("alpha"), runtime.loaded("beta"))}
     let scope = runtime.scope("alpha");
-    push(
-        checks,
-        "Scope 暴露声明的命令",
-        scope
-            .as_ref()
-            .is_some_and(|scope| scope.commands == vec!["run"]),
-        format!("{scope:?}"),
-    );
-
+    check! {checks, "Scope 暴露声明的命令", scope.as_ref().is_some_and(|scope| scope.commands == vec!["run"]), format!("{scope:?}")}
     let unloaded = runtime.unload("alpha");
     let gone = runtime.scope("alpha").is_none()
         && runtime
@@ -322,13 +245,7 @@ fn runtime(checks: &mut Vec<(&'static str, bool, String)>) {
             .iter()
             .all(|command| command.id != "alpha.run")
         && runtime.invoke("alpha.run", "{}").is_err();
-    push(
-        checks,
-        "卸载后 Scope 与命令全部消失",
-        unloaded && gone,
-        format!("unloaded={unloaded} commands={:?}", runtime.commands()),
-    );
-
+    check! {checks, "卸载后 Scope 与命令全部消失", unloaded && gone, format!("unloaded={unloaded} commands={:?}", runtime.commands())}
     let _ = runtime.invoke("beta.run", "{}");
     loop {
         if !runtime.take_results().is_empty() {
@@ -342,13 +259,7 @@ fn runtime(checks: &mut Vec<(&'static str, bool, String)>) {
         .commands()
         .iter()
         .any(|command| command.id == "beta.run");
-    push(
-        checks,
-        "空闲卸载丢弃 worker 但保留命令声明",
-        !runtime.loaded("beta") && still_listed,
-        format!("loaded={} listed={still_listed}", runtime.loaded("beta")),
-    );
-
+    check! {checks, "空闲卸载丢弃 worker 但保留命令声明", !runtime.loaded("beta") && still_listed, format!("loaded={} listed={still_listed}", runtime.loaded("beta"))}
     let first = temp.pack("first");
     write_pack(&first, &appearance_manifest("first"), &fixture);
     let second = temp.pack("second");
@@ -361,33 +272,16 @@ fn runtime(checks: &mut Vec<(&'static str, bool, String)>) {
     let backward_accent = backward
         .dispatch(&SceneIn::default(), None)
         .and_then(|patch| patch.accent);
-    push(
-        checks,
-        "外观补丁按配置顺序合并",
-        forward_accent == Some(ACCENT_B) && backward_accent == Some(ACCENT_A),
-        format!("{forward_accent:?} {backward_accent:?}"),
-    );
-
+    check! {checks, "外观补丁按配置顺序合并", forward_accent == Some(ACCENT_B) && backward_accent == Some(ACCENT_A), format!("{forward_accent:?} {backward_accent:?}")}
     let (mut missing, errors) =
         Runtime::open(&temp.root, &["ghost".to_string(), "first".to_string()]);
     let usable = missing
         .dispatch(&SceneIn::default(), None)
         .and_then(|p| p.accent);
-    push(
-        checks,
-        "坏扩展只记诊断,不影响其他扩展",
-        !errors.is_empty() && usable == Some(ACCENT_A),
-        format!("{errors:?} {usable:?}"),
-    );
-
+    check! {checks, "坏扩展只记诊断,不影响其他扩展", !errors.is_empty() && usable == Some(ACCENT_A), format!("{errors:?} {usable:?}")}
     // 未声明的命令不能被调到。
     let refused = runtime.invoke("first.nope", "{}").is_err();
-    push(
-        checks,
-        "未声明命令被拒",
-        refused,
-        "invoke 应直接报错".into(),
-    );
+    check! {checks, "未声明命令被拒", refused, "invoke 应直接报错".into()}
 }
 
 /// 可取消等待:命令挂在宿主服务上,宿主卸载扩展时 2 秒内回来。
@@ -423,19 +317,14 @@ fn cancel_wait(checks: &mut Vec<(&'static str, bool, String)>) {
     registry.set(Service::Notify, std::sync::Arc::new(Stuck));
     let (mut runtime, errors) = Runtime::open_with(&temp.root, &["sleep".to_string()], registry);
     if !errors.is_empty() {
-        push(checks, "睡眠包打开", false, format!("{errors:?}"));
+        check! {checks, "睡眠包打开", false, format!("{errors:?}")}
         return;
     }
     let submitted = runtime.invoke("sleep.notify", "{}").is_ok();
     let started = Instant::now();
     drop(runtime);
     let elapsed = started.elapsed();
-    push(
-        checks,
-        "卸载扩展取消挂起的等待",
-        submitted && elapsed < Duration::from_secs(2),
-        format!("submitted={submitted} elapsed={elapsed:?}"),
-    );
+    check! {checks, "卸载扩展取消挂起的等待", submitted && elapsed < Duration::from_secs(2), format!("submitted={submitted} elapsed={elapsed:?}")}
 }
 
 /// 联网白名单:清单之外的网址在宿主侧被拒,错误写明原因;名单内的网址通过核对
@@ -454,7 +343,7 @@ fn network(checks: &mut Vec<(&'static str, bool, String)>) {
     );
     let (mut runtime, errors) = Runtime::open(&temp.root, &["fetcher".to_string()]);
     if !errors.is_empty() {
-        push(checks, "联网包打开", false, format!("{errors:?}"));
+        check! {checks, "联网包打开", false, format!("{errors:?}")}
         return;
     }
     let outside = runtime.invoke_wait(
@@ -471,22 +360,12 @@ fn network(checks: &mut Vec<(&'static str, bool, String)>) {
         .as_ref()
         .err()
         .is_some_and(|error| error.contains("白名单") && error.contains("evil.example"));
-    push(
-        checks,
-        "白名单外的域名被拒并说明原因",
-        refused,
-        format!("{outside:?}"),
-    );
+    check! {checks, "白名单外的域名被拒并说明原因", refused, format!("{outside:?}")}
     let passed = inside
         .as_ref()
         .err()
         .is_some_and(|error| !error.contains("白名单"));
-    push(
-        checks,
-        "白名单内的域名通过核对",
-        passed,
-        format!("{inside:?}"),
-    );
+    check! {checks, "白名单内的域名通过核对", passed, format!("{inside:?}")}
 }
 
 /// 运行 Wasm 扩展检查,把结果写进报告并返回失败数。

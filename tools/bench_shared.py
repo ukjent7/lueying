@@ -640,6 +640,21 @@ def cmd_import_windinput(args: argparse.Namespace) -> int:
     return 0
 
 
+def msime_category(case_id: object) -> str:
+    """从 `convert_eval` 的用例 id 取类别。
+
+    我们导出的 id 是 `<category>-<index>`，category 自己可能带多个连字符
+    （`clause-full-writing-42`），所以只剥掉最后一段纯数字。上游集合的 id
+    是 `w-00001` 这种不透明编号，或 `b42a9b67` 这种哈希；它们没有可解释的
+    类别，归到 `unknown`，而不是把哈希本身当成类别。
+    """
+    text = str(case_id or "")
+    head, separator, tail = text.rpartition("-")
+    if separator and head and tail.isdigit():
+        return head
+    return "unknown"
+
+
 def cmd_import_msime(args: argparse.Namespace) -> int:
     rows = []
     for line in Path(args.dump).read_text(encoding="utf-8").splitlines():
@@ -656,7 +671,7 @@ def cmd_import_msime(args: argparse.Namespace) -> int:
         normalized = [normalize(text) for text in candidates]
         rank = normalized.index(want) if want in normalized else -1
         top1 = candidates[0] if candidates else ""
-        category = str(case.get("id", "")).rsplit("-", 1)[0] or "unknown"
+        category = msime_category(case.get("id"))
         rows.append((category, str(case.get("input", "")), expected, str(rank), top1, "0.000"))
 
     lines = [
