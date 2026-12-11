@@ -9,6 +9,7 @@ pub mod lm;
 
 pub mod debounce;
 pub mod metrics;
+pub mod neural_cache;
 
 #[cfg(test)]
 #[path = "metrics_tests.rs"]
@@ -461,6 +462,40 @@ impl Rerank {
     /// Forget the previous session without reallocating the inference workspace.
     pub fn clear_history(&mut self) {
         self.inner.clear_history();
+    }
+
+    /// Enable session memory on demand. Disabling it discards all recorded events.
+    pub fn set_neural_cache_enabled(&mut self, enabled: bool) {
+        self.inner.set_neural_cache_enabled(enabled);
+    }
+
+    /// Record a confirmation using the left context as it stood before the commit.
+    pub fn record_neural_commit(
+        &mut self,
+        event_id: u64,
+        context: &str,
+        word: &str,
+        key_prefix: &str,
+        now: Instant,
+        weight: f32,
+    ) -> bool {
+        self.inner
+            .record_neural_commit(event_id, context, word, key_prefix, now, weight)
+    }
+
+    pub fn withdraw_neural_commit(&mut self, event_id: u64) {
+        self.inner.withdraw_neural_commit(event_id);
+    }
+
+    pub fn neural_cache_scores(
+        &self,
+        context: &str,
+        key_prefix: &str,
+        candidates: &[&str],
+        now: Instant,
+    ) -> Option<Vec<f32>> {
+        self.inner
+            .neural_cache_scores(context, key_prefix, candidates, now)
     }
 
     /// 返回模型建议移到首位的候选下标;`None` 表示保持引擎顺序。
@@ -1091,11 +1126,15 @@ impl Rerank {
         let indices = std::iter::once(0)
             .chain(forced)
             .chain(indices.filter(move |&i| i != 0 && Some(i) != forced));
-        for index in indices {
+        'candidates: for index in indices {
+            if compared.len() == max_cand {
+                break;
+            }
             let fact = &facts[index];
-            if !fact.answers_key || (keep_locked && fact.locked) || !self.known_text(texts[index]) {
+            if !fact.answers_key || (keep_locked && fact.locked) {
                 continue;
             }
+            let remaining = max_nodes.saturating_sub(nodes);
             let mut node = 0usize;
             let mut fresh = 0usize;
             let mut additions = Vec::new();
@@ -1103,16 +1142,16 @@ impl Rerank {
                 if let Some(&next) = children.get(&(node, ch)) {
                     node = next;
                 } else {
+                    if (fresh == remaining && compared.len() >= 2)
+                        || self.inner.model().token(ch).is_none()
+                    {
+                        continue 'candidates;
+                    }
                     let next = nodes + fresh;
                     fresh += 1;
                     additions.push((node, ch, next));
                     node = next;
                 }
-            }
-            if compared.len() == max_cand
-                || (fresh > max_nodes.saturating_sub(nodes) && compared.len() >= 2)
-            {
-                break;
             }
             for (parent, ch, next) in additions {
                 children.insert((parent, ch), next);
@@ -1194,9 +1233,40 @@ impl Rerank {
         thresholds: MondrianThresholds,
         trie_prune: Option<TriePruneConfig>,
     ) -> UnifiedDecision {
+        self.decide_unified_realtime_keyed(
+            context, texts, facts, meta, left, budget, full, head, thresholds, trie_prune, None,
+        )
+    }
+
+    /// Unified decision with optional session-memory fusion for a normalized input prefix.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_unified_realtime_keyed(
+        &mut self,
+        context: &str,
+        texts: &[&str],
+        facts: &[Fact],
+        meta: Option<&[ChannelMeta]>,
+        left: Option<&str>,
+        budget: (usize, usize),
+        full: &[bool],
+        head: Option<&DecisionHead>,
+        thresholds: MondrianThresholds,
+        trie_prune: Option<TriePruneConfig>,
+        key_prefix: Option<&str>,
+    ) -> UnifiedDecision {
         let started = Instant::now();
         let result = self.decide_unified_inner(
-            context, texts, facts, meta, left, budget, full, head, thresholds, trie_prune,
+            context,
+            texts,
+            facts,
+            meta,
+            left,
+            budget,
+            full,
+            head,
+            thresholds,
+            trie_prune,
+            key_prefix.map(|key| (key, started)),
         );
         self.metrics.record(started.elapsed());
         result
@@ -1215,6 +1285,7 @@ impl Rerank {
         head: Option<&DecisionHead>,
         thresholds: MondrianThresholds,
         trie_prune: Option<TriePruneConfig>,
+        cache_query: Option<(&str, Instant)>,
     ) -> UnifiedDecision {
         if texts.len() != facts.len() || full.len() != texts.len() {
             return UnifiedDecision::default();
@@ -1271,6 +1342,14 @@ impl Rerank {
         else {
             return UnifiedDecision::default();
         };
+        let cache_boosts = cache_query.and_then(|(key, now)| {
+            self.inner.neural_boosts(
+                context,
+                key,
+                scores.iter().map(|score| texts[score.index]),
+                now,
+            )
+        });
         let lm_ms = lm_start.elapsed().as_secs_f64() * 1000.0;
         if scores.len() < 2 {
             return UnifiedDecision::default();
@@ -1340,6 +1419,19 @@ impl Rerank {
                     remove_probs[pos] = prob;
                 }
                 head_indices.push(score.index);
+            }
+        }
+        if let Some(boosts) = cache_boosts {
+            for (score, boost) in effective.iter_mut().zip(boosts) {
+                score.fused += boost;
+            }
+            if head_count != 0 {
+                fused_order.clone_from(&effective);
+                fused_order.sort_unstable_by(|a, b| {
+                    b.fused
+                        .total_cmp(&a.fused)
+                        .then_with(|| b.index.cmp(&a.index))
+                });
             }
         }
         let ranked_top = if head_count != 0 {

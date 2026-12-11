@@ -4,34 +4,29 @@
 //! 选区可能停在组句文本之后,还把整页 UI 与当前拼音一起读回来。组句还没
 //! 上屏,当前预编辑不能混进「左邻文本」,否则模型会拿它当上文重排。
 
-/// 去掉 UIA 文本末尾的对象占位符(U+FFFC)和空白。
-///
-/// 它们不是左邻文字,但足以让 `ends_with(preedit)` 失配,把当前拼音带进
-/// 模型上下文。
+/// 去掉 UIA 尾部的占位符，将末尾空白折叠为一个词边界。
 pub fn trim_tail(text: &mut String) {
-    while let Some(c) = text.chars().next_back() {
-        if c == '\u{fffc}' || c.is_whitespace() {
-            text.pop();
-        } else {
-            break;
-        }
+    let trimmed = text.trim_end_matches(|c: char| c == '\u{fffc}' || c.is_whitespace());
+    let keep_space = !trimmed.is_empty() && text[trimmed.len()..].starts_with(char::is_whitespace);
+    text.truncate(trimmed.len());
+    if keep_space {
+        text.push(' ');
     }
 }
 
-/// 清理 UIA 读回来的文本:只留光标左侧的真实文字,剥掉尾部预编辑。
-///
-/// 预编辑可能被重复读回(占位符夹在中间),所以整串比对、逐次剥,剥完
-/// 再清一次尾部占位符。预编辑出现在中间时原样保留。
+/// 清理 UIA 读回来的文本，只剥离一次光标处的预编辑。
 pub fn context_before_preedit(text: &str, preedit: &str) -> String {
-    let mut text = text.to_string();
-    trim_tail(&mut text);
-    if !preedit.is_empty() {
-        while text.ends_with(preedit) {
-            text.truncate(text.len() - preedit.len());
-            trim_tail(&mut text);
-        }
-    }
-    text
+    let end = text.trim_end_matches(|c: char| c == '\u{fffc}' || c.is_whitespace());
+    let context = if preedit.is_empty() {
+        text
+    } else {
+        text.strip_suffix(preedit)
+            .or_else(|| end.strip_suffix(preedit))
+            .unwrap_or(text)
+    };
+    let mut context = context.to_owned();
+    trim_tail(&mut context);
+    context
 }
 
 #[cfg(test)]
@@ -44,11 +39,11 @@ mod tests {
         // 末尾还留着对象占位符与换行。
         assert_eq!(
             context_before_preedit("整页界面 hou\u{fffc}\n", "hou"),
-            "整页界面"
+            "整页界面 "
         );
         assert_eq!(
             context_before_preedit("我们今天 hou \u{fffc}", "hou"),
-            "我们今天"
+            "我们今天 "
         );
         // 没有预编辑时也要清掉尾部占位符。
         assert_eq!(
@@ -60,10 +55,20 @@ mod tests {
     }
 
     #[test]
-    fn a_preedit_repeated_at_the_tail_is_stripped_every_time() {
-        // 占位符夹在两次预编辑之间:逐次剥完,不留残余拼音。
-        assert_eq!(context_before_preedit("前面 hou\u{fffc}hou", "hou"), "前面");
-        assert_eq!(context_before_preedit("hou hou", "hou"), "");
+    fn a_repeated_preedit_is_stripped_once() {
+        assert_eq!(context_before_preedit("abcabc", "abc"), "abc");
+        assert_eq!(
+            context_before_preedit("前面 hou\u{fffc}hou", "hou"),
+            "前面 hou"
+        );
+        assert_eq!(context_before_preedit("hou hou", "hou"), "hou ");
+    }
+
+    #[test]
+    fn context_keeps_a_trailing_word_boundary() {
+        assert_eq!(context_before_preedit("I use ", ""), "I use ");
+        assert_eq!(context_before_preedit("I use   ", "hou"), "I use ");
+        assert_eq!(context_before_preedit("I use hou", "hou"), "I use ");
     }
 
     #[test]
