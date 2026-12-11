@@ -117,6 +117,11 @@ pub(crate) fn set_global_mode(state: &State, chinese: bool, caret: Option<(i32, 
             // ui_reply,由那个窗口自己的轮询写进文档;否则内联拼音会僵住。
             let events = switch_mode(&mut s, chinese);
             let commits = commits_of(&events);
+            if !commits.is_empty()
+                && let Some(memory) = &mut s.neural_memory
+            {
+                memory.forget_adjacent_commit();
+            }
             refresh_view(&mut s);
             if !commits.is_empty() {
                 let pending = s.ui_reply.get_or_insert_with(Reply::default);

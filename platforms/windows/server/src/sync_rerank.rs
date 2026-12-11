@@ -30,6 +30,8 @@ impl<T> Drop for Slot<T> {
 pub(crate) struct LatestSender<T> {
     slot: Arc<Slot<T>>,
     wake: mpsc::SyncSender<()>,
+    #[cfg(windows)]
+    cache: Option<mpsc::SyncSender<memory::Message>>,
 }
 
 struct LatestReceiver<T> {
@@ -48,6 +50,8 @@ fn latest_channel<T: Send>() -> (LatestSender<T>, LatestReceiver<T>) {
         LatestSender {
             slot: Arc::clone(&slot),
             wake: tx,
+            #[cfg(windows)]
+            cache: None,
         },
         LatestReceiver { slot, wake: rx },
     )
@@ -124,6 +128,23 @@ use lueying_server::session_instance::{Gate, Lease, Live};
 use crate::imp::{Session, State};
 
 #[cfg(windows)]
+mod memory;
+#[cfg(windows)]
+pub(crate) use memory::{SessionMemory, page_index};
+
+#[cfg(windows)]
+impl LatestSender<Job> {
+    pub(crate) fn memory_enabled(&self) -> bool {
+        self.cache.is_some()
+    }
+
+    pub(crate) fn session_memory(&self, lease: Lease) -> Option<SessionMemory> {
+        let cache = self.cache.as_ref()?;
+        Some(SessionMemory::new(lease, self.wake.clone(), cache.clone()))
+    }
+}
+
+#[cfg(windows)]
 const SYNC_RERANK_DEADLINE: Duration = Duration::from_millis(12);
 #[cfg(windows)]
 static TIMEOUT: OnceLock<Duration> = OnceLock::new();
@@ -166,6 +187,7 @@ fn timeout() -> Duration {
 #[cfg(windows)]
 pub(crate) struct Job {
     lease: Lease,
+    domain: Option<Arc<memory::Domain>>,
     deadline: Instant,
     snapshot: session::Snapshot,
     result: mpsc::Sender<UnifiedDecision>,
@@ -177,7 +199,8 @@ struct Worker<'a> {
     model: Model,
     metrics: &'a Arc<LatencyMetrics>,
     cached: Option<(Lease, Rerank)>,
-    last_used: Instant,
+    domain: Option<Arc<memory::Domain>>,
+    last_used: Option<Instant>,
 }
 
 #[cfg(windows)]
@@ -187,31 +210,78 @@ impl<'a> Worker<'a> {
             model,
             metrics,
             cached: None,
-            last_used: Instant::now(),
+            domain: None,
+            last_used: None,
         }
     }
 
-    fn rerank(&mut self, session: Lease) -> &mut Rerank {
+    fn rerank(&mut self, session: Lease, domain: Option<&Arc<memory::Domain>>) -> &mut Rerank {
         let (owner, rerank) = self.cached.get_or_insert_with(|| {
             (
                 session,
                 Rerank::with_metrics(&self.model, Arc::clone(self.metrics)),
             )
         });
-        if *owner != session {
+        let same_domain = match (&self.domain, domain) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if *owner != session || !same_domain {
             rerank.clear_history();
             *owner = session;
+            self.domain = domain.cloned();
         }
-        self.last_used = Instant::now();
+        self.last_used = Some(Instant::now());
         rerank
     }
 
+    fn discard_revoked(&mut self) {
+        if self.domain.as_ref().is_some_and(|domain| !domain.live()) {
+            if let Some((_, rerank)) = &mut self.cached {
+                rerank.clear_history();
+                rerank.set_neural_cache_enabled(false);
+            }
+            self.domain = None;
+        }
+    }
+
+    fn memory_event(&mut self, message: memory::Message) {
+        if !message.domain.live() {
+            return;
+        }
+        match message.event {
+            memory::MemoryEvent::Record(id, commit, now) => {
+                let rerank = self.rerank(message.lease, Some(&message.domain));
+                rerank.set_neural_cache_enabled(true);
+                commit.record(rerank, id, now);
+            }
+            memory::MemoryEvent::Withdraw(id) => {
+                if self
+                    .domain
+                    .as_ref()
+                    .is_some_and(|domain| Arc::ptr_eq(domain, &message.domain))
+                    && let Some((_, rerank)) = &mut self.cached
+                {
+                    rerank.withdraw_neural_commit(id);
+                }
+            }
+        }
+    }
+
     fn idle_wait(&mut self) -> Option<Duration> {
-        self.cached.as_ref()?;
-        if let Some(wait) = Duration::from_secs(5).checked_sub(self.last_used.elapsed()) {
+        if let Some(wait) = Duration::from_secs(5).checked_sub(self.last_used?.elapsed()) {
             return Some(wait);
         }
-        self.cached = None;
+        self.last_used = None;
+        if let Some((_, rerank)) = &mut self.cached
+            && rerank.has_neural_memory()
+        {
+            rerank.release_inference_workspace();
+        } else {
+            self.cached = None;
+            self.domain = None;
+        }
         // 工作区在本线程分配和释放;空闲时再归还空闲页,不碰按键线程。
         unsafe { libmimalloc_sys::mi_collect(true) };
         None
@@ -253,6 +323,7 @@ pub(crate) fn apply(state: &State, session: u64, s: &mut Session) {
     }
     if !tx.submit(Job {
         lease,
+        domain: s.neural_memory.as_ref().and_then(SessionMemory::domain),
         deadline,
         snapshot,
         result,
@@ -284,7 +355,14 @@ pub(crate) fn spawn(
     metrics: Arc<LatencyMetrics>,
 ) -> LatestSender<Job> {
     let _ = timeout();
-    let (tx, rx) = latest_channel::<Job>();
+    let (mut tx, rx) = latest_channel::<Job>();
+    let mut cache_rx = if std::env::var("LUEYING_NEURAL_CACHE").is_ok_and(|value| value == "1") {
+        let (cache_tx, cache_rx) = mpsc::sync_channel(memory::QUEUE_CAPACITY);
+        tx.cache = Some(cache_tx);
+        Some(cache_rx)
+    } else {
+        None
+    };
     std::thread::Builder::new()
         .name("lueying-sync-rerank".into())
         .spawn(move || {
@@ -304,32 +382,62 @@ pub(crate) fn spawn(
                     clear_generation = generation;
                 }
                 let job = match wake {
-                    Ok(Some(job)) if Instant::now() < job.deadline => job,
-                    Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Ok(job) => job,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 };
-                match catch_unwind(AssertUnwindSafe(|| {
-                    let mut decide = || {
-                        if Instant::now() >= job.deadline {
-                            return None;
+                if cache_rx.is_none()
+                    && job
+                        .as_ref()
+                        .is_none_or(|job| Instant::now() >= job.deadline)
+                {
+                    continue;
+                }
+                let run = || {
+                    worker.discard_revoked();
+                    if let Some(events) = cache_rx.as_mut() {
+                        // Jobs can be replaced; confirmations and withdrawals must stay ordered.
+                        for event in events.try_iter().take(memory::QUEUE_CAPACITY) {
+                            worker.memory_event(event);
                         }
-                        Some(session::decide_unified(
-                            worker.rerank(job.lease),
+                        worker.discard_revoked();
+                    }
+                    let job = job.filter(|job| {
+                        Instant::now() < job.deadline
+                            && job.domain.as_ref().is_none_or(|domain| domain.live())
+                    })?;
+                    let rerank = worker.rerank(job.lease, job.domain.as_ref());
+                    let decide = |rerank: &mut Rerank| {
+                        session::decide_unified(
+                            rerank,
                             head.as_deref(),
                             &job.snapshot,
                             UNIFIED_MONDRIAN_DEFAULT,
-                        ))
+                        )
                     };
-                    match &pool {
-                        Ok(pool) => pool.install(decide),
-                        Err(_) => decide(),
-                    }
+                    let decision = if job.domain.is_some() && rerank.has_neural_memory() {
+                        rerank
+                            .with_neural_query_key(memory::normalize_key(&job.snapshot.raw), decide)
+                    } else {
+                        decide(rerank)
+                    };
+                    Some((job, decision))
+                };
+                match catch_unwind(AssertUnwindSafe(|| match &pool {
+                    Ok(pool) => pool.install(run),
+                    Err(_) => run(),
                 })) {
-                    Ok(Some(decision)) if Instant::now() < job.deadline => {
+                    Ok(Some((job, decision)))
+                        if Instant::now() < job.deadline
+                            && job.domain.as_ref().is_none_or(|domain| domain.live()) =>
+                    {
                         let _ = job.result.send(decision);
                     }
+                    Err(_) => {
+                        worker.cached = None;
+                        worker.domain = None;
+                    }
                     Ok(_) => {}
-                    Err(_) => worker.cached = None,
                 }
             }
         })

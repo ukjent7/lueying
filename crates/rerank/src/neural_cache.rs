@@ -190,6 +190,105 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn frozen_model_memory_ablation() {
+        use crate::lm::{Reranker, fixtures::topic_model};
+        let model = Reranker::new(topic_model());
+        let key = "shi";
+        let candidates = ["是", "式", "事"];
+        let now = Instant::now();
+        let confirmations = [
+            ("你你", key, "式", now),
+            ("吗吗", key, "事", now + Duration::from_secs(30)),
+            ("很很", "hen", "很", now + Duration::from_secs(60)),
+            ("很好很", "hen", "很好", now + Duration::from_secs(90)),
+        ];
+        let vectors = confirmations.map(|(context, _, _, _)| model.neural_context(context));
+        let mut full = NeuralCache::default();
+        let mut placebo = NeuralCache::default();
+        let replay = |cache: &NeuralCache, placebo: &NeuralCache, visible: usize, context, base| {
+            let at = now + Duration::from_secs(if visible == 0 { 0 } else { 120 });
+            let query = model.neural_context(context);
+            let mut recent = [0.0; 3];
+            for (i, word) in candidates.iter().enumerate() {
+                let mass: f32 = confirmations[..visible]
+                    .iter()
+                    .filter(|(_, typed, confirmed, _)| *typed == key && confirmed == word)
+                    .map(|(_, _, _, time)| {
+                        let age = at.duration_since(*time).as_secs_f32();
+                        (-age / HALF_LIFE_SECS).exp2() * (1.0 - SIMILARITY_FLOOR).exp_m1()
+                    })
+                    .sum();
+                recent[i] = mass.ln_1p();
+            }
+            [
+                winner(base, &[0.0; 3]),
+                winner(base, &recent),
+                winner(
+                    base,
+                    &cache.score_candidates(&query.values, key, &candidates, at),
+                ),
+                winner(
+                    base,
+                    &placebo.score_candidates(&query.values, key, &candidates, at),
+                ),
+            ]
+        };
+        let close = [0.0, -0.30, -0.30];
+        assert_eq!(replay(&full, &placebo, 0, "你好", close), [0; 4]);
+        for (id, (_, key, word, at)) in confirmations.into_iter().enumerate() {
+            // Swap stored vectors, not coordinates, queries, event labels, keys or timestamps.
+            assert!(full.record(id as u64, word, key, &vectors[id].values, at, 1.0));
+            assert!(placebo.record(id as u64, word, key, &vectors[id ^ 2].values, at, 1.0));
+        }
+        let first = replay(&full, &placebo, 4, "你好", close);
+        let second = replay(&full, &placebo, 4, "吗我", close);
+        assert_eq!(first, [0, 2, 1, 0]);
+        assert_eq!(second, [0, 2, 2, 0]);
+        let correct = std::array::from_fn::<_, 4, _>(|arm| {
+            usize::from(first[arm] == 1) + usize::from(second[arm] == 2)
+        });
+        assert_eq!(correct, [0, 1, 2, 0]);
+
+        let unrelated = replay(&full, &placebo, 4, "很很", close);
+        assert_eq!(unrelated[2], 0);
+        assert_eq!(
+            replay(&full, &placebo, 4, "你好", [0.0, -1.0, -1.0]),
+            [0; 4]
+        );
+        let query = model.neural_context("你好");
+        let at = now + Duration::from_secs(120);
+        assert_eq!(
+            placebo.score_candidates(&query.values, key, &candidates, at),
+            [0.0; 3]
+        );
+        assert_eq!(
+            full.score_candidates(&model.neural_context("很很").values, key, &candidates, at),
+            [0.0; 3]
+        );
+        full.withdraw(0);
+        assert_eq!(
+            full.score_candidates(&query.values, key, &candidates, at),
+            [0.0; 3]
+        );
+        assert!(!full.is_empty());
+        full.clear();
+        let second_query = model.neural_context("吗我");
+        assert_eq!(
+            full.score_candidates(&second_query.values, key, &candidates, at),
+            [0.0; 3]
+        );
+    }
+
+    fn winner(base: [f32; 3], boost: &[f32]) -> usize {
+        base.into_iter()
+            .zip(boost)
+            .enumerate()
+            .max_by(|(_, (a, x)), (_, (b, y))| (a + *x).total_cmp(&(b + *y)))
+            .unwrap()
+            .0
+    }
+
+    #[test]
     fn context_similarity_and_key_gate_the_decaying_boost() {
         let mut hidden = [0.0; 256];
         for (index, value) in hidden.iter_mut().take(32).enumerate() {
