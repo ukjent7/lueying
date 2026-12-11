@@ -2,15 +2,25 @@
 
 use std::ffi::OsString;
 use std::io::Write;
+use std::os::windows::ffi::OsStringExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
 use windows::Win32::UI::Shell::IsUserAnAdmin;
 use windows::Win32::UI::TextServices::{
     CLSID_TF_InputProcessorProfiles, ITfInputProcessorProfiles,
 };
-use windows::core::{GUID, create_instance, init_sta};
+use windows::core::{GUID, PWSTR, create_instance, init_sta};
 
 const CLSID: &str = "{8FFECD5B-DBA4-480C-9749-FECDCAA8FA17}";
 const CLSID_IME: GUID = GUID::from_u128(0x8ffecd5b_dba4_480c_9749_fecdcaa8fa17);
@@ -139,27 +149,123 @@ fn install_suffix() -> String {
     format!("install{}", std::process::id())
 }
 
+/// 卸载时要确认已退出的 EXE;顺序与安装器静默流程一致。
+const INSTALLED_IMAGES: [&str; 3] = [
+    "lueying-server.exe",
+    "lueying-ext-host.exe",
+    "lueying-settings.exe",
+];
+
 /// 等服务端管道出现;重启后第一次启动要读词典与模型,CI 上给 10 秒。
 ///
+/// 管道名字本身可能被同机其它安装/测试占用;打开后核对管道服务进程的
+/// 规范化映像,确认是本安装目录的 `lueying-server.exe` 才算就绪,并把
+/// 实际端点和 PID 记进阶段日志。
+///
 /// 返回 `true` 表示服务在测试后缀管道上,`false` 表示在默认管道上。
-fn wait_for_install_pipe(suffixed: &str, default: &str, limit: Duration) -> Option<bool> {
+fn wait_for_install_pipe(
+    suffixed: &str,
+    default: &str,
+    target: &Path,
+    limit: Duration,
+) -> Option<bool> {
+    let expected = target.join("lueying-server.exe").canonicalize().ok()?;
     let deadline = Instant::now() + limit;
     loop {
         for (pipe, use_suffix) in [(suffixed, true), (default, false)] {
-            if std::fs::OpenOptions::new()
+            let Ok(file) = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .open(pipe)
-                .is_ok()
-            {
+            else {
+                continue;
+            };
+            let mut pid = 0u32;
+            let queried =
+                unsafe { GetNamedPipeServerProcessId(HANDLE(file.as_raw_handle()), &mut pid) };
+            let image = queried.ok().and_then(|()| process_image(pid));
+            let running = image.as_ref().and_then(|path| path.canonicalize().ok());
+            if running.as_ref() == Some(&expected) {
+                phase(&format!(
+                    "服务管道 {pipe} 已就绪 (pid={pid}, {})",
+                    expected.display()
+                ));
                 return Some(use_suffix);
             }
+            phase(&format!(
+                "管道 {pipe} 对端不是目标服务 (pid={pid}, 映像={})，继续等待",
+                image
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "未知".into())
+            ));
         }
         if Instant::now() >= deadline {
             return None;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+fn process_image(pid: u32) -> Option<PathBuf> {
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let process = unsafe { OwnedHandle::from_raw_handle(process.0 as RawHandle) };
+    let mut image = [0u16; 32_768];
+    let mut length = image.len() as u32;
+    unsafe {
+        QueryFullProcessImageNameW(
+            HANDLE(process.as_raw_handle()),
+            PROCESS_NAME_WIN32,
+            PWSTR(image.as_mut_ptr()),
+            &mut length,
+        )
+    }
+    .ok()?;
+    Some(PathBuf::from(OsString::from_wide(
+        &image[..length as usize],
+    )))
+}
+
+/// 卸载后仍从本次安装目录运行的三个 EXE。按映像完整路径比对,所以文件
+/// 已被 POSIX 语义删除但进程还没退出的情况也能抓到。
+fn running_target_processes(target: &Path) -> Result<Vec<String>, String> {
+    let target = target
+        .canonicalize()
+        .unwrap_or_else(|_| target.to_path_buf());
+    let prefix = format!("{}\\", target.to_string_lossy().to_ascii_lowercase());
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
+        .map_err(|error| format!("枚举进程: {error}"))?;
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot.0 as RawHandle) };
+    let snapshot = HANDLE(snapshot.as_raw_handle());
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut found = Vec::new();
+    let mut next = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
+    while next {
+        let end = entry
+            .szExeFile
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+        if INSTALLED_IMAGES
+            .iter()
+            .any(|image| name.eq_ignore_ascii_case(image))
+        {
+            let pid = entry.th32ProcessID;
+            // 快照与查询之间退出的进程不可能是残留,跳过即可。
+            let Some(image) = process_image(pid) else {
+                continue;
+            };
+            let path = image.to_string_lossy().to_ascii_lowercase();
+            if path.starts_with(&prefix) {
+                found.push(format!("{name} (pid={pid})"));
+            }
+        }
+        next = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
+    }
+    Ok(found)
 }
 
 /// 服务日志末尾。uiAccess 服务可能不继承测试的 LOCALAPPDATA,
@@ -304,6 +410,21 @@ fn real_run(candidate: Option<&Candidate>) -> Result<String, String> {
 
         phase("卸载");
         uninstall(&target, &root, &local, &appdata, &trace)?;
+        // 静默流程的契约:三个 EXE 在卸载器返回时已经消失、进程已经退出。
+        // TSF DLL 可以留给重启删除,EXE 不允许残留。
+        for image in INSTALLED_IMAGES {
+            if target.join(image).exists() {
+                return Err(format!("卸载后 {image} 仍在,静默流程没有完成删除"));
+            }
+        }
+        let running = running_target_processes(&target)?;
+        if !running.is_empty() {
+            return Err(format!(
+                "卸载后目标目录的进程仍在运行: {}",
+                running.join(", ")
+            ));
+        }
+        checks.push("卸载后服务、扩展宿主与设置窗已退出并删除".into());
         phase("等待卸载清理");
         // 卸载器逐文件删除后删目录。TSF DLL 常被 ctfmon 等宿主加载,
         // Inno 的 uninsrestartdelete 会把它排进重启删除队列,目录只能
@@ -643,9 +764,12 @@ fn check_installed_typing(
     // 于是服务落在默认管道上。等两根管道里的任意一根,再让被测进程用同一根。
     let suffixed_pipe = lueying_protocol::pipe_name_for_suffix(&install_suffix());
     let default_pipe = lueying_protocol::pipe_name_for_suffix("");
-    let Some(use_suffix) =
-        wait_for_install_pipe(&suffixed_pipe, &default_pipe, Duration::from_secs(10))
-    else {
+    let Some(use_suffix) = wait_for_install_pipe(
+        &suffixed_pipe,
+        &default_pipe,
+        target,
+        Duration::from_secs(10),
+    ) else {
         return Err(format!(
             "已安装的输入法服务没有启动(等待 {suffixed_pipe} / {default_pipe}){}",
             install_server_logs(local)

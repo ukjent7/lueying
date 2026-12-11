@@ -9,6 +9,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(any(windows, test))]
+mod quiesce;
+#[cfg(any(windows, test))]
 mod status;
 
 fn main() {
@@ -21,31 +23,18 @@ fn main() {
 #[cfg(windows)]
 mod imp {
     use std::io::Write;
-    use std::os::windows::ffi::OsStringExt;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    use lueying_protocol::{Request, pipe_name};
-    use windows::Win32::Foundation::{FreeLibrary, HANDLE};
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-        TH32CS_SNAPPROCESS,
-    };
+    use windows::Win32::Foundation::FreeLibrary;
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-    use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
-    use windows::Win32::System::Threading::{
-        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-        QueryFullProcessImageNameW, WaitForSingleObject,
-    };
     use windows::Win32::UI::Input::KeyboardAndMouse::HKL;
     use windows::Win32::UI::TextServices::{
         CLSID_TF_InputProcessorProfiles, ITfInputProcessorProfileMgr, ITfInputProcessorProfiles,
         TF_IPPMF_DISABLEPROFILE, TF_IPPMF_FORSESSION, TF_PROFILETYPE_INPUTPROCESSOR,
     };
-    use windows::core::{GUID, Interface, PCSTR, PWSTR, create_instance, init_sta, w};
+    use windows::core::{GUID, Interface, PCSTR, create_instance, init_sta, w};
 
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const RUN_VALUE: &str = "Lueying";
@@ -56,14 +45,13 @@ mod imp {
     /// `<LANGID>:<TIP CLSID><PROFILE GUID>`。
     const PROFILE_ID: &str =
         "0804:{8FFECD5B-DBA4-480C-9749-FECDCAA8FA17}{76F58072-AB35-4AA7-BA2D-324F994587DB}";
-    const PROCESS_EXIT_WAIT_MS: u32 = 800;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     /// 自签名代码签名证书主题，用于签名及卸载清理。
     const CERT_SUBJECT: &str = "CN=lueying dev";
 
     /// 安装包与更新器都看不到控制台输出;设置 `LUEYING_INSTALL_TRACE` 后把
     /// 阶段追加到该文件,CI 卡住时仍能定位。
-    fn trace(text: &str) {
+    pub(crate) fn trace(text: &str) {
         let Some(path) = std::env::var_os("LUEYING_INSTALL_TRACE") else {
             return;
         };
@@ -95,6 +83,15 @@ mod imp {
             Some("--uninstall") => {
                 uninstall(args.get(1).is_some_and(|flag| flag == "--dev-signing"))
             }
+            Some("--quiesce-uninstall") => {
+                // 卸载器在删文件前同步调用:独占句柄封住执行入口、停进程、
+                // 提交删除。失败必须非零退出,让 Inno 在删除前中止。
+                if let Err(error) = app_dir().and_then(|dir| crate::quiesce::quiesce(&dir)) {
+                    trace(&format!("quiesce_uninstall: 失败: {error}"));
+                    std::process::exit(1);
+                }
+                trace("quiesce_uninstall: done");
+            }
             Some("--prepare-update") => {
                 let result = args
                     .get(1)
@@ -102,8 +99,8 @@ mod imp {
                     .and_then(|target| {
                         let target = Path::new(target);
                         let dir = target.parent().ok_or("服务路径缺少父目录")?;
-                        // 先请求正常退出；仍占用安装目录的进程按路径强制停掉。
-                        stop_installed_processes(dir)
+                        // 先请求正常退出;仍占用安装目录的进程按路径验证后强制停掉。
+                        crate::quiesce::stop_installed_processes(dir)
                     });
                 if let Err(error) = result {
                     trace(&format!("prepare_update: {error}"));
@@ -149,7 +146,15 @@ mod imp {
     }
 
     fn uninstall(dev_signing: bool) {
-        if let Err(error) = app_dir().and_then(|target| stop_installed_processes(&target)) {
+        // 正常卸载已经先跑过 --quiesce-uninstall,三个 EXE 此时通常已不存在。
+        // 单独运行 --uninstall(旧卸载记录或手工清理)时尽力停一次进程,
+        // 失败只记 trace:用户状态清理仍要做完。
+        if let Ok(target) = app_dir()
+            && crate::quiesce::INSTALLED_IMAGES
+                .iter()
+                .any(|image| target.join(image).exists())
+            && let Err(error) = crate::quiesce::stop_installed_processes(&target)
+        {
             trace(&format!("uninstall: 停止安装目录内的进程失败: {error}"));
         }
         trace("uninstall: profile");
@@ -348,114 +353,6 @@ Get-ChildItem Cert:\LocalMachine\My, Cert:\LocalMachine\Root, Cert:\LocalMachine
 "#;
 
     /// 只向将被替换的服务请求退出。Windows 安装器处理剩余的文件占用。
-    fn request_update_shutdown(target: &Path) -> Result<(), String> {
-        let Ok(mut pipe) = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(pipe_name())
-        else {
-            return Ok(());
-        };
-        let mut pid = 0;
-        unsafe { GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle()), &mut pid) }
-            .map_err(|error| format!("获取服务 PID: {error}"))?;
-        let process = unsafe {
-            OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-                false,
-                pid,
-            )
-        }
-        .map_err(|error| format!("打开服务进程: {error}"))?;
-        let owned = unsafe { OwnedHandle::from_raw_handle(process.0) };
-
-        if process_image(process)?
-            .canonicalize()
-            .map_err(|error| error.to_string())?
-            != target.canonicalize().map_err(|error| error.to_string())?
-        {
-            return Ok(());
-        }
-
-        let frame =
-            lueying_protocol::encode(&Request::Shutdown).map_err(|error| error.to_string())?;
-        pipe.write_all(&frame).map_err(|error| error.to_string())?;
-        trace("prepare_update: requested server shutdown");
-        let _ = unsafe { WaitForSingleObject(HANDLE(owned.as_raw_handle()), PROCESS_EXIT_WAIT_MS) };
-        Ok(())
-    }
-
-    fn process_image(process: HANDLE) -> Result<PathBuf, String> {
-        let mut image = [0u16; 1024];
-        let mut length = image.len() as u32;
-        unsafe {
-            QueryFullProcessImageNameW(
-                process,
-                PROCESS_NAME_WIN32,
-                PWSTR(image.as_mut_ptr()),
-                &mut length,
-            )
-        }
-        .map_err(|error| format!("查询服务程序路径: {error}"))?;
-        Ok(PathBuf::from(std::ffi::OsString::from_wide(
-            &image[..length as usize],
-        )))
-    }
-
-    /// 先让服务正常退出，再处理仍在占用本次卸载目录的本项目进程。
-    fn stop_installed_processes(target: &Path) -> Result<(), String> {
-        if let Err(error) = request_update_shutdown(&target.join("lueying-server.exe")) {
-            trace(&format!("uninstall: 请求服务退出失败: {error}"));
-        }
-        let images = [
-            "lueying-server.exe",
-            "lueying-ext-host.exe",
-            "lueying-settings.exe",
-        ];
-        let paths = images.map(|name| target.join(name).canonicalize().ok());
-        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
-            .map_err(|error| format!("枚举进程: {error}"))?;
-        let _snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot.0) };
-        let mut entry = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut next = unsafe { Process32FirstW(snapshot, &mut entry) };
-        while next.is_ok() {
-            let end = entry
-                .szExeFile
-                .iter()
-                .position(|&ch| ch == 0)
-                .unwrap_or(entry.szExeFile.len());
-            let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
-            if let Some(index) = images
-                .iter()
-                .position(|image| name.eq_ignore_ascii_case(image))
-                && let Some(expected) = &paths[index]
-                && let Ok(process) = unsafe {
-                    OpenProcess(
-                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
-                        false,
-                        entry.th32ProcessID,
-                    )
-                }
-            {
-                let _process = unsafe { OwnedHandle::from_raw_handle(process.0) };
-                let running = process_image(process)
-                    .ok()
-                    .and_then(|path| path.canonicalize().ok());
-                if running.as_ref() == Some(expected) {
-                    trace(&format!("uninstall: 停止 {}", expected.display()));
-                    if unsafe { TerminateProcess(process, 0) }.is_ok() {
-                        let _ = unsafe { WaitForSingleObject(process, PROCESS_EXIT_WAIT_MS) };
-                    }
-                }
-            }
-            next = unsafe { Process32NextW(snapshot, &mut entry) };
-        }
-        Ok(())
-    }
-
     fn system32(name: &str) -> PathBuf {
         std::env::var_os("SystemRoot")
             .map(PathBuf::from)
