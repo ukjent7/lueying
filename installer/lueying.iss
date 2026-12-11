@@ -104,6 +104,8 @@ Name: "{group}\掠影设置"; Filename: "{app}\lueying-settings.exe"
 Name: "{group}\卸载掠影"; Filename: "{uninstallexe}"
 
 [UninstallRun]
+; EXE 与进程清理已由 CurUninstallStepChanged 里的 --quiesce-uninstall 完成;
+; 这里只收回当前用户状态:输入法列表、Run 键、开发证书。
 #ifdef ServerSigned
 Filename: "{app}\lueying-user.exe"; Parameters: "--uninstall"; \
     Flags: runhidden waituntilterminated; RunOnceId: "LueyingUserCleanup"
@@ -139,6 +141,30 @@ begin
   except
     Log(GetExceptionMessage);
   end;
+end;
+
+{ 卸载前必须同步完成:独占打开三个 EXE、等进程真正退出、提交删除。
+  失败要中止卸载并保留卸载记录,不能让 Inno 继续删出一堆残留。 }
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Helper: String;
+  ResultCode: Integer;
+begin
+  if CurUninstallStep <> usUninstall then
+    exit;
+  Helper := ExpandConstant('{app}\lueying-user.exe');
+  if not Exec(Helper, '--quiesce-uninstall', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    { Exec 失败时 ResultCode 无意义,不要把「操作成功」写进错误信息。 }
+    Log('Could not run uninstall quiesce helper: ' + Helper);
+    RaiseException('Could not run uninstall quiesce helper: ' + Helper);
+  end;
+  if ResultCode <> 0 then
+  begin
+    Log('Uninstall quiesce helper failed with exit code ' + IntToStr(ResultCode));
+    RaiseException('Uninstall quiesce helper failed with exit code ' + IntToStr(ResultCode));
+  end;
+  Log('Uninstall quiesce helper finished');
 end;
 
 procedure RunHelper(const Args: String; AsOriginalUser: Boolean);

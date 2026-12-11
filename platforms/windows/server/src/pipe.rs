@@ -304,13 +304,15 @@ fn serve(file: File, state: Arc<State>) {
             println!("慢请求 {} 用了 {elapsed} ms", kind.unwrap_or("?"));
         }
         // 坏帧不中断连接:回中性应答,帧界由长度前缀保证,后续帧照常解。
-        match lueying_protocol::encode(&reply) {
-            Ok(frame) => {
-                if writer.write_all(&frame).is_err() || writer.flush().is_err() {
-                    break;
-                }
-            }
-            Err(_) => break,
+        let sent = lueying_protocol::encode(&reply)
+            .is_ok_and(|frame| writer.write_all(&frame).is_ok() && writer.flush().is_ok());
+        // Shutdown 的收尾已经完成:应答写出(或对端已断开写不出去)后立即
+        // 退出,不再睡固定时长赌管道把字节送出去;helper 等的是本进程句柄。
+        if crate::imp::request::shutdown_ready() {
+            std::process::exit(0);
+        }
+        if !sent {
+            break;
         }
     }
     // 宿主崩溃/被结束不会发 Goodbye;连接断开即清理会话,词典与重排缓存不常驻。

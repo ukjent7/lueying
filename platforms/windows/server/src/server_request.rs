@@ -6,9 +6,20 @@
 use lueying_protocol::{EngineStatus, RerankLatency};
 use lueying_render::panel::GridLayout;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::*;
 
 use super::ext::{command_run, commands_list, invoke_extension, sync_action};
+
+/// Shutdown 已完成收尾。管道线程写完并刷新应答后据此退出,不再用定时器赌
+/// 应答是否写完;helper 以服务端进程句柄有信号作为完成信号。
+static SHUTDOWN_READY: AtomicBool = AtomicBool::new(false);
+
+/// 卸载/更新请求的退出已经走到「应答可以写回」的阶段。
+pub(crate) fn shutdown_ready() -> bool {
+    SHUTDOWN_READY.load(Ordering::Acquire)
+}
 
 #[cfg(all(test, debug_assertions))]
 #[path = "server_request/tests.rs"]
@@ -778,14 +789,14 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             }
         }
         Request::Shutdown => {
-            // 先让管道把应答写完,再由本进程退出;退出前同步落盘。
+            // 顺序固定:先禁止扩展宿主重拉,再同步落盘,最后终止宿主 Job 并
+            // 等它的进程句柄。管道线程写完这条应答后按 SHUTDOWN_READY 退出。
+            state.ext.stop_respawn();
             if let Some(path) = crate::user_store::path() {
                 crate::user_store::flush(&state.user, &path);
             }
-            std::thread::spawn(|| {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                std::process::exit(0);
-            });
+            state.ext.terminate_host();
+            SHUTDOWN_READY.store(true, Ordering::Release);
             Reply::default()
         }
         Request::Goodbye { session } => {
