@@ -5,7 +5,6 @@
 mod harness;
 mod actions;
 mod address;
-mod attribution;
 mod behavioral;
 mod bench;
 #[cfg(feature = "product-e2e")]
@@ -37,7 +36,6 @@ mod rerank;
 mod scenarios;
 mod segmented;
 mod settings;
-mod settle;
 mod shared;
 mod typing;
 mod typing_log;
@@ -128,9 +126,8 @@ lueying-bench: 拼音引擎的 E2E 与基准运行器
   latency --old <旧二进制> --new <新二进制> --dict <主词典> --rerank-dir <模型目录>   延迟 ABAB,报告线程 CPU 时间的比值
   keys --dict <主词典> --rerank-dir <模型目录> [--corpus <语料>] [--cases N]   逐键 p50/p95/p99(句间保留上下文,墙钟+线程 CPU)
   prefix --rerank-dir <模型目录> [--corpus <语料>] [--samples N]   上屏后续算前缀 vs 冷启动的 CPU 对比(找触发边界)
-  attribution --dict <主词典> --rerank-dir <模型目录> [--gram <搭配表>] [--corpus <语料>] [--cases N] [--by-category] [--only both/8m/25m]   失败归因:未入池/解码未组出/重排未顶上/门控拦下
   pareto unified --dict <主词典> --rerank-dir <对照模型> --model-file <权重> --head-file <决策头> --corpus <语料> --out <JSON>   回放单阶段决策模型
-  settle --dict <主词典> --rerank-dir <模型目录> [--corpus <语料>] [--cases N] [--breadth 3] [--depth 2]   停顿位小模型组句:分段也交给 8M,对照 8M+25M 仅重排
+  pareto product-path --dict <主词典> --gram <搭配表> --rerank-dir <生产模型>/--model-file <生产 LM> --head-file <决策头> --corpus <语料> --out <JSON>   Windows 生产同路径回放(资产 SHA/首丢层归因/物理按键 KSPC)
   learn-sim --dict <主词典> --rerank-dir <模型目录> [--gram <搭配表>] [--full] [--parts new,mistake,decay,side,gain] [--side-corpus <子集>] [--side-profile <档案>] [--side-base-cache <文件>]   学习模拟(完整版含对验收集的副作用)
   personal --dict <主词典> [--gram <搭配表>] [--rerank-dir <模型目录>] [--passes N] [--side-effect]   个性化留出评估(v1..v3 训练、v4 验收集)
   conversion --dict <主词典> --corpus <语料.tsv> [--gram <搭配表>] [--rerank-dir <模型目录>] [--limit N]   转换准确率分组(有/无上文,词/短语/整句)
@@ -198,16 +195,14 @@ fn main() {
         std::process::exit(i32::from(failures > 0));
     }
     // 子命令分发:名字 → 入口,一行一个。
-    let commands: [(&str, Command); 14] = [
+    let commands: [(&str, Command); 12] = [
         ("import-typing", import_typing::run),
         ("learn-sim", learn_sim::run),
         ("personal", personal::run),
         ("conversion", conversion::run),
         ("personalize", personalize::run),
-        ("attribution", attribution::run),
         ("pool-dump", pool_dump::run),
         ("pareto", pareto::run),
-        ("settle", settle::run),
         ("noise", noise::run),
         ("latency", latency::run),
         ("latency-probe", latency::probe),

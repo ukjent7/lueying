@@ -12,11 +12,11 @@ use std::time::Instant;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use lueying_core::{Engine, Fuzzy, Key, session};
+use lueying_core::{Engine, Event, Fuzzy, Key, session};
 use lueying_dict::Dictionary;
 use lueying_dict::gram::Gram;
 use lueying_rerank::decision::DecisionHead;
-use lueying_rerank::{Model, RealtimeRank, Rerank};
+use lueying_rerank::{Model, RealtimeRank, Rerank, UnifiedDecision};
 use serde_json::json;
 
 use crate::{bench, rerank, shared};
@@ -57,7 +57,7 @@ fn load_inputs(args: &[String]) -> Result<Inputs, String> {
     Ok((Arc::new(dict), gram, models))
 }
 
-fn typed(dict: &Arc<Dictionary>, gram: &Option<Arc<Gram>>, case: &shared::Case<'_>) -> Engine {
+fn prepared(dict: &Arc<Dictionary>, gram: &Option<Arc<Gram>>, case: &shared::Case<'_>) -> Engine {
     let mut engine = bench::make_engine(dict, gram, Fuzzy::auto());
     engine.set_learning(false);
     if case.context.is_empty() {
@@ -65,6 +65,11 @@ fn typed(dict: &Arc<Dictionary>, gram: &Option<Arc<Gram>>, case: &shared::Case<'
     } else {
         engine.set_context(case.context);
     }
+    engine
+}
+
+fn typed(dict: &Arc<Dictionary>, gram: &Option<Arc<Gram>>, case: &shared::Case<'_>) -> Engine {
+    let mut engine = prepared(dict, gram, case);
     for c in case.input.chars() {
         engine.process(crate::typing::key_of(c));
     }
@@ -1376,13 +1381,483 @@ fn latency(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+const PRODUCT_ATTRIBUTIONS: [&str; 7] = [
+    "hit_top5",
+    "dict_pool_unreachable",
+    "not_in_lm_window",
+    "lm_ranked_out_of_top5",
+    "head_pruned",
+    "model_skipped",
+    "unclassified",
+];
+
+/// 一次真实回放的按键账:字母、翻页与选词各算一次物理按键。
+#[derive(Clone, Copy, Default)]
+struct PhysicalCost {
+    letters: usize,
+    pages: usize,
+    picks: usize,
+    keys: usize,
+    committed: usize,
+    expected: usize,
+    failed: bool,
+}
+
+/// 逐次点选直到整句上屏;每次按键后照产品重算一次决策。
+fn physical_cost(
+    engine: &mut Engine,
+    expected: &str,
+    letters: usize,
+    mut refresh: impl FnMut(&mut Engine),
+) -> PhysicalCost {
+    let expected_chars = expected.chars().count();
+    let mut cost = PhysicalCost {
+        letters,
+        expected: expected_chars,
+        ..PhysicalCost::default()
+    };
+    let mut rest = expected.to_string();
+    while cost.committed < expected_chars && cost.picks < crate::typing::MAX_PICKS {
+        let size = shared::strip_page_size(engine).max(1);
+        engine.set_page_size(size);
+        let Some((at, span)) = crate::typing::longest_prefix(engine, &rest) else {
+            cost.failed = true;
+            break;
+        };
+        let pages = at / size;
+        for _ in 0..pages {
+            engine.process(Key::PageDown);
+        }
+        cost.pages += pages;
+        let Ok(digit) = u8::try_from(at % size + 1) else {
+            cost.failed = true;
+            break;
+        };
+        let before = engine.revision();
+        // 页首用空格确认,其余用数字选词;两者都只算一次物理按键。
+        let events = if at % size == 0 {
+            engine.process(Key::Space)
+        } else {
+            engine.process(Key::Digit(digit))
+        };
+        cost.picks += 1;
+        let committed: String = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Commit(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let want = &rest[..span];
+        if committed.is_empty()
+            || crate::typing::normalize(&committed) != crate::typing::normalize(want)
+        {
+            cost.failed = true;
+            break;
+        }
+        cost.committed += want.chars().count();
+        rest.drain(..span);
+        if rest.is_empty() {
+            break;
+        }
+        if engine.composition().is_none() {
+            cost.failed = true;
+            break;
+        }
+        if engine.revision() != before {
+            refresh(engine);
+        }
+    }
+    if cost.committed < expected_chars {
+        cost.failed = true;
+    }
+    cost.keys = cost.letters + cost.pages + cost.picks;
+    cost
+}
+
+/// 与 Windows `sync_rerank::apply` 相同的门控、决策与落地路径。
+fn product_apply(
+    engine: &mut Engine,
+    rerank: &mut Rerank,
+    head: Option<&DecisionHead>,
+) -> Option<(session::Snapshot, UnifiedDecision)> {
+    if engine.page() != 0 || engine.highlight() != 0 || session::pinned_candidates(engine) {
+        return None;
+    }
+    let snapshot = session::snapshot(engine)?;
+    let decision = session::decide_unified(
+        rerank,
+        head,
+        &snapshot,
+        lueying_rerank::UNIFIED_MONDRIAN_DEFAULT,
+    );
+    engine.apply_unified_decision(&decision.order, &decision.pruned, decision.promote);
+    Some((snapshot, decision))
+}
+
+/// 目标在流水线上第一次丢失的层。顺序就是产品的裁剪顺序。
+fn first_loss(
+    strict_top5: bool,
+    snapshot: Option<&session::Snapshot>,
+    decision: Option<&UnifiedDecision>,
+    expected: &str,
+) -> &'static str {
+    if strict_top5 {
+        return "hit_top5";
+    }
+    let (Some(snapshot), Some(decision)) = (snapshot, decision) else {
+        return "model_skipped";
+    };
+    let Some(index) = snapshot.texts.iter().position(|text| text == expected) else {
+        return "dict_pool_unreachable";
+    };
+    match decision.order.iter().position(|&slot| slot == index) {
+        None => "not_in_lm_window",
+        Some(rank) if rank >= 5 => "lm_ranked_out_of_top5",
+        Some(_) if decision.pruned.contains(&index) => "head_pruned",
+        Some(_) => "unclassified",
+    }
+}
+
+struct ProductRow {
+    strict_top1: bool,
+    strict_top5: bool,
+    oracle: bool,
+    attribution: &'static str,
+    protected: bool,
+    skipped: bool,
+    cost: PhysicalCost,
+    admitted: usize,
+    trie_nodes: usize,
+    pruned: usize,
+}
+
+fn product_case(
+    case: &shared::Case<'_>,
+    dict: &Arc<Dictionary>,
+    gram: &Option<Arc<Gram>>,
+    head: Option<&DecisionHead>,
+    rerank: &mut Rerank,
+) -> ProductRow {
+    rerank.clear_history();
+    let mut engine = prepared(dict, gram, case);
+    let letters = case.input.chars().count();
+    let mut final_pool: Option<session::Snapshot> = None;
+    let mut final_step: Option<(session::Snapshot, UnifiedDecision)> = None;
+    for c in case.input.chars() {
+        let before = engine.revision();
+        engine.process(crate::typing::key_of(c));
+        if engine.revision() != before {
+            final_pool = session::snapshot(&engine);
+            final_step = product_apply(&mut engine, rerank, head);
+        }
+    }
+    let protected = session::pinned_candidates(&engine);
+    let skipped = final_pool.is_none();
+    let scored_rank = crate::typing::scored(&engine).position(|text| text == case.expected);
+    let strict_top1 = scored_rank == Some(0);
+    let strict_top5 = scored_rank.is_some_and(|rank| rank < 5);
+    let pool = final_step
+        .as_ref()
+        .map(|(snapshot, _)| snapshot)
+        .or(final_pool.as_ref());
+    let oracle =
+        pool.is_some_and(|snapshot| snapshot.texts.iter().any(|text| text == case.expected));
+    let decision = final_step.as_ref().map(|(_, decision)| decision);
+    let attribution = first_loss(strict_top5, pool, decision, case.expected);
+    let cost = physical_cost(&mut engine, case.expected, letters, |engine| {
+        product_apply(engine, rerank, head);
+    });
+    ProductRow {
+        strict_top1,
+        strict_top5,
+        oracle,
+        attribution,
+        protected,
+        skipped,
+        cost,
+        admitted: decision.map_or(0, |decision| decision.admitted),
+        trie_nodes: decision.map_or(0, |decision| decision.trie_nodes),
+        pruned: decision.map_or(0, |decision| decision.pruned.len()),
+    }
+}
+
+#[derive(Default)]
+struct ProductStats {
+    cases: usize,
+    top1: usize,
+    top5: usize,
+    oracle: usize,
+    protected: usize,
+    skipped: usize,
+    attribution: BTreeMap<&'static str, usize>,
+    letters: usize,
+    pages: usize,
+    picks: usize,
+    keys: usize,
+    committed: usize,
+    expected: usize,
+    completed: usize,
+    failed: usize,
+    completed_keys: usize,
+    completed_committed: usize,
+    admitted: usize,
+    trie_nodes: usize,
+    pruned: usize,
+}
+
+impl ProductStats {
+    fn add(&mut self, row: &ProductRow) {
+        self.cases += 1;
+        self.top1 += usize::from(row.strict_top1);
+        self.top5 += usize::from(row.strict_top5);
+        self.oracle += usize::from(row.oracle);
+        self.protected += usize::from(row.protected);
+        self.skipped += usize::from(row.skipped);
+        *self.attribution.entry(row.attribution).or_default() += 1;
+        self.letters += row.cost.letters;
+        self.pages += row.cost.pages;
+        self.picks += row.cost.picks;
+        self.keys += row.cost.keys;
+        self.committed += row.cost.committed;
+        self.expected += row.cost.expected;
+        self.admitted += row.admitted;
+        self.trie_nodes += row.trie_nodes;
+        self.pruned += row.pruned;
+        if row.cost.failed {
+            self.failed += 1;
+        } else {
+            self.completed += 1;
+            self.completed_keys += row.cost.keys;
+            self.completed_committed += row.cost.committed;
+        }
+    }
+
+    fn model_applied(&self) -> usize {
+        self.cases.saturating_sub(self.protected + self.skipped)
+    }
+
+    fn json(&self) -> serde_json::Value {
+        let count = |hits: usize| {
+            json!({
+                "hits": hits,
+                "total": self.cases,
+                "pct": 100.0 * hits as f64 / self.cases.max(1) as f64,
+            })
+        };
+        let attribution: serde_json::Map<String, serde_json::Value> = PRODUCT_ATTRIBUTIONS
+            .iter()
+            .map(|name| {
+                (
+                    (*name).to_string(),
+                    json!(self.attribution.get(*name).copied().unwrap_or(0)),
+                )
+            })
+            .collect();
+        let kspc = (self.committed > 0).then(|| self.keys as f64 / self.committed as f64);
+        let completed_kspc = (self.completed_committed > 0)
+            .then(|| self.completed_keys as f64 / self.completed_committed as f64);
+        json!({
+            "cases": self.cases,
+            "quality": {
+                "strict_top1": count(self.top1),
+                "strict_top5": count(self.top5),
+                "oracle_recall": count(self.oracle),
+            },
+            "attribution": attribution,
+            "coverage": {
+                "denominator": self.cases,
+                "model_applied": self.model_applied(),
+                "protected_pinned": self.protected,
+                "skipped_no_composition": self.skipped,
+                "note": "被门控与跳过的样本仍进入每个分母,不静默剔除",
+            },
+            "kspc": {
+                "definition": "physical keys (letters + page + selection) / correctly committed characters; failed, protected and skipped cases stay in the denominator",
+                "physical_keys": self.keys,
+                "letters": self.letters,
+                "pages": self.pages,
+                "picks": self.picks,
+                "correct_committed_chars": self.committed,
+                "expected_chars": self.expected,
+                "kspc": kspc,
+                "completed_cases": self.completed,
+                "failed_cases": self.failed,
+                "completed_only": {
+                    "keys": self.completed_keys,
+                    "correct_committed_chars": self.completed_committed,
+                    "kspc": completed_kspc,
+                },
+            },
+            "decision": {
+                "admitted_total": self.admitted,
+                "trie_nodes_total": self.trie_nodes,
+                "pruned_total": self.pruned,
+            },
+        })
+    }
+}
+
+fn asset_json(path: &str) -> Result<serde_json::Value, String> {
+    let file = std::fs::File::open(path).map_err(|err| format!("{path}: {err}"))?;
+    let sha256 = lueying_ext::manifest::sha256::sha256_reader(file)
+        .map_err(|err| format!("{path}: {err}"))?;
+    let bytes = std::fs::metadata(path)
+        .map_err(|err| format!("{path}: {err}"))?
+        .len();
+    let real = std::fs::canonicalize(path)
+        .map_or_else(|_| path.to_string(), |path| path.display().to_string());
+    Ok(json!({"path": real, "sha256": sha256, "bytes": bytes}))
+}
+
+fn optional_asset(path: Option<&str>) -> Result<serde_json::Value, String> {
+    match path {
+        Some(path) => asset_json(path),
+        None => Ok(serde_json::Value::Null),
+    }
+}
+
+/// 生产资产解析:统一 LM 与决策头按 Windows 发行包文件名查找。
+fn product_model_paths(args: &[String]) -> Result<(String, Option<String>), String> {
+    let model = value(args, "--model-file")
+        .map(str::to_string)
+        .or_else(|| {
+            value(args, "--rerank-dir").map(|dir| {
+                Path::new(dir)
+                    .join("rerank-unified.safetensors")
+                    .display()
+                    .to_string()
+            })
+        })
+        .ok_or("product-path 需要 --model-file 或 --rerank-dir")?;
+    if !Path::new(&model).is_file() {
+        return Err(format!("生产 LM 不存在: {model}"));
+    }
+    let head = match value(args, "--head-file") {
+        Some(path) => Some(path.to_string()),
+        None => {
+            let sibling = Path::new(&model).with_file_name("rerank-head.safetensors");
+            sibling.is_file().then(|| sibling.display().to_string())
+        }
+    };
+    if let Some(head) = &head
+        && !Path::new(head).is_file()
+    {
+        return Err(format!("决策头不存在: {head}"));
+    }
+    Ok((model, head))
+}
+
+fn product_path(args: &[String]) -> Result<(), String> {
+    let corpus = value(args, "--corpus").ok_or("product-path 需要 --corpus")?;
+    let out = value(args, "--out").ok_or("product-path 需要 --out")?;
+    let dict_path = value(args, "--dict").ok_or("product-path 需要 --dict")?;
+    let gram_path = value(args, "--gram").or_else(|| value(args, "--collocation"));
+    let (model_path, head_path) = product_model_paths(args)?;
+    let limit = value(args, "--limit")
+        .or_else(|| value(args, "--cases"))
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(usize::MAX);
+    let workers = value(args, "--workers")
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(8)
+        .max(1);
+
+    let (dict, _) = Dictionary::from_path(Path::new(dict_path))
+        .map_err(|err| format!("{dict_path}: {err:?}"))?;
+    let dict = Arc::new(dict);
+    let gram = gram_path
+        .map(|path| Gram::open(Path::new(path)).map(Arc::new))
+        .transpose()
+        .map_err(|err| format!("{err:?}"))?;
+    let model = {
+        let bytes = std::fs::read(&model_path).map_err(|err| format!("{model_path}: {err}"))?;
+        Model::load(&bytes).map_err(|err| format!("{model_path}: {err}"))?
+    };
+    let head = head_path
+        .as_deref()
+        .map(|path| DecisionHead::load_file(Path::new(path)))
+        .transpose()?;
+
+    let mut body = String::new();
+    for path in corpus.split(',') {
+        body.push_str(&std::fs::read_to_string(path).map_err(|err| format!("{path}: {err}"))?);
+        body.push('\n');
+    }
+    let leaked: &'static str = Box::leak(body.into_boxed_str());
+    let (cases, malformed) = shared::cases(leaked);
+    if cases.is_empty() || malformed != 0 {
+        return Err(format!("用例 {} 条，坏行 {malformed}", cases.len()));
+    }
+    let corpus_cases = cases.len();
+    let cases: Vec<&shared::Case<'_>> = cases.iter().take(limit).collect();
+    let head_ref = head.as_ref();
+    let rows = shared::parallel(&cases, workers, |chunk| {
+        let mut rerank = Rerank::new(&model);
+        chunk
+            .iter()
+            .map(|case| product_case(case, &dict, &gram, head_ref, &mut rerank))
+            .collect()
+    });
+    let mut stats = ProductStats::default();
+    for row in &rows {
+        stats.add(row);
+    }
+    if stats.cases == 0 {
+        return Err("没有可回放的用例".into());
+    }
+    let result = json!({
+        "mode": "product-path",
+        "corpus": corpus,
+        "malformed": malformed,
+        "variables": {
+            "corpus_cases": corpus_cases,
+            "evaluated_cases": cases.len(),
+            "limit": (limit != usize::MAX).then_some(limit),
+            "workers": workers,
+        },
+        "policy": {
+            "driver": "lueying_core::session::decide_unified",
+            "apply": "lueying_core::Engine::apply_unified_decision",
+            "budget": lueying_rerank::UNIFIED_BUDGET,
+            "thresholds": {
+                "ctx_short": lueying_rerank::UNIFIED_MONDRIAN_DEFAULT.ctx_short,
+                "ctx_long": lueying_rerank::UNIFIED_MONDRIAN_DEFAULT.ctx_long,
+                "empty_short": lueying_rerank::UNIFIED_MONDRIAN_DEFAULT.empty_short,
+                "empty_long": lueying_rerank::UNIFIED_MONDRIAN_DEFAULT.empty_long,
+            },
+            "head_loaded": head.is_some(),
+            "expanded": false,
+            "notes": "same decision and apply path as platforms/windows/server/src/sync_rerank.rs::apply; the benchmark has no expanded candidate window, and transport, queue, gate and UI latency are not modeled",
+        },
+        "assets": {
+            "dict": asset_json(dict_path)?,
+            "collocation": optional_asset(gram_path)?,
+            "lm": asset_json(&model_path)?,
+            "decision_head": optional_asset(head_path.as_deref())?,
+        },
+        "report": stats.json(),
+    });
+    if let Some(parent) = Path::new(out).parent() {
+        std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    std::fs::write(
+        out,
+        serde_json::to_vec_pretty(&result).map_err(|err| err.to_string())?,
+    )
+    .map_err(|err| err.to_string())?;
+    println!("pareto product-path: {} 句 → {out}", stats.cases);
+    Ok(())
+}
+
 pub fn run(args: &[String]) -> i32 {
     let result = match args.get(2).map(String::as_str) {
         Some("accuracy") => accuracy(args),
         Some("latency") => latency(args),
         Some("dump-features") => dump_features(args),
         Some("unified") => unified(args),
-        _ => Err("用法: pareto accuracy|latency|dump-features --dict <词典> --rerank-dir <模型目录> [--gram <搭配表>] --corpus <语料> --out <JSON> [--cases N]".into()),
+        Some("product-path") | Some("--product-path") => product_path(args),
+        _ => Err("用法: pareto accuracy|latency|dump-features|unified|product-path --dict <词典> --rerank-dir <模型目录> [--gram <搭配表>] --corpus <语料> --out <JSON> [--cases N]".into()),
     };
     match result {
         Ok(()) => 0,
@@ -1390,5 +1865,164 @@ pub fn run(args: &[String]) -> i32 {
             eprintln!("pareto: {err}");
             2
         }
+    }
+}
+
+#[cfg(test)]
+mod product_tests {
+    use lueying_core::Config;
+
+    use super::*;
+
+    fn snapshot(texts: &[&str]) -> session::Snapshot {
+        session::Snapshot {
+            texts: texts.iter().map(|text| (*text).to_string()).collect(),
+            ..session::Snapshot::default()
+        }
+    }
+
+    #[test]
+    fn first_loss_follows_the_pipeline_order() {
+        let expected = "金";
+        assert_eq!(first_loss(true, None, None, expected), "hit_top5");
+        assert_eq!(first_loss(false, None, None, expected), "model_skipped");
+        let without_gold = snapshot(&["甲"]);
+        assert_eq!(
+            first_loss(
+                false,
+                Some(&without_gold),
+                Some(&UnifiedDecision::default()),
+                expected
+            ),
+            "dict_pool_unreachable"
+        );
+        let pool = snapshot(&["甲", "金", "乙"]);
+        let not_admitted = UnifiedDecision {
+            order: vec![0],
+            ..UnifiedDecision::default()
+        };
+        assert_eq!(
+            first_loss(false, Some(&pool), Some(&not_admitted), expected),
+            "not_in_lm_window"
+        );
+        let ranked_out = UnifiedDecision {
+            order: vec![0, 2, 3, 4, 5, 1],
+            ..UnifiedDecision::default()
+        };
+        assert_eq!(
+            first_loss(false, Some(&pool), Some(&ranked_out), expected),
+            "lm_ranked_out_of_top5"
+        );
+        let pruned = UnifiedDecision {
+            order: vec![1, 0],
+            pruned: vec![1],
+            ..UnifiedDecision::default()
+        };
+        assert_eq!(
+            first_loss(false, Some(&pool), Some(&pruned), expected),
+            "head_pruned"
+        );
+    }
+
+    #[test]
+    fn physical_cost_counts_letters_pages_and_selection() {
+        let dict = Arc::new(Dictionary::builtin());
+        let mut engine = Engine::new(Arc::clone(&dict), Config::default());
+        for c in "nihao".chars() {
+            engine.process(Key::Letter(c));
+        }
+        let cost = physical_cost(&mut engine, "你好", 5, |_| {});
+        assert!(!cost.failed);
+        assert_eq!(cost.committed, 2);
+        assert_eq!(cost.letters, 5);
+        assert_eq!(cost.keys, cost.letters + cost.pages + cost.picks);
+        assert!(cost.picks >= 1);
+    }
+
+    #[test]
+    fn product_stats_keep_every_case_in_the_denominator() {
+        let mut stats = ProductStats::default();
+        stats.add(&ProductRow {
+            strict_top1: true,
+            strict_top5: true,
+            oracle: true,
+            attribution: "hit_top5",
+            protected: false,
+            skipped: false,
+            cost: PhysicalCost {
+                letters: 5,
+                picks: 1,
+                keys: 6,
+                committed: 2,
+                expected: 2,
+                ..PhysicalCost::default()
+            },
+            admitted: 4,
+            trie_nodes: 5,
+            pruned: 1,
+        });
+        stats.add(&ProductRow {
+            strict_top1: false,
+            strict_top5: false,
+            oracle: false,
+            attribution: "dict_pool_unreachable",
+            protected: false,
+            skipped: false,
+            cost: PhysicalCost {
+                letters: 4,
+                pages: 1,
+                picks: 1,
+                keys: 6,
+                committed: 1,
+                expected: 3,
+                failed: true,
+            },
+            admitted: 2,
+            trie_nodes: 2,
+            pruned: 0,
+        });
+        stats.add(&ProductRow {
+            strict_top1: false,
+            strict_top5: false,
+            oracle: true,
+            attribution: "model_skipped",
+            protected: true,
+            skipped: false,
+            cost: PhysicalCost {
+                letters: 2,
+                picks: 1,
+                keys: 3,
+                committed: 1,
+                expected: 1,
+                ..PhysicalCost::default()
+            },
+            admitted: 0,
+            trie_nodes: 0,
+            pruned: 0,
+        });
+        let report = stats.json();
+        assert_eq!(report["coverage"]["denominator"], 3);
+        assert_eq!(report["quality"]["strict_top1"]["total"], 3);
+        assert_eq!(report["kspc"]["physical_keys"], 15);
+        assert_eq!(report["kspc"]["correct_committed_chars"], 4);
+        let attribution = report["attribution"].as_object().expect("attribution 对象");
+        let total: u64 = attribution
+            .values()
+            .filter_map(|value| value.as_u64())
+            .sum();
+        assert_eq!(total, 3, "每个样本都必须落在一个归因桶里");
+        assert_eq!(report["coverage"]["model_applied"], 2);
+    }
+
+    #[test]
+    fn physical_cost_marks_unreachable_text_as_failed() {
+        let dict = Arc::new(Dictionary::builtin());
+        let mut engine = Engine::new(Arc::clone(&dict), Config::default());
+        for c in "nihao".chars() {
+            engine.process(Key::Letter(c));
+        }
+        let cost = physical_cost(&mut engine, "不存在的句子", 5, |_| {});
+        assert!(cost.failed);
+        assert_eq!(cost.keys, cost.letters + cost.pages + cost.picks);
     }
 }

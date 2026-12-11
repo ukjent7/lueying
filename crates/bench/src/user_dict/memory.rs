@@ -222,16 +222,24 @@ pub(super) fn raw_input_memory(shared: &Arc<Dictionary>, checks: &mut Checks) {
     set_sim_now(T0);
     let (mut e, user) = session(shared);
     type_keys(&mut e, "hneduo");
-    let first = e.candidates().first().cloned().unwrap_or_default();
-    let word = e
-        .candidates()
+    // 原样输入记忆只记下真正吃完整串的候选。三层收敛后手误串只保留一个
+    // 整句回退,其余是分段前缀;这里必须选一个原本不在首位的整句候选,
+    // 否则即使原码学习完全失效,它本来就在首位,测试仍会通过。
+    let full: Vec<(usize, String)> = e
+        .candidates_detailed()
         .iter()
-        .find(|c| **c != first)
-        .cloned()
-        .unwrap_or_default();
+        .enumerate()
+        .filter(|(_, cand)| cand.full && !cand.quick && !cand.no_learn)
+        .map(|(at, cand)| (at, cand.text.clone()))
+        .collect();
+    let target = full.iter().find(|(at, _)| *at >= 1);
+    let word = target.map(|(_, text)| text.clone()).unwrap_or_default();
+    let original = target.map(|(at, _)| *at);
+    let before_top = e.candidates().first().cloned().unwrap_or_default();
+    let mut picked = true;
     for _ in 0..2 {
         type_keys(&mut e, "hneduo");
-        pick_word(&mut e, &word);
+        picked &= pick_word(&mut e, &word);
     }
     type_keys(&mut e, "hneduo");
     let top = e.candidates().first().cloned().unwrap_or_default();
@@ -239,8 +247,20 @@ pub(super) fn raw_input_memory(shared: &Arc<Dictionary>, checks: &mut Checks) {
     let dict = Arc::clone(shared);
     let same_other =
         typed_scores(&dict, &user, "hneduos") == typed_scores(&dict, &fresh, "hneduos");
+    // 对照:同一个整句候选、同样选两次,只关闭学习时不得升到首位。
+    let control_user = Arc::new(RwLock::new(UserDict::new()));
+    let mut control = engine(&Arc::clone(shared), &control_user);
+    control.set_learning(false);
+    type_keys(&mut control, "hneduo");
+    for _ in 0..2 {
+        type_keys(&mut control, "hneduo");
+        pick_word(&mut control, &word);
+    }
+    type_keys(&mut control, "hneduo");
+    let control_top = control.candidates().first().cloned().unwrap_or_default();
+    let control_ok = control_top != word;
     set_sim_now(0);
-    check! {checks, "原样输入记忆", !word.is_empty() && top == word && same_other, format!("手误 hneduo 选 {word:?} 两次,首位 {top:?};hneduos 候选与不学习相同: {same_other}")}
+    check! {checks, "原样输入记忆", original.is_some_and(|at| at >= 1) && picked && top == word && top != before_top && control_ok && same_other, format!("手误 hneduo 整句候选原第 {:?} 位选 {word:?} 两次 -> 首位 {top:?}(原首位 {before_top:?});关闭学习对照首位 {control_top:?};全串候选 {:?};hneduos 候选与不学习相同: {same_other}", original.map(|at| at + 1), full.iter().take(8).map(|(at, text)| format!("{}:{text}", at + 1)).collect::<Vec<_>>())}
 }
 
 /// 全拼学过「点」(dian)以后,单敲字母 `d` 与不学习时逐位相同:单个字母太模糊,不吃跨形式的学习加分。

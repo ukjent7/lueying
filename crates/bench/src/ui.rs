@@ -13,7 +13,7 @@
 //! 11. 长句超过组合上限后被截断或吞键 → 常见长句要完整保留,到上限时先落定
 //!     旧组合再用新键起组。
 //! 12. 换输入框后沿用上个文档的引号奇偶 → 新文档首个引号必须是开引号。
-//! 13. 正确整句被分段前缀挤出首页 → 优先展示八条整句,再展示分段入口。
+//! 13. 正确整句被分段前缀挤出首页 → 优先展示整句,再展示分段入口。
 //! 14. 焦点切回时左邻已有未闭合开引号 → 下一引号必须是闭引号,不能按新文档重开。
 
 use std::sync::Arc;
@@ -102,14 +102,14 @@ pub fn run(report: &mut String) -> usize {
     let finalized = e.finalize_raw();
     let idle = e.finalize_raw();
     check! {checks, "宿主原样落定拼音原文", finalized.as_deref() == Some("nihao") && e.composition().is_none() && e.candidates().is_empty() && idle.is_none(), format!("落定 {finalized:?}")}
-    // 展示排序先放最多八条整句,再展示分段入口;它不等于候选窗单页大小。
+    // 展示排序先放整句,再展示分段入口;首页只做排列,不锁死分段入口的槽位。
     let mut e = engine();
     type_into(&mut e, "jintiantianqi");
     let detailed = e.candidates_detailed();
     let available = detailed.iter().filter(|c| c.full).count();
-    let leading = available.min(8);
     let first_prefix = detailed.iter().position(|c| !c.full);
-    check! {checks, "整句优先,分段入口紧随其后", available >= 3 && first_prefix == Some(leading), format!("整句 {available} 条,预期分段入口下标 {leading},实测 {first_prefix:?}")}
+    let leader_full = detailed.first().is_some_and(|cand| cand.full);
+    check! {checks, "整句优先且保留分段入口", available >= 2 && leader_full && first_prefix.is_some(), format!("整句 {available} 条,首位整句 {leader_full},首个分段入口 {first_prefix:?}")}
     // 分段上屏学到的前缀词不能顶掉整句首选:选过一次「今天」后重打整句,
     // 首位仍应是整句候选,「今天」留在前缀词位置。
     let mut e = engine();
