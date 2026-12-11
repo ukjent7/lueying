@@ -582,37 +582,35 @@ fn check_installed_typing(
             return Err(format!("发布安装包缺少 {name}"));
         }
     }
-    // 正常使用时 TSF 在第一次按键时懒拉起服务；这里先显式启动，
-    // 否则测试在按键前等管道会一直等到超时。
-    let mut server = Command::new(target.join("lueying-server.exe"));
-    apply_env(&mut server, local, appdata, target, trace);
-    server
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut server = server
-        .spawn()
+    // 正常使用时 TSF 在第一次按键时懒拉起服务；这里先走安装器的同一路径，
+    // 否则测试在按键前等管道会一直等到超时。uiAccess 必须经 ShellExecuteEx。
+    let mut helper = Command::new(target.join("lueying-user.exe"));
+    helper.arg("--start-server");
+    apply_env(&mut helper, local, appdata, target, trace);
+    let started = helper
+        .output()
         .map_err(|error| format!("启动已安装服务：{error}"))?;
+    if !started.status.success() {
+        return Err(format!(
+            "启动已安装服务失败：{}",
+            String::from_utf8_lossy(&started.stderr).trim()
+        ));
+    }
 
     let mut command = Command::new(std::env::current_exe().map_err(|error| error.to_string())?);
     command
         .arg("installed-typing")
         .env("LUEYING_TSF_LOG", trace);
     apply_env(&mut command, local, appdata, target, trace);
-    let result = (|| {
-        let output = run_command("已安装输入法打字", &mut command, Duration::from_secs(30))?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "已安装输入法打字失败：{}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ))
-        }
-    })();
-    let _ = server.kill();
-    let _ = server.wait();
-    result
+    let output = run_command("已安装输入法打字", &mut command, Duration::from_secs(30))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "已安装输入法打字失败：{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
 }
 
 fn cleanup_install(target: &Path, root: &Path, local: &Path, appdata: &Path, trace: &Path) {

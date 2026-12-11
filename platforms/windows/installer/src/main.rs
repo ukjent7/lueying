@@ -108,12 +108,10 @@ mod imp {
                 }
             }
             Some("--start-server") => {
-                // 让桌面 shell 用当前用户令牌拉起 uiAccess 服务。
+                // ShellExecuteEx 是 uiAccess 程序的正常拉起路径；普通过滤令牌
+                // 直接 CreateProcess 会被 740 拒绝。
                 let result = app_dir().and_then(|dir| {
-                    Command::new("explorer.exe")
-                        .arg(dir.join("lueying-server.exe"))
-                        .spawn()
-                        .map_err(|error| error.to_string())
+                    lueying_protocol::spawn_detached(&dir.join("lueying-server.exe"), Some(&dir))
                 });
                 if let Err(error) = result {
                     trace(&format!("start_server: 失败: {error}"));
