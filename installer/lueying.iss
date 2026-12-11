@@ -50,6 +50,7 @@ ArchitecturesAllowed=x64compatible and not arm64
 ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayName={#AppName}
 UninstallDisplayIcon={app}\lueying-settings.exe
+SetupIconFile=lueying.ico
 VersionInfoVersion={#VersionInfo}
 VersionInfoDescription={#AppName} 安装程序
 VersionInfoProductName={#AppName}
