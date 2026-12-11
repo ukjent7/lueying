@@ -21,12 +21,21 @@ const REPEATED_CONFIRMATIONS: u32 = 2;
 /// 没有可信中文读音时,最多保留几条前缀补全。
 const PREFIX_COMPLETIONS: usize = 3;
 
-const EXACT_BONUS: f64 = 4.0;
-const PROPER_BONUS: f64 = 3.2;
-const PROPER_PREFIX_BONUS: f64 = 5.0;
-const LENGTH_BONUS: f64 = 0.12;
-const LENGTH_CAP: usize = 16;
-const SUFFIX_PENALTY: f64 = 1.5;
+/// `zipf_x100` 还原成 Zipf 值(每十亿词的对数);1.0 就是 10 倍词频。
+const ZIPF_SCALE: f64 = 0.01;
+/// 整串命中:用户已经打全该词,约 30 倍词频的等效证据。
+const EXACT_BONUS: f64 = 1.5;
+/// 规范大小写(专名/品牌)本身约 3 倍的弱证据。
+const PROPER_BONUS: f64 = 0.5;
+/// 3 字以上前缀补全到专名时再加权。中文态里 `goo` 更可能是 Google 而不是
+/// 同前缀的普通词:该加权要盖过 `good` 与 `google` 的 Zipf 差(1.26)和两个
+/// 未打字母的惩罚(2.0),所以取 3.3。
+const BRAND_PREFIX_BONUS: f64 = 3.3;
+/// 专名补全只认补上 2~3 个字母的情形:一字之差(`cod`→Cody)交给通用证据。
+const BRAND_SUFFIX: std::ops::RangeInclusive<usize> = 2..=3;
+/// 每个没打出的字母扣 1.0(10 倍):补全越长,越可能不是用户想要的词。
+const SUFFIX_PENALTY: f64 = 1.0;
+/// 用户确认过的词直接压过静态词频。
 const USER_BONUS: f64 = 6.0;
 const USER_WEIGHT: f64 = 0.8;
 
@@ -75,7 +84,7 @@ impl Module for EnglishModule {
                 Pick {
                     key: entry.key,
                     word,
-                    score: score(raw, entry.key, word, user, latin),
+                    score: score(raw, entry.key, word, entry.zipf_x100, user),
                     confirmations: user.map_or(0, |user| user.confirmations),
                     user: user.is_some(),
                 },
@@ -90,7 +99,13 @@ impl Module for EnglishModule {
                 Pick {
                     key: &user.key,
                     word: &user.word,
-                    score: score(raw, &user.key, &user.word, Some(user), latin),
+                    score: score(
+                        raw,
+                        &user.key,
+                        &user.word,
+                        corpus_prior(&user.key),
+                        Some(user),
+                    ),
                     confirmations: user.confirmations,
                     user: true,
                 },
@@ -106,12 +121,12 @@ impl Module for EnglishModule {
 
         let chinese = !latin && has_chinese_reading(&cands[leading_protected(cands)..]);
         let mut picks = Vec::new();
-        if let Some(exact) = exact_pick(raw, &users, latin) {
+        if let Some(exact) = exact_pick(raw, &users) {
             picks.push(exact);
         }
         if chinese {
             if raw.len() >= 3
-                && let Some(user) = user_prefix_pick(raw, &users, latin)
+                && let Some(user) = user_prefix_pick(raw, &users)
             {
                 picks.push(user);
             }
@@ -194,21 +209,22 @@ struct Pick<'a> {
     user: bool,
 }
 
-fn score(raw: &str, key: &str, word: &str, user: Option<&EnglishEntry>, latin: bool) -> f64 {
+/// 词频先验 + 未打后缀惩罚 + 专名/品牌加权 + 用户确认次数。
+fn score(raw: &str, key: &str, word: &str, zipf_x100: u16, user: Option<&EnglishEntry>) -> f64 {
     let suffix = key.len().saturating_sub(raw.len());
     let proper = proper_case(word);
-    let mut score = 0.0;
+    let mut score = ZIPF_SCALE * f64::from(zipf_x100);
     if key == raw {
         score += EXACT_BONUS;
     }
     if proper {
         score += PROPER_BONUS;
+        // 只把补上两三个字母的专名当作品牌补全;差一个字母交给通用证据。
+        if raw.len() >= 3 && BRAND_SUFFIX.contains(&suffix) {
+            score += BRAND_PREFIX_BONUS;
+        }
     }
-    score += LENGTH_BONUS * word.chars().count().min(LENGTH_CAP) as f64;
     score -= SUFFIX_PENALTY * suffix as f64;
-    if proper && (latin || (raw.len() >= 3 && suffix <= PREFIX_COMPLETIONS)) {
-        score += PROPER_PREFIX_BONUS;
-    }
     if let Some(user) = user {
         score += USER_BONUS
             + USER_WEIGHT * (f64::from(user.confirmations) + f64::from(user.uses)).ln_1p();
@@ -216,12 +232,18 @@ fn score(raw: &str, key: &str, word: &str, user: Option<&EnglishEntry>, latin: b
     score
 }
 
-fn exact_pick<'a>(raw: &str, users: &[&'a EnglishEntry], latin: bool) -> Option<Pick<'a>> {
+fn exact_pick<'a>(raw: &str, users: &[&'a EnglishEntry]) -> Option<Pick<'a>> {
     if let Some(user) = users.iter().copied().find(|user| user.key == raw) {
         return Some(Pick {
             key: &user.key,
             word: &user.word,
-            score: score(raw, &user.key, &user.word, Some(user), latin),
+            score: score(
+                raw,
+                &user.key,
+                &user.word,
+                corpus_prior(&user.key),
+                Some(user),
+            ),
             confirmations: user.confirmations,
             user: true,
         });
@@ -230,13 +252,13 @@ fn exact_pick<'a>(raw: &str, users: &[&'a EnglishEntry], latin: bool) -> Option<
     Some(Pick {
         key: entry.key,
         word: entry.word,
-        score: score(raw, entry.key, entry.word, None, latin),
+        score: score(raw, entry.key, entry.word, entry.zipf_x100, None),
         confirmations: 0,
         user: false,
     })
 }
 
-fn user_prefix_pick<'a>(raw: &str, users: &[&'a EnglishEntry], latin: bool) -> Option<Pick<'a>> {
+fn user_prefix_pick<'a>(raw: &str, users: &[&'a EnglishEntry]) -> Option<Pick<'a>> {
     users
         .iter()
         .copied()
@@ -244,11 +266,21 @@ fn user_prefix_pick<'a>(raw: &str, users: &[&'a EnglishEntry], latin: bool) -> O
         .map(|user| Pick {
             key: &user.key,
             word: &user.word,
-            score: score(raw, &user.key, &user.word, Some(user), latin),
+            score: score(
+                raw,
+                &user.key,
+                &user.word,
+                corpus_prior(&user.key),
+                Some(user),
+            ),
             confirmations: user.confirmations,
             user: true,
         })
         .max_by(|a, b| a.score.total_cmp(&b.score))
+}
+
+fn corpus_prior(key: &str) -> u16 {
+    static_entry(key).map_or(0, |entry| entry.zipf_x100)
 }
 
 fn proper_case(word: &str) -> bool {
@@ -389,21 +421,36 @@ fn continues_latin_clause(context: &str) -> bool {
 struct StaticEntry {
     key: &'static str,
     word: &'static str,
+    /// wordfreq 的 Zipf 词频 ×100;0 表示语料表外,只用其余证据。
+    zipf_x100: u16,
+}
+
+/// 兼容两列(旧表)与三列(`key\tdisplay\tzipf_x100`)两种格式。
+fn parse_table(text: &'static str) -> Vec<StaticEntry> {
+    let mut entries: Vec<StaticEntry> = text
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let key = fields.next()?;
+            let word = fields.next()?;
+            let zipf_x100 = fields
+                .next()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            (!key.is_empty() && !word.is_empty()).then_some(StaticEntry {
+                key,
+                word,
+                zipf_x100,
+            })
+        })
+        .collect();
+    entries.sort_unstable_by(|a, b| a.key.cmp(b.key));
+    entries
 }
 
 fn table() -> &'static [StaticEntry] {
     static TABLE: OnceLock<Vec<StaticEntry>> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut entries: Vec<StaticEntry> = include_str!("../../data/en.tsv")
-            .lines()
-            .filter_map(|line| {
-                let (key, word) = line.split_once('\t')?;
-                (!key.is_empty() && !word.is_empty()).then_some(StaticEntry { key, word })
-            })
-            .collect();
-        entries.sort_unstable_by(|a, b| a.key.cmp(b.key));
-        entries
-    })
+    TABLE.get_or_init(|| parse_table(include_str!("../../data/en.tsv")))
 }
 
 #[cfg(test)]
