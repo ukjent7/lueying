@@ -133,6 +133,7 @@ pub struct Reranker {
     /// between keystrokes instead of allocating it for every decision.
     pub(crate) scores_scratch: Vec<f32>,
     scratch: BatchScratch,
+    neural_cache: Option<crate::neural_cache::NeuralCache>,
 }
 
 impl Drop for Reranker {
@@ -150,12 +151,96 @@ impl Reranker {
             resume_scratch: Vec::new(),
             scores_scratch: Vec::new(),
             scratch: BatchScratch::default(),
+            neural_cache: None,
         }
     }
 
     pub(crate) fn clear_history(&mut self) {
+        self.clear_prefix();
+        if let Some(cache) = &mut self.neural_cache {
+            cache.clear();
+        }
+    }
+
+    fn clear_prefix(&mut self) {
         self.cached = None;
         self.clear_resume();
+    }
+
+    /// Enable session memory on demand. Disabling it discards all recorded events.
+    pub fn set_neural_cache_enabled(&mut self, enabled: bool) {
+        if enabled {
+            self.neural_cache.get_or_insert_with(Default::default);
+        } else {
+            self.neural_cache = None;
+        }
+    }
+
+    /// Record a confirmation using the left context as it stood before the commit.
+    pub fn record_neural_commit(
+        &mut self,
+        event_id: u64,
+        context: &str,
+        word: &str,
+        key_prefix: &str,
+        now: std::time::Instant,
+        weight: f32,
+    ) -> bool {
+        if self.neural_cache.is_none() {
+            return false;
+        }
+        let hidden = self.neural_context(context);
+        self.neural_cache.as_mut().unwrap().record(
+            event_id,
+            word,
+            key_prefix,
+            &hidden.values,
+            now,
+            weight,
+        )
+    }
+
+    pub fn withdraw_neural_commit(&mut self, event_id: u64) {
+        if let Some(cache) = &mut self.neural_cache {
+            cache.withdraw(event_id);
+        }
+    }
+
+    /// Return cache boosts for a normalized key prefix, or `None` if memory is inactive.
+    pub fn neural_cache_scores(
+        &self,
+        context: &str,
+        key_prefix: &str,
+        candidates: &[&str],
+        now: std::time::Instant,
+    ) -> Option<Vec<f32>> {
+        self.neural_boosts(context, key_prefix, candidates.iter().copied(), now)
+    }
+
+    pub(crate) fn neural_boosts<'a>(
+        &self,
+        context: &str,
+        key_prefix: &str,
+        candidates: impl ExactSizeIterator<Item = &'a str> + Clone,
+        now: std::time::Instant,
+    ) -> Option<Vec<f32>> {
+        let cache = self
+            .neural_cache
+            .as_ref()
+            .filter(|cache| !cache.is_empty())?;
+        let hidden = self.neural_context(context);
+        Some(cache.score_iter(&hidden.values, key_prefix, candidates, now))
+    }
+
+    fn neural_context(&self, context: &str) -> Arc<HiddenState> {
+        // The window used for memory is independent of the lengths of the candidates.
+        let tokens = self.model.prefix_tokens(context, 0);
+        if let Some((cached, prefix)) = &self.cached
+            && *cached == tokens
+        {
+            return Arc::clone(&prefix.last_hidden);
+        }
+        self.model.run_prefix(&tokens).last_hidden
     }
 
     /// Candidate states describe runs that started after the old prefix. A longer context
@@ -477,7 +562,7 @@ impl Reranker {
                 stats::bump(&stats::PREFIX_TOKENS_REUSED, reused as u64);
                 self.cached = Some((tokens, prefix));
             } else {
-                self.clear_history();
+                self.clear_prefix();
                 let prefix = self
                     .model
                     .run_prefix_reusing(&tokens, &mut self.scratch.feed_forward);

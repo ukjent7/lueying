@@ -412,10 +412,11 @@ fn trie_budget_window_matches_a_prefix_oracle() {
                     fresh += 1;
                 }
             }
-            if admitted.len() == max_cand
-                || (fresh > max_nodes.saturating_sub(nodes) && admitted.len() >= 2)
-            {
+            if admitted.len() == max_cand {
                 break;
+            }
+            if fresh > max_nodes.saturating_sub(nodes) && admitted.len() >= 2 {
+                continue;
             }
             for length in 1..=chars.len() {
                 seen.insert(chars[..length].to_vec());
@@ -426,6 +427,91 @@ fn trie_budget_window_matches_a_prefix_oracle() {
         let expected = (admitted.len() >= 2).then_some((admitted, nodes));
         assert_eq!(actual, expected, "texts={texts:?} facts={facts:?}");
     }
+}
+
+#[test]
+fn trie_budget_skips_expensive_candidates_even_when_no_nodes_remain() {
+    let rerank = model();
+    let long = "很".repeat(crate::UNIFIED_BUDGET.1);
+    let texts = ["你好", "我", long.as_str(), "你吗", "你"];
+    let facts = [Fact {
+        answers_key: true,
+        ..Fact::default()
+    }; 5];
+    for (max_nodes, expected) in [(4, vec![0, 1, 4]), (5, vec![0, 1, 3, 4])] {
+        assert_eq!(
+            rerank.window_indices_trie_budget(&texts, &facts, true, (5, max_nodes), 0..5),
+            Some((expected, max_nodes))
+        );
+    }
+}
+
+#[test]
+fn neural_memory_survives_prefix_changes_and_is_cleared_with_session_history() {
+    let mut rerank = model();
+    let now = std::time::Instant::now();
+    assert!(!rerank.record_neural_commit(1, "我", "你", "ni", now, 1.0));
+    rerank.set_neural_cache_enabled(true);
+    assert!(rerank.record_neural_commit(1, "我", "你", "ni", now, 1.0));
+    rerank.inner.log_probabilities("好", &["你", "我"]);
+    let boosts = rerank
+        .neural_cache_scores("我", "ni", &["我", "你"], now)
+        .unwrap();
+    assert_eq!(boosts[0], 0.0);
+    assert!(boosts[1] > 0.5);
+    rerank.withdraw_neural_commit(1);
+    assert!(
+        rerank
+            .neural_cache_scores("我", "ni", &["你"], now)
+            .is_none()
+    );
+    assert!(rerank.record_neural_commit(2, "我", "你", "ni", now, 1.0));
+    rerank.clear_history();
+    assert!(
+        rerank
+            .neural_cache_scores("我", "ni", &["你"], now)
+            .is_none()
+    );
+    assert!(rerank.record_neural_commit(3, "我", "你", "ni", now, 1.0));
+    rerank.set_neural_cache_enabled(false);
+    rerank.set_neural_cache_enabled(true);
+    assert!(
+        rerank
+            .neural_cache_scores("我", "ni", &["你"], now)
+            .is_none()
+    );
+}
+
+#[test]
+fn unified_reordering_applies_memory_only_to_the_matching_key() {
+    let mut rerank = model();
+    let texts = ["我", "你"];
+    let mut facts = [Fact {
+        answers_key: true,
+        ..Fact::default()
+    }; 2];
+    let lp = rerank.inner.log_probabilities("好", &texts);
+    facts[1].score = (lp[0] - lp[1] + crate::LEADER_BONUS - 0.25) / crate::ENGINE_WEIGHT;
+    let decide = |rerank: &mut Rerank, key| {
+        rerank.decide_unified_realtime_keyed(
+            "好",
+            &texts,
+            &facts,
+            None,
+            None,
+            crate::UNIFIED_BUDGET,
+            &[true; 2],
+            None,
+            crate::UNIFIED_MONDRIAN_DEFAULT,
+            None,
+            Some(key),
+        )
+    };
+    assert_eq!(decide(&mut rerank, "ni").order, [0, 1]);
+    rerank.set_neural_cache_enabled(true);
+    assert!(rerank.record_neural_commit(1, "好", "你", "ni", std::time::Instant::now(), 1.0));
+    assert_eq!(decide(&mut rerank, "ni").order, [1, 0]);
+    assert_eq!(decide(&mut rerank, "wo").order, [0, 1]);
 }
 
 #[test]

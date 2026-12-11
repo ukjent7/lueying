@@ -31,6 +31,7 @@ pub struct LatencyMetrics {
     count: AtomicU64,
     sum_us: AtomicU64,
     max_us: AtomicU64,
+    timeouts: AtomicU64,
 }
 
 /// 一次快照;百分位落在桶上界,值越大表示越慢。
@@ -42,6 +43,7 @@ pub struct LatencySnapshot {
     pub p99_us: u64,
     pub max_us: u64,
     pub mean_us: u64,
+    pub timeouts: u64,
 }
 
 impl LatencyMetrics {
@@ -58,11 +60,20 @@ impl LatencyMetrics {
         self.max_us.fetch_max(micros, Ordering::Relaxed);
     }
 
+    /// 记一次同步重排超时，包含在排队中耗尽预算的请求。
+    pub fn record_timeout(&self) {
+        self.timeouts.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// 当前分布;并发记录下各字段可能来自相邻时刻,统计用途可以接受。
     pub fn snapshot(&self) -> LatencySnapshot {
         let count = self.count.load(Ordering::Relaxed);
+        let timeouts = self.timeouts.load(Ordering::Relaxed);
         if count == 0 {
-            return LatencySnapshot::default();
+            return LatencySnapshot {
+                timeouts,
+                ..LatencySnapshot::default()
+            };
         }
         let max_us = self.max_us.load(Ordering::Relaxed);
         let mean_us = self.sum_us.load(Ordering::Relaxed) / count;
@@ -73,6 +84,7 @@ impl LatencyMetrics {
             p99_us: percentile(&self.buckets, count, 99, max_us),
             max_us,
             mean_us,
+            timeouts,
         }
     }
 }

@@ -135,8 +135,16 @@ impl SessionHandle {
 
     /// 独占会话跑一段逻辑;结束时发布视图,有变化就叫醒候选窗。
     pub(super) fn with<R>(&self, state: &State, f: impl FnOnce(&mut Session) -> R) -> R {
+        let _started = crate::sync_rerank::request_start();
         let mut s = self.lock();
+        let was_private = s.private;
         let out = f(&mut s);
+        if s.private
+            && !was_private
+            && let Some(tx) = &state.sync_tx
+        {
+            tx.clear_history();
+        }
         if self.publish(&s) {
             touch_view(state);
         }
@@ -191,7 +199,7 @@ pub(super) struct State {
     /// 三档降级后实际生效的主词典来源:`pyd`、`tsv` 或 `builtin`。
     pub(super) dict_source: &'static str,
     /// 候选重算后在此请求推理,收到结果后才能发布候选。
-    pub(super) sync_tx: Option<mpsc::SyncSender<crate::sync_rerank::Job>>,
+    pub(super) sync_tx: Option<crate::sync_rerank::LatestSender<crate::sync_rerank::Job>>,
     /// 按键重排的延迟分布;所有会话共享一份。
     pub(super) rerank_sync_metrics: Arc<LatencyMetrics>,
     /// TSF 读不到左邻文本时交给 UIA 线程补读;队列满时丢新任务。
@@ -274,6 +282,7 @@ pub(crate) fn visual_state() -> Arc<State> {
 
 /// 管道与候选窗共用的请求入口;实现放在 `request` 子模块。
 pub(crate) fn handle(state: &State, req: Request) -> Reply {
+    let _started = crate::sync_rerank::request_start();
     if matches!(
         &req,
         Request::Key { .. }
