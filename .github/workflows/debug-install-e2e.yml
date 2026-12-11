@@ -1,0 +1,45 @@
+# 临时调试：用 main 已产出的真实安装包复跑安装 E2E，只重编 win-e2e。
+name: debug-install-e2e
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  install:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-cargo
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-targets: false
+      - name: 构建 win-e2e
+        run: cargo build --release --locked -p lueying-win-e2e
+      - name: 取 main 的测试安装包
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 48745859245 --repo $env:GITHUB_REPOSITORY --name lueying-setup-f024d51 --dir target/setup
+      - name: 跑实际安装包 E2E
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $setup = Get-ChildItem target/setup -Filter '*.exe' | Select-Object -First 1
+          & target/release/lueying-win-e2e.exe install $setup.FullName 0.1.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: debug-install-report
+          path: |
+            target/install-e2e-report.md
+            target/install-e2e-trace.log
+            target/install-e2e-logs/
+            target/release-install-e2e/

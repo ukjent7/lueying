@@ -24,15 +24,38 @@ pub const PIPE_NAME: &str = r"\\.\pipe\lueying-v3";
 /// `LUEYING_PIPE_SUFFIX` 只给自动化测试隔离用,避免连到本机已安装的服务。
 pub fn pipe_name() -> String {
     if let Ok(suffix) = std::env::var("LUEYING_PIPE_SUFFIX") {
-        let clean: String = suffix
-            .chars()
-            .filter(char::is_ascii_alphanumeric)
-            .take(16)
-            .collect();
-        if !clean.is_empty() {
-            return format!("{PIPE_NAME}.t{clean}");
+        let cleaned = clean_suffix(&suffix);
+        if !cleaned.is_empty() {
+            return format!("{PIPE_NAME}.t{cleaned}");
         }
     }
+    default_pipe_name()
+}
+
+/// 显式给出测试后缀的管道名。
+///
+/// 安装 E2E 里子进程从 `LUEYING_PIPE_SUFFIX` 得到后缀,父进程没有这个
+/// 环境变量;父进程要等同一根管道,不能自己再算一遍默认名。清洗规则与
+/// [`pipe_name`] 保持一致。
+pub fn pipe_name_for_suffix(suffix: &str) -> String {
+    let cleaned = clean_suffix(suffix);
+    if cleaned.is_empty() {
+        return default_pipe_name();
+    }
+    format!("{PIPE_NAME}.t{cleaned}")
+}
+
+/// 测试后缀只留 ASCII 字母数字,最多 16 个字符。
+fn clean_suffix(suffix: &str) -> String {
+    suffix
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(16)
+        .collect()
+}
+
+/// 每用户、每会话的默认管道名。
+fn default_pipe_name() -> String {
     let user = match std::env::var("USERNAME") {
         Ok(user) if !user.is_empty() => {
             let hash = user
@@ -478,6 +501,26 @@ pub struct SessionView {
     pub promotions: u32,
     pub caret: Option<(i32, i32, i32, i32)>,
     pub host: String,
+}
+
+#[cfg(test)]
+mod pipe_tests {
+    use super::{PIPE_NAME, pipe_name_for_suffix};
+
+    #[test]
+    fn suffix_keeps_ascii_alphanumerics_only() {
+        assert_eq!(
+            pipe_name_for_suffix("a-b/c_12"),
+            format!("{PIPE_NAME}.tabc12")
+        );
+    }
+
+    #[test]
+    fn empty_suffix_falls_back_to_default_name() {
+        let fallback = pipe_name_for_suffix("---");
+        assert!(fallback.starts_with(PIPE_NAME));
+        assert!(!fallback.contains(".t"));
+    }
 }
 
 #[cfg(test)]
