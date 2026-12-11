@@ -110,6 +110,24 @@ fn context_mismatch_or_punctuation_releases_the_protection() {
 }
 
 #[test]
+fn host_context_keeps_visible_candidates_until_the_next_edit() {
+    let mut engine = prepared("");
+    let shown = engine.candidates();
+    assert_eq!(shown[0], "打脸");
+
+    engine.update_host_context(Some("他说要去"));
+    assert_eq!(engine.candidates(), shown);
+    let snapshot = session::snapshot(&engine).unwrap();
+    assert_eq!(snapshot.context, "他说要去");
+    assert!(!snapshot.facts[0].locked);
+    assert_eq!(snapshot.adjacent_word, None);
+
+    engine.process(Key::Backspace);
+    engine.process(Key::Letter('n'));
+    assert_eq!(engine.candidates()[0], "大连");
+}
+
+#[test]
 fn snapshot_exposes_only_the_still_adjacent_committed_word() {
     let mut engine = prepared("");
     let snapshot = session::snapshot(&engine).expect("组合仍在");

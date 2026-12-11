@@ -726,17 +726,14 @@ fn unified_quality(
 }
 
 fn unified_latency(
-    args: &[String],
+    corpus: &str,
+    limit: usize,
     dict: &Arc<Dictionary>,
     gram: &Option<Arc<Gram>>,
     models: &rerank::Models,
     production: &rerank::Models,
     head: Option<&DecisionHead>,
 ) -> serde_json::Value {
-    let corpus = value(args, "--latency-corpus").unwrap_or("dicts/eval-dev-v4.tsv");
-    let limit = value(args, "--latency-cases")
-        .and_then(|x| x.parse().ok())
-        .unwrap_or(100);
     let Ok(body) = std::fs::read_to_string(corpus) else {
         return json!({"error": format!("{corpus}: unreadable")});
     };
@@ -987,11 +984,17 @@ fn unified(args: &[String]) -> Result<(), String> {
         .unwrap_or(0)
     })
     .sum::<u64>();
-    let latency = if args.iter().any(|arg| arg == "--skip-latency") {
+    let latency_corpus = value(args, "--latency-corpus").unwrap_or("dicts/eval-dev-v4.tsv");
+    let latency_limit = value(args, "--latency-cases")
+        .and_then(|x| x.parse().ok())
+        .unwrap_or(100);
+    let skip_latency = args.iter().any(|arg| arg == "--skip-latency");
+    let latency = if skip_latency {
         json!({})
     } else {
         unified_latency(
-            args,
+            latency_corpus,
+            latency_limit,
             &dict,
             &gram,
             &models,
@@ -1006,6 +1009,16 @@ fn unified(args: &[String]) -> Result<(), String> {
         "size_bytes": {"unified": model_bytes + head_bytes, "model": model_bytes, "head": head_bytes, "both_estimate": both_bytes},
         "size_mb": {"unified": (model_bytes + head_bytes) as f64 / 1e6, "both_estimate": both_bytes as f64 / 1e6},
         "datasets": datasets,
+        "latency_config": (!skip_latency).then(|| json!({
+            "corpus": latency_corpus,
+            "case_limit": latency_limit,
+            "dict": value(args, "--dict"),
+            "gram": value(args, "--gram"),
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "windows_msvc_abi": cfg!(windows).then_some(cfg!(target_env = "msvc")),
+            "timing_scope": "experimental replay inside the benchmark process; engine_plus_model excludes input transport and UI",
+        })),
         "latency": latency,
     });
     if let Some(parent) = Path::new(out).parent() {

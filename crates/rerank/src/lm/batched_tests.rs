@@ -144,6 +144,10 @@ fn stems(stream: &mut Stream) -> Vec<String> {
 
 #[test]
 fn blocked_linear_matches_the_row_at_a_time_loop() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
     let mut stream = Stream(7);
     for quantized in [false, true] {
         for inputs in [1, 7, 8, 12, 20, 33] {
@@ -180,9 +184,73 @@ fn blocked_linear_matches_the_row_at_a_time_loop() {
                         bits(&expected),
                         "{rows}×{inputs} → {outputs}, quantized {quantized}"
                     );
+                    if rows > math::ROW_BLOCK {
+                        actual.fill(f32::NAN);
+                        pool.install(|| {
+                            linear_into(
+                                &x,
+                                &weights,
+                                &bias,
+                                inputs,
+                                outputs,
+                                &mut actual,
+                                &mut scratch,
+                            );
+                        });
+                        assert_eq!(bits(&actual), bits(&expected));
+                    }
                 }
             }
         }
+    }
+}
+
+#[test]
+fn parallel_int4_columns_match_serial_bits() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let mut stream = Stream(19);
+    let (rows, inputs, outputs, group_size) = (21, 128, 17, 64);
+    let x: Vec<_> = (0..rows * inputs).map(|_| stream.unit()).collect();
+    let bias: Vec<_> = (0..outputs).map(|_| stream.unit()).collect();
+    let groups = outputs * inputs / group_size;
+    for asymmetric in [false, true] {
+        let weights = Matrix {
+            inner: Tensor::Quantized4 {
+                values: (0..outputs * inputs / 2)
+                    .map(|_| stream.next() as u8)
+                    .collect(),
+                scales: (0..groups).map(|_| stream.unit().abs()).collect(),
+                zeros: asymmetric.then(|| (0..groups).map(|_| stream.unit()).collect()),
+                group_size,
+            },
+        };
+        let mut serial = vec![f32::NAN; rows * outputs];
+        let mut parallel = serial.clone();
+        let mut scratch = LinearScratch::default();
+        linear_into(
+            &x,
+            &weights,
+            &bias,
+            inputs,
+            outputs,
+            &mut serial,
+            &mut scratch,
+        );
+        pool.install(|| {
+            linear_into(
+                &x,
+                &weights,
+                &bias,
+                inputs,
+                outputs,
+                &mut parallel,
+                &mut scratch,
+            );
+        });
+        assert_eq!(bits(&serial), bits(&parallel));
     }
 }
 

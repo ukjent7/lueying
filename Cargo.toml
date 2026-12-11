@@ -47,6 +47,7 @@ lueying-rerank = { path = "crates/rerank" }
 lueying-win-keys = { path = "crates/win-keys" }
 lueying-server = { path = "platforms/windows/server" }
 lueying-settings = { path = "platforms/windows/settings" }
+rayon = "1.12.0"
 # TSF 的 #[implement] 与 Windows 接口必须用同一代 windows-core。
 windows = "0.101.0"
 windows-core = "0.101.0"

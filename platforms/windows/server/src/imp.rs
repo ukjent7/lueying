@@ -35,7 +35,7 @@ use lueying_dict::Dictionary;
 use lueying_dict::gram::Gram;
 use lueying_ext::host::{Done, Provider};
 use lueying_protocol::{KeyMsg, Reply, Request, SessionView, pipe_name};
-use lueying_rerank::{LatencyMetrics, Model};
+use lueying_rerank::LatencyMetrics;
 use lueying_server::config::{self, AppConfig};
 use lueying_server::ext_link::{ExtLink, Handler, Replier, Request as ExtRequest};
 use lueying_server::services::{OutputProvider, PanelProvider};
@@ -174,13 +174,10 @@ pub(super) struct State {
     pub(super) active: AtomicU64,
     /// 三档降级后实际生效的主词典来源:`pyd`、`tsv` 或 `builtin`。
     pub(super) dict_source: &'static str,
-    pub(super) sync_model: Option<Model>,
-    /// 按键重排的作业通道;按键只发快照,推理在后台。
+    /// 候选重算后在此请求推理,收到结果后才能发布候选。
     pub(super) sync_tx: Option<mpsc::SyncSender<crate::sync_rerank::Job>>,
     /// 按键重排的延迟分布;所有会话共享一份。
     pub(super) rerank_sync_metrics: Arc<LatencyMetrics>,
-    /// 重排决策头。
-    pub(super) decision_head: Option<Arc<lueying_rerank::decision::DecisionHead>>,
     /// TSF 读不到左邻文本时交给 UIA 线程补读;队列满时丢新任务。
     pub(super) uia_tx: Option<mpsc::SyncSender<crate::uia::Work>>,
     /// 回落宿主的候选窗锚点查询;独立线程,不排在上下文读取后面。
@@ -236,10 +233,8 @@ pub(crate) fn visual_state() -> Arc<State> {
         candidate_rect: Mutex::new(None),
         candidate_drawn: rune::Live::new([0.0; 4]),
         active: AtomicU64::new(0),
-        sync_model: None,
         sync_tx: None,
         rerank_sync_metrics: Arc::new(LatencyMetrics::default()),
-        decision_head: None,
         uia_tx: None,
         anchor_tx: None,
         fallback_active: Mutex::new(HashMap::new()),
@@ -498,8 +493,14 @@ pub(super) fn real_main() {
     if let Some(path) = &config_path {
         println!("配置 ← {}", path.display());
     }
-    let sync_model = load_unified_model();
-    let decision_head = sync_model.as_ref().and_then(|_| load_decision_head());
+    let rerank_sync_metrics = Arc::new(LatencyMetrics::default());
+    let sync_tx = load_unified_model().map(|model| {
+        crate::sync_rerank::spawn(
+            model,
+            load_decision_head(),
+            Arc::clone(&rerank_sync_metrics),
+        )
+    });
     // 用户词库是可选数据:读不到就从空开始,坏行跳过。
     let user_path = crate::user_store::path();
     let user = Arc::new(RwLock::new(match &user_path {
@@ -525,8 +526,6 @@ pub(super) fn real_main() {
     let scheme = lueying_core::schemes::scheme(app_config.scheme, app_config.aux);
     let prediction = Arc::new(Prediction::with_enabled(app_config.predict));
     let script = Arc::new(ScriptModule::new(app_config.script()));
-    let (sync_tx, sync_rx) = mpsc::sync_channel(1);
-    let sync_tx = sync_model.as_ref().map(|_| sync_tx);
     let (uia_tx, uia_rx) = mpsc::sync_channel::<crate::uia::Work>(4);
     let (anchor_tx, anchor_rx) = mpsc::channel();
     let panel_service = Arc::new(lueying_server::services::PanelProvider::new());
@@ -553,9 +552,7 @@ pub(super) fn real_main() {
         candidate_rect: Mutex::new(None),
         candidate_drawn: rune::Live::new([0.0; 4]),
         active: AtomicU64::new(0),
-        sync_model,
-        decision_head,
-        rerank_sync_metrics: Arc::new(LatencyMetrics::default()),
+        rerank_sync_metrics,
         sync_tx,
         uia_tx: Some(uia_tx),
         anchor_tx: Some(anchor_tx),
@@ -587,9 +584,6 @@ pub(super) fn real_main() {
                 crate::ui::kick_candidate();
             }
         });
-    }
-    if state.sync_tx.is_some() {
-        crate::sync_rerank::spawn(Arc::clone(&state), sync_rx);
     }
     crate::uia::spawn(Arc::clone(&state), uia_rx);
     crate::uia::spawn_anchor(anchor_rx);
@@ -717,8 +711,8 @@ pub(crate) fn apply_config(state: &State, cfg: AppConfig) {
     touch_view(state);
 }
 
-/// 应用一条左邻文本;组合已建立时排一次同步重排。
-fn apply_context(state: &State, session: u64, s: &mut Session, text: &str) {
+/// 更新后续候选要用的左邻文本。宿主读取可能迟于首键,在途组合的名单已发布。
+fn apply_context(s: &mut Session, text: &str) {
     // 组合里已经上屏过分段词时,左邻文本不含这些词,不能用它覆盖。
     if s.engine.composition().is_some() && s.engine.composition_committed() {
         return;
@@ -727,17 +721,7 @@ fn apply_context(state: &State, session: u64, s: &mut Session, text: &str) {
     if text.is_empty() && s.engine.context().is_empty() {
         return;
     }
-    s.engine.set_context(text);
-    if s.engine.composition().is_none() {
-        return;
-    }
-    // 用户已经翻页或移动高亮时不再改变候选顺序。
-    if s.engine.page() == 0 && s.engine.highlight() == 0 {
-        crate::sync_rerank::schedule(state, session, s);
-        refresh_view(s);
-        // 在途的按键应答/点选待写回里还是重排前的内联文本。
-        sync_pending(s);
-    }
+    s.engine.update_host_context(Some(text));
 }
 
 /// UIA 线程读完左邻文本后调用;会话、代次或引擎上下文过期就丢弃。
@@ -766,10 +750,7 @@ pub(super) fn apply_uia_context(state: &State, job: &crate::uia::Job, text: &str
             trim_uia_tail(&mut text);
         }
     }
-    apply_context(state, job.session, &mut s, &text);
-    if handle.publish(&s) {
-        touch_view(state);
-    }
+    apply_context(&mut s, &text);
 }
 
 /// 去掉 UIA 文本末尾的对象占位符(U+FFFC)和空白;它们不是左邻文字,
@@ -791,18 +772,6 @@ fn sync_ui_reply(s: &mut Session) {
         pending.preedit = s.view.preedit.clone();
         pending.chinese = s.view.chinese;
         pending.fullwidth = s.view.fullwidth;
-    }
-}
-
-/// 后台重排落地后,把在途应答里的候选与内联文本同步到当前引擎状态。
-/// 按键应答在重排完成前就已生成,不同步的话 TSF 会写回旧顺序。
-pub(super) fn sync_pending(s: &mut Session) {
-    if let Some(pending) = s.ui_reply.as_mut() {
-        pending.preedit = s.view.preedit.clone();
-        pending.candidates.clone_from(&s.view.candidates);
-        pending.page = s.view.page;
-        pending.page_size = s.view.page_size;
-        pending.highlight = s.view.highlight;
     }
 }
 
