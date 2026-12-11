@@ -7,9 +7,13 @@
 fn main() {
     let target = std::env::var("TARGET").unwrap_or_default();
     println!("cargo:rerun-if-env-changed=LUEYING_NO_UIACCESS");
-    if target.contains("windows") && std::env::var("LUEYING_NO_UIACCESS").is_err() {
+    println!("cargo:rerun-if-changed=../../../installer/lueying.ico");
+    if target.contains("windows") {
         let mut resource = winresource::WindowsResource::new();
-        resource.set_manifest_file("server.manifest");
-        resource.compile().expect("嵌入 uiAccess 清单失败");
+        resource.set_icon("../../../installer/lueying.ico");
+        if std::env::var("LUEYING_NO_UIACCESS").is_err() {
+            resource.set_manifest_file("server.manifest");
+        }
+        resource.compile().expect("嵌入服务端资源失败");
     }
 }

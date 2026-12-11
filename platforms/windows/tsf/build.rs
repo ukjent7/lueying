@@ -14,6 +14,7 @@
 fn main() {
     println!("cargo:rerun-if-env-changed=RUSTFLAGS");
     println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
+    println!("cargo:rerun-if-changed=../../../installer/lueying.ico");
     // 只有 Windows 产物会被装进宿主进程;Linux 上的编译(Clippy 门禁)不适用。
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -22,13 +23,15 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-cdylib-link-arg=/IGNORE:4104");
     }
-    if has_static_crt() {
-        return;
+    if !has_static_crt() {
+        panic!(
+            "lueying-tsf 必须静态链接 CRT:用 \
+             RUSTFLAGS=\"-C target-feature=+crt-static\" 构建(见 .cargo/config.toml 的说明)"
+        );
     }
-    panic!(
-        "lueying-tsf 必须静态链接 CRT:用 \
-         RUSTFLAGS=\"-C target-feature=+crt-static\" 构建(见 .cargo/config.toml 的说明)"
-    );
+    let mut resource = winresource::WindowsResource::new();
+    resource.set_icon("../../../installer/lueying.ico");
+    resource.compile().expect("嵌入 TSF 图标失败");
 }
 
 /// 静态 CRT 的两个信号:目标特性(crt-static)或显式的 RUSTFLAGS。
