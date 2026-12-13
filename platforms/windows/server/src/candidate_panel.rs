@@ -269,15 +269,15 @@ pub fn ceramic_fill(face: El, palette: &Palette, stroke: f32, (width, height): (
         .border_gradient(stroke, rgb(palette.border_strong), rgb(palette.border))
 }
 
-/// 同槽换字:旧字淡出、新字淡入,并绕中心轻轻缩放,不做模糊。
+/// 同槽换字:旧字淡出、新字淡入,各带一点柔焦,原地换,不缩放。
 ///
-/// `0.96` 与 Rune `Transition::blur_replace` 同一档,落在
-/// `Effect::kit_rules` 规定的 [0.9, 1.1] 里。弹簧用 `motion::pair::SNAP`
-/// (小控件 0.25s 进入 / 0.20s 退出),不另造时长。格子和选中胶囊仍走
-/// SETTLE,所以蓝底贴着字宽一起伸缩。减动效时 Rune 把缩放收成瞬时;
-/// 关闭特效的提交不标 animated,字就当帧换上。
+/// `1.0` pt 是只够柔化笔画边缘的微柔焦,落在 `Effect::kit_rules` 规定的
+/// 模糊 sigma ≤ 4 pt 里;不用缩放,字就不会先向内挤再胀开。弹簧用
+/// `motion::pair::SNAP` (小控件 0.25s 进入 / 0.20s 退出),不另造时长。
+/// 格子和选中胶囊仍走 SETTLE,所以蓝底贴着字宽一起伸缩。减动效时
+/// Rune 把模糊收成瞬时;关闭特效的提交不标 animated,字就当帧换上。
 pub fn word_swap() -> Transition {
-    Transition::scale(0.96).springs(motion::pair::SNAP)
+    Transition::blur(1.0).springs(motion::pair::SNAP)
 }
 
 /// 一条带序号的候选行文字。调用方拥有外壳 key、事件与命中;这里只放

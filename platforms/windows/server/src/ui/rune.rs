@@ -815,7 +815,7 @@ fn cell_el(
         .press_on_down()
         .on_press(move |s: &mut Candidate| s.pick_index(index));
     // 滚动时整窗候选一起换行。新行直接落位,旧行也须同帧落位,
-    // 否则各格的弹簧会把两行压在一处,新进来的字还会缩放淡入。
+    // 否则各格的弹簧会把两行压在一处,新进来的字还会带柔焦淡入。
     let cell = if geom.grid_scrolled || s.fx.scroll_drag.is_some() {
         cell.instant_changes()
     } else {
