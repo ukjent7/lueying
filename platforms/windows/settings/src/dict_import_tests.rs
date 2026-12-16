@@ -69,6 +69,101 @@ fn keeps_engine_record_lines_untouched() {
     assert_eq!(report.text, text);
 }
 
+/// 本机导出的九类记录必须零丢失地往返。
+///
+/// 回归:`x` / `f` / `r` / `e` 以前不在识别列表里,会被当成第三方词表
+/// 解析失败后整行丢掉 —— 这是真实的迁移丢数据 bug。
+#[test]
+fn keeps_all_nine_engine_record_kinds_untouched() {
+    let text = concat!(
+        "w\tni'hao\t你好\t3\t1.5\t1700000000\t0\n",
+        "x\tni'hao\t你好\t2\t1700000100\n",
+        "f\tni'hao\t你好\t3\t1700000000\t上午\n",
+        "r\tnihao\t你好\t2\t1\t1700000200\t*上午\n",
+        "t\t你好\t世界\t2\t1\t1700000300\n",
+        "g\tzcs\t5\t1700000000\t*上午\n",
+        "a\trq\t!date\t2\t1700000400\n",
+        "p\tni\t你\n",
+        "e\tgithub\tGitHub\t2\t1\t1700000500\n",
+    );
+    let report = parse(text);
+    assert_eq!(report.skipped, 0, "九类记录不能有跳过");
+    assert_eq!(report.imported, 0, "记录行已带学习数据,不再折算");
+    assert_eq!(report.text, text);
+    assert!(!report.needs_dict());
+}
+
+/// 旧版只导五类(`w` `t` `g` `a` `p`)的档案仍能原样回去。
+///
+/// 老 `g` 没有左邻列、老 `r` 没有左邻列;`g` 的 4 列与 `r` 的 6 列
+/// 都必须继续被认成完整记录。
+#[test]
+fn old_five_kind_exports_still_round_trip() {
+    let text = concat!(
+        "w\tni'hao\t你好\t3\t1.5\t1700000000\t0\n",
+        "t\t你好\t世界\t2\t1\t1700000300\n",
+        "g\tzcs\t5\t1700000000\n",
+        "a\trq\t!date\t2\t1700000400\n",
+        "p\tni\t你\n",
+    );
+    let report = parse(text);
+    assert_eq!(report.skipped, 0);
+    assert_eq!(report.imported, 0);
+    assert_eq!(report.text, text);
+
+    // 老 `r` 不带左邻串(6 列)同样不能丢。
+    let old_raw = "r\tnihao\t你好\t2\t1\t1700000200\n";
+    let report = parse(old_raw);
+    assert_eq!(report.skipped, 0);
+    assert_eq!(report.text, old_raw);
+}
+
+/// 第三方词表与本机记录混排:两边都不能丢也不能互相吃掉。
+#[test]
+fn mixed_third_party_and_engine_records_both_survive() {
+    let text = concat!(
+        "你好\tni hao\t1000\n",
+        "x\tni'hao\t你好\t2\t1700000100\n",
+        "重庆\n",
+        "g\tzcs\t5\t1700000000\n",
+        "词库\tci ku\t500\n",
+        "e\tgithub\tGitHub\t2\t1\t1700000500\n",
+    );
+    let mut report = parse(text);
+    assert_eq!(report.skipped, 0);
+    assert_eq!(report.imported, 2);
+    assert!(report.needs_dict(), "重庆 等主词典补读音");
+    // 本机记录逐字保留。
+    assert!(report.text.contains("x\tni'hao\t你好\t2\t1700000100\n"));
+    assert!(report.text.contains("g\tzcs\t5\t1700000000\n"));
+    assert!(
+        report
+            .text
+            .contains("e\tgithub\tGitHub\t2\t1\t1700000500\n")
+    );
+    // 第三方词表折算成本机词记忆。
+    assert!(report.text.contains("w\tni'hao\t你好\t"));
+    assert!(report.text.contains("w\tci'ku\t词库\t"));
+
+    let (dict, bad) = Dictionary::from_text("重庆\t100\tchong'qing\n");
+    assert_eq!(bad, 0);
+    report.resolve(Some(&dict));
+    assert!(report.text.contains("w\tchong'qing\t重庆\t"));
+    assert_eq!(report.imported, 3);
+}
+
+/// 列数不对的“记录行”不能被当成本机记录直通。
+#[test]
+fn short_rows_with_record_prefix_are_not_engine_lines() {
+    // 3 列只可能是标准词表(词 / 拼音 / 权重),不是 `w` 或 `e` 记录。
+    let report = parse("w\tni hao\t1000\n");
+    assert_eq!(report.imported, 1);
+    assert!(report.text.starts_with("w\tni'hao\tw\t"), "{}", report.text);
+    let report = parse("e\tni hao\t1000\n");
+    assert_eq!(report.imported, 1);
+    assert!(report.text.starts_with("w\tni'hao\te\t"), "{}", report.text);
+}
+
 #[test]
 fn standard_row_with_extra_column_is_not_native() {
     let report = parse("你好\tni hao\t1000\t2020\n");

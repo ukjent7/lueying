@@ -24,6 +24,8 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         self.state.call(|state| {
             // 任何意外 panic 都不能穿过 COM 边界拖垮宿主进程。
             match catch_unwind(AssertUnwindSafe(|| {
+                // 下一个请求发出前先清掉编辑会话攒下的写回证明。
+                crate::client::flush_commit_acks(&state.shared, &state.client);
                 let vk = wparam.0 as u32;
                 // 自驱键馈刚代驱过这个键,宿主又问一次:回放结论,不再往返 Server。
                 if let Some(eaten) = crate::keyfeed::replay(vk, lparam.0) {
@@ -83,6 +85,17 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                     state.unadvise_layout();
                     state.advise_layout_context(self, context);
                 }
+                // 首键前先排一次只读采集:能同步读到就用当前结果,读不到
+                // 也不阻塞按键线程,仍以异步结果补齐。
+                if !state.shared.composing() {
+                    crate::context_probe::request(
+                        context,
+                        state.client_id.get(),
+                        state.shared.session,
+                        state.shared.clone(),
+                        state.client.clone(),
+                    );
+                }
                 let Some(reply) = state.request(Request::Key {
                     session: state.shared.session,
                     key,
@@ -90,9 +103,13 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                     // Server 不在:全部放行(宁可英文直通,不能死键盘)。
                     return Ok(FALSE);
                 };
+                // 只记事件、开关与长度:上屏词与内联拼音绝不进日志。
                 log(&format!(
-                    "预演 vk={vk} 直通={} 中文={} 上屏={:?} 内联={:?}",
-                    reply.passthrough, reply.chinese, reply.commits, reply.preedit
+                    "预演 vk={vk} 直通={} 中文={} 上屏段={} 内联字={}",
+                    reply.passthrough,
+                    reply.chinese,
+                    crate::logfmt::commit_count(&reply.commits),
+                    crate::logfmt::preedit_chars(&reply.preedit)
                 ));
                 // 英文模式下字母会直通,但语言栏仍要跟上全局模式。
                 state.adopt_mode(&reply);
@@ -121,6 +138,8 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
     fn OnKeyDown(&self, pic: Ref<ITfContext>, wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
         self.state.call(|state| {
             match catch_unwind(AssertUnwindSafe(|| {
+                // 下一个请求发出前先清掉编辑会话攒下的写回证明。
+                crate::client::flush_commit_acks(&state.shared, &state.client);
                 let vk = wparam.0 as u32;
                 // 密码框/空上下文:即使预演阶段留下了应答,也不能把组句/上屏写进去。
                 if let Ok(context) = pic.ok()
@@ -142,9 +161,11 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                     if pending.consume_only {
                         return Ok(true.into());
                     }
+                    // 同上:只记段数与字数,不记文字。
                     log(&format!(
-                        "应用 vk={vk} 上屏={:?} 内联={:?}",
-                        pending.reply.commits, pending.reply.preedit
+                        "应用 vk={vk} 上屏段={} 内联字={}",
+                        crate::logfmt::commit_count(&pending.reply.commits),
+                        crate::logfmt::preedit_chars(&pending.reply.preedit)
                     ));
                     state.apply(&pending.context, &pending.reply, Some(pending.vk));
                     return Ok(true.into());

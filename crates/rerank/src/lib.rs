@@ -4,8 +4,11 @@
 //! 按键的候选、最多九条。8M 走同步按键路径,25M 只在下文 [`debounce`] 的停顿
 //! 槽位运行;两者共用同一套 [`Fact`] 契约。
 
+pub mod bidirectional;
+pub mod bidirectional_transformer;
 pub mod decision;
 pub mod lm;
+pub mod scorer;
 
 pub mod debounce;
 pub mod metrics;
@@ -26,11 +29,27 @@ mod gate_tests;
 use std::sync::Arc;
 use std::time::Instant;
 
-use decision::{ChannelMeta, DecisionCandidate, DecisionHead, MondrianThresholds, diversify_tail};
+use decision::MondrianThresholds;
+#[cfg(any(test, feature = "bench-api"))]
+use decision::{ChannelMeta, DecisionCandidate, DecisionHead, diversify_tail};
+#[cfg(any(test, feature = "bench-api"))]
+use lm::CandidateFacts;
 pub use lm::ModelError;
-use lm::{CandidateFacts, Reranker, SentenceModel};
+use lm::{Reranker, SentenceModel};
 
 pub use metrics::{LatencyMetrics, LatencySnapshot};
+pub use scorer::NeuralScorer;
+
+pub use bidirectional::{
+    BidirectionalInput, BidirectionalModel, BidirectionalModelError, BidirectionalScore,
+    BidirectionalScorer, DEFAULT_FEATURE_BUCKETS, DEFAULT_INTERACTION_BUCKETS, INTENT_CLASSES,
+    INTENT_FEATURES, MAX_FEATURE_BUCKETS, MAX_INTERACTION_BUCKETS, MAX_VOCABULARY,
+    MODEL_FORMAT_VERSION, MODEL_MAGIC,
+};
+pub use bidirectional_transformer::{
+    BidirectionalConfig, BidirectionalTransformer, BidirectionalTransformerScorer,
+    FORMAT as BIDIRECTIONAL_TRANSFORMER_FORMAT, FORMAT_V2 as BIDIRECTIONAL_TRANSFORMER_FORMAT_V2,
+};
 
 /// Production unified zero-settle admission budget `(max_candidates, max_nodes)`.
 ///
@@ -153,6 +172,11 @@ impl Model {
         self.inner.license()
     }
 
+    /// 为一个会话建立纯评分服务。`model_revision` 必须非 0。
+    pub fn scorer(&self, model_revision: u64) -> NeuralScorer {
+        NeuralScorer::new(Arc::clone(&self.inner), model_revision)
+    }
+
     /// 训练语料署名。
     pub fn attribution(&self) -> &str {
         self.inner.attribution()
@@ -194,17 +218,25 @@ pub struct Fact {
 ///
 /// 有上文时这个目标在所有打法上都胜过词频(词级全拼 79 → 83,分段全拼 48 → 76);
 /// 没有上文时模型只能比字频,孤立词上反而低十几点,仍走词频优先的旧门控。
+#[cfg(any(test, feature = "bench-api"))]
 const CHANNEL_WEIGHT: f32 = 1.5;
+#[cfg(any(test, feature = "bench-api"))]
 const ENGINE_WEIGHT: f32 = 0.1;
+#[cfg(any(test, feature = "bench-api"))]
 const PERSONAL_WEIGHT: f32 = 1.0;
+#[cfg(any(test, feature = "bench-api"))]
 const LEADER_BONUS: f32 = 0.5;
 /// 一次比较的候选数与总字数上限。短段的正确字常排在十几名开外,要看得足够深;
 /// 总字数上限等于整句时九条候选的工作量,不比原来贵。
+#[cfg(any(test, feature = "bench-api"))]
 const COMPARED_MAX: usize = 32;
+#[cfg(any(test, feature = "bench-api"))]
 const COMPARED_CHARS: usize = 144;
 /// 停顿重排在静默期跑,延迟预算宽得多:比选窗口可以放深三倍,够到引擎序里
 /// 几十名开外的正确文本(深度救援在 32 条窗口里物理上不可达)。
+#[cfg(any(test, feature = "bench-api"))]
 const SETTLE_COMPARED_MAX: usize = 96;
+#[cfg(any(test, feature = "bench-api"))]
 const SETTLE_COMPARED_CHARS: usize = 384;
 
 /// 停顿比选窗口的 (条数, 总字数)。
@@ -212,6 +244,7 @@ const SETTLE_COMPARED_CHARS: usize = 384;
 /// 默认 96 条 / 384 字。`LY_SETTLE_MAX` 与 `LY_SETTLE_CHARS` 可在不改代码的
 /// 前提下放大，用来量「把窗口放大到预筛池深度」的模型侧代价；两个都要给，
 /// 否则字数上限会先截断、条数上限形同虚设。
+#[cfg(any(test, feature = "bench-api"))]
 fn settle_budget() -> (usize, usize) {
     static BUDGET: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -231,9 +264,11 @@ fn settle_budget() -> (usize, usize) {
 /// 比选窗口只装它认为最有希望的前 [`SETTLE_COMPARED_MAX`] 名。便宜模型
 /// 做检索、贵模型做裁决——引擎序 96~384 名的正确文本由此够得着,
 /// 而大模型的比选工作量不变。
+#[cfg(any(test, feature = "bench-api"))]
 const PREFILTER_POOL: usize = 384;
 
 /// 预筛检索池深度。`LY_PREFILTER_POOL` 可覆盖，用来量「深池」自己的代价。
+#[cfg(any(test, feature = "bench-api"))]
 fn prefilter_pool() -> usize {
     static POOL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *POOL.get_or_init(|| {
@@ -253,6 +288,7 @@ fn prefilter_pool() -> usize {
 /// 到基线行为,与其他系数组合可调参。
 /// `LY_LEX_PRIOR`:单词条候选(非拼合路径)融合分加固定先验。默认 0。
 /// 未设置、解析失败或不是有限值时取默认值。
+#[cfg(any(test, feature = "bench-api"))]
 fn env_knob(name: &str, default: f32) -> f32 {
     parse_knob(std::env::var(name).ok().as_deref(), default)
 }
@@ -261,6 +297,7 @@ fn env_knob(name: &str, default: f32) -> f32 {
 ///
 /// `inf`, `NaN` and values that overflow `f32` would otherwise enter the fused score and poison
 /// every comparison they touch.
+#[cfg(any(test, feature = "bench-api"))]
 fn parse_knob(value: Option<&str>, default: f32) -> f32 {
     value
         .and_then(|value| value.trim().parse::<f32>().ok())
@@ -270,6 +307,7 @@ fn parse_knob(value: Option<&str>, default: f32) -> f32 {
 
 /// Fold overflow and `NaN` back into the finite range, so a head delta added to an already extreme
 /// fused score cannot turn a ranking into infinities.
+#[cfg(any(test, feature = "bench-api"))]
 fn finite(value: f32) -> f32 {
     if value.is_nan() {
         0.0
@@ -279,26 +317,31 @@ fn finite(value: f32) -> f32 {
 }
 
 /// 实验开关:关掉 promote 的手工否决层,用来量它的净代价(LY_NO_VETO=1)。
+#[cfg(any(test, feature = "bench-api"))]
 fn no_veto() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OFF.get_or_init(|| std::env::var("LY_NO_VETO").is_ok_and(|value| value == "1"))
 }
 
+#[cfg(any(test, feature = "bench-api"))]
 fn lexicon_margin() -> f32 {
     static MARGIN: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *MARGIN.get_or_init(|| env_knob("LY_LEX_MARGIN", 0.0))
 }
 
+#[cfg(any(test, feature = "bench-api"))]
 fn lexicon_margin_scale() -> f32 {
     static SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *SCALE.get_or_init(|| env_knob("LY_LEX_MARGIN_K", 0.75))
 }
 
 /// 融合目标的引擎语言分项(去读法代价、去学习分)。
+#[cfg(any(test, feature = "bench-api"))]
 fn engine_term(fact: &Fact) -> f32 {
     fact.score + fact.channel - fact.personal
 }
 
+#[cfg(any(test, feature = "bench-api"))]
 fn lexicon_prior() -> f32 {
     static PRIOR: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *PRIOR.get_or_init(|| env_knob("LY_LEX_PRIOR", 0.0))
@@ -307,6 +350,7 @@ fn lexicon_prior() -> f32 {
 /// 词典真词与拼合路径的不对称调整量(加到融合分上):单词条候选拿
 /// `LY_LEX_PRIOR` 先验;首位是可信整键词典命中时,拼合挑战者再扣
 /// 保证金(固定 + 随引擎领先缩放)。词条对词条不干预。
+#[cfg(any(test, feature = "bench-api"))]
 fn lexicon_adjust(facts: &[Fact], index: usize) -> f32 {
     let mut adjust = 0.0;
     if !facts[index].composed {
@@ -321,6 +365,7 @@ fn lexicon_adjust(facts: &[Fact], index: usize) -> f32 {
 }
 /// 空上文的停顿窗口:没有上文时预筛层无从谈起(小模型同样只能比字频),
 /// 但融合目标下更深的引擎序窗仍能再救几条,单独给一份更深的预算。
+#[cfg(any(test, feature = "bench-api"))]
 const EMPTY_SETTLE_BUDGET: (usize, usize) = (192, 768);
 
 /// 8M 同步重排的最小领先幅度(每字符平均对数概率)。
@@ -338,6 +383,7 @@ pub struct Rerank {
 }
 
 #[derive(Clone, Copy)]
+#[cfg(any(test, feature = "bench-api"))]
 struct ContextScore {
     index: usize,
     fused: f32,
@@ -360,6 +406,7 @@ pub struct AdmissionReplay {
     pub swaps: Vec<(usize, usize)>,
 }
 
+#[cfg(any(test, feature = "bench-api"))]
 fn needs_context_evidence(anchor: &Fact, challenger: &Fact) -> bool {
     // A fuzzy anchor can protect one correction from another guess, but does not
     // take precedence over the literally typed reading.
@@ -423,12 +470,16 @@ pub struct UnifiedDecision {
     pub pruned: Vec<usize>,
     /// Benchmark-only `(candidate index, removal probability)` pairs before thresholding.
     pub remove_probs: Vec<(usize, f32)>,
+    /// Indices actually admitted into the scored model window, in admission order.
+    /// Attribution uses this to separate "not admitted" from "ranked low".
+    pub compared: Vec<usize>,
     pub admitted: usize,
     pub trie_nodes: usize,
     pub lm_ms: f64,
     pub head_ms: f64,
 }
 
+#[cfg(any(test, feature = "bench-api"))]
 fn detailed_scores(scores: &[ContextScore]) -> Vec<RealtimeScore> {
     scores
         .iter()
@@ -529,6 +580,7 @@ impl Rerank {
     /// 返回模型建议移到首位的候选下标;`None` 表示保持引擎顺序。
     ///
     /// `texts` 与 `facts` 必须一一对应,长度不一致时放弃决策。
+    #[cfg(any(test, feature = "bench-api"))]
     pub fn decide(&mut self, context: &str, texts: &[&str], facts: &[Fact]) -> Option<usize> {
         let started = Instant::now();
         let result = self.decide_inner(context, texts, facts);
@@ -538,6 +590,7 @@ impl Rerank {
 
     /// 返回模型建议移到首位的候选下标;`None` 表示保持引擎顺序。
     /// 指定最小领先幅度(`min_margin`),传入 `0.0` 即为原始 `best_where`。
+    #[cfg(any(test, feature = "bench-api"))]
     pub fn decide_with_margin(
         &mut self,
         context: &str,
@@ -551,6 +604,7 @@ impl Rerank {
         result
     }
 
+    #[cfg(any(test, feature = "bench-api"))]
     fn decide_inner(&mut self, context: &str, texts: &[&str], facts: &[Fact]) -> Option<usize> {
         if !context.is_empty() {
             return self.decide_in_context(
@@ -576,6 +630,7 @@ impl Rerank {
     /// (条数, 总字数) 上限;每键同步路径用紧预算,停顿路径用 [`SETTLE_COMPARED_MAX`]。
     /// `prefilter` 给一个小模型检索器:窗口内容改由它从更深的候选池里挑,
     /// 见 [`prefiltered_order`];`None` 退回引擎序窗口。
+    #[cfg(any(test, feature = "bench-api"))]
     fn decide_in_context(
         &mut self,
         context: &str,
@@ -589,6 +644,7 @@ impl Rerank {
         self.pick_scored(context, texts, facts, left, &scores)
     }
 
+    #[cfg(any(test, feature = "bench-api"))]
     fn pick_scored(
         &self,
         context: &str,
@@ -644,6 +700,7 @@ impl Rerank {
     /// production path it also exposes the full scored ordering for candidate reordering.
     /// This entry point is benchmark-only and does not change production defaults.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "bench-api"))]
     pub fn rank_realtime_budget(
         &mut self,
         context: &str,
@@ -662,6 +719,7 @@ impl Rerank {
 
     /// Detailed form of [`Self::rank_realtime_budget`] for benchmark-only feature export.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "bench-api"))]
     pub fn rank_realtime_detailed(
         &mut self,
         context: &str,
@@ -689,6 +747,7 @@ impl Rerank {
         result
     }
 
+    #[cfg(any(test, feature = "bench-api"))]
     fn rank_empty_realtime_detailed(
         &mut self,
         context: &str,
@@ -735,6 +794,7 @@ impl Rerank {
 
     /// Reorder the scored slots using the same batch and objective as head-only promotion.
     /// Returns their original candidate indices in descending score order.
+    #[cfg(any(test, feature = "bench-api"))]
     pub fn rank_in_context(&mut self, context: &str, texts: &[&str], facts: &[Fact]) -> Vec<usize> {
         self.rank_in_context_with_gap(context, texts, facts).order
     }
@@ -742,6 +802,7 @@ impl Rerank {
     /// Expose the top gap from the same pass, without running the model again.
     /// The gap is absent when local adjacency evidence puts a candidate other than
     /// the model's top-scoring one first.
+    #[cfg(any(test, feature = "bench-api"))]
     pub fn rank_in_context_with_gap(
         &mut self,
         context: &str,
@@ -753,6 +814,7 @@ impl Rerank {
 
     /// 有上文时重排;知道相邻上屏词时,用连接与断句的对照检验首选替换。
     /// The gap is absent when the returned order's top is not the model score order.
+    #[cfg(any(test, feature = "bench-api"))]
     pub fn rank_with_local_context(
         &mut self,
         context: &str,
@@ -765,6 +827,7 @@ impl Rerank {
 
     /// `rank_with_local_context` 的预筛版:比选窗口内容由小模型从
     /// `PREFILTER_POOL` 深的候选池里挑,见 `prefiltered_order`。
+    #[cfg(any(test, feature = "bench-api"))]
     pub fn rank_with_local_context_prefiltered(
         &mut self,
         context: &str,
@@ -786,6 +849,7 @@ impl Rerank {
         result
     }
 
+    #[cfg(any(test, feature = "bench-api"))]
     fn rank_scored(
         &self,
         texts: &[&str],
@@ -826,6 +890,7 @@ impl Rerank {
         }
     }
 
+    #[cfg(any(test, feature = "bench-api"))]
     fn local_disagrees(
         &self,
         left: Option<&str>,
@@ -849,6 +914,7 @@ impl Rerank {
             })
     }
 
+    #[cfg(any(test, feature = "bench-api"))]
     fn context_scores(
         &mut self,
         context: &str,
@@ -880,6 +946,7 @@ impl Rerank {
         self.score_indices(context, texts, facts, compared)
     }
 
+    #[cfg(any(test, feature = "bench-api"))]
     fn window_indices(
         &self,
         texts: &[&str],
@@ -912,6 +979,7 @@ impl Rerank {
         (compared.len() >= 2).then_some(compared)
     }
 
+    #[cfg(any(test, feature = "bench-api"))]
     fn score_indices(
         &mut self,
         context: &str,
@@ -922,6 +990,7 @@ impl Rerank {
         self.score_indices_with_options(context, texts, facts, compared, None)
     }
 
+    #[cfg(any(test, feature = "bench-api"))]
     fn score_indices_with_options(
         &mut self,
         context: &str,
@@ -969,6 +1038,7 @@ impl Rerank {
         Some(ranked)
     }
 
+    #[cfg(any(test, feature = "bench-api"))]
     fn score_indices_two_pass(
         &mut self,
         context: &str,
@@ -1114,6 +1184,7 @@ impl Rerank {
         Some(out)
     }
 
+    #[cfg(any(test, feature = "bench-api"))]
     fn restore_evidence_anchor(
         &self,
         texts: &[&str],
@@ -1135,6 +1206,7 @@ impl Rerank {
         .then_some(anchor.index)
     }
 
+    #[cfg(any(test, feature = "bench-api"))]
     fn window_indices_trie_budget(
         &self,
         texts: &[&str],
@@ -1195,6 +1267,7 @@ impl Rerank {
     /// and reports pruning decisions under the strict production guardrails.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
+    #[cfg(any(test, feature = "bench-api"))]
     pub fn decide_unified_realtime(
         &mut self,
         context: &str,
@@ -1221,6 +1294,7 @@ impl Rerank {
 
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
+    #[cfg(any(test, feature = "bench-api"))]
     pub fn decide_unified_realtime_with_config(
         &mut self,
         context: &str,
@@ -1248,6 +1322,7 @@ impl Rerank {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(any(test, feature = "bench-api"))]
     pub fn decide_unified_realtime_v2(
         &mut self,
         context: &str,
@@ -1281,6 +1356,7 @@ impl Rerank {
 
     /// Unified decision with optional session-memory fusion for a normalized input prefix.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(any(test, feature = "bench-api"))]
     pub fn decide_unified_realtime_keyed(
         &mut self,
         context: &str,
@@ -1314,6 +1390,7 @@ impl Rerank {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(any(test, feature = "bench-api"))]
     fn decide_unified_inner(
         &mut self,
         context: &str,
@@ -1379,7 +1456,7 @@ impl Rerank {
         };
         let admitted = compared.len();
         let Some(scores) =
-            self.score_indices_with_options(context, texts, facts, compared, trie_prune)
+            self.score_indices_with_options(context, texts, facts, compared.clone(), trie_prune)
         else {
             return UnifiedDecision::default();
         };
@@ -1536,6 +1613,7 @@ impl Rerank {
             promote,
             pruned,
             remove_probs: probs_out,
+            compared,
             admitted,
             trie_nodes,
             lm_ms,
@@ -1545,6 +1623,7 @@ impl Rerank {
 
     /// Offline only: change the compared candidates while reusing settled scoring and display decisions.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "bench-api"))]
     pub fn admission_replay(
         &mut self,
         context: &str,
@@ -1681,6 +1760,7 @@ impl Rerank {
 
     /// Export each possible fused-score winner and the head after production vetoes.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "bench-api"))]
     pub fn context_replay(
         &mut self,
         context: &str,
@@ -1726,6 +1806,7 @@ impl Rerank {
     /// 比选窗口内各候选的混合目标得分,按降序返回 `(候选下标, 得分)`。
     /// 诊断用;不改变 `decide` 的门控语义(local_disagrees 等在调用方之外)。
     #[doc(hidden)]
+    #[cfg(any(test, feature = "bench-api"))]
     pub fn context_scored(
         &mut self,
         context: &str,
@@ -1744,6 +1825,7 @@ impl Rerank {
         order
     }
 
+    #[cfg(any(test, feature = "bench-api"))]
     fn decide_inner_with_margin(
         &mut self,
         context: &str,
@@ -1768,6 +1850,7 @@ impl Rerank {
     /// 停顿重排。有上文时与 8M 用同一个目标,只是模型更大;没有上文时用同一个
     /// 融合目标裁决,精确可信首位不动,也不让给改动过的读法(开发呢 → 开发了)。
     /// 调用方只应在静默停顿、未翻页、未移动高亮且组合仍活跃时使用。
+    #[cfg(any(test, feature = "bench-api"))]
     pub fn decide_settled(
         &mut self,
         context: &str,
@@ -1778,6 +1861,7 @@ impl Rerank {
     }
 
     /// 带相邻上屏词的停顿决策。
+    #[cfg(any(test, feature = "bench-api"))]
     pub fn decide_settled_with_local_context(
         &mut self,
         context: &str,
@@ -1790,6 +1874,7 @@ impl Rerank {
 
     /// 停顿决策的预筛版:有上文时比选窗口由小模型从 `PREFILTER_POOL` 深的
     /// 候选池里挑(便宜模型检索、贵模型裁决);无上文时预筛不起作用。
+    #[cfg(any(test, feature = "bench-api"))]
     pub fn decide_settled_prefiltered(
         &mut self,
         context: &str,
@@ -1804,6 +1889,7 @@ impl Rerank {
         result
     }
 
+    #[cfg(any(test, feature = "bench-api"))]
     fn decide_settled_inner(
         &mut self,
         context: &str,
@@ -1841,12 +1927,14 @@ impl Rerank {
     }
 
     /// 每条候选的每字符平均对数概率,按输入顺序返回。评测与诊断用。
+    #[cfg(any(test, feature = "bench-api"))]
     pub fn scores(&mut self, context: &str, texts: &[&str]) -> Vec<f32> {
         self.inner.log_probabilities(context, texts)
     }
 
     /// Whether every character in `text` has a token in this model. Candidates containing an
     /// unknown character share one `<unk>` score, which says nothing about the candidate itself.
+    #[cfg(any(test, feature = "bench-api"))]
     pub(crate) fn known_text(&self, text: &str) -> bool {
         self.inner.known_text(text)
     }
@@ -1865,6 +1953,7 @@ impl Rerank {
 /// 预筛窗口序:首位候选固定领头,其余整键候选按小模型的混合分
 /// (整段对数概率 + 引擎分 − 读法代价,与裁决目标同源、不含首位加成)
 /// 降序排列。小模型只决定「谁值得进窗」,窗口内的先后仍由裁决模型说了算。
+#[cfg(any(test, feature = "bench-api"))]
 fn prefiltered_order(
     context: &str,
     texts: &[&str],
@@ -1904,6 +1993,7 @@ fn prefiltered_order(
 
 /// 没有上文时模型只能比字频,不凭它把没改动过的首位换成改动过的读法。
 /// `LY_EDITED_MARGIN` 设成非负值后放开这条限制,并要求修正读法多领先这么多才换。
+#[cfg(any(test, feature = "bench-api"))]
 fn edited_margin() -> Option<f32> {
     static M: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
     *M.get_or_init(|| {
@@ -1913,12 +2003,14 @@ fn edited_margin() -> Option<f32> {
     })
 }
 
+#[cfg(any(test, feature = "bench-api"))]
 fn same_reading(facts: &[Fact]) -> Vec<Fact> {
     same_reading_with(facts, EditedAllow::None)
 }
 
 /// 空上文时「放开改动读法」的实验条件,默认 [`EditedAllow::None`]。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg(any(test, feature = "bench-api"))]
 enum EditedAllow {
     /// 改动过的读法不能被顶上(旧默认)。
     None,
@@ -1934,8 +2026,10 @@ enum EditedAllow {
 
 /// 一次模糊音/手误修正的代价(`core` 的 `FUZZY_COST`,同为 ln 2)。
 /// 改动代价严格高于它,说明这个读法不是「换一个近邻键」级别的歧义。
+#[cfg(any(test, feature = "bench-api"))]
 const ONE_EDIT_COST: f32 = std::f32::consts::LN_2;
 
+#[cfg(any(test, feature = "bench-api"))]
 fn edited_allow() -> Option<EditedAllow> {
     static A: std::sync::OnceLock<Option<EditedAllow>> = std::sync::OnceLock::new();
     *A.get_or_init(|| match std::env::var("LY_EDITED_ALLOW").ok().as_deref() {
@@ -1948,6 +2042,7 @@ fn edited_allow() -> Option<EditedAllow> {
 }
 
 /// 决定哪些候选可以和首位一起比选。
+#[cfg(any(test, feature = "bench-api"))]
 fn same_reading_with(facts: &[Fact], allow: EditedAllow) -> Vec<Fact> {
     let edited = facts.first().is_some_and(|fact| fact.edited);
     let scope = !facts

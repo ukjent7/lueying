@@ -38,6 +38,8 @@ mod ort;
 mod reranker;
 pub(crate) mod weights;
 
+pub(crate) mod continuation;
+
 pub use model::SentenceModel;
 pub use reranker::{Reranker, should_rerank};
 

@@ -1,0 +1,608 @@
+{
+  "schema": "lueying-wave-f-sources/1",
+  "phase": "PI-05D",
+  "seed": 20261215,
+  "notes": [
+    "只列显式白名单来源；脚本绝不读取任何最终盲测集或任何个人记忆目录。",
+    "许可证以 Hugging Face datasets API 的 cardData.license 为证据，harvest/smoke 阶段会再次联网核对并写入 manifest。",
+    "gzip 只从流首顺序解或整取；HTTP Range 仅用于 gzip 前缀 / zstd 前缀 / parquet 行组，不跳入 gzip 流中间。",
+    "FineWeb-2 / Wikipedia 走 parquet 行组随机读（Range），只读 text 列所在行组。",
+    "v1pool 只复用 context_corpus_v1/work/pool.jsonl.gz 中未进入 v1 六片的选择；树洞（thuhole）全部跳过，Huatuo 限 3M 字。"
+  ],
+  "repos": {
+    "BAAI/IndustryCorpus": {
+      "url": "https://huggingface.co/datasets/BAAI/IndustryCorpus",
+      "expected_license": "apache-2.0"
+    },
+    "KrisTHL181/zhihu-qa": {
+      "url": "https://huggingface.co/datasets/KrisTHL181/zhihu-qa",
+      "expected_license": "odc-by"
+    },
+    "HuggingFaceFW/fineweb-2": {
+      "url": "https://huggingface.co/datasets/HuggingFaceFW/fineweb-2",
+      "expected_license": "odc-by"
+    },
+    "allenai/c4": {
+      "url": "https://huggingface.co/datasets/allenai/c4",
+      "expected_license": "odc-by"
+    },
+    "silver/lccc": {
+      "url": "https://huggingface.co/datasets/silver/lccc",
+      "expected_license": "mit"
+    },
+    "wikimedia/wikipedia": {
+      "url": "https://huggingface.co/datasets/wikimedia/wikipedia",
+      "expected_license": "cc-by-sa-3.0"
+    },
+    "FreedomIntelligence/Huatuo26M-Lite": {
+      "url": "https://huggingface.co/datasets/FreedomIntelligence/Huatuo26M-Lite",
+      "expected_license": "apache-2.0"
+    }
+  },
+  "allocation": {
+    "core_share": {
+      "writing": 0.5625,
+      "dialog": 0.3125,
+      "short": 0.125
+    },
+    "extras": {
+      "rank_train": {
+        "writing": 0.5,
+        "dialog": 0.375,
+        "short": 0.125
+      },
+      "edit_extra": {
+        "writing": 0.4,
+        "dialog": 0.6
+      },
+      "replay2": {
+        "writing": 0.25,
+        "dialog": 0.75
+      }
+    }
+  },
+  "sources": [
+    {
+      "name": "v1pool-writing",
+      "kind": "v1pool",
+      "repo": "context_corpus_v1 (local frozen pool)",
+      "url": "/home/kk/.cache/lueying-train/context_corpus_v1/work/pool.jsonl.gz",
+      "license": "per-sub-source (zhihu-qa odc-by; industry-zh apache-2.0)",
+      "license_evidence": "context_corpus_v1/manifest.json 已冻结的源级许可证",
+      "domain": "writing",
+      "access": "本地 context_corpus_v1/work/pool.jsonl.gz，排除 selected.jsonl 中的 552,836 篇与 thuhole",
+      "boundary": "v1 清洗后的整篇文档，仅复用未进入 v1 六片的剩余文档",
+      "budget": 15000000,
+      "sub_sources": [
+        "zhihu-qa",
+        "industry-zh"
+      ]
+    },
+    {
+      "name": "v1pool-dialog",
+      "kind": "v1pool",
+      "repo": "context_corpus_v1 (local frozen pool)",
+      "url": "/home/kk/.cache/lueying-train/context_corpus_v1/work/pool.jsonl.gz",
+      "license": "mit",
+      "license_evidence": "context_corpus_v1/manifest.json: lccc license mit",
+      "domain": "dialog",
+      "access": "本地 pool.jsonl.gz，仅 lccc 未选文档",
+      "boundary": "LCCC 真实多轮对话，轮间换行保留",
+      "budget": 20000000,
+      "sub_sources": [
+        "lccc"
+      ]
+    },
+    {
+      "name": "v1pool-huatuo",
+      "kind": "v1pool",
+      "repo": "context_corpus_v1 (local frozen pool)",
+      "url": "/home/kk/.cache/lueying-train/context_corpus_v1/work/pool.jsonl.gz",
+      "license": "apache-2.0",
+      "license_evidence": "context_corpus_v1/manifest.json: huatuo26m-lite license apache-2.0",
+      "domain": "dialog",
+      "access": "本地 pool.jsonl.gz，仅 huatuo 未选文档，严格限 3M 字",
+      "boundary": "医患问答两轮；按 Codex 要求控量，不扩医患隐私",
+      "budget": 3000000,
+      "sub_sources": [
+        "huatuo26m-lite"
+      ]
+    },
+    {
+      "name": "v1pool-short",
+      "kind": "v1pool",
+      "repo": "context_corpus_v1 (local frozen pool)",
+      "url": "/home/kk/.cache/lueying-train/context_corpus_v1/work/pool.jsonl.gz",
+      "license": "mit",
+      "license_evidence": "context_corpus_v1/manifest.json: lccc-short license mit",
+      "domain": "short",
+      "access": "本地 pool.jsonl.gz，仅 lccc-short 未选文档",
+      "boundary": "单条真实话轮，原样保留",
+      "budget": 3000000,
+      "sub_sources": [
+        "lccc-short"
+      ]
+    },
+    {
+      "name": "industry-zh",
+      "kind": "industry_gz",
+      "repo": "BAAI/IndustryCorpus",
+      "url": "https://huggingface.co/datasets/BAAI/IndustryCorpus",
+      "license": "apache-2.0",
+      "license_evidence": "dataset card: license: apache-2.0",
+      "domain": "writing",
+      "access": "IndustryCorpus/zh/{cat}/rank_{n}.jsonl.gz 前 5MB（HTTP Range + gzip 流首前缀）",
+      "boundary": "每行一条行业长文；rank 与 PI-05B 所用 rank 不重合",
+      "budget": 70000000,
+      "prefix_bytes": 5242880,
+      "picks": [
+        [
+          "new",
+          1269
+        ],
+        [
+          "lit",
+          1243
+        ],
+        [
+          "tech",
+          1071
+        ],
+        [
+          "travel",
+          942
+        ],
+        [
+          "edu",
+          1155
+        ],
+        [
+          "film",
+          1136
+        ],
+        [
+          "med",
+          981
+        ],
+        [
+          "fin",
+          1208
+        ],
+        [
+          "agri",
+          1010
+        ],
+        [
+          "emo",
+          959
+        ],
+        [
+          "new",
+          1270
+        ],
+        [
+          "lit",
+          1244
+        ],
+        [
+          "tech",
+          1072
+        ],
+        [
+          "travel",
+          943
+        ],
+        [
+          "edu",
+          1156
+        ],
+        [
+          "film",
+          1137
+        ],
+        [
+          "med",
+          982
+        ],
+        [
+          "fin",
+          1209
+        ],
+        [
+          "agri",
+          1011
+        ],
+        [
+          "emo",
+          960
+        ],
+        [
+          "new",
+          1271
+        ],
+        [
+          "lit",
+          1245
+        ],
+        [
+          "tech",
+          1073
+        ],
+        [
+          "travel",
+          944
+        ],
+        [
+          "edu",
+          1157
+        ],
+        [
+          "film",
+          1138
+        ],
+        [
+          "med",
+          983
+        ],
+        [
+          "fin",
+          1210
+        ],
+        [
+          "agri",
+          1012
+        ],
+        [
+          "emo",
+          961
+        ],
+        [
+          "new",
+          1272
+        ],
+        [
+          "lit",
+          1246
+        ],
+        [
+          "tech",
+          1074
+        ],
+        [
+          "travel",
+          945
+        ],
+        [
+          "edu",
+          1158
+        ],
+        [
+          "film",
+          1139
+        ],
+        [
+          "med",
+          984
+        ],
+        [
+          "fin",
+          1211
+        ],
+        [
+          "agri",
+          1013
+        ],
+        [
+          "emo",
+          962
+        ],
+        [
+          "new",
+          1273
+        ],
+        [
+          "lit",
+          1247
+        ],
+        [
+          "tech",
+          1075
+        ],
+        [
+          "travel",
+          946
+        ],
+        [
+          "edu",
+          1159
+        ],
+        [
+          "film",
+          1140
+        ],
+        [
+          "med",
+          985
+        ],
+        [
+          "fin",
+          1212
+        ],
+        [
+          "agri",
+          1014
+        ],
+        [
+          "emo",
+          963
+        ]
+      ]
+    },
+    {
+      "name": "zhihu-qa",
+      "kind": "zhihu_zst",
+      "repo": "KrisTHL181/zhihu-qa",
+      "url": "https://huggingface.co/datasets/KrisTHL181/zhihu-qa",
+      "license": "odc-by",
+      "license_evidence": "dataset card: license: odc-by",
+      "domain": "writing",
+      "access": "shards/part-{n:06d}.jsonl.zst 前 8MB（HTTP Range + zstd 流首前缀）",
+      "boundary": "每行一条知乎长答（content 字段）；shard 11 起，避开 PI-05B 的 1-10",
+      "budget": 36000000,
+      "prefix_bytes": 8388608,
+      "shards": [
+        11,
+        21,
+        31,
+        41,
+        51,
+        61,
+        71,
+        81,
+        91,
+        15,
+        25,
+        35,
+        45,
+        55,
+        65,
+        75,
+        85,
+        93
+      ]
+    },
+    {
+      "name": "fineweb-2-cmn",
+      "kind": "hf_parquet",
+      "repo": "HuggingFaceFW/fineweb-2",
+      "url": "https://huggingface.co/datasets/HuggingFaceFW/fineweb-2",
+      "license": "odc-by",
+      "license_evidence": "dataset card: license: odc-by",
+      "domain": "writing",
+      "access": "data/cmn_Hani/train/000_00000.parquet 指定行组（HTTP Range parquet 随机读，仅 text 列）",
+      "boundary": "每行一篇 CommonCrawl cmn_Hani 文档；行组跨文件均匀取，避免只取一个 crawl 段",
+      "budget": 30000000,
+      "parquet": "data/cmn_Hani/train/000_00000.parquet",
+      "row_groups": [
+        0,
+        40,
+        80,
+        120,
+        160,
+        200,
+        240,
+        280,
+        320,
+        360,
+        400,
+        440,
+        480,
+        520,
+        560,
+        600,
+        640,
+        680,
+        720,
+        760,
+        800,
+        840,
+        880,
+        920,
+        960,
+        1000,
+        1040,
+        1080,
+        1120,
+        1160,
+        1200,
+        1240,
+        1280,
+        1320,
+        1360,
+        1400,
+        1440,
+        1480,
+        1520,
+        1560,
+        1600,
+        1640,
+        1680,
+        1720,
+        1760,
+        1800,
+        1840,
+        1880,
+        1920,
+        1960
+      ]
+    },
+    {
+      "name": "mc4-zh",
+      "kind": "mc4_gz",
+      "repo": "allenai/c4",
+      "url": "https://huggingface.co/datasets/allenai/c4",
+      "license": "odc-by",
+      "license_evidence": "dataset card: license: odc-by (multilingual mC4 zh)",
+      "domain": "writing",
+      "access": "multilingual/c4-zh.tfrecord-{n:05d}-of-01024.json.gz 前 3MB（HTTP Range + gzip 流首前缀）",
+      "boundary": "每行一篇 mC4 中文网页文本；作为写作域合规替补，清洗后使用",
+      "budget": 8000000,
+      "prefix_bytes": 3145728,
+      "shards": [
+        0,
+        50,
+        100,
+        150,
+        200,
+        250,
+        300,
+        350,
+        400,
+        450,
+        500,
+        550,
+        600,
+        650,
+        700,
+        750,
+        800,
+        850,
+        900,
+        950,
+        1000,
+        25,
+        75,
+        125,
+        175
+      ]
+    },
+    {
+      "name": "lccc",
+      "kind": "lccc",
+      "repo": "silver/lccc",
+      "url": "https://huggingface.co/datasets/silver/lccc",
+      "license": "mit",
+      "license_evidence": "dataset card: license: mit（LCCC/Weibo 对话）",
+      "domain": "dialog",
+      "access": "lccc_base_train.jsonl.gz 本地 HF 缓存整文件；从 idx=1,200,000 起，按 idx%5 分对话池/短句池",
+      "boundary": "每行一段真实多轮对话；非 5 的倍数进对话池，5 的倍数进短句池（两池严格互斥）",
+      "budget": 75000000,
+      "budget_short": 20000000,
+      "start_index": 1200000
+    },
+    {
+      "name": "industry-short",
+      "kind": "industry_short_gz",
+      "repo": "BAAI/IndustryCorpus",
+      "url": "https://huggingface.co/datasets/BAAI/IndustryCorpus",
+      "license": "apache-2.0",
+      "license_evidence": "dataset card: license: apache-2.0",
+      "domain": "short",
+      "access": "IndustryCorpus/zh/{cat}/rank_{n}.jsonl.gz 前 5MB；整篇文档只切真实句子片段（8-64 字），不拼长文",
+      "boundary": "独立文档的真实短片段；父文档只进 short 池，绝不进写作池",
+      "budget": 12000000,
+      "prefix_bytes": 5242880,
+      "picks": [
+        [
+          "new",
+          1280
+        ],
+        [
+          "tech",
+          1085
+        ],
+        [
+          "travel",
+          950
+        ],
+        [
+          "edu",
+          1170
+        ],
+        [
+          "film",
+          1145
+        ],
+        [
+          "med",
+          995
+        ],
+        [
+          "fin",
+          1225
+        ],
+        [
+          "agri",
+          1015
+        ],
+        [
+          "emo",
+          966
+        ],
+        [
+          "lit",
+          1255
+        ],
+        [
+          "new",
+          1281
+        ],
+        [
+          "tech",
+          1086
+        ],
+        [
+          "travel",
+          951
+        ],
+        [
+          "edu",
+          1171
+        ],
+        [
+          "film",
+          1146
+        ]
+      ]
+    },
+    {
+      "name": "wikipedia-zh-ood",
+      "kind": "hf_parquet",
+      "repo": "wikimedia/wikipedia",
+      "url": "https://huggingface.co/datasets/wikimedia/wikipedia",
+      "license": "cc-by-sa-3.0",
+      "license_evidence": "dataset card: license: cc-by-sa-3.0 / gfdl（Wikipedia zh dump）",
+      "domain": "ood",
+      "access": "20231101.zh/train-00000-of-00006.parquet 指定行组（HTTP Range parquet 随机读，仅 text 列）",
+      "boundary": "百科条目；只作为 192M 之外的域外留出，绝不进入 lm_train/rank/edit/replay",
+      "budget": 3000000,
+      "parquet": "20231101.zh/train-00000-of-00006.parquet",
+      "row_groups": [
+        0,
+        10,
+        20,
+        30,
+        40,
+        50,
+        60,
+        70,
+        80,
+        90,
+        100,
+        110,
+        120,
+        130,
+        140,
+        150,
+        160,
+        170,
+        180,
+        190,
+        200,
+        210,
+        220,
+        225
+      ]
+    }
+  ]
+}

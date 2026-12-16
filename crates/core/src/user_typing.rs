@@ -116,6 +116,44 @@ impl Typing {
             .bump(now);
     }
 
+    /// 撤回一次字面原文选择:与 [`Self::learn_literal`] 对称,计数归零时删条目。
+    pub(crate) fn withdraw_literal(&mut self, key: &str, action: &str, now: u64) -> bool {
+        let slot = (key.to_string(), action.to_string());
+        let Some(stat) = self.literal.get(&slot) else {
+            return false;
+        };
+        let effective = stat.effective(now);
+        if effective <= 1 {
+            self.literal.remove(&slot);
+        } else if let Some(stat) = self.literal.get_mut(&slot) {
+            *stat = Weekly {
+                count: effective - 1,
+                ts: now,
+            };
+        }
+        true
+    }
+
+    /// 撤回一次模糊组习惯:只减计数,保留已见过的左邻(另一条提交的贡献不能替它作证)。
+    pub(crate) fn withdraw_groups(&mut self, mask: u8, now: u64) -> bool {
+        let mut changed = false;
+        for (index, habit) in self.groups.iter_mut().enumerate() {
+            if mask & (1 << index) == 0 {
+                continue;
+            }
+            let effective = habit.stat.effective(now);
+            if effective == 0 {
+                continue;
+            }
+            habit.stat = Weekly {
+                count: effective - 1,
+                ts: now,
+            };
+            changed = true;
+        }
+        changed
+    }
+
     pub(crate) fn literal_picks(&self, key: &str, action: &str, now: u64) -> u32 {
         self.literal
             .get(&(key.to_string(), action.to_string()))

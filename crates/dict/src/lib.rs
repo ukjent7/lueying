@@ -8,6 +8,7 @@
 //! 该字节区间的视图;文本加载先在内存里物化成同样的布局再走同一条查询路径。
 //! 因此启动只需映射,不解析、不分配 per-entry 的 String。
 
+pub mod conditional;
 pub mod gram;
 pub mod lib3;
 pub mod readings;
@@ -36,6 +37,22 @@ pub(crate) fn enable_probe() {
 pub fn old_lookup() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LUEYING_OLD_LOOKUP").is_some())
+}
+
+/// 单字分块 Bloom 存在位:`key` 对应的字下标与两位掩码。
+///
+/// `BITS` 是位图总位数(2 的幂)。字下标取 `key` 的低 `log2(BITS)` 位,掩码的两位
+/// 分别取 `key` 的最低 6 位与最高 6 位,所以两次置位必然落在同一个 `u64` 里,
+/// 一次取字就能判定;块小到单个 64 位字,是分块 Bloom 的极端形态(思想见
+/// Lang et al., *Performance-Optimal Filtering*, VLDB 2019, §3.1,把 k 次探测
+/// 限制在同一块内以换取局部性)。两位索引重合时掩码只剩一位,公式不变。
+#[inline(always)]
+pub(crate) fn presence_slot<const BITS: usize>(key: u32) -> (usize, u64) {
+    debug_assert!(BITS.is_power_of_two() && BITS >= 64);
+    let word = (key as usize & (BITS - 1)) / 64;
+    // `>> 26` 恰是 u32 的高 6 位,与 `& 63` 一起覆盖键的两端。
+    let mask = (1u64 << (key & 63)) | (1u64 << (key >> (u32::BITS - u64::BITS.ilog2())));
+    (word, mask)
 }
 
 use std::collections::HashMap;
@@ -640,5 +657,35 @@ impl Dictionary {
         *self
             .total
             .get_or_init(|| self.iter().map(|e| e.freq.max(1)).sum())
+    }
+}
+
+#[cfg(test)]
+mod presence_tests {
+    use super::presence_slot;
+
+    /// 两位分别来自最低 6 位与最高 6 位,块由中间位决定。
+    #[test]
+    fn presence_slot_uses_both_key_ends() {
+        const BITS: usize = 1 << 23;
+        let key = 0x1234_5678u32;
+        let (word, mask) = presence_slot::<BITS>(key);
+        assert_eq!(word, (key as usize & (BITS - 1)) / 64);
+        assert_eq!(mask, (1u64 << (key & 63)) | (1u64 << (key >> 26)));
+        assert_eq!(mask.count_ones(), 2);
+
+        // 只翻高 6 位里的最低位:字不变,第二位变。
+        let (same_word, other) = presence_slot::<BITS>(key ^ (1 << 26));
+        assert_eq!(same_word, word);
+        assert_ne!(other, mask);
+
+        // 低 6 位与高 6 位相同:两个索引重合,掩码只剩一位。
+        let coincident = (5u32 << 26) | 5;
+        let (_, single) = presence_slot::<BITS>(coincident);
+        assert_eq!(single, 1 << 5);
+        assert_eq!(single.count_ones(), 1);
+
+        // 空键落在第 0 字的第 0 位。
+        assert_eq!(presence_slot::<BITS>(0), (0, 1));
     }
 }

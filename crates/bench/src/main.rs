@@ -10,6 +10,8 @@ mod bench;
 #[cfg(feature = "product-e2e")]
 mod consent;
 mod conversion;
+mod dump_train_data;
+mod edit_eval;
 mod extensions;
 #[cfg(feature = "product-e2e")]
 mod extwasm;
@@ -18,6 +20,7 @@ mod import_typing;
 mod latency;
 mod learn_sim;
 mod learning;
+mod memory_eval;
 #[cfg(feature = "product-e2e")]
 mod metrics;
 mod modules;
@@ -31,6 +34,7 @@ mod predict;
 #[cfg(test)]
 mod property_tests;
 mod quick;
+mod rank_eval;
 mod render;
 mod rerank;
 mod scenarios;
@@ -133,6 +137,9 @@ lueying-bench: 拼音引擎的 E2E 与基准运行器
   conversion --dict <主词典> --corpus <语料.tsv> [--gram <搭配表>] [--rerank-dir <模型目录>] [--limit N]   转换准确率分组(有/无上文,词/短语/整句)
   noise --dict <主词典> --corpus <干净全拼语料.tsv> [--gram <搭配表>] [--rerank-dir <模型目录>] [--per-group N]   路线 3 噪声套件(模糊/邻键/转置/中英混合)
   personalize --dict <主词典> --test <语料.tsv> [--train <语料.tsv>] --rerank-dir <模型目录> [--gram <搭配表>] [--repeats N]   时间序 flat/primed 个性化
+  memory-shadow [--out <Markdown 报告>]   长期记忆 A~F 影子矩阵与反污染硬门禁(合成夹具,不读生产输入)
+  edit-eval [--out <JSON>]   统一条件 AR 续文 vs 双向编辑评测门禁(合成夹具,不读个人记忆)
+  dump-train-data --mode <phase6|phase8> --corpus <语料> --dict <主词典> --out <目录> [--gram <搭配表>] [--ar-model <模型>] [--exclude <测试集>]   导出 Phase 6/8 训练数据包
   predict --dict <主词典> --test <语料.tsv> [--train <语料.tsv>]... [--limit N]   上屏后联想命中与按键节省模拟
   import-typing <记录目录> [--out <文件>]   打字记录合成 eval-user-* 语料(见 lueying-core 的 typing_log)
 
@@ -182,7 +189,11 @@ fn main() {
         std::process::exit(2);
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        print!("{USAGE}");
+        if args.get(1).map(String::as_str) == Some("rank-eval") {
+            print!("{}", rank_eval::USAGE);
+        } else {
+            print!("{USAGE}");
+        }
         return;
     }
     if args.iter().any(|a| a == "--accuracy-smoke") {
@@ -195,9 +206,13 @@ fn main() {
         std::process::exit(i32::from(failures > 0));
     }
     // 子命令分发:名字 → 入口,一行一个。
-    let commands: [(&str, Command); 12] = [
+    let commands: [(&str, Command); 18] = [
         ("import-typing", import_typing::run),
         ("learn-sim", learn_sim::run),
+        ("memory-shadow", memory_eval::run),
+        ("edit-eval", edit_eval::run),
+        ("rank-eval", rank_eval::run),
+        ("dump-train-data", dump_train_data::run),
         ("personal", personal::run),
         ("conversion", conversion::run),
         ("personalize", personalize::run),
@@ -207,6 +222,8 @@ fn main() {
         ("latency", latency::run),
         ("latency-probe", latency::probe),
         ("keys", latency::keys),
+        ("latency-suite", latency::suite),
+        ("decode-dump", latency::decode_dump),
         ("prefix", latency::prefix),
     ];
     if let Some(&(_, run)) = commands
@@ -488,7 +505,7 @@ fn main() {
             ];
             let hits = pairs
                 .iter()
-                .filter(|(context, word)| g.score(context, word, false) > 0.0)
+                .filter(|(context, word)| g.attests_pair(context, word))
                 .count();
             if hits == 0 {
                 failures += 1;

@@ -3,21 +3,75 @@
 //! `Engine` 的类型和字段留在 crate 根,这里放不涉及按键状态机的 inherent
 //! impl;根模块的私有字段对子模块可见,不需要为了拆文件放宽公开 API。
 
+use lueying_ranking::{CandidatePool, PoolRevision};
+
 use super::*;
 
-const RECENT_PICK_PAGE_LIMIT: usize = 5;
+/// 兼容旧名:隐私状态现在有三态,`Unknown` 同样 fail-closed。
+pub use lueying_memory::access::PrivacyState as PrivacyMode;
+pub use lueying_memory::access::{LearningMode, MemoryAccess, MemoryPolicyInput, PrivacyState};
 
 /// 一次单阶段决策实际落地的两半:摘掉几条、是否重排。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg(any(test, feature = "bench-api"))]
 pub struct Applied {
     pub removed: usize,
     pub reordered: bool,
+}
+
+/// 宿主补报上下文时的落地时机。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContextUpdateMode {
+    /// 当前没有候选交互时可以立刻重算;已经翻页/高亮时只影响后续输入。
+    RefreshImmediately,
+    /// 只更新上下文,下一次按键重算时使用。
+    ForNextInput,
+    /// 第一次发布前补齐;已经发布过候选就只留给后续输入。
+    BeforeFirstPublish,
+}
+
+/// 一次上下文更新的落地结果。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ContextUpdate {
+    /// 宿主上下文是否被接受(私密状态或过期版本可能拒绝)。
+    pub applied: bool,
+    /// 是否立即重算了当前候选。
+    pub refreshed: bool,
+}
+
+/// 进程内共享的空个人词库。个人数据不可暴露时,所有读取路径都改读这份视图。
+///
+/// 只读:写入路径仍然只碰 `Engine::user`,这里不会因为任何输入而变化。
+/// 共用一份而不是每次新建,是为了让解码器的词库修订号在受限状态内保持稳定。
+pub(crate) fn empty_user() -> SharedUser {
+    static EMPTY: std::sync::OnceLock<SharedUser> = std::sync::OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(RwLock::new(UserDict::new()))))
+}
+
+/// 左文只保留末尾 `CONTEXT_KEEP` 字。
+fn truncate_left(text: &mut String) {
+    let excess = text.chars().count().saturating_sub(CONTEXT_KEEP);
+    if excess > 0 {
+        let cut = text
+            .char_indices()
+            .nth(excess)
+            .map_or(text.len(), |(at, _)| at);
+        text.replace_range(..cut, "");
+    }
+}
+
+/// 局部提交片段也只保留末尾 `CONTEXT_KEEP` 字;更早的内容宿主已经能读回。
+fn truncate_tail(text: &str) -> String {
+    let mut out = text.to_string();
+    truncate_left(&mut out);
+    out
 }
 
 /// 把 `order` 落到它点名的槽位上:`sorted(order)[i]` 最终装 `order[i]`。
 ///
 /// 先建逆置换再按环搬移,每个槽位只碰一次;旧实现的 `position` 扫描在
 /// 候选多、排列长时是平方级。
+#[cfg(any(test, feature = "bench-api"))]
 fn apply_permutation(cands: &mut [Candidate], order: &[usize]) {
     let mut slots = order.to_vec();
     slots.sort_unstable();
@@ -55,6 +109,7 @@ fn apply_permutation(cands: &mut [Candidate], order: &[usize]) {
 ///
 /// 对表目标固定为「先重排、再按身份删除」:原序搬移只影响 `order` 点名的槽位,
 /// 未点名的候选原位不动;删掉的是被点名的候选本身,不是它重排后所在的槽位。
+#[cfg(any(test, feature = "bench-api"))]
 fn decision_order(count: usize, order: &[usize], removed: &[usize]) -> Vec<usize> {
     let mut slots = order.to_vec();
     slots.sort_unstable();
@@ -79,6 +134,8 @@ fn decision_order(count: usize, order: &[usize], removed: &[usize]) -> Vec<usize
 
 impl Engine {
     pub fn new(dict: std::sync::Arc<Dictionary>, cfg: Config) -> Self {
+        let expose_new_memory = cfg.expose_new_memory;
+        let long_term_rollout = cfg.long_term_rollout;
         Self {
             dict,
             gram: None,
@@ -92,22 +149,51 @@ impl Engine {
             comp_committed: false,
             phrase: None,
             cands: Vec::new(),
-            sentence_summary_window: 0,
+            hidden: Vec::new(),
+            hidden_reasons: Vec::new(),
+            frame: None,
+            rank_frame: None,
+            commit_summary: None,
             hl: 0,
             page: 0,
             dq_open: false,
             sq_open: false,
             after_digit: false,
             context: String::new(),
+            surrounding: lueying_ranking::SurroundingContext::default(),
+            committed_prefix: String::new(),
+            anchor_revision: 0,
+            right_context_used: false,
+            privacy: PrivacyState::Normal,
+            access: MemoryAccess::normal(),
+            memory_snapshots: memory_view::MemorySnapshotSlot::default(),
+            expose_new_memory,
+            long_term_rollout,
             context_handled: 0,
             quick_handled: 0,
             last_word: None,
             last_commit: None,
             last_pick: None,
+            commit_mode: commit_intent::CommitExecutionMode::Immediate,
+            commits: lueying_memory::transaction::CommitLedger::new(),
+            continuity: lueying_memory::provenance::ContinuityChain::new(0),
+            provenance: lueying_memory::provenance::ProvenanceLedger::new(),
+            last_applied_commit: None,
+            latest_commit_id: None,
+            commit_scope: lueying_memory::provenance::CommitScope::default(),
+            revoked_commits: Vec::new(),
+            commit_handled: 0,
+            pending_commits: Vec::new(),
+            unbound_output_commits: Vec::new(),
+            identity: lueying_memory::event::IdentitySource::new(),
+            composition_id: None,
+            composition_ordinal: 0,
             host: String::new(),
             transition_handled: 0,
             now: None,
             rev: 0,
+            trace: None,
+            word_mask: None,
             modules: Arc::new(module::Modules::new()),
             scheme: Arc::new(scheme::FullPinyin),
             action: None,
@@ -121,14 +207,9 @@ impl Engine {
         self
     }
 
-    /// Keep one ordinary representative per near-identical exact long sentence in the opening window.
-    pub fn with_sentence_summary(mut self, window: usize) -> Self {
-        self.sentence_summary_window = window;
-        self
-    }
-
     /// 挂上输入方案(链式构造)。默认全拼。
     pub fn with_scheme(mut self, scheme: Arc<dyn scheme::Scheme>) -> Self {
+        self.charts.invalidate();
         self.scheme = scheme;
         self
     }
@@ -138,6 +219,7 @@ impl Engine {
         if self.scheme.manifest().id == scheme.manifest().id {
             return;
         }
+        self.charts.invalidate();
         self.scheme = scheme;
         self.last_pick = None;
         if self.comp.is_some() {
@@ -147,12 +229,14 @@ impl Engine {
 
     /// 挂上语言模型(链式构造;Server 启动时按文件是否存在决定)。
     pub fn with_gram(mut self, gram: std::sync::Arc<Gram>) -> Self {
+        self.charts.invalidate();
         self.gram = Some(gram);
         self
     }
 
     /// 与其他会话共用用户词库(链式构造;Server 里所有宿主共用一份)。
     pub fn with_user(mut self, user: SharedUser) -> Self {
+        self.charts.invalidate();
         self.user = user;
         self
     }
@@ -163,21 +247,220 @@ impl Engine {
     }
 
     /// 私密字段里关掉用户词库/自动造词学习。切回普通字段时恢复。
+    ///
+    /// `Unknown` / `Private` 下即使调用方传 `true` 也不能重新打开写入;
+    /// 必须先切回普通范围,再按用户/应用配置恢复。
     pub fn set_learning(&mut self, enabled: bool) {
-        if self.learning != enabled {
-            self.learning = enabled;
-            // 私密/普通字段切换:前一段文本、引号配对和词序都不能带进新字段。
-            self.update_host_context(None);
-            self.phrase = None;
+        self.assign_learning(enabled && !self.privacy.is_restricted());
+        self.refresh_access(self.privacy);
+    }
+
+    /// 当前私密状态。私密状态下不得采集、保留或查询任何正文。
+    pub fn privacy_mode(&self) -> PrivacyState {
+        self.privacy
+    }
+
+    /// 当前统一求值后的有效权限。采集/暴露/持久化路径应读取这里。
+    pub fn memory_access(&self) -> MemoryAccess {
+        self.access
+    }
+
+    /// 个人数据能否被读取。解码、置顶、模块与联想都必须先经过它。
+    pub(crate) fn can_expose_personal(&self) -> bool {
+        self.access.can_expose
+    }
+
+    /// 本次重算使用的个人数据只读视图。
+    ///
+    /// `can_expose` 为真时就是共享用户词库(普通模式行为不变);私密、未知或
+    /// 显式关闭暴露时返回进程内共享的空词库,解码、置顶、原串记忆、近期选择、
+    /// 模糊组习惯与所有扩展模块因此都是零个人命中、零置顶、零个人加分。
+    ///
+    /// 返回共享句柄而不是 `&UserDict`:调用方紧接着还要独占 `charts` 重算,
+    /// 借用 `&self` 会把两段生命周期绑在一起。
+    pub(crate) fn effective_user_for_read(&self) -> SharedUser {
+        if self.can_expose_personal() {
+            Arc::clone(&self.user)
+        } else {
+            empty_user()
+        }
+    }
+
+    /// 当前隐私状态;与 [`Self::privacy_mode`] 同义,便于按新命名读取。
+    pub fn privacy_state(&self) -> PrivacyState {
+        self.privacy
+    }
+
+    /// 有效用户词库的版本号,供发布前帧识别「个人记忆已变」。
+    ///
+    /// 私密/未知范围下读到的是空词库(版本 0),与解码看到的个人命中一致。
+    pub(crate) fn memory_revision(&self) -> MemoryRevision {
+        let shared = self.effective_user_for_read();
+        let user = shared
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        MemoryRevision(user.revision())
+    }
+
+    /// 最近上屏且仍然紧邻当前左文的词。
+    ///
+    /// 宿主原文可能已经把本组合的局部提交算进去;词级转移与模型上下文
+    /// (会话快照、发布前帧)都必须看到同一个结论。
+    pub(crate) fn adjacent_word(&self) -> Option<String> {
+        self.last_word
+            .as_deref()
+            .filter(|word| !word.is_empty() && self.context.ends_with(word))
+            .or_else(|| {
+                self.last_commit
+                    .as_ref()
+                    .filter(|anchor| anchor.matches_tail(&self.context))
+                    .map(|anchor| anchor.word())
+            })
+            .map(str::to_owned)
+    }
+
+    /// 显式切换私密状态。私密/未知时立即丢弃双侧正文与局部提交锚点;
+    /// 恢复普通状态只解除限制,是否学习仍由 [`Self::set_learning`] 决定。
+    pub fn set_privacy_mode(&mut self, mode: PrivacyState) {
+        if self.privacy == mode {
+            return;
+        }
+        let previous = self.privacy;
+        self.apply_privacy_mode(mode);
+        self.refresh_access(previous);
+    }
+
+    /// 兼容旧布尔接口:`true` 等同 `Private`,`false` 等同 `Normal`。
+    pub fn set_private(&mut self, private: bool) {
+        self.set_privacy_mode(if private {
+            PrivacyState::Private
+        } else {
+            PrivacyState::Normal
+        });
+    }
+
+    /// 按统一策略计算并落地有效权限。
+    ///
+    /// 应用级禁学只能收紧用户配置;普通 Context 回报通过这里重算时,
+    /// 不会把禁学覆盖回可学习状态。隐私状态切到 `Private` / `Unknown`
+    /// 会清空双侧宿主上下文并递增 `privacy_generation`。
+    pub fn apply_memory_policy(&mut self, input: &MemoryPolicyInput) -> MemoryAccess {
+        let previous = self.privacy;
+        let input = MemoryPolicyInput {
+            last_privacy: previous,
+            privacy_generation: self.access.privacy_generation,
+            ..*input
+        };
+        let access = MemoryAccess::evaluate(&input);
+        if self.privacy != access.privacy {
+            self.apply_privacy_mode(access.privacy);
+        }
+        self.assign_learning(access.learning != LearningMode::Disabled);
+        self.adopt_access(access);
+        access
+    }
+
+    /// 落地一次权限求值的结果。
+    ///
+    /// 个人数据可见性一变,前缀图与词命中缓存必须整体作废:否则私密输入会
+    /// 复用普通输入的命中/置顶,切回普通范围时又会把空视图的缓存带回来。
+    /// 已经起了组合就当场重算,不让旧候选留在屏幕上。
+    fn adopt_access(&mut self, access: MemoryAccess) {
+        let exposure_changed = self.access.can_expose != access.can_expose;
+        let generation_changed = self.access.privacy_generation != access.privacy_generation;
+        self.access = access;
+        if generation_changed {
+            // 隐私代次推进:断链,并丢弃旧代次的待确认提交(共享用户词库不等待 ACK)。
+            self.continuity.observe_privacy(access.privacy_generation);
+            self.revoke_commits_for_privacy(access.privacy_generation);
+        }
+        if exposure_changed {
+            self.charts.invalidate();
             if self.comp.is_some() {
                 self.refresh_candidates();
             }
         }
     }
 
+    /// 只改学习开关;隐私状态由 [`Self::apply_privacy_mode`] 决定。
+    fn assign_learning(&mut self, enabled: bool) {
+        if self.learning == enabled {
+            return;
+        }
+        self.learning = enabled;
+        // 关闭学习只影响词库/记忆写入;是否禁止采集正文由
+        // `apply_privacy_mode` 单独决定。两者都切换时才丢弃前一段文本。
+        self.update_host_context(None);
+        self.phrase = None;
+        if self.comp.is_some() {
+            self.refresh_candidates();
+        }
+    }
+
+    /// 落地隐私状态并清空与旧状态绑定的正文/锚点。
+    fn apply_privacy_mode(&mut self, mode: PrivacyState) {
+        if self.privacy == mode {
+            return;
+        }
+        self.privacy = mode;
+        match mode {
+            PrivacyState::Private | PrivacyState::Unknown => {
+                self.learning = false;
+                self.committed_prefix.clear();
+                self.surrounding.clear_for_private();
+                self.context.clear();
+                self.break_word_context();
+                // 隐私切换必须断链:不能用隐私前/后的片段互相佐证,也绝不
+                // 因为跨过隐私边界而生成负反馈。
+                self.break_continuity(lueying_memory::provenance::ChainBreak::PrivacyChanged);
+                // 待确认的分段造词与误选判定也属于上一个输入范围的个人历史。
+                self.phrase = None;
+                self.last_pick = None;
+                self.right_context_used = false;
+                self.bump_anchor();
+            }
+            PrivacyState::Normal => {
+                self.surrounding.private = false;
+            }
+        }
+        self.invalidate_attested_context(false);
+    }
+
+    /// 重新求值引擎自身的权限;`previous` 用于判断隐私代次是否需要递增。
+    fn refresh_access(&mut self, previous: PrivacyState) {
+        let input = MemoryPolicyInput {
+            user_learning: if self.learning {
+                LearningMode::Persistent
+            } else {
+                LearningMode::Disabled
+            },
+            app_learning: None,
+            privacy: self.privacy,
+            last_privacy: previous,
+            focused: true,
+            scope_authorized: true,
+            host_read_enabled: true,
+            capture_enabled: true,
+            expose_enabled: true,
+            neural_memory_enabled: true,
+            evaluation_enabled: true,
+            privacy_generation: self.access.privacy_generation,
+        };
+        let access = MemoryAccess::evaluate(&input);
+        self.adopt_access(access);
+    }
+
     /// 记录宿主 exe 名,供功能模块读取;空名表示未知宿主。
     pub fn set_host(&mut self, host: &str) {
-        self.host = host.trim().to_ascii_lowercase();
+        let next = host.trim().to_ascii_lowercase();
+        if self.host == next {
+            return;
+        }
+        self.host = next;
+        // 应用作用域变化:旧片段的归属链不能延伸到新宿主。
+        if !self.continuity.is_empty() {
+            self.break_continuity(lueying_memory::provenance::ChainBreak::ScopeChanged);
+        }
     }
 
     pub fn mode(&self) -> Mode {
@@ -206,6 +489,20 @@ impl Engine {
         self.comp.as_ref()
     }
 
+    /// 基准专用:丢掉前缀图后按整串冷重算,和逐键输入的末次结果走同一入口。
+    /// 产品构建不编译这个方法。
+    #[cfg(feature = "bench-api")]
+    #[doc(hidden)]
+    pub fn bench_cold_recompute(&mut self, raw: &str) {
+        self.charts.invalidate();
+        self.comp = Some(Composition {
+            raw: raw.into(),
+            cursor: raw.len(),
+            seg_spans: Vec::new(),
+        });
+        self.recompute();
+    }
+
     pub fn candidates(&self) -> Vec<String> {
         self.cands.iter().map(|c| c.text.clone()).collect()
     }
@@ -216,58 +513,119 @@ impl Engine {
         &self.cands
     }
 
-    fn refresh_candidates(&mut self) {
-        self.recompute();
-        self.publish_recent_pick();
+    /// 开启候选生命周期追踪。只对随后重算的组合生效;关闭时没有开销。
+    pub fn enable_trace(&mut self) {
+        self.trace = Some(crate::trace::Tracer::default());
     }
 
-    pub(crate) fn publish_recent_pick(&mut self) {
-        if !self.learning || self.hl != 0 || self.page != 0 {
+    /// 关闭追踪并丢弃报告。
+    pub fn disable_trace(&mut self) {
+        self.trace = None;
+    }
+
+    /// 当前输入的证据视图;还没有组合时为 `None`。
+    ///
+    /// 音节图与规范边界只建一次,英文判断、解码与纠错共用。候选池建立后的
+    /// 词典/英文命中信号在每次发布前补齐,供语言仲裁与诊断共用。
+    pub fn input_frame(&self) -> Option<&input_frame::InputFrame> {
+        self.frame.as_ref()
+    }
+
+    /// 当前候选的 `lueying-ranking` 视图。
+    ///
+    /// Phase 2 起生产发布直接消费这个池:已发布候选在前,发布器隐藏的组合
+    /// 整句在后。池版本与 [`Self::revision`] 同步,跨版本引用必须重新解析。
+    pub fn candidate_pool(&self) -> CandidatePool {
+        match self.frame.as_ref() {
+            Some(frame) => {
+                let mut view = frame.view();
+                view.revision = PoolRevision(self.rev);
+                crate::publication::pool_of(&self.cands, &self.hidden, &view)
+            }
+            None => CandidatePool::new(PoolRevision(self.rev)),
+        }
+    }
+
+    /// 唯一发布器隐藏的候选(组合整句预算、家族预算等)。不进入普通翻页,
+    /// 留给将来的「更多整句」入口与诊断。
+    pub fn hidden_candidates(&self) -> &[Candidate] {
+        &self.hidden
+    }
+
+    /// 与 [`Self::hidden_candidates`] 逐条对齐的隐藏理由。
+    pub fn hidden_reasons(&self) -> &[trace::LossReason] {
+        &self.hidden_reasons
+    }
+
+    /// 当前发布版本号。发布名单每次变化都推进。
+    pub fn publication_revision(&self) -> u64 {
+        self.rev
+    }
+
+    /// 当前追踪报告;未开启时为 `None`。
+    pub fn trace_report(&self) -> Option<&crate::trace::TraceReport> {
+        self.trace.as_ref().map(crate::trace::Tracer::report)
+    }
+
+    /// 目标文字在最近一次追踪里的归因结果。
+    pub fn trace_explain(&self, text: &str) -> Option<crate::trace::TargetTrace> {
+        self.trace
+            .as_ref()
+            .map(|trace| trace.report().explain(text))
+    }
+
+    /// 设置诊断用的整词屏蔽视图。只影响随后的解码,不修改词典与用户词库。
+    pub fn set_word_mask<I, S>(&mut self, words: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.word_mask = Some(Arc::new(mask::WordMask::new(words)));
+        self.charts.invalidate();
+        if self.comp.is_some() {
+            self.refresh_candidates();
+        }
+    }
+
+    /// 清掉整词屏蔽视图。
+    pub fn clear_word_mask(&mut self) {
+        if self.word_mask.take().is_none() {
             return;
         }
-        let Some(comp) = &self.comp else {
-            return;
-        };
-        let user = self.user.read().unwrap_or_else(|p| p.into_inner());
-        let Some(pick) = user.recent_pick(self.scheme.manifest().id, &comp.raw) else {
-            return;
-        };
-        let visible = self.page_size().clamp(1, RECENT_PICK_PAGE_LIMIT);
-        let existing = self.cands.iter().position(|cand| cand.matches_pick(pick));
-        if existing.is_some_and(|index| index < visible) {
+        self.charts.invalidate();
+        if self.comp.is_some() {
+            self.refresh_candidates();
+        }
+    }
+
+    fn refresh_candidates(&mut self) {
+        self.recompute();
+    }
+
+    /// 排序、剪枝或提升之后的再次发布。与 `recompute` 共用唯一发布器;
+    /// 已经隐藏的组合整句不会因为模型重排重新进入普通翻页列表。
+    #[cfg(any(test, feature = "bench-api"))]
+    pub(crate) fn republish(&mut self) {
+        if self.cands.is_empty() {
             return;
         }
-        let mut from = existing.unwrap_or(self.cands.len());
-        if existing.is_none() {
-            let level = user.level(&pick.key, &pick.word);
-            self.cands
-                .push(crate::lexicon::recall_pick(&self.dict, pick, level));
-        }
-        drop(user);
-        let movable = |cand: &Candidate| {
-            !cand.pinned
-                && !cand.attested_context
-                && !cand.learned_enough()
-                && !cand.quick
-                && !cand.no_learn
-                && !cand.verbatim_english
+        let Some(frame) = self.frame.as_ref() else {
+            return;
         };
-        if from >= visible
-            && let Some(to) = (1..visible.min(self.cands.len()))
-                .rev()
-                .find(|&index| movable(&self.cands[index]))
-        {
-            // 普通候选依次后移,受保护的槽位保持原样。
-            for index in (to..from).rev() {
-                if movable(&self.cands[index]) {
-                    self.cands.swap(index, from);
-                    from = index;
-                }
+        let mut view = frame.view();
+        view.revision = PoolRevision(self.rev);
+        let cands = std::mem::take(&mut self.cands);
+        let pool = candidate_pool::adapt_pool(&cands, &view);
+        let policy = crate::publication::publish_policy(&self.context, frame, &pool);
+        let published =
+            crate::publication::publish_legacy(&cands, &pool, &policy, self.cfg.page_size);
+        for (candidate, reason) in published.hidden.iter().zip(&published.hidden_reasons) {
+            if !self.hidden.iter().any(|known| known.text == candidate.text) {
+                self.hidden.push(candidate.clone());
+                self.hidden_reasons.push(*reason);
             }
         }
-        if from == 0 {
-            self.sync_spans();
-        }
+        self.cands = published.candidates;
     }
 
     /// 候选集合版本号。异步结果只在版本号未变时落地。
@@ -278,6 +636,10 @@ impl Engine {
     /// 候选集合发生变化:统一在这里推版本号,调用方只表达「变了」。
     pub(crate) fn bump_revision(&mut self) {
         self.rev = self.rev.wrapping_add(1);
+        // 输入证据的版本必须跟候选集合同步,候选池引用才能按版本校验。
+        if let Some(frame) = self.frame.as_mut() {
+            frame.revision = PoolRevision(self.rev);
+        }
     }
 
     /// 当前组合里是否已经上屏过分段词。
@@ -299,10 +661,13 @@ impl Engine {
     /// 测试也用它逐词评估；与 [`Self::predict_next`] 共用同一份用户词序。
     /// 先每个首字取一条最强的，再补齐其余词，避免 N 条建议挤在同一个开头。
     pub fn predict_after(&self, previous: &str, limit: usize) -> Vec<NextWord> {
-        if limit == 0 || previous.is_empty() {
+        // 个人词序也是个人数据:私密、未知或显式关闭暴露时一律不读,
+        // 联想命中为 0,词序本身仍原样留在本机。
+        if limit == 0 || previous.is_empty() || !self.can_expose_personal() {
             return Vec::new();
         }
-        let user = self.user.read().unwrap_or_else(|p| p.into_inner());
+        let user_shared = self.effective_user_for_read();
+        let user = user_shared.read().unwrap_or_else(|p| p.into_inner());
         let words = user.predict_next(Some(previous), limit.saturating_mul(4).max(limit));
         let mut out: Vec<NextWord> = Vec::with_capacity(limit);
         let mut firsts = std::collections::HashSet::new();
@@ -328,48 +693,174 @@ impl Engine {
         out
     }
 
-    /// 最近上屏的文本(最多 [`crate::CONTEXT_KEEP`] 字)。
+    /// 有效左文,最多 [`crate::CONTEXT_KEEP`] 字。只含左侧,右文另见
+    /// [`Self::right_context`]。
     pub fn context(&self) -> &str {
         &self.context
+    }
+
+    /// 宿主与局部提交合并后的双侧上下文。
+    pub fn surrounding_context(&self) -> &lueying_ranking::SurroundingContext {
+        &self.surrounding
+    }
+
+    /// 本帧的编辑意图(规格 5.8)。
+    ///
+    /// 宿主报回的意图优先:选区替换与非空右文的插入语义只能由宿主事实确定。
+    /// 只有宿主仍报「普通续写」而本会话确实有尚未被宿主读回的局部已提交片段时,
+    /// 才补上 [`lueying_ranking::EditIntent::LocalCompletion`]。这是纯读推导,
+    /// 不改写宿主上下文,也不会引起锚点反复递增。
+    pub fn edit_intent(&self) -> lueying_ranking::EditIntent {
+        match self.surrounding.edit_intent {
+            lueying_ranking::EditIntent::Continuation
+                if !self.committed_prefix.is_empty() && !self.privacy.is_restricted() =>
+            {
+                lueying_ranking::EditIntent::LocalCompletion
+            }
+            intent => intent,
+        }
+    }
+
+    /// 右侧正文;`None` 表示未知,`Some("")` 表示确认右侧为空。
+    pub fn right_context(&self) -> Option<&str> {
+        self.surrounding.right_text()
+    }
+
+    /// 右侧正文是否实际参与过最近一次重算。
+    pub fn right_context_used(&self) -> bool {
+        self.right_context_used
+    }
+
+    /// 上下文锚点版本;宿主文本、焦点或局部提交变化时递增。
+    pub fn anchor_revision(&self) -> u64 {
+        self.anchor_revision
+    }
+
+    /// 整体替换双侧上下文并立即刷新当前候选。
+    pub fn set_surrounding_context(&mut self, context: lueying_ranking::SurroundingContext) {
+        // 显式设置是权威替换:旧组合的局部提交片段不再续接到新左文后。
+        self.committed_prefix.clear();
+        let update =
+            self.update_surrounding_context(context, ContextUpdateMode::RefreshImmediately);
+        // 宿主左文可能与上一轮完全相同,但局部片段刚被清掉;有效左文仍需重算。
+        self.rebuild_effective_context();
+        if !update.refreshed && self.comp.is_some() && self.page == 0 && self.hl == 0 {
+            self.refresh_candidates();
+        }
+    }
+
+    /// 更新双侧上下文。宿主补报不得让已经展示的候选突然跳动,所以翻页或
+    /// 高亮之后只保存新上下文,留到下一次按键重算。
+    ///
+    /// 编辑意图(`ReplaceSelection` / `Insert` / `Continuation`)原样保留在
+    /// [`lueying_ranking::SurroundingContext`] 里;它变化时和左右文变化一样
+    /// 属于锚点变化,需要重算薄薄一层候选排序。
+    pub fn update_surrounding_context(
+        &mut self,
+        mut context: lueying_ranking::SurroundingContext,
+        mode: ContextUpdateMode,
+    ) -> ContextUpdate {
+        if self.privacy.is_restricted() && !context.private {
+            return ContextUpdate::default();
+        }
+        // 局部已上屏片段已经包含在宿主读回里:以锚点内容消除重复,并停止
+        // 继续追加;宿主读数从此成为该片段的权威来源。
+        if context.left.text().is_some_and(|left| {
+            !self.committed_prefix.is_empty() && left.ends_with(&self.committed_prefix)
+        }) {
+            self.committed_prefix.clear();
+        }
+        if context.private {
+            context.clear_for_private();
+            self.set_privacy_mode(PrivacyState::Private);
+        }
+        let epoch_changed = context.epoch != self.surrounding.epoch;
+        let anchor_changed = context.left != self.surrounding.left
+            || context.right != self.surrounding.right
+            || context.edit_intent != self.surrounding.edit_intent
+            || epoch_changed;
+        // 宿主报回的左文仍以本 IME 最后一次提交结尾时链继续;否则说明发生了
+        // 外部编辑/粘贴/跳转或宿主改写,断链且不生成任何长期负反馈。
+        if let Some(left) = context.left.text() {
+            self.continuity.verify_tail(left);
+        }
+        self.surrounding = context;
+        if epoch_changed {
+            self.committed_prefix.clear();
+        }
+        if anchor_changed {
+            self.bump_anchor();
+            self.rebuild_effective_context();
+        }
+        let interactive = self.page != 0 || self.hl != 0;
+        let refresh = self.comp.is_some()
+            && match mode {
+                ContextUpdateMode::RefreshImmediately => !interactive,
+                ContextUpdateMode::BeforeFirstPublish => self.cands.is_empty() && !interactive,
+                ContextUpdateMode::ForNextInput => false,
+            };
+        if refresh {
+            self.refresh_candidates();
+        } else if anchor_changed {
+            self.invalidate_attested_context(false);
+        }
+        ContextUpdate {
+            applied: true,
+            refreshed: refresh,
+        }
     }
 
     /// 用光标前文本替换上下文,只保留末尾 [`crate::CONTEXT_KEEP`] 字。
     ///
     /// TSF 在组合开始时上报左邻文本;它包含之前所有已上屏内容,因此可以整体替换。
+    /// 旧接口没有右文能力:右文保持未知。
     pub fn set_context(&mut self, text: &str) {
-        self.replace_context(text, true);
+        self.set_surrounding_context(lueying_ranking::SurroundingContext::left_only(text));
     }
 
     /// 宿主补报的左邻文本供下次重算使用。当前候选顺序与选词保持一致。
     /// 私密输入用 `None` 清空上下文与学习锚点。
     pub fn update_host_context(&mut self, text: Option<&str>) {
         if let Some(text) = text {
-            self.replace_context(text, false);
+            let context = lueying_ranking::SurroundingContext::left_only(text);
+            let _ = self.update_surrounding_context(context, ContextUpdateMode::ForNextInput);
         } else {
             self.reset_context();
             self.invalidate_attested_context(false);
         }
     }
 
-    fn replace_context(&mut self, text: &str, refresh_candidates: bool) {
-        self.context.clear();
-        self.push_context(text);
-        // 焦点切回后引号奇偶不能沿用上个文档;从左邻文本里未闭合的引号恢复,
-        // 已有开引号时下一对才按闭引号输出。
+    fn bump_anchor(&mut self) {
+        self.anchor_revision = self.anchor_revision.wrapping_add(1);
+    }
+
+    /// 把宿主左文与局部已上屏片段合成有效左文。
+    fn rebuild_effective_context(&mut self) {
+        if self.privacy.is_restricted() {
+            self.context.clear();
+            self.break_word_context();
+            self.right_context_used = false;
+            return;
+        }
+        let mut left = self.surrounding.left_text().to_string();
+        if !self.committed_prefix.is_empty() && !left.ends_with(&self.committed_prefix) {
+            left.push_str(&self.committed_prefix);
+        }
+        self.context = left;
+        truncate_left(&mut self.context);
+        self.committed_prefix = truncate_tail(&self.committed_prefix);
         let (dq_open, sq_open) = quote_state(&self.context);
         self.dq_open = dq_open;
         self.sq_open = sq_open;
-        // 光标跳走后,上一个词可能已经不在左邻;只有文本仍以它结尾才保留转移上下文。
-        self.retain_last_words(text);
-        // 光标左边是数字时,随后的半角句点更像小数点。
-        self.after_digit = ends_with_digit(text);
+        let left = self.context.clone();
+        self.retain_last_words(&left);
+        self.after_digit = ends_with_digit(&left);
         if self
             .last_commit
             .as_ref()
-            .is_some_and(|anchor| !anchor.matches_tail(text))
+            .is_some_and(|anchor| !anchor.matches_tail(&left))
         {
             self.last_commit = None;
-            self.invalidate_attested_context(refresh_candidates);
         }
     }
 
@@ -391,6 +882,12 @@ impl Engine {
     }
 
     fn reset_context(&mut self) {
+        self.committed_prefix.clear();
+        self.surrounding = lueying_ranking::SurroundingContext::default();
+        self.surrounding.private = self.privacy.is_restricted();
+        if self.privacy.is_restricted() {
+            self.surrounding.clear_for_private();
+        }
         self.context.clear();
         self.break_word_context();
         self.last_pick = None;
@@ -399,6 +896,8 @@ impl Engine {
         // 句首引号打成闭引号。
         self.dq_open = false;
         self.sq_open = false;
+        self.bump_anchor();
+        self.right_context_used = false;
     }
 
     pub(crate) fn break_word_context(&mut self) {
@@ -421,23 +920,24 @@ impl Engine {
         }
     }
 
+    /// 分段上屏后把文字追加到有效左文。宿主读回若已经包含这段文字,
+    /// 由 [`Self::update_surrounding_context`] 的锚点去重,不会重复。
     pub(crate) fn push_context(&mut self, text: &str) {
-        self.context.push_str(text);
-        let excess = self.context.chars().count().saturating_sub(CONTEXT_KEEP);
-        if excess > 0 {
-            let cut = self
-                .context
-                .char_indices()
-                .nth(excess)
-                .map_or(self.context.len(), |(at, _)| at);
-            self.context.replace_range(..cut, "");
+        if self.privacy.is_restricted() {
+            return;
         }
+        self.context.push_str(text);
+        self.committed_prefix.push_str(text);
+        truncate_left(&mut self.context);
+        self.committed_prefix = truncate_tail(&self.committed_prefix);
+        self.bump_anchor();
     }
 
     /// 把第 `index` 条候选移到首位并同步内联显示。
     ///
     /// 只换顺序,不增删候选;只有覆盖整个按键且没被用户跳过过的候选可以提升,
     /// 否则模型重排会把刚学到的负分立即抵消。成功返回 `true`。
+    #[cfg(any(test, feature = "bench-api"))]
     pub fn promote(&mut self, index: usize) -> bool {
         if index == 0 || index >= self.cands.len() {
             return false;
@@ -465,18 +965,16 @@ impl Engine {
             let cand = self.cands.remove(index);
             self.cands.insert(0, cand);
         }
-        // 摘要只清理当前页；页大小为 1 时不把变体推到下一页之后。
-        let summary_window = self.sentence_summary_window.min(self.cfg.page_size.max(1));
-        crate::sentence_summary::arrange(&mut self.cands, summary_window);
         self.hl = 0;
         self.page = 0;
-        self.publish_recent_pick();
-        self.sync_spans();
         self.bump_revision();
+        self.republish();
+        self.sync_spans();
         true
     }
 
     /// Reorder only the listed slots. Reject stale/invalid permutations before moving anything.
+    #[cfg(any(test, feature = "bench-api"))]
     pub fn reorder_candidates(&mut self, order: &[usize]) -> bool {
         if !self.reorderable(order) {
             return false;
@@ -485,6 +983,7 @@ impl Engine {
     }
 
     /// 重排前先校验:形状、页号、受保护候选与重复槽位一次看完。
+    #[cfg(any(test, feature = "bench-api"))]
     fn reorderable(&self, order: &[usize]) -> bool {
         if order.len() < 2 || order.is_sorted() || self.page != 0 || self.hl != 0 {
             return false;
@@ -510,18 +1009,53 @@ impl Engine {
     }
 
     /// 已通过 [`Self::reorderable`] 的搬移;这里只做逆置换定位与一次收尾。
+    #[cfg(any(test, feature = "bench-api"))]
     fn reorder_slots(&mut self, order: &[usize]) -> bool {
         if order.len() < 2 || order.is_sorted() {
             return false;
         }
         apply_permutation(&mut self.cands, order);
-        // 摘要只清理当前页；页大小为 1 时不把变体推到下一页之后。
-        let summary_window = self.sentence_summary_window.min(self.cfg.page_size.max(1));
-        crate::sentence_summary::arrange(&mut self.cands, summary_window);
-        self.publish_recent_pick();
-        self.sync_spans();
         self.bump_revision();
+        self.republish();
+        self.sync_spans();
         true
+    }
+
+    /// 带诊断追踪的同步重排落地:行为与 [`Self::apply_unified_decision`] 完全一致,
+    /// 只在追踪开启时额外记录准入窗口、剪枝与最终顺序。
+    #[cfg(any(test, feature = "bench-api"))]
+    pub fn apply_unified_decision_traced(
+        &mut self,
+        decision: &lueying_rerank::UnifiedDecision,
+    ) -> bool {
+        if self.trace.is_none() {
+            return self.apply_unified_decision(
+                &decision.order,
+                &decision.pruned,
+                decision.promote,
+            );
+        }
+        let texts: Vec<String> = self.cands.iter().map(|cand| cand.text.clone()).collect();
+        let changed =
+            self.apply_unified_decision(&decision.order, &decision.pruned, decision.promote);
+        if let Some(trace) = self.trace.as_mut() {
+            trace.model_decision(
+                &texts,
+                &decision.compared,
+                &decision.order,
+                &decision.pruned,
+            );
+            trace.published(&self.cands);
+        }
+        changed
+    }
+
+    /// 记录一次没有落地结果的同步重排状态(超时、未加载等),只影响诊断报告。
+    #[cfg(any(test, feature = "bench-api"))]
+    pub fn note_ranking_status(&mut self, status: crate::trace::ModelStatus) {
+        if let Some(trace) = self.trace.as_mut() {
+            trace.model_status(status);
+        }
     }
 
     /// Applies the unified zero-settle decision: reorder plus prune plus optional promote.
@@ -531,6 +1065,7 @@ impl Engine {
     /// [`Self::remove_candidates`], evaluated at each candidate's new position.
     /// Unlearned compositions stay available in the deep tail.
     /// Returns `true` when anything changed.
+    #[cfg(any(test, feature = "bench-api"))]
     pub fn apply_unified_decision(
         &mut self,
         order: &[usize],
@@ -568,7 +1103,6 @@ impl Engine {
             // `order` reads "post-reorder slot <- pre-reorder index", so the post-reorder
             // position of an original candidate is its rank inside `order`.
             let mut removals = Vec::with_capacity(pruned.len());
-            let mut folded = Vec::new();
             for &index in pruned {
                 let pos = order
                     .iter()
@@ -576,45 +1110,23 @@ impl Engine {
                     .map(|rank| slots[rank])
                     .unwrap_or(index);
                 if self.prunable(pos) {
-                    if crate::sentence_summary::unlearned_composition(&self.cands[pos]) {
-                        folded.push(pos);
-                    } else {
-                        removals.push(pos);
-                    }
+                    removals.push(pos);
                 }
             }
             removals.sort_unstable();
             removals.dedup();
-            folded.sort_unstable();
-            let compact = |slot| slot - removals.partition_point(|&removed| removed < slot);
-            let ranked: Vec<_> = slots
-                .into_iter()
-                .filter(|slot| {
-                    removals.binary_search(slot).is_err() && folded.binary_search(slot).is_err()
-                })
-                .take(crate::sentence_summary::MAX_COMPOSITIONS)
-                .map(compact)
-                .collect();
-            let folded: Vec<_> = folded.into_iter().map(compact).collect();
             if !removals.is_empty() {
                 // `remove_positions` also advances the revision once.
                 self.remove_positions(&mut removals);
             }
-            let published = self.comp.as_ref().is_some_and(|comp| {
-                crate::sentence_summary::publish_ranked(
-                    &mut self.cands,
-                    comp.raw.trim_end_matches('\'').len(),
-                    &ranked,
-                    &folded,
-                )
-            });
-            if !reordered && removals.is_empty() && !published {
+            if !reordered && removals.is_empty() {
                 return false;
             }
             if removals.is_empty() {
                 self.bump_revision();
             }
-            self.publish_recent_pick();
+            // 模型结果只是重排/剪枝证据:展示预算仍由唯一发布器决定。
+            self.republish();
             self.sync_spans();
             return true;
         }
@@ -632,6 +1144,7 @@ impl Engine {
     /// 紧凑表上执行一次等价重排(有稀疏排列属性测试逐条对表)。
     ///
     /// 两件事各改一次版本号;调用方在同一个临界区里先比对快照版本,再调这里。
+    #[cfg(any(test, feature = "bench-api"))]
     pub fn apply_decision(&mut self, order: &[usize], pruned: &[usize]) -> Applied {
         let removed = self.validated_pruned(pruned);
         if removed.is_empty() {
@@ -649,7 +1162,7 @@ impl Engine {
         self.remove_positions(&mut slots);
         let reordered = reorder.is_some_and(|order| self.reorder_slots(&order));
         if !reordered {
-            self.publish_recent_pick();
+            self.republish();
         }
         Applied {
             removed: removed.len(),
@@ -661,6 +1174,7 @@ impl Engine {
     /// Unlike production reordering, the exported permutation has already passed the
     /// scorer's own eligibility rules, so this replay only validates vector bounds.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "bench-api"))]
     pub fn reorder_candidates_benchmark(&mut self, order: &[usize]) -> bool {
         if order.len() < 2 || order.is_sorted() {
             return false;
@@ -701,6 +1215,7 @@ impl Engine {
     ///
     /// 返回实际摘除的条数;成功时版本号恰好加一,调用方的「异步结果过期」检查
     /// 才有依据。
+    #[cfg(any(test, feature = "bench-api"))]
     pub fn remove_candidates(&mut self, expected_rev: u64, indices: &[usize]) -> usize {
         // 版本对不上说明这批位置属于另一版候选,整批作废。
         if self.rev != expected_rev {
@@ -710,15 +1225,14 @@ impl Engine {
         let removed = slots.len();
         if removed > 0 {
             self.remove_positions(&mut slots);
-            // 摘要只清理当前页;剪完之后同一族仍要留一个代表,和重排、提升走同一条路。
-            let summary_window = self.sentence_summary_window.min(self.cfg.page_size.max(1));
-            crate::sentence_summary::arrange(&mut self.cands, summary_window);
-            self.publish_recent_pick();
+            // 剪枝只撤掉候选本身;剩下的展示顺序仍走唯一发布器,不在别处补分层。
+            self.republish();
         }
         removed
     }
 
     /// 校验剪枝位置;返回真正可摘的位置(升序),不修改候选。
+    #[cfg(any(test, feature = "bench-api"))]
     fn validated_pruned(&self, indices: &[usize]) -> Vec<usize> {
         if indices.is_empty() || self.page != 0 || self.hl != 0 {
             return Vec::new();
@@ -746,6 +1260,7 @@ impl Engine {
     /// 输入的另一种解释(「你好好」之于「你好」、「你好」之于「拟好」),
     /// 恰恰是模型该判断「哪条不可能」的对象。重排那边对它们更保守 —— 重排只是
     /// 不动它们的位,删掉是更重的动作,两个口径不一样是有意的。
+    #[cfg(any(test, feature = "bench-api"))]
     pub(crate) fn prunable(&self, index: usize) -> bool {
         let Some(cand) = self.cands.get(index) else {
             return false;
@@ -760,13 +1275,13 @@ impl Engine {
             && !cand.attested_context
             && !cand.learned_enough()
             && !self.comp.as_ref().is_some_and(|comp| {
-                self.learning
-                    && self
-                        .user
-                        .read()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .recent_pick(self.scheme.manifest().id, &comp.raw)
-                        .is_some_and(|pick| cand.matches_pick(pick))
+                if !self.learning || !self.can_expose_personal() {
+                    return false;
+                }
+                let user_shared = self.effective_user_for_read();
+                let user = user_shared.read().unwrap_or_else(|p| p.into_inner());
+                user.recent_pick(self.scheme.manifest().id, &comp.raw)
+                    .is_some_and(|pick| cand.matches_pick(pick))
             })
     }
 
@@ -774,6 +1289,7 @@ impl Engine {
     ///
     /// 首位不在集合里,内联切分本该原样有效;仍然重钉一遍,护栏将来放宽时
     /// 这里才是真正的修复点。
+    #[cfg(any(test, feature = "bench-api"))]
     fn remove_positions(&mut self, slots: &mut [usize]) {
         slots.sort_unstable();
         let mut at = 0;
@@ -793,6 +1309,7 @@ impl Engine {
     /// Benchmark-only removal of candidates by current display position.
     /// Stage 2 offline replays use this to measure pruning without changing production policy.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "bench-api"))]
     pub fn remove_candidates_benchmark(&mut self, indices: &[usize]) -> bool {
         let mut indices = indices.to_vec();
         indices.sort_unstable();
@@ -990,6 +1507,8 @@ impl Engine {
     /// 也不改选候选。返回上屏文本。
     pub fn finalize_raw(&mut self) -> Option<String> {
         let mut text = self.commit_raw()?;
+        // 原样落定没有提交意图:宿主文档末尾不再能用本 IME 片段验证。
+        self.break_continuity(lueying_memory::provenance::ChainBreak::HostRewrite);
         if !self.modules.is_empty() {
             let ctx = module::CommitContext {
                 host: &self.host,
@@ -1008,8 +1527,8 @@ impl Engine {
         if index >= self.cands.len() {
             return Vec::new();
         }
+        self.commit_handled = 0;
         self.hl = index;
-        let revision = self.revision();
         // 点选动作候选执行命令,不上屏文字。
         let mut events = match self.take_action(index) {
             Some(id) => vec![Event::Action(id)],
@@ -1018,9 +1537,6 @@ impl Engine {
                 .map(|text| vec![Event::Commit(text)])
                 .unwrap_or_default(),
         };
-        if self.revision() != revision {
-            self.publish_recent_pick();
-        }
         self.apply_output(self.mode, &mut events);
         self.note_events(&events);
         events

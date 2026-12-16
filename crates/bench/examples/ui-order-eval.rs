@@ -318,9 +318,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut engine = bench::make_engine(&dict, &gram, Fuzzy::auto());
-    if sentence_summary {
-        engine = engine.with_sentence_summary(panel::GRID_MAX);
-    }
+    // Phase 2 起展示预算固定在唯一发布器里,不再有独立的摘要窗口开关。
+    let _ = sentence_summary;
     engine.set_page_size(page_size);
     engine.set_learning(false);
     let (mut legacy, mut ui) = (RankCounts::default(), RankCounts::default());

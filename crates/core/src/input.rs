@@ -9,14 +9,13 @@ use super::*;
 impl Engine {
     /// 处理一次按键,返回由此产生的全部事件。
     pub fn process(&mut self, key: Key) -> Vec<Event> {
+        // 每次按键重新计数本轮真正登记的提交;未登记的 Commit 事件
+        // (原文、标点、全角直通)会切断连续链。
+        self.commit_handled = 0;
         // Shift 会先原样落定中文组合再切模式;上屏文本仍属于切换前的模式。
         let mode = self.mode;
         let composing = self.comp.is_some();
-        let revision = self.revision();
         let mut events = self.process_inner(key);
-        if self.revision() != revision {
-            self.publish_recent_pick();
-        }
         self.apply_output(mode, &mut events);
         self.note_events(&events);
         self.note_typing(Some(key), composing, &events);
@@ -26,6 +25,7 @@ impl Engine {
     /// 把整个组合按当前切分逐段落定(失焦、别的窗口切全局模式)。
     /// 与空格不同,这里不会只上屏吃前缀的候选而把剩余拼音留在组合里。
     pub fn flush(&mut self) -> Vec<Event> {
+        self.commit_handled = 0;
         let mut events = self.commit_all();
         self.apply_output(self.mode, &mut events);
         self.note_events(&events);
@@ -35,19 +35,52 @@ impl Engine {
 
     /// 上屏事件离开引擎前应用模块转换。默认注册表为空,不进入循环。
     /// `mode` 取事件产生时的模式,Shift 切换前产生的上屏不会被当成英文。
-    pub(crate) fn apply_output(&self, mode: Mode, events: &mut [Event]) {
+    ///
+    /// 模块可能改写显示字形(简繁转换等)。本轮的提交意图先按候选原文登记,
+    /// 转换后必须把 `committed_text` 同步成真正写入文档的文本,Server 才能
+    /// 把 `Reply.commit_parts` 精确绑回提交身份。
+    pub(crate) fn apply_output(&mut self, mode: Mode, events: &mut [Event]) {
         if self.modules.is_empty() {
+            self.unbound_output_commits.clear();
             return;
         }
+        let modules = Arc::clone(&self.modules);
         let ctx = module::CommitContext {
             host: &self.host,
             mode,
         };
+        let mut claimed = vec![false; self.unbound_output_commits.len()];
         for event in events {
             if let Event::Commit(text) = event {
-                self.modules.commit(&ctx, text);
+                let original = text.clone();
+                modules.commit(&ctx, text);
+                if *text == original {
+                    continue;
+                }
+                // 提交摘要里的显示文本也要跟着改:宿主与神经缓存靠它核对
+                // 真正写进文档的那一段。
+                if let Some(summary) = self.commit_summary.as_mut()
+                    && summary.committed_text == original
+                {
+                    summary.committed_text.clone_from(text);
+                }
+                for (slot, id) in self.unbound_output_commits.iter().enumerate() {
+                    if claimed[slot] {
+                        continue;
+                    }
+                    if let Some(intent) = self
+                        .pending_commits
+                        .iter_mut()
+                        .find(|intent| intent.commit_id == *id && intent.committed_text == original)
+                    {
+                        intent.committed_text.clone_from(text);
+                        claimed[slot] = true;
+                        break;
+                    }
+                }
             }
         }
+        self.unbound_output_commits.clear();
     }
 
     /// 上屏文本进入左邻上下文(ASCII 直通内容不算),同时记住最后一个字符
@@ -57,6 +90,13 @@ impl Engine {
         for event in events {
             match event {
                 Event::Commit(text) => {
+                    // 只有真正登记过提交意图的片段才能留在连续链上;
+                    // 原文、标点与全角直通会切断跨片段归属。
+                    if self.commit_handled > 0 {
+                        self.commit_handled -= 1;
+                    } else {
+                        self.break_continuity(lueying_memory::provenance::ChainBreak::HostRewrite);
+                    }
                     if self.context_handled > 0 {
                         self.context_handled -= 1;
                     } else if !text.is_ascii() {
@@ -77,10 +117,19 @@ impl Engine {
                 Event::Passthrough(Key::Digit(_)) => {
                     self.after_digit = true;
                     // 直通内容由宿主直接写进文档,已经断开中文词序。
+                    self.break_continuity(lueying_memory::provenance::ChainBreak::ExternalEdit);
                     self.break_word_context();
                 }
-                Event::Passthrough(_) => {
+                Event::Passthrough(key) => {
                     self.after_digit = false;
+                    // 退格/删除已按归属链单独处理;其余直通键让宿主插入了
+                    // 本 IME 看不到的内容,后续归属不可证,断链且不产生负反馈。
+                    if !matches!(
+                        key,
+                        Key::Backspace | Key::Delete | Key::SegmentBackspace | Key::SegmentDelete
+                    ) {
+                        self.break_continuity(lueying_memory::provenance::ChainBreak::ExternalEdit);
+                    }
                     self.break_word_context();
                 }
                 // 命令没有上屏文字,词序在这里断开;左邻上下文保持原样。
@@ -159,6 +208,17 @@ impl Engine {
             }
             Key::Space if self.fullwidth => vec![Event::Commit('\u{3000}'.to_string())],
             Key::Punct(p) => self.punct_events(p),
+            // 空闲态退格删的是文档里的宿主内容:有连续链且末尾仍是本 IME
+            // 片段时精确撤回;否则什么都不学。
+            Key::Backspace => {
+                self.note_idle_backspace();
+                vec![Event::Passthrough(key)]
+            }
+            // 前删与整词删除无法确信删的是本 IME 片段:断链,严禁长期负反馈。
+            Key::Delete | Key::SegmentBackspace | Key::SegmentDelete => {
+                self.note_idle_forward_delete();
+                vec![Event::Passthrough(key)]
+            }
             _ => vec![Event::Passthrough(key)],
         }
     }

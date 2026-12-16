@@ -405,15 +405,13 @@ fn prune_first_equals_the_offline_reorder_first() {
     }
 }
 
-/// 开了开局摘要窗口(候选一多,`arrange` 会二次整理前几名)也只摘该摘的:
-/// 候选集合的差集对得上,首位是模型点的那一条。
+/// 发布分层不会再二次整理候选:模型点了首位,发布后仍是那一条。
 #[test]
 fn apply_decision_survives_the_opening_window_shuffle() {
     let mut rng = Rng(0x5eed_0004);
     for trial in 0..120 {
         let count = 4 + rng.below(5);
         let mut engine = synthetic(count);
-        engine.sentence_summary_window = 1 + rng.below(3);
         let before = engine.candidates();
         let order = permutation(&mut rng, count);
         let top = before[order[0]].clone();

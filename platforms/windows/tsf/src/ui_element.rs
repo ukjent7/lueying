@@ -34,6 +34,8 @@ pub(crate) struct Snapshot {
     pub(crate) candidates: Vec<String>,
     pub(crate) highlight: usize,
     pub(crate) page_size: usize,
+    /// 这份名单的发布版本;请求点选时原样带回。
+    pub(crate) publication_revision: u64,
     pub(crate) visible: bool,
 }
 
@@ -46,10 +48,12 @@ pub(crate) fn sync(shared: &Rc<Shared>, client: &SharedClient, reply: &Reply) {
         let changed = snapshot.candidates != reply.candidates
             || snapshot.highlight != reply.highlight
             || snapshot.page_size != page_size
+            || snapshot.publication_revision != reply.publication_revision
             || snapshot.visible != active;
         snapshot.candidates.clone_from(&reply.candidates);
         snapshot.highlight = reply.highlight;
         snapshot.page_size = page_size;
+        snapshot.publication_revision = reply.publication_revision;
         snapshot.visible = active;
         changed
     };
@@ -275,13 +279,17 @@ impl ITfCandidateListUIElementBehavior_Impl for CandidateElement_Impl {
 
     fn Finalize(&self) -> Result<()> {
         self.state.call(|state| {
-            let index = state.shared.ui_snapshot.borrow().highlight;
+            let (index, publication_revision) = {
+                let snapshot = state.shared.ui_snapshot.borrow();
+                (snapshot.highlight, snapshot.publication_revision)
+            };
             if let Some(reply) = request_with(
                 &state.client,
                 &state.shared,
-                Request::PickIndex {
+                Request::PickIndexAt {
                     session: state.shared.session,
                     index,
+                    publication_revision,
                 },
             ) {
                 // 宿主自绘时上屏文本由 TSF 自己写进文档;光选中不够。

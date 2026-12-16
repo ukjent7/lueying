@@ -4,6 +4,13 @@
 //! 选区可能停在组句文本之后,还把整页 UI 与当前拼音一起读回来。组句还没
 //! 上屏,当前预编辑不能混进「左邻文本」,否则模型会拿它当上文重排。
 
+/// 文本相对光标的位置。只在能确认预编辑泄漏的一侧删除对应文字。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RangeState {
+    Before,
+    After,
+}
+
 /// 去掉 UIA 尾部的占位符，将末尾空白折叠为一个词边界。
 pub fn trim_tail(text: &mut String) {
     let trimmed = text.trim_end_matches(|c: char| c == '\u{fffc}' || c.is_whitespace());
@@ -14,8 +21,41 @@ pub fn trim_tail(text: &mut String) {
     }
 }
 
-/// 清理 UIA 读回来的文本，只剥离一次光标处的预编辑。
+/// 清理 UIA 读回来的左侧文本，只剥离一次光标处的预编辑。
 pub fn context_before_preedit(text: &str, preedit: &str) -> String {
+    context_after_preedit(text, preedit, RangeState::Before)
+}
+
+/// 清理 UIA 读回的一侧文本。
+///
+/// `Before`:选区/组句必须停在文本末尾才剥离尾部预编辑,与旧行为一致。
+/// `After`:只有文本确实以预编辑开头时才剥离,禁止仅凭前缀相同删除真实正文。
+pub fn context_after_preedit(text: &str, preedit: &str, state: RangeState) -> String {
+    match state {
+        RangeState::Before => context_before_preedit_impl(text, preedit),
+        RangeState::After => {
+            // 预编辑必须在词边界结束;`hou` 不能从 `house` 里删掉真实正文。
+            let leaked = !preedit.is_empty()
+                && text.strip_prefix(preedit).is_some_and(|rest| {
+                    rest.chars()
+                        .next()
+                        .is_none_or(|ch| !ch.is_ascii_alphanumeric())
+                });
+            let mut context = if leaked {
+                text.strip_prefix(preedit).unwrap_or(text)
+            } else {
+                text
+            };
+            // 确认泄漏时,组句占位符紧跟在预编辑之后一并去掉;不折叠真实空格/换行。
+            if leaked {
+                context = context.trim_start_matches('\u{fffc}');
+            }
+            context.to_owned()
+        }
+    }
+}
+
+fn context_before_preedit_impl(text: &str, preedit: &str) -> String {
     let end = text.trim_end_matches(|c: char| c == '\u{fffc}' || c.is_whitespace());
     let context = if preedit.is_empty() {
         text
@@ -89,5 +129,37 @@ mod tests {
         let mut keep = String::from("左邻。");
         trim_tail(&mut keep);
         assert_eq!(keep, "左邻。");
+    }
+    #[test]
+    fn right_side_only_strips_a_confirmed_preedit_prefix() {
+        assert_eq!(
+            context_after_preedit("的天气 hou", "hou", RangeState::After),
+            "的天气 hou"
+        );
+        assert_eq!(
+            context_after_preedit("hou的天气", "hou", RangeState::After),
+            "的天气"
+        );
+        // 只是前缀相同,不是光标处的预编辑:保留真实正文。
+        assert_eq!(
+            context_after_preedit("house 的天气", "hou", RangeState::After),
+            "house 的天气"
+        );
+        assert_eq!(
+            context_after_preedit("\u{fffc}的天气", "", RangeState::After),
+            "\u{fffc}的天气"
+        );
+    }
+
+    #[test]
+    fn before_and_after_state_do_not_mix() {
+        assert_eq!(
+            context_after_preedit("前面 hou", "hou", RangeState::Before),
+            "前面 "
+        );
+        assert_eq!(
+            context_after_preedit("hou 后面", "hou", RangeState::After),
+            " 后面"
+        );
     }
 }

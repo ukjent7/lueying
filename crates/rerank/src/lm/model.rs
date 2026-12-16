@@ -626,3 +626,71 @@ impl SentenceModel {
         self.index.get(&character).copied()
     }
 }
+
+/// `bench-api`:自包含评测用的确定性微型字符模型。
+///
+/// 与测试夹具同一套算术权重,但字符索引由调用方给定,因此 Bench 可以在**零外部
+/// 大文件**的条件下跑真实 [`crate::NeuralScorer`] 路径。没有随机数、时钟或文件
+/// 系统参与:两个进程得到逐位相同的权重与分数。只用于对照评测,不进入生产装配。
+#[cfg(any(test, feature = "bench-api"))]
+impl SentenceModel {
+    pub fn deterministic(chars: impl IntoIterator<Item = char>) -> Self {
+        let mut chars: Vec<char> = chars.into_iter().collect();
+        chars.sort_unstable();
+        chars.dedup();
+        let width = 8;
+        let context = 8;
+        let layers = 1;
+        let vocab = chars.len() + 3;
+        let matrix = |rows: usize, cols: usize, salt: usize| Matrix {
+            inner: Tensor::Float(
+                (0..rows * cols)
+                    .map(|i| (((i * 7 + salt) % 23) as f32 - 11.0) / 64.0)
+                    .collect(),
+            ),
+        };
+        let vector = |count: usize, salt: usize| -> Vec<f32> {
+            (0..count)
+                .map(|i| (((i * 3 + salt) % 19) as f32 - 9.0) / 32.0)
+                .collect()
+        };
+        Self {
+            config: Config {
+                vocab,
+                n_layer: layers,
+                n_head: 2,
+                n_embd: width,
+                context,
+            },
+            index: chars
+                .iter()
+                .enumerate()
+                .map(|(index, &character)| (character, index as u32 + 3))
+                .collect(),
+            token: matrix(vocab, width, 1),
+            position: vector(context * width, 2),
+            blocks: (0..layers)
+                .map(|layer| Block {
+                    ln1_weight: vector(width, layer + 1),
+                    ln1_bias: vector(width, layer + 2),
+                    qkv_weight: matrix(3 * width, width, layer + 3),
+                    qkv_bias: vector(3 * width, layer + 4),
+                    proj_weight: matrix(width, width, layer + 5),
+                    proj_bias: vector(width, layer + 6),
+                    ln2_weight: vector(width, layer + 7),
+                    ln2_bias: vector(width, layer + 8),
+                    fc_weight: matrix(4 * width, width, layer + 9),
+                    fc_bias: vector(4 * width, layer + 10),
+                    out_weight: matrix(width, 4 * width, layer + 11),
+                    out_bias: vector(width, layer + 12),
+                })
+                .collect(),
+            final_weight: vector(width, 13),
+            final_bias: vector(width, 14),
+            segment: None,
+            variant: Variant::default(),
+            attribution: "lueying-bench edit-eval synthetic fixture".to_owned(),
+            license: "synthetic".to_owned(),
+        }
+    }
+}

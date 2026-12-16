@@ -1,10 +1,18 @@
 //! 上屏与学习:落定候选、吃音节、词序、自动造词与误选/跳过的负反馈。
 //!
+//! 所有学习动作先收进 [`LearningDelta`],再交给提交事务决定何时生效:
+//! `Immediate` 模式下登记后立刻确认并应用,与旧行为逐条等价;
+//! `DeferredAck` 模式下只登记 [`CommitIntent`],宿主确认前共享词库零变化。
+//!
 //! 与 `input`、`state` 等分文件只是职责边界:`Engine` 的 inherent impl,
 //! 共享 crate 根里的私有字段。跨文件调用的方法显式标为 `pub(crate)`。
 
+use lueying_memory::event::IntentProof;
+use lueying_ranking::{CandidateId, LearnPolicy};
+
 use super::*;
-use crate::user::{MISPICK_SECS, RecentPick, is_english_word};
+use crate::commit_intent::{CommitSelection, LearningAction, LearningDelta, RecentPickRecord};
+use crate::user::{MISPICK_SECS, fragment_context, group_scope, is_english_word};
 
 impl Engine {
     /// 原样落定当前组合(回车语义):不选候选、不学习,返回拼音原文。
@@ -16,17 +24,33 @@ impl Engine {
     }
 
     pub(crate) fn commit_enter(&mut self) -> Option<String> {
-        let raw = &self.comp.as_ref()?.raw;
-        if self.learning
+        let raw = self.comp.as_ref()?.raw.clone();
+        let english = self.learning
             && !raw.contains('\'')
-            && is_english_word(raw)
-            && !self.modules.raw_trigger(raw)
-        {
-            self.user
-                .write()
-                .unwrap_or_else(|p| p.into_inner())
-                .learn_english(raw);
+            && is_english_word(&raw)
+            && !self.modules.raw_trigger(&raw);
+        let mut delta = LearningDelta::new();
+        if english {
+            delta.push(LearningAction::LearnEnglish { word: raw.clone() });
         }
+        let intent = self.make_commit_intent(
+            CandidateId::UNASSIGNED,
+            raw.clone(),
+            (0, 0),
+            raw.clone(),
+            raw.clone(),
+            if english {
+                LearnPolicy::EnglishExplicit
+            } else {
+                LearnPolicy::None
+            },
+            IntentProof::EnterConfirm,
+            // 原样落定不是「在这个键下选了这个词」,不产生短期记忆绑定。
+            None,
+            delta,
+        );
+        self.dispatch_commit_intent(intent);
+        self.commit_handled = self.commit_handled.saturating_add(1);
         self.commit_raw()
     }
 
@@ -44,7 +68,9 @@ impl Engine {
             if after < before {
                 events.push(Event::Commit(text));
             } else {
-                // 零进度候选不可用:丢弃它的文字,整段原文兜底。
+                // 零进度候选不可用:刚登记的意图不会上屏,撤销它的计数。
+                self.commit_handled = self.commit_handled.saturating_sub(1);
+                // 整段原文兜底;它没有提交意图,会切断连续链。
                 if let Some(raw) = self.commit_raw() {
                     events.push(Event::Commit(raw));
                 }
@@ -107,6 +133,9 @@ impl Engine {
         if cut == 0 || cut > raw.len() || !raw.is_char_boundary(cut) {
             return None;
         }
+
+        // 学习动作只收集、不执行;是否落地由提交事务决定。
+        let mut delta = LearningDelta::new();
         // 用户明确选了字面原文而没有选动作候选:对触发词记一次同键记录;
         // 选够多次后不再注入动作候选,说明用户要的就是这段字母。
         if self.learning
@@ -116,28 +145,42 @@ impl Engine {
         {
             let key = raw.replace('\'', "");
             if key == action.trigger {
-                let id = format!("!{}", action.id);
-                self.user
-                    .write()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .learn_literal(&key, &id);
+                delta.push(LearningAction::LearnLiteral {
+                    key,
+                    action: format!("!{}", action.id),
+                });
             }
         }
         // 学习与上下文用规范字形:繁体显示时仍写简体,切回简体不召回繁体词。
         let learn_text = cand.learning_text().to_string();
+        let mixed = matches!(
+            crate::candidate_pool::learn_policy_of(&cand),
+            LearnPolicy::MixedExplicit
+        );
         let fixed = cand.quick || cand.no_learn || cand.verbatim_english;
+        // 混合候选只允许“英文词本身”的明确确认,绝不落回普通中文自动学习;
+        // 完整混合表达由 `LearnPolicy::MixedExplicit` 留在提交事务里。
+        let no_auto_learn = fixed || mixed;
         if self.learning && explicit && cand.verbatim_english {
-            self.user
-                .write()
-                .unwrap_or_else(|p| p.into_inner())
-                .learn_english(&learn_text);
+            delta.push(LearningAction::LearnEnglish {
+                word: learn_text.clone(),
+            });
+        }
+        if self.learning && explicit && mixed {
+            for word in cand
+                .words
+                .iter()
+                .filter(|word| word.len() >= 2 && word.bytes().all(|b| b.is_ascii_alphabetic()))
+            {
+                delta.push(LearningAction::LearnEnglish { word: word.clone() });
+            }
         }
         // 快捷/固定候选不是词:不写用户词库,也不把日期/金额当作用词接进词序。
         // 它们也不参与同一次组合的自动造词。
         if cand.quick {
             self.quick_handled += 1;
         }
-        if fixed {
+        if no_auto_learn {
             self.phrase = None;
         }
         // 用户词库的键必须和查询时的音节键一致(ni'hao),不能存原始串(nihao),
@@ -145,7 +188,7 @@ impl Engine {
         // 首页记忆保留隔音符,原样输入缓存继续使用去掉隔音符的键。
         let rest = raw[cut..].trim_start_matches('\'').to_string();
         let typed = if rest.is_empty() { &raw } else { &raw[..cut] };
-        let learned = if fixed {
+        let learned = if no_auto_learn {
             String::new()
         } else {
             cand.learn_key.clone().unwrap_or_else(|| {
@@ -153,9 +196,9 @@ impl Engine {
                     .key_for_spans(&raw, &cand.spans[..cand.consume.min(cand.spans.len())])
             })
         };
-        if self.learning && !fixed {
+        let mut last_pick = None;
+        if self.learning && !no_auto_learn {
             let now = crate::user::now();
-            let mut user = self.user.write().unwrap_or_else(|p| p.into_inner());
             // 只比较同语言、同一消费边界的候选。
             let comparable = |skipped: &Candidate| {
                 !skipped.quick
@@ -197,33 +240,59 @@ impl Engine {
                     continue;
                 }
                 let key = skipped.learn_key.clone().unwrap_or(scheme_key);
-                user.skip(&key, skipped.learning_text());
+                delta.push(LearningAction::Skip {
+                    key,
+                    word: skipped.learning_text().to_string(),
+                });
             }
             // 误选:上一次上屏的词在同一串击键下立刻被改选成别的词,那次选择不算数。
-            if let Some(pick) = mispick {
-                user.mispick(&pick.key, &pick.word);
+            if let Some(pick) = &mispick {
+                delta.push(LearningAction::Mispick {
+                    key: pick.key.clone(),
+                    word: pick.word.clone(),
+                });
             }
             if !rest.is_empty() || self.phrase.is_some() {
-                user.learn_fragment(&learned, &learn_text, &self.context);
+                delta.push(LearningAction::LearnFragment {
+                    key: learned.clone(),
+                    word: learn_text.clone(),
+                    scope: fragment_context(&self.context),
+                });
             } else {
-                user.learn(&learned, &learn_text);
+                delta.push(LearningAction::Learn {
+                    key: learned.clone(),
+                    word: learn_text.clone(),
+                });
             }
             // 非首选位置被主动选中:这是纠正证据,权重比曝光高一级。
             // 只有吃到同一位置的普通候选才可比较。
             let corrected = explicit && self.cands.iter().take(idx).any(comparable);
             if corrected {
-                user.correction(&learned, &learn_text);
+                delta.push(LearningAction::Correction {
+                    key: learned.clone(),
+                    word: learn_text.clone(),
+                });
             }
             if cand.groups != 0 {
-                user.learn_groups(cand.groups, &self.context);
+                delta.push(LearningAction::LearnGroups {
+                    mask: cand.groups,
+                    scope: group_scope(&self.context),
+                });
             }
-            user.learn_transitions(self.last_word.as_deref(), &cand.words);
-            user.learn_raw(&typed.replace('\'', ""), &learn_text, &self.context);
+            delta.push(LearningAction::LearnTransitions {
+                previous: self.last_word.clone(),
+                words: cand.words.clone(),
+            });
+            delta.push(LearningAction::LearnRaw {
+                typed: typed.replace('\'', ""),
+                word: learn_text.clone(),
+                scope: fragment_context(&self.context),
+            });
             if explicit {
-                user.remember_pick(
-                    self.scheme.manifest().id,
-                    typed,
-                    RecentPick {
+                delta.push(LearningAction::RememberPick {
+                    scheme: self.scheme.manifest().id,
+                    pick: RecentPickRecord {
+                        typed: typed.to_string(),
                         word: learn_text.clone(),
                         display: cand.text.clone(),
                         key: learned.clone(),
@@ -232,17 +301,18 @@ impl Engine {
                         trusted: cand.trusted,
                         at: now,
                     },
-                );
+                });
             }
-            self.last_pick = Some(LastPick {
+            last_pick = Some(LastPick {
                 typed: typed.to_string(),
                 key: learned.clone(),
                 word: learn_text.clone(),
                 at: now,
+                commit_id: None,
             });
         }
-        if fixed {
-            // 让 `note_events` 把上一条词序切断,而不是把日期/表情记成前词。
+        if no_auto_learn {
+            // 混合候选与快捷/固定候选一样切断中文词序:不把英文词当成中文前词。
             self.break_word_context();
         } else {
             self.last_word = cand.words.last().cloned();
@@ -255,7 +325,8 @@ impl Engine {
         }
         // 同一次组合里连续选词:把各段的击键、拼音与文本拼起来,整串结束时造一个
         // 整句词条。只选一次(整串或单段)时上面已经学过,不重复记。
-        let phrase = if self.learning && !fixed {
+        let building_phrase = self.phrase.is_some();
+        let phrase = if self.learning && !no_auto_learn {
             let consumed = &raw[..raw.len() - rest.len()];
             match self.phrase.take() {
                 Some((mut typed_all, mut key, mut text)) => {
@@ -266,13 +337,14 @@ impl Engine {
                     Some((typed_all, key, text))
                 }
                 None if !rest.is_empty() => {
-                    Some((consumed.to_owned(), learned, learn_text.clone()))
+                    Some((consumed.to_owned(), learned.clone(), learn_text.clone()))
                 }
                 None => None,
             }
         } else {
             None
         };
+        let mut phrase_pick = None;
         if rest.is_empty() {
             if let Some((typed_all, key, text)) = phrase
                 && text.chars().count() > 1
@@ -285,9 +357,15 @@ impl Engine {
                     .iter()
                     .any(|entry| entry.word == text);
                 if !known {
-                    let mut user = self.user.write().unwrap_or_else(|p| p.into_inner());
-                    user.learn(&key, &text);
-                    user.learn_raw(&typed_all.replace('\'', ""), &text, &self.context);
+                    delta.push_sentence(LearningAction::Learn {
+                        key: key.clone(),
+                        word: text.clone(),
+                    });
+                    delta.push_sentence(LearningAction::LearnRaw {
+                        typed: typed_all.replace('\'', ""),
+                        word: text.clone(),
+                        scope: fragment_context(&self.context),
+                    });
                     if explicit {
                         let at = crate::user::now();
                         let mut spans = self.scheme.segments(&typed_all);
@@ -296,10 +374,10 @@ impl Engine {
                         } else {
                             spans.push((0, typed_all.len()));
                         }
-                        user.remember_pick(
-                            self.scheme.manifest().id,
-                            &typed_all,
-                            RecentPick {
+                        delta.push_sentence(LearningAction::RememberPick {
+                            scheme: self.scheme.manifest().id,
+                            pick: RecentPickRecord {
+                                typed: typed_all.clone(),
                                 word: text.clone(),
                                 display: text.clone(),
                                 key: key.clone(),
@@ -308,12 +386,13 @@ impl Engine {
                                 trusted: false,
                                 at,
                             },
-                        );
-                        self.last_pick = Some(LastPick {
+                        });
+                        phrase_pick = Some(LastPick {
                             typed: typed_all,
                             key,
                             word: text,
                             at,
+                            commit_id: None,
                         });
                     }
                 }
@@ -321,6 +400,46 @@ impl Engine {
         } else {
             self.phrase = phrase;
         }
+        let pick_from_this_commit = last_pick.is_some() || phrase_pick.is_some();
+        if let Some(pick) = last_pick.or(phrase_pick) {
+            self.last_pick = Some(pick);
+        }
+
+        // 到这里学习动作已全部确定:立即模式当场执行,延迟模式只登记意图。
+        let intent_proof = if explicit && cand.verbatim_english {
+            IntentProof::EnglishConfirm
+        } else if explicit {
+            IntentProof::ExplicitSelection
+        } else if building_phrase {
+            IntentProof::PhraseBuild
+        } else {
+            IntentProof::AutoCommit
+        };
+        // 短期记忆只绑「真正的候选选择」:快捷项、固定项与动作不是词。
+        // 判定与旧 `Confirmation::capture` 一致:no_learn / quick / 动作 不绑。
+        let selection =
+            (!cand.no_learn && !cand.quick && cand.action.is_none()).then(|| CommitSelection {
+                index: idx,
+                explicit,
+                typed: typed.to_string(),
+            });
+        let intent = self.make_commit_intent(
+            CandidateId(idx as u32),
+            raw.clone(),
+            (0, cut),
+            learn_text.clone(),
+            cand.text.clone(),
+            crate::candidate_pool::learn_policy_of(&cand),
+            intent_proof,
+            selection,
+            delta,
+        );
+        if pick_from_this_commit && let Some(pick) = self.last_pick.as_mut() {
+            pick.commit_id = Some(intent.commit_id);
+        }
+        self.commit_handled = self.commit_handled.saturating_add(1);
+        self.dispatch_commit_intent(intent);
+
         if rest.is_empty() {
             // 规范字形的上下文在这里写入;`note_events` 据此跳过这条提交,
             // 繁体显示也就不会把繁体字带进左邻文本。

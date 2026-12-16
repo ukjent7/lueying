@@ -589,6 +589,7 @@ fn unified_case(
                 .filter_map(|&(index, p)| (p >= arm.threshold).then_some(index))
                 .collect(),
             remove_probs: Vec::new(),
+            compared: base.compared.clone(),
             admitted: base.admitted,
             trie_nodes: base.trie_nodes,
             lm_ms: base.lm_ms,
@@ -1491,7 +1492,7 @@ fn product_apply(
         &snapshot,
         lueying_rerank::UNIFIED_MONDRIAN_DEFAULT,
     );
-    engine.apply_unified_decision(&decision.order, &decision.pruned, decision.promote);
+    engine.apply_unified_decision_traced(&decision);
     Some((snapshot, decision))
 }
 

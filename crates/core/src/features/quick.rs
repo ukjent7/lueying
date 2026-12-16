@@ -52,11 +52,17 @@ impl Module for QuickModule {
                 .is_some_and(|cand| cand.full && !cand.sentence && (cand.trusted || cand.learned));
             let position = skip + usize::from(keep_first);
             for cand in quick.into_iter().rev() {
+                let mut cand = cand;
+                cand.source = Some(lueying_ranking::Source::Quick);
+                cand.quick_before_head = !keep_first;
                 cands.insert(position, cand);
             }
         } else if let Some((at, items)) = keyword(cands, raw, ctx.now) {
             // 全拼打出了「日期/时间/星期」:写法紧跟这个词,不抢它的首选。
             for cand in items.into_iter().rev() {
+                let mut cand = cand;
+                cand.source = Some(lueying_ranking::Source::Quick);
+                cand.quick_before_head = false;
                 cands.insert(at + 1, cand);
             }
         }

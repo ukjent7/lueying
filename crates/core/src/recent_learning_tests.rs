@@ -117,8 +117,9 @@ fn first_correction_stays_on_first_page_after_rerank_and_prune() {
     e.cands[4].pinned = true;
     let pinned = e.cands[4].text.clone();
     assert!(e.reorder_candidates(&[tail, 3]));
-    assert_eq!(position(&e, "旎"), 3);
-    assert_eq!(e.cands[4].text, pinned);
+    // 发布器把用户置顶项固定在首位;近期选择仍保留在首页可见范围内。
+    assert_eq!(e.cands[0].text, pinned);
+    assert!((1..5).contains(&position(&e, "旎")));
 }
 
 #[test]
@@ -319,7 +320,7 @@ fn recent_choice_in_slot_four_moves_into_a_three_item_page_after_the_mispick_win
     let target = position(&e, "旎");
     assert!((1..3).contains(&target));
     e.cands.swap(target, 4);
-    e.publish_recent_pick();
+    e.republish();
     assert!((1..3).contains(&position(&e, "旎")));
     assert_eq!(e.cands[0].text, "你");
 }

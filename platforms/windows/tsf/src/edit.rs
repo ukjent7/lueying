@@ -10,7 +10,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use lueying_protocol::Request;
+use lueying_protocol::{CommitBatchMeta, CommitPart, Request};
 use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, MONITOR_DEFAULTTONULL, MonitorFromPoint};
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -26,8 +26,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::TextServices::{
     INSERT_TEXT_AT_SELECTION_FLAGS, ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl,
     ITfContext, ITfContextComposition, ITfContextView, ITfEditSession, ITfEditSession_Impl,
-    ITfInsertAtSelection, ITfRange, TF_AE_END, TF_ANCHOR_END, TF_ANCHOR_START, TF_ES_READ,
-    TF_ES_READWRITE, TF_IAS_QUERYONLY, TF_SELECTION, TF_SELECTIONSTYLE, TF_SS_TRANSITORY,
+    ITfInsertAtSelection, ITfRange, TF_AE_END, TF_ANCHOR_END, TF_ANCHOR_START, TF_E_DISCONNECTED,
+    TF_ES_READ, TF_ES_READWRITE, TF_IAS_QUERYONLY, TF_SELECTION, TF_SELECTIONSTYLE,
+    TF_SS_TRANSITORY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GUITHREADINFO, GetAncestor, GetClientRect, GetForegroundWindow, GetGUIThreadInfo,
@@ -42,6 +43,7 @@ use crate::attr;
 use crate::client::Client;
 use crate::log;
 use crate::service::Shared;
+use crate::writeback::WriteExecution;
 use caret::anchor::Cause;
 
 type SharedClient = Rc<RefCell<Option<Client>>>;
@@ -49,6 +51,10 @@ type SharedClient = Rc<RefCell<Option<Client>>>;
 /// 一次写回的内容。按键路径带 commit;停顿轮询只换 preedit。
 pub(crate) struct Write {
     pub(crate) commit: Option<String>,
+    /// 与 `commit` 拼出的文本逐段对应的提交身份;没有证明时为空。
+    pub(crate) parts: Vec<CommitPart>,
+    /// 本批出站提交的批次身份;服务端没有分配时为空。
+    pub(crate) batch: Option<CommitBatchMeta>,
     pub(crate) preedit: String,
     /// 触发这次写回的虚拟键;E2E 用它在完成日志里对号。轮询/失焦为 `None`。
     pub(crate) key: Option<u32>,
@@ -81,24 +87,34 @@ struct UpdateSessionState {
 impl ITfEditSession_Impl for UpdateSession_Impl {
     fn DoEditSession(&self, ec: u32) -> Result<()> {
         self.state.call(|state| {
+            // 编辑会话只在内存里记录写回结果;CommitAck 必须离开编辑锁后由
+            // 轮询/下一请求统一发送,禁止在这里同步往返 Server。
+            let execution = Cell::new(None::<WriteExecution>);
             // 同一线程里换输入框后,两个上下文的编辑会话执行顺序没有保证;
             // 旧输入框的写回不能落到新输入框的组句/光标状态上。
             let current = is_write_context(&state.shared, &state.context);
             if !current && !state.write.allow_stale {
+                // 只记片数与字数:上屏词、内联拼音与旧输入框正文都不进日志。
                 log(&format!(
-                    "编辑会话跳过:上下文已切换 commit={:?} preedit={:?}",
-                    state.write.commit, state.write.preedit
+                    "编辑会话跳过:上下文已切换 commit段={} preedit字={}",
+                    crate::logfmt::commit_parts(state.write.commit.as_deref()),
+                    crate::logfmt::preedit_chars(&state.write.preedit)
                 ));
+                execution.set(Some(WriteExecution::Stale));
+                settle_ack(&state.shared, &state.write, execution.get());
                 return Ok(());
             }
             if !current {
                 // 失焦落定:只把已经取到的上屏文本写回旧输入框。新输入框可能
                 // 已经起了组句,不能碰共享组句状态,也不写内联拼音。
-                if let Some(text) = &state.write.commit
-                    && let Err(error) = commit_text(&state.shared, &state.context, ec, text, true)
-                {
-                    log(&format!("失焦落定失败: {error}"));
+                if let Some(text) = &state.write.commit {
+                    let result = commit_text(&state.shared, &state.context, ec, text, true);
+                    execution.set(Some(commit_execution(&result)));
+                    if let Err(error) = &result {
+                        log(&format!("失焦落定失败: {error}"));
+                    }
                 }
+                settle_ack(&state.shared, &state.write, execution.get());
                 return Ok(());
             }
             if let Some(guard) = &state.write.guard
@@ -108,22 +124,38 @@ impl ITfEditSession_Impl for UpdateSession_Impl {
                 // 过期的是内联文本,不是已经取走的上屏文本。丢弃 commit 会把
                 // 快速点选/别的窗口切模式产生的字吞掉;编辑会话按请求顺序执行,
                 // 先落的旧 commit 不会覆盖随后按键自己的写回。
-                if let Some(text) = &state.write.commit
-                    && let Err(error) = commit_text(&state.shared, &state.context, ec, text, false)
-                {
-                    log(&format!("过期轮询上屏失败: {error}"));
+                if let Some(text) = &state.write.commit {
+                    let result = commit_text(&state.shared, &state.context, ec, text, false);
+                    execution.set(Some(commit_execution(&result)));
+                    if let Err(error) = &result {
+                        log(&format!("过期轮询上屏失败: {error}"));
+                    }
                 }
+                settle_ack(&state.shared, &state.write, execution.get());
                 return Ok(());
             }
-            match catch_unwind(AssertUnwindSafe(|| {
+            let result = catch_unwind(AssertUnwindSafe(|| {
                 if let Some(text) = &state.write.commit {
-                    commit_text(&state.shared, &state.context, ec, text, false)?;
+                    match commit_text(&state.shared, &state.context, ec, text, false) {
+                        Ok(TextCommit::Applied) => {
+                            // 正文已写入;后续 preedit 失败也不得回头改判。
+                            execution.set(Some(WriteExecution::Complete));
+                        }
+                        Ok(TextCommit::EndCompositionFailed) => {
+                            execution.set(Some(WriteExecution::EndCompositionFailed));
+                            return Err(Error::from(E_FAIL));
+                        }
+                        Err(error) => {
+                            execution.set(Some(WriteExecution::Failed));
+                            return Err(error);
+                        }
+                    }
                 }
                 // commit 会结束并清空旧组句;之后即使 preedit 字符串相同,
                 // 也是一份全新的组合,必须算 Edit 而不是布局同步。
                 let preedit_changed = !state.write.preedit.is_empty()
                     && shared_preedit_differs(&state.shared, &state.write.preedit);
-                if state.write.preedit.is_empty() {
+                let preedit_result = if state.write.preedit.is_empty() {
                     end_composition(&state.shared, ec)
                 } else {
                     update_preedit(
@@ -134,7 +166,17 @@ impl ITfEditSession_Impl for UpdateSession_Impl {
                         ec,
                         &state.write.preedit,
                     )
-                }?;
+                };
+                if let Err(error) = preedit_result {
+                    // 正文已经写过:这里只影响内联文本,不能把 commit 标失败。
+                    execution.set(Some(if state.write.commit.is_some() {
+                        WriteExecution::BodyAppliedPreeditFailed
+                    } else {
+                        WriteExecution::Failed
+                    }));
+                    return Err(error);
+                }
+                execution.set(Some(WriteExecution::Complete));
                 let cause = if preedit_changed {
                     Cause::Edit
                 } else {
@@ -153,18 +195,57 @@ impl ITfEditSession_Impl for UpdateSession_Impl {
                     .key
                     .map_or_else(String::new, |vk| format!(" vk={vk}"));
                 log(&format!(
-                    "编辑会话完成{key} commit={:?} preedit={:?}",
-                    state.write.commit, state.write.preedit
+                    "编辑会话完成{key} commit段={} 确认段={} preedit字={}",
+                    crate::logfmt::commit_parts(state.write.commit.as_deref()),
+                    crate::writeback::assigned_count(&state.write.parts),
+                    crate::logfmt::preedit_chars(&state.write.preedit)
                 ));
                 Ok(())
-            })) {
-                Ok(result) => result,
+            }));
+            let done = match result {
+                Ok(result) => {
+                    // 提交前 panic 无法判断是否写了正文,按模糊处理。
+                    if execution.get().is_none() {
+                        execution.set(Some(WriteExecution::Ambiguous));
+                    }
+                    result
+                }
                 Err(_) => {
+                    if execution.get().is_none() {
+                        execution.set(Some(WriteExecution::Ambiguous));
+                    }
                     log("编辑会话回调 panic(已兜住)");
                     Err(Error::from(E_FAIL))
                 }
-            }
+            };
+            settle_ack(&state.shared, &state.write, execution.get());
+            done
         })
+    }
+}
+
+/// 一次上屏正文的物理结果。`EndComposition` 失败时正文可能已经写入。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TextCommit {
+    Applied,
+    EndCompositionFailed,
+}
+
+fn commit_execution(result: &Result<TextCommit>) -> WriteExecution {
+    match result {
+        Ok(TextCommit::Applied) => WriteExecution::Complete,
+        Ok(TextCommit::EndCompositionFailed) => WriteExecution::EndCompositionFailed,
+        Err(_) => WriteExecution::Failed,
+    }
+}
+
+/// 把编辑会话的结果收进共享队列;真正的 ACK 在离开编辑锁后发送。
+fn settle_ack(shared: &Shared, write: &Write, execution: Option<WriteExecution>) {
+    let Some(execution) = execution else {
+        return;
+    };
+    if let Some(batch) = crate::writeback::ack_batch(write.batch, &write.parts, execution) {
+        shared.pending_acks.borrow_mut().push(batch);
     }
 }
 
@@ -177,17 +258,49 @@ pub(crate) fn request_update(
     client: SharedClient,
     write: Write,
 ) -> Result<()> {
+    // 请求本身失败时还没有执行任何物理写入;保留片段身份,交给调用方
+    // 在离开编辑锁后发 ACK。
+    let failure_parts = write.parts.clone();
+    let failure_batch = write.batch;
     let edit: ITfEditSession = UpdateSession {
         state: ApartmentState::new(UpdateSessionState {
             context: context.clone(),
             session,
-            shared,
+            shared: Rc::clone(&shared),
             client,
             write,
         }),
     }
     .into();
-    unsafe { context.RequestEditSession(client_id, &edit, TF_ES_READWRITE)? }.ok()
+    match unsafe { context.RequestEditSession(client_id, &edit, TF_ES_READWRITE) } {
+        Ok(hr) => match hr.ok() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                record_request_failure(&shared, &failure_parts, failure_batch, &error);
+                Err(error)
+            }
+        },
+        Err(error) => {
+            record_request_failure(&shared, &failure_parts, failure_batch, &error);
+            Err(error)
+        }
+    }
+}
+
+fn record_request_failure(
+    shared: &Shared,
+    parts: &[CommitPart],
+    batch: Option<CommitBatchMeta>,
+    error: &Error,
+) {
+    let execution = if error.code() == TF_E_DISCONNECTED {
+        WriteExecution::Cancelled
+    } else {
+        WriteExecution::Failed
+    };
+    if let Some(batch) = crate::writeback::ack_batch(batch, parts, execution) {
+        shared.pending_acks.borrow_mut().push(batch);
+    }
 }
 
 /// 有组句就把组句范围替换成文本再收组句,否则在选区插入。
@@ -198,7 +311,7 @@ fn commit_text(
     ec: u32,
     text: &str,
     stale: bool,
-) -> Result<()> {
+) -> Result<TextCommit> {
     let utf16: Vec<u16> = text.encode_utf16().collect();
     let composition = if stale {
         composition_for(shared, context)
@@ -217,7 +330,12 @@ fn commit_text(
             // 组句已经结束;部分上屏时随后的 update_preedit 要新起一个组句,
             // 不能复用这个已结束的对象。
             clear_composition(shared);
-            ended?;
+            if let Err(error) = ended {
+                // SetText 已经成功:正文已写入,不能因为收组句失败改判成
+                // 「没写」。细分状态交给写回证明,稍后重验。
+                log(&format!("上屏后结束组句失败: {error}"));
+                return Ok(TextCommit::EndCompositionFailed);
+            }
             // 让宿主按上屏后的光标刷新 CANDIDATEFORM,下一次组合才有新位置。
             // 失焦落定时焦点可能已在别处,不能再往新窗口补发候选通知。
             if !stale {
@@ -234,7 +352,7 @@ fn commit_text(
             move_selection_to_end(context, ec, &range)?;
         }
     }
-    Ok(())
+    Ok(TextCommit::Applied)
 }
 
 fn shared_preedit_differs(shared: &Shared, preedit: &str) -> bool {

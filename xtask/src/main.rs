@@ -5,12 +5,14 @@
 //! - `sign-manifest`:用 Ed25519 种子给清单签名,输出 `.sig`(客户端内置
 //!   公钥验签)。
 //! - `upgrade-base`:挑覆盖升级测试用的上一个已发布版本(起跑线之上)。
+//! - `verify-assets`:校验正式资产清单 `assets-manifest.json` 里声明的资产。
 //!
 //! 用法:`cargo run -p xtask -- pack --bin target/release --data data --out dist/lueying`
 //! 用法:`cargo run -p xtask -- update-manifest --version 0.2.0 --name lueying-0.2.0-setup.exe --size N --sha256 <hex> --mirror <url> --out dist`
 //! 用法:`cargo run -p xtask -- sign-manifest --manifest dist/lueying-manifest.json --key <种子文件>`
 //! 用法:`cargo run -p xtask -- winget --version 0.2.0 --sha256 <setup哈希> --out dist/winget`
 //! 用法:`gh api --paginate --slurp repos/O/R/releases | cargo run -p xtask -- upgrade-base --min 0.3.0-beta.9 --current v0.3.0-beta.10`
+//! 用法:`cargo run -p xtask -- verify-assets --dir dist/lueying`
 
 #[path = "pack.rs"]
 mod pack;
@@ -26,6 +28,7 @@ mod upgrade_base;
 
 enum Task {
     Pack(pack::PackArgs),
+    VerifyAssets(pack::VerifyAssetsArgs),
     UpdateManifest(manifest::UpdateManifestArgs),
     SignManifest(manifest::SignArgs),
     Winget(winget::WingetArgs),
@@ -38,6 +41,7 @@ fn main() {
     while let Some(a) = it.next() {
         match a.as_str() {
             "pack" => task = Some(Task::Pack(pack::parse_pack(&mut it))),
+            "verify-assets" => task = Some(Task::VerifyAssets(pack::parse_verify_assets(&mut it))),
             "update-manifest" => {
                 task = Some(Task::UpdateManifest(manifest::parse_update_manifest(
                     &mut it,
@@ -58,13 +62,14 @@ fn main() {
     }
     let result = match task {
         Some(Task::Pack(args)) => pack::pack(args),
+        Some(Task::VerifyAssets(args)) => pack::verify_assets(args),
         Some(Task::UpdateManifest(args)) => manifest::update_manifest(args),
         Some(Task::SignManifest(args)) => manifest::sign_manifest(args),
         Some(Task::Winget(args)) => winget::winget(args),
         Some(Task::UpgradeBase(args)) => upgrade_base::upgrade_base(args),
         None => {
             eprintln!(
-                "用法: xtask pack ... | xtask update-manifest ... | xtask sign-manifest ... | xtask winget ... | xtask upgrade-base ..."
+                "用法: xtask pack ... | xtask verify-assets ... | xtask update-manifest ... | xtask sign-manifest ... | xtask winget ... | xtask upgrade-base ..."
             );
             std::process::exit(2);
         }

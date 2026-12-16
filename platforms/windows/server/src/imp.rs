@@ -26,19 +26,31 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, mpsc};
 use std::time::Duration;
 
 use crate::context::ContextProvider;
-use assets::{dict_path, load_decision_head, load_dict, load_unified_model, single_instance};
+use assets::{build_rank_fusion, dict_path, load_dict, load_unified_model, single_instance};
 use lueying_core::features::{CustomPhrases, Prediction, ScriptModule};
 use lueying_core::module::Modules;
 use lueying_core::scheme::Scheme;
 use lueying_core::{CivilTime, Engine, Event, Key, Mode, SharedUser, UserDict};
 use lueying_dict::Dictionary;
-use lueying_dict::gram::Gram;
+use lueying_dict::gram::{ConditionalLoadStatus, Gram};
 use lueying_ext::host::{Done, Provider};
+use lueying_memory::access::{LearningMode, MemoryAccess, MemoryPolicyInput, PrivacyState};
+use lueying_memory::event::{DiscardReason, MemoryRevision, MemoryScope};
 use lueying_protocol::{KeyMsg, Reply, Request, SessionView, pipe_name};
 use lueying_rerank::LatencyMetrics;
 use lueying_server::active_session::ActiveSession;
+use lueying_server::asset_manifest::{
+    ManifestStatus, MemoryAvailability, PersonalMemoryStore, memory_availability,
+};
+use lueying_server::commit_coordinator::CommitCoordinator;
 use lueying_server::config::{self, AppConfig};
 use lueying_server::ext_link::{ExtLink, Handler, Replier, Request as ExtRequest};
+use lueying_server::memory_service::{
+    MEMORY_WORK_CAPACITY, MemoryRuntimeState, MemoryService, SharedMemoryService,
+    confirmed_learning_from_intent,
+};
+use lueying_server::memory_store::MemoryStore;
+use lueying_server::ranking_metrics::RankingMetrics;
 use lueying_server::services::{OutputProvider, PanelProvider};
 use lueying_server::session_instance::Incarnations;
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
@@ -65,10 +77,15 @@ fn local_time() -> CivilTime {
 }
 
 pub(super) struct Session {
+    /// 管道会话号;提交归属链据此区分会话。
+    pub(super) session: u64,
     pub(super) engine: Engine,
     pub(super) view: SessionView,
     /// 本会话实例的世代号;同线程号重连后换新号,旧实例的后台决策据此作废。
     pub(super) incarnation: u64,
+    /// 客户端连接的协议版本(5 主连接,4/3 兼容监听器);T05/T06 据此判断
+    /// 该客户端是否支持写回证明与逐片段确认。
+    pub(super) wire_version: u32,
     /// 候选窗鼠标点选/翻页产生的待写回内容,TSF 的 `Sync` 取走。
     pub(super) ui_reply: Option<Reply>,
     /// 宿主已接管候选绘制;候选窗让位给宿主/读屏。
@@ -79,11 +96,155 @@ pub(super) struct Session {
     pub(super) grid_clipped_slot: Option<lueying_render::panel::GridAnchor>,
     /// 当前输入范围是密码/隐私字段;运行期扩展整个跳过。
     pub(super) private: bool,
+    /// 应用级学习配置;只能收紧用户总配置,不能被后续上下文回报放宽。
+    pub(super) app_learning: LearningMode,
+    /// 当前焦点是否在本输入框;与输入范围隐私一起参与权限求交。
+    pub(super) focused: bool,
+    /// 本会话最近一次统一求值后的有效权限。
+    pub(super) access: MemoryAccess,
     pub(super) neural_memory: Option<crate::sync_rerank::SessionMemory>,
     /// 最近一次 Context 的焦点代次;异步 UIA 结果据此丢弃过期文本。
     pub(super) context_epoch: u64,
     /// 每次 Context 自增;同一代次里连开两次组合也能区分旧查询。
     pub(super) context_seq: u64,
+    /// 上下文锚点版本;光标/选区/局部提交变化时递增,晚到结果据此丢弃。
+    pub(super) anchor_revision: u64,
+    /// 出站提交批次与宿主写回证明的事务协调器。
+    pub(super) coordinator: CommitCoordinator,
+    /// 进程级长期记忆接入层;热路径只读已发布快照与有界通道。
+    pub(super) shared_memory: SharedMemoryService,
+    /// 本会话读取长期记忆的作用域。首版只写全局基础词汇;分域必须由宿主
+    /// 显式授权后另行分配身份。
+    pub(super) memory_scope: MemoryScope,
+    /// 最近一次安装进引擎的已发布签名;不变时绝不重复替换快照。
+    pub(super) memory_revision: MemoryRevision,
+    pub(super) memory_expose: bool,
+}
+
+/// 用引擎当前代次、应用配置与焦点状态构造一次统一的权限输入。
+pub(super) fn session_memory_policy(
+    engine: &Engine,
+    app_learning: LearningMode,
+    focused: bool,
+    privacy: PrivacyState,
+) -> MemoryPolicyInput {
+    let access = engine.memory_access();
+    MemoryPolicyInput {
+        // 用户总配置目前只有「默认学习」;应用层只能在它之上收紧。
+        user_learning: LearningMode::Persistent,
+        app_learning: Some(app_learning),
+        privacy,
+        last_privacy: access.privacy,
+        focused,
+        scope_authorized: true,
+        host_read_enabled: true,
+        capture_enabled: true,
+        expose_enabled: true,
+        neural_memory_enabled: true,
+        evaluation_enabled: true,
+        privacy_generation: access.privacy_generation,
+    }
+}
+
+impl Session {
+    /// 连接建立后登记线上版本;协调器据此判断客户端是否支持写回证明。
+    pub(super) fn set_wire_version(&mut self, wire_version: u32) {
+        self.wire_version = wire_version;
+        self.coordinator.set_wire_version(wire_version);
+    }
+
+    /// 应答发出前把待确认提交与上屏片段绑定。
+    pub(super) fn bind_reply(&mut self, reply: &mut Reply) {
+        let now = lueying_server::commit_coordinator::now_secs();
+        self.coordinator
+            .bind_reply(&mut self.engine, self.context_epoch, reply, now);
+        // 绑定时可能刚清理掉过期批次;神经缓存要跟上词库的撤回。
+        self.flush_neural_revocations();
+    }
+
+    /// 宿主写回证明落地。
+    pub(super) fn apply_commit_ack(
+        &mut self,
+        batch: &lueying_protocol::CommitAckBatch,
+    ) -> lueying_server::commit_coordinator::AckTotals {
+        let now = lueying_server::commit_coordinator::now_secs();
+        let totals = self
+            .coordinator
+            .acknowledge(&mut self.engine, batch, self.context_epoch, now);
+        // 只有 ACK 首次确认并真正执行了学习增量的提交才进入长期记忆。
+        // 应用禁学、隐私受限或会话不持久化时一律不入队。证据级别随事件
+        // 一起交给服务层:默认自动首选不得自强化。
+        if self.access.can_learn() && self.access.can_persist {
+            for confirmed in self.coordinator.take_confirmed_learning() {
+                if let Some((event, grade)) = confirmed_learning_from_intent(
+                    &confirmed.intent,
+                    self.session,
+                    self.memory_scope,
+                    now,
+                    false,
+                ) {
+                    self.shared_memory.enqueue_confirmed(event, grade);
+                }
+            }
+        } else {
+            // 即使不入队也必须丢弃摘要,避免在受限状态下积累待确认正文。
+            let _ = self.coordinator.take_confirmed_learning();
+        }
+        self.flush_neural_revocations();
+        totals
+    }
+
+    /// 轻量同步:已发布修订号或暴露状态变化时才替换引擎快照。
+    pub(super) fn sync_memory(&mut self) {
+        let (revision, expose) = self.shared_memory.signature();
+        if revision != self.memory_revision || expose != self.memory_expose {
+            self.shared_memory
+                .apply_snapshot_to_engine(&mut self.engine, self.memory_scope);
+            self.memory_revision = revision;
+            self.memory_expose = expose;
+        }
+    }
+
+    /// 焦点/隐私/会话结束时清理过期批次;返回丢弃的片段数。
+    pub(super) fn clear_pending_batches(&mut self, reason: DiscardReason) -> usize {
+        let discarded = self.coordinator.clear(&mut self.engine, reason);
+        self.flush_neural_revocations();
+        discarded
+    }
+
+    /// 把会话/实例/焦点代次写进引擎的提交归属链。焦点代次变化会先断链。
+    pub(super) fn sync_commit_scope(&mut self) {
+        self.engine
+            .set_commit_scope(self.session, self.incarnation, self.context_epoch);
+    }
+
+    /// 词库侧已撤回的提交必须同步撤回神经缓存与长期记忆。
+    ///
+    /// 即使本会话没有神经缓存,撤回也必须送进长期记忆服务;通道拥塞时由
+    /// 接入层 fail-safe 关闭暴露,绝不静默放行。
+    pub(super) fn flush_neural_revocations(&mut self) {
+        let mut revoked = self.coordinator.take_revocations();
+        revoked.extend(self.engine.take_revoked_commits());
+        if revoked.is_empty() {
+            return;
+        }
+        for commit_id in &revoked {
+            if let Some(memory) = &mut self.neural_memory {
+                memory.withdraw_commit(*commit_id);
+            }
+        }
+        // 成批提交:一次入队、一次可见性推进与一次落盘标记。
+        self.shared_memory.enqueue_revoke_many(&revoked);
+    }
+
+    /// 按给定隐私状态重算并落地本会话权限。
+    pub(super) fn apply_privacy(&mut self, privacy: PrivacyState) -> MemoryAccess {
+        let input = session_memory_policy(&self.engine, self.app_learning, self.focused, privacy);
+        let access = self.engine.apply_memory_policy(&input);
+        self.access = access;
+        self.private = access.privacy.is_restricted();
+        access
+    }
 }
 
 /// 会话向只读读者发布的状态:候选窗、徽标与扩展宿主只看这里。
@@ -142,6 +303,8 @@ impl SessionHandle {
     pub(super) fn with<R>(&self, state: &State, f: impl FnOnce(&mut Session) -> R) -> R {
         let _started = crate::sync_rerank::request_start();
         let mut s = self.lock();
+        // 只读比较修订号/暴露状态;变化时才安装新的不可变快照。
+        s.sync_memory();
         let was_private = s.private;
         let out = f(&mut s);
         if s.private
@@ -204,10 +367,23 @@ pub(super) struct State {
     pub(super) incarnations: Incarnations,
     /// 三档降级后实际生效的主词典来源:`pyd`、`tsv` 或 `builtin`。
     pub(super) dict_source: &'static str,
-    /// 候选重算后在此请求推理,收到结果后才能发布候选。
+    /// 候选重算后在此请求纯神经评分,结果由唯一发布链落地。
     pub(super) sync_tx: Option<crate::sync_rerank::LatestSender<crate::sync_rerank::Job>>,
+    /// 第二级融合排序:快速模型 + 可选 `rank-fusion-v1.bin` + 校准器。
+    /// 没有融合模型时走确定性纯评分融合,排序结果仍然确定可复现。
+    pub(super) rank_fusion: Arc<lueying_ranking::RankFusion>,
     /// 按键重排的延迟分布;所有会话共享一份。
     pub(super) rerank_sync_metrics: Arc<LatencyMetrics>,
+    /// 同步重排的请求、跳过、超时与应用计数;只保存聚合数字。
+    pub(super) ranking_metrics: Arc<RankingMetrics>,
+    /// 启动时 `assets-manifest.json` 的校验结果;旧发布包为 missing。
+    pub(super) assets_manifest: ManifestStatus,
+    /// 个人词库与长期记忆的可用性;只由个人存储决定,公共资产故障不影响它。
+    pub(super) memory_availability: MemoryAvailability,
+    /// 进程级整理器;后台线程独占,热路径不取这把锁。
+    pub(super) memory_service: Arc<Mutex<MemoryService>>,
+    /// 非阻塞工作通道与所有会话共享的只读发布快照。
+    pub(super) shared_memory: SharedMemoryService,
     /// TSF 读不到左邻文本时交给 UIA 线程补读;队列满时丢新任务。
     pub(super) uia_tx: Option<mpsc::SyncSender<crate::uia::Work>>,
     /// 回落宿主的候选窗锚点查询;独立线程,不排在上下文读取后面。
@@ -216,8 +392,8 @@ pub(super) struct State {
     pub(super) fallback_active: Mutex<HashMap<u32, bool>>,
     /// 所有会话共用一份学习结果。
     pub(super) user: SharedUser,
-    /// 本地打字记录的落盘通道;记录关闭时没有句子进来。
-    pub(super) typing_tx: mpsc::Sender<Vec<lueying_core::typing_log::Sentence>>,
+    /// 本地打字记录的落盘通道;默认关闭,功能关闭时热路径只丢弃并计数。
+    pub(super) typing_tx: lueying_server::typing_store::TypingSender,
     /// 宿主组合好的可选功能模块;所有会话共享同一组注册表。
     pub(super) modules: Arc<Modules>,
     /// 自定义短语模块;设置重载时重新读文件。
@@ -250,6 +426,9 @@ pub(crate) fn visual_state() -> Arc<State> {
     let prediction = Arc::new(Prediction::with_enabled(app_config.predict));
     let script = Arc::new(ScriptModule::new(app_config.script()));
     let scheme = lueying_core::schemes::scheme(app_config.scheme, app_config.aux);
+    let memory_service = Arc::new(Mutex::new(MemoryService::new()));
+    let shared_memory =
+        SharedMemoryService::spawn(Arc::clone(&memory_service), MEMORY_WORK_CAPACITY);
     Arc::new(State {
         dict: Arc::new(Dictionary::builtin()),
         dict_source: "builtin",
@@ -265,12 +444,18 @@ pub(crate) fn visual_state() -> Arc<State> {
         active: ActiveSession::new(),
         incarnations: Incarnations::new(),
         sync_tx: None,
+        rank_fusion: Arc::new(lueying_ranking::RankFusion::baseline()),
         rerank_sync_metrics: Arc::new(LatencyMetrics::default()),
+        ranking_metrics: Arc::new(RankingMetrics::default()),
+        assets_manifest: ManifestStatus::Missing,
+        memory_availability: MemoryAvailability::Available,
+        memory_service,
+        shared_memory,
         uia_tx: None,
         anchor_tx: None,
         fallback_active: Mutex::new(HashMap::new()),
         user: Arc::new(RwLock::new(UserDict::new())),
-        typing_tx: mpsc::channel().0,
+        typing_tx: lueying_server::typing_store::TypingSender::disabled(),
         modules: crate::modules::registry(None, Arc::clone(&prediction), Arc::clone(&script)),
         phrases: None,
         prediction,
@@ -481,6 +666,58 @@ pub(super) fn panel_selftest() {
     std::process::exit(if result.is_ok() { 0 } else { 1 });
 }
 
+/// 启动长期记忆:有 `%LOCALAPPDATA%\lueying` 就从双槽存储恢复,否则退回
+/// 纯内存服务。任何存储问题都不阻断输入服务启动。
+///
+/// Windows 上 `MemoryStore::new` 强制 DPAPI + AES-256-GCM;保护层不可用时
+/// 服务进入禁持久化降级态(见 `MemoryService::protection_failed`),这里把
+/// 可用性一并返回给 `State`。诊断只写固定文本,不含任何记忆正文。
+fn open_memory_service() -> (
+    Arc<Mutex<MemoryService>>,
+    SharedMemoryService,
+    MemoryRuntimeState,
+) {
+    // 纯内存会话态必须**显式**选择:目录缺失/创建失败默认关闭功能,
+    // 绝不静默降级成一个看起来可用的非持久化服务。
+    let volatile_requested = std::env::var_os("LUEYING_MEMORY_VOLATILE")
+        .is_some_and(|value| value == "1");
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|base| base.join("lueying"));
+    let service = match base {
+        Some(dir) => match std::fs::create_dir_all(&dir) {
+            Ok(()) => MemoryService::load(MemoryStore::new(dir.join("memory"))),
+            Err(_) if volatile_requested => MemoryService::volatile(),
+            Err(_) => MemoryService::disabled(),
+        },
+        None if volatile_requested => MemoryService::volatile(),
+        None => MemoryService::disabled(),
+    };
+    match service.runtime_state() {
+        MemoryRuntimeState::Ready => {
+            if service.protection_failed() {
+                println!(
+                    "个人记忆加密保护不可用: 已按 fail-closed 禁用持久化与读取, 旧数据不会被覆盖"
+                );
+            } else if service
+                .last_load()
+                .is_some_and(|load| load.degraded.is_some())
+            {
+                println!("个人记忆存储降级: 已禁用持久化与读取, 保留原始证据");
+            }
+        }
+        MemoryRuntimeState::Quarantined => {
+            println!("个人记忆已隔离: 禁暴露禁写盘, 拒绝从旧代恢复");
+        }
+        MemoryRuntimeState::Disabled => {}
+        MemoryRuntimeState::Volatile => {}
+    }
+    let runtime = service.runtime_state();
+    let service = Arc::new(Mutex::new(service));
+    let shared = SharedMemoryService::spawn(Arc::clone(&service), MEMORY_WORK_CAPACITY);
+    (service, shared, runtime)
+}
+
 pub(super) fn real_main() {
     // 安装器/TSF 用「不继承句柄」的方式拉起服务,标准句柄为空;而 println!
     // 在写失败时会 panic。先统一接到 NUL,再尽量接到日志文件。
@@ -508,6 +745,18 @@ pub(super) fn real_main() {
     let gram = dict_path("collocation.bin").and_then(|p| match Gram::open(&p) {
         Ok(g) => {
             println!("搭配表/语法模型 ← {}", p.display());
+            match g.conditional_status() {
+                ConditionalLoadStatus::Loaded => println!(
+                    "条件模型 ← {} (revision {:016x}, lyci {})",
+                    p.with_file_name("conditional.bin").display(),
+                    g.conditional_revision().unwrap_or(0),
+                    g.conditional_index_status().as_str(),
+                ),
+                ConditionalLoadStatus::Missing => {}
+                ConditionalLoadStatus::Corrupt => {
+                    println!("条件模型 conditional.bin 损坏或不可用,退回 LYCL 标量查询");
+                }
+            }
             Some(Arc::new(g))
         }
         Err(e) => {
@@ -526,15 +775,31 @@ pub(super) fn real_main() {
         println!("配置 ← {}", path.display());
     }
     let rerank_sync_metrics = Arc::new(LatencyMetrics::default());
-    let sync_tx = load_unified_model().map(|model| {
-        crate::sync_rerank::spawn(
-            model,
-            load_decision_head(),
-            Arc::clone(&rerank_sync_metrics),
-        )
-    });
+    let sync_tx = load_unified_model()
+        .map(|model| crate::sync_rerank::spawn(model, Arc::clone(&rerank_sync_metrics)));
+    // 两级训练排序模型是可选资产:一级快速排序与二级融合模型都在这里装配。
+    // 缺失或损坏只退回确定性融合,不阻断启动。
+    let rank_fusion = Arc::new(build_rank_fusion(
+        assets::load_rank_fast_model(),
+        assets::load_rank_fusion_model(),
+        assets::load_rank_calibration(),
+    ));
+    // 双向/填空编辑模型(Phase 8):本版本只做加载校验与诊断,不接线到现网
+    // 排序。缺失或损坏时返回 `None`,五级降级与排序结果逐位不变;T20B 的离线
+    // 评测门禁达标后才切生产评分器。
+    let _bidirectional_model = assets::load_bidirectional_model();
+    // 双向 Transformer 编码器(Stage M1):同样只做加载校验与诊断,不接线到现网
+    // 排序。缺失或损坏时返回 `None`,AR 路径、五级降级与排序结果逐位不变;
+    // `edit-eval` 在真实词典 + 真实 AR 模型上同一 12ms 预算达标后才切生产评分器。
+    let _bidirectional_transformer = assets::load_bidirectional_transformer();
+    // 正式资产清单:有则校验并上报,旧包没有时按逐文件探测照旧工作。
+    let assets_manifest = assets::assets_manifest_status();
+    if assets_manifest.is_present() {
+        println!("正式资产清单: {}", assets_manifest.as_str());
+    }
     // 用户词库是可选数据:读不到就从空开始,坏行跳过。
     let user_path = crate::user_store::path();
+    let user_persistable = user_path.is_some();
     let user = Arc::new(RwLock::new(match &user_path {
         Some(path) => crate::user_store::load(path),
         None => {
@@ -543,8 +808,22 @@ pub(super) fn real_main() {
         }
     }));
     if let Some(path) = user_path {
-        crate::user_store::spawn(Arc::clone(&user), path);
+        // 自动学习不再有后台明文 export:词库只在显式导入/显式退出时落盘。
+        println!("用户词库 {}:自动学习不自动写盘", path.display());
     }
+    // 个人记忆可用性只看个人存储:上面主词典/模型怎么降级都不参与。
+    // 四态生命周期决定对外可用性:只有 Ready 才是可写;显式 Volatile 只能
+    // 报降级只读;Disabled/Quarantined 一律不可用。
+    let (memory_service, shared_memory, memory_runtime) = open_memory_service();
+    let memory_state = match memory_runtime {
+        MemoryRuntimeState::Ready if user_persistable => {
+            memory_availability(PersonalMemoryStore::Writable)
+        }
+        MemoryRuntimeState::Volatile if user_persistable => {
+            memory_availability(PersonalMemoryStore::ReadOnly)
+        }
+        _ => memory_availability(PersonalMemoryStore::Unavailable),
+    };
     // 自定义短语是可选用户数据:缺失时写一份带注释的模板,读不到就空表。
     let phrases = config::phrases_path().map(|path| {
         if let Some(dir) = path.parent() {
@@ -587,11 +866,17 @@ pub(super) fn real_main() {
         incarnations: Incarnations::new(),
         rerank_sync_metrics,
         sync_tx,
+        rank_fusion,
+        ranking_metrics: Arc::new(RankingMetrics::default()),
+        assets_manifest,
+        memory_availability: memory_state,
+        memory_service,
+        shared_memory,
         uia_tx: Some(uia_tx),
         anchor_tx: Some(anchor_tx),
         fallback_active: Mutex::new(HashMap::new()),
         user,
-        typing_tx: lueying_server::typing_store::spawn(),
+        typing_tx: lueying_server::typing_store::spawn(app_config.typing_log),
         modules: crate::modules::registry(
             phrases.clone(),
             Arc::clone(&prediction),
@@ -627,6 +912,22 @@ pub(super) fn real_main() {
         // 与宿主选择面板全在这一个事件循环里)。
         let state = Arc::clone(&state);
         std::thread::spawn(move || crate::pipe::listen(&pipe, state));
+    }
+    // 过渡期 v4 兼容监听器:旧 DLL 按 v4 编解码,Server 边界转换成 v5 请求,
+    // 回复再按 v4 结构写回。连接之间不共享未隔离的版本状态。
+    let v4_pipe = lueying_protocol::pipe_name_v4();
+    println!("lueying-server v4 兼容监听 {v4_pipe}");
+    {
+        let state = Arc::clone(&state);
+        std::thread::spawn(move || crate::pipe::listen_v4(&v4_pipe, state));
+    }
+    // 过渡期 v3 兼容监听器:旧 DLL 按 v3 编解码,Server 边界转换成 v5 请求,
+    // 回复再按 v3 结构写回。两个连接不共享未隔离的版本状态。
+    let legacy_pipe = lueying_protocol::pipe_name_v3();
+    println!("lueying-server 兼容监听 {legacy_pipe}");
+    {
+        let state = Arc::clone(&state);
+        std::thread::spawn(move || crate::pipe::listen_v3(&legacy_pipe, state));
     }
     // 配置文件热重载:设置窗的保存走请求路径,手改 config.toml 也要
     // 生效(临时调参键靠它)。mtime 轮询足够:保存是低频事件。
@@ -694,6 +995,9 @@ pub(super) fn real_main() {
 /// 设置重载:写回内存配置,并让所有现有会话按新配置重算。
 pub(crate) fn apply_config(state: &State, cfg: AppConfig) {
     let engine_cfg = cfg.engine();
+    // 打字记录是严格 opt-in:开关变化立即作用于发送端,关闭后队列中的
+    // 批次在写盘前丢弃,磁盘不再新增明文。
+    state.typing_tx.set_enabled(cfg.typing_log);
     state.ext.set_config(
         cfg.extensions.clone(),
         cfg.bindings.clone(),
@@ -729,6 +1033,10 @@ pub(crate) fn apply_config(state: &State, cfg: AppConfig) {
             }
             s.engine.set_scheme(Arc::clone(scheme));
         }
+        // 长期记忆总闸门与分级开关独立于普通配置字段;先写入再重算,
+        // 保证配置重载当帧的候选已按新分级装配。
+        s.engine.set_long_term_rollout(engine_cfg.long_term_rollout);
+        s.engine.set_expose_new_memory(engine_cfg.expose_new_memory);
         s.engine.set_config(engine_cfg.clone());
         refresh_view(&mut s);
         // 点选待写回的文本保留,但内联文本要跟上新配置。
@@ -748,20 +1056,13 @@ pub(crate) fn apply_config(state: &State, cfg: AppConfig) {
 }
 
 /// 更新后续候选要用的左邻文本。宿主读取可能迟于首键,在途组合的名单已发布。
-fn apply_context(s: &mut Session, text: &str) {
-    // 组合里已经上屏过分段词时,左邻文本不含这些词,不能用它覆盖。
-    if s.engine.composition().is_some() && s.engine.composition_committed() {
-        return;
-    }
-    // 焦点探测已经应用过空上下文时,UIA 的空结果不再触发一次重排。
-    if text.is_empty() && s.engine.context().is_empty() {
-        return;
-    }
-    s.engine.update_host_context(Some(text));
-}
-
-/// UIA 线程读完左邻文本后调用;会话、代次或引擎上下文过期就丢弃。
-pub(super) fn apply_uia_context(state: &State, job: &crate::uia::Job, text: &str) {
+/// UIA 线程读完缺失的一侧后调用;会话、代次、锚点或隐私状态过期就丢弃。
+pub(super) fn apply_uia_context(
+    state: &State,
+    job: &crate::uia::Job,
+    left: Option<&str>,
+    right: Option<&str>,
+) {
     if state.active.get() != job.session {
         return;
     }
@@ -769,17 +1070,46 @@ pub(super) fn apply_uia_context(state: &State, job: &crate::uia::Job, text: &str
         return;
     };
     let mut s = handle.lock();
-    if s.incarnation != job.incarnation
+    if s.private
+        || s.incarnation != job.incarnation
         || s.context_epoch != job.epoch
         || s.context_seq != job.seq
-        || s.engine.context() != job.context.as_str()
+        || s.anchor_revision != job.anchor_revision
+        || s.engine.anchor_revision() != job.engine_anchor
     {
         return;
     }
-    // UIA 选区可能停在组句文本之后;组句还没上屏,不能混进左邻上下文。
-    // Chrome 的文档选择还常把 U+FFFC 占位符/换行留在末尾,先清掉再比对预编辑。
-    let text = lueying_server::uia_text::context_before_preedit(text, &s.view.preedit);
-    apply_context(&mut s, &text);
+    let mut context = s.engine.surrounding_context().clone();
+    if job.missing.left
+        && let Some(left) = left
+    {
+        // UIA 选区停在组句文本之后;组句还没上屏,不能混进左邻上下文。
+        context.left = lueying_core::ContextSide::Known(
+            lueying_server::uia_text::context_before_preedit(left, &s.view.preedit),
+        );
+        context.left_source = Some(lueying_core::ContextSource::Uia);
+    }
+    if job.missing.right
+        && let Some(right) = right
+    {
+        context.right =
+            lueying_core::ContextSide::Known(lueying_server::uia_text::context_after_preedit(
+                right,
+                &s.view.preedit,
+                lueying_server::uia_text::RangeState::After,
+            ));
+        context.right_source = Some(lueying_core::ContextSource::Uia);
+    }
+    context.epoch = s.context_epoch;
+    context.sequence = s.context_seq;
+    // UIA 补回的右文让「句中插入」第一次成立:只把普通续写升级成插入,
+    // 绝不改写宿主已经给出的选区替换。
+    if context.edit_intent == lueying_core::EditIntent::Continuation && context.has_right_text() {
+        context.edit_intent = lueying_core::EditIntent::Insert;
+    }
+    let _ = s
+        .engine
+        .update_surrounding_context(context, lueying_core::ContextUpdateMode::ForNextInput);
 }
 
 /// 待写回的鼠标点选/跨窗口切模式内容:只更新内联文本与模式,

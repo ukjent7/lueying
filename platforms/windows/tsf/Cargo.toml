@@ -14,6 +14,10 @@ crate-type = ["cdylib", "rlib"]
 [build-dependencies]
 winresource = "0.1.34"
 
+# `privacy` 的三态映射在 Linux 上也要能单测;Windows 构建仍用上面的 target 依赖。
+[dev-dependencies]
+lueying-protocol = { path = "../../../crates/protocol" }
+
 [target."cfg(windows)".dependencies]
 # 协议与键映射;整个 crate 都是 Windows 代码。
 lueying-protocol = { path = "../../../crates/protocol" }

@@ -13,6 +13,7 @@
 mod address;
 #[cfg(test)]
 mod bug_property_tests;
+pub mod candidate_pool;
 mod channel;
 #[cfg(test)]
 mod channel_invariants_tests;
@@ -20,18 +21,35 @@ mod code;
 mod commit_context;
 #[cfg(test)]
 mod commit_context_tests;
+pub mod commit_intent;
+#[cfg(test)]
+mod commit_intent_tests;
+#[cfg(test)]
+mod context_tests;
 mod decoder;
 pub mod features;
 mod input;
 mod input_commit;
 mod input_edit;
+pub mod input_frame;
 mod input_recompute;
 #[cfg(test)]
 mod input_shift_tests;
 mod lexicon;
+pub mod mask;
+pub mod memory_view;
+pub mod mixed_decode;
 pub mod module;
+#[doc(hidden)]
+pub mod perf;
+pub mod personalization;
+#[cfg(test)]
+mod phase0_tests;
+#[cfg(test)]
+mod provenance_tests;
 #[cfg(test)]
 mod prune_tests;
+mod publication;
 mod punct;
 #[cfg(test)]
 mod pyd3_tests;
@@ -40,10 +58,11 @@ pub mod scheme;
 pub mod schemes;
 #[cfg(test)]
 mod search_tests;
-mod sentence_summary;
 pub mod session;
 mod state;
+#[cfg(any(test, feature = "bench-api"))]
 pub use state::Applied;
+pub mod trace;
 pub mod types;
 pub mod typing_log;
 mod user;
@@ -55,7 +74,29 @@ use lueying_dict::Dictionary;
 pub use lueying_dict::Fuzzy;
 use lueying_dict::gram::Gram;
 
+pub use commit_intent::{
+    CommitExecutionMode, CommitIntent, CommitSummary, LearningAction, LearningDelta,
+    RecentPickRecord, apply_learning_delta,
+};
+pub use input_recompute::{ApplyStageTimings, ScoreBatchApplyReport};
+pub use lueying_memory::event::{
+    CommitId, CommitState, CompositionId, DiscardReason, IntentProof, MemoryRevision,
+    PublicationRevision, WithdrawCause, WriteProof,
+};
+pub use lueying_memory::transaction::{CommitTransition, TransitionOutcome};
+pub use lueying_ranking::{
+    ContextMode, ContextSide, ContextSource, EditIntent, LongTermMemoryRollout, PersonalEvidence,
+    SurroundingContext,
+};
+pub use memory_view::{FusedRaw, FusedTransition, FusedWhole, FusedWord, MemoryView};
+pub use personalization::PersonalQuery;
+pub use publication::{FramePipeline, PendingRankingFrame, PendingRankingFrameData};
 pub use query::Candidate;
+pub use state::{
+    ContextUpdate, ContextUpdateMode, LearningMode, MemoryAccess, MemoryPolicyInput, PrivacyMode,
+    PrivacyState,
+};
+pub use trace::{LossReason, TraceStage};
 pub use types::{Action, CivilTime, Composition, Config, Event, Key, Mode, NextWord, Script};
 pub use user::UserDict;
 #[cfg(any(test, feature = "sim-clock"))]
@@ -102,15 +143,44 @@ pub struct Engine {
     /// 同一次组合里连续上屏的片段,凑成整串自动造词:(击键串, 读音键, 文本)。
     phrase: Option<(String, String, String)>,
     cands: Vec<query::Candidate>,
-    sentence_summary_window: usize,
+    /// 发布器隐藏的组合整句。不进入普通翻页列表,由候选池与将来的
+    /// 「更多整句」入口读取;组合结束或重新召回时清空。
+    hidden: Vec<query::Candidate>,
+    /// 与 `hidden` 对齐的隐藏理由,供追踪归因。
+    hidden_reasons: Vec<trace::LossReason>,
+    /// 当前输入的证据视图(音节图、规范边界、意图信号);未组合时为 `None`。
+    frame: Option<input_frame::InputFrame>,
+    /// 最近一次重算产出并已发布的帧。模型路径直接复制它,不重新解码。
+    rank_frame: Option<publication::PendingRankingFrame>,
+    /// 最近一次提交的只读摘要;宿主与神经缓存据此绑定记忆事件。
+    commit_summary: Option<commit_intent::CommitSummary>,
     hl: usize,
     page: usize,
     dq_open: bool,
     sq_open: bool,
     /// 刚刚输入/上屏的是 ASCII 数字;中文模式下数字后的 `.` 保持半角。
     after_digit: bool,
-    /// 最近上屏的文本,最多 [`CONTEXT_KEEP`] 字。焦点切换时清空。
+    /// 有效左文缓存:宿主左侧 + 尚未反映到宿主的本组合已上屏片段。
+    /// 右文单独保存在 [`Self::surrounding`],禁止拼进这里。
     context: String,
+    /// 宿主与局部提交合并后的双侧上下文。
+    surrounding: lueying_ranking::SurroundingContext,
+    /// 当前组合里已落定、但宿主左文读数可能还没包含的片段。
+    committed_prefix: String,
+    /// 上下文锚点版本;宿主文本、焦点或局部提交变化时递增。
+    anchor_revision: u64,
+    /// 上次重算是否实际用了右文搭配分。只作指标,不含正文。
+    right_context_used: bool,
+    /// 私密状态:与「关闭学习」分开表达,禁止采集与保留正文。
+    privacy: PrivacyState,
+    /// 统一求值后的有效权限;所有采集/暴露路径都应读取这里。
+    access: MemoryAccess,
+    /// 只读记忆索引快照槽;后台整理完成后整份替换,热路径只读。
+    memory_snapshots: memory_view::MemorySnapshotSlot,
+    /// 新记忆索引读取开关;默认关闭,关闭时所有新查询为空。
+    expose_new_memory: bool,
+    /// 长期记忆分级启用;默认全关。
+    long_term_rollout: lueying_ranking::LongTermMemoryRollout,
     /// 分段上屏已在重算前写入上下文的提交数;`note_events` 据此跳过重复学习。
     context_handled: usize,
     /// 快捷候选上屏的条数;`note_events` 据此不把快捷项当作词序,但仍写入左邻文本。
@@ -121,6 +191,36 @@ pub struct Engine {
     last_commit: Option<commit_context::CommitAnchor>,
     /// 最近一次学习上屏的词;同键下立刻改选别的词时据此判定误选。
     last_pick: Option<LastPick>,
+    /// 提交执行模式;默认立即兼容,DeferredAck 才等待宿主写回证明。
+    commit_mode: commit_intent::CommitExecutionMode,
+    /// 提交事务账本;终态记录保留,供重复/乱序 ACK 判重。
+    commits: lueying_memory::transaction::CommitLedger,
+    /// 本 IME 连续提交锚点链。焦点/选区/外部编辑/隐私/作用域变化或 ACK
+    /// 丢失时断链;断链只禁止跨片段学习,不阻止正常输入。
+    continuity: lueying_memory::provenance::ContinuityChain,
+    /// 派生贡献账本:按 `CommitId` 精确撤回这次提交学到的全部结果。
+    provenance: lueying_memory::provenance::ProvenanceLedger,
+    /// 最近一次真正应用学习的提交身份;神经缓存据此绑定事件号。
+    last_applied_commit: Option<lueying_memory::event::CommitId>,
+    /// 最近一次登记的提交身份(含等待 ACK 的提案);神经缓存写回时据此绑定。
+    latest_commit_id: Option<lueying_memory::event::CommitId>,
+    /// 提交作用域的会话/实例/焦点身份;宿主正文与完整路径不进入这里。
+    commit_scope: lueying_memory::provenance::CommitScope,
+    /// 已撤回、待同步撤回神经缓存的提交身份;有界。
+    revoked_commits: Vec<lueying_memory::event::CommitId>,
+    /// 本轮按键里登记过提交意图、尚未被 `note_events` 对上的上屏事件数。
+    commit_handled: usize,
+    /// 等待宿主确认的提交意图,按登记顺序。
+    pending_commits: Vec<commit_intent::CommitIntent>,
+    /// 本轮输出尚未经过模块转换的提交身份;`apply_output` 据此把
+    /// `committed_text` 改成真正写入文档的显示文本。
+    unbound_output_commits: Vec<lueying_memory::event::CommitId>,
+    /// 提交/组合身份的进程内分配器(随机实例 ID + 单调计数器)。
+    identity: lueying_memory::event::IdentitySource,
+    /// 当前组合的身份;组合结束后清空。
+    composition_id: Option<lueying_memory::event::CompositionId>,
+    /// 当前组合内已登记的提交段数。
+    composition_ordinal: u64,
     /// 宿主 exe 名(小写,不含路径),供功能模块读取;空表示未知宿主。
     host: String,
     /// 候选提交已在 `apply_consume` 学过词级转移的条数。
@@ -129,6 +229,10 @@ pub struct Engine {
     now: Option<CivilTime>,
     /// 候选集合每次变化自增;异步重排据此丢弃过期结果。
     rev: u64,
+    /// 诊断追踪器;关闭时为 `None`,不进入任何记录分支。
+    trace: Option<trace::Tracer>,
+    /// 诊断用的整词屏蔽视图;生产默认没有。
+    word_mask: Option<Arc<mask::WordMask>>,
     /// 可选功能模块;所有会话共享同一组注册表,默认空。
     modules: Arc<module::Modules>,
     /// 输入方案;默认全拼。所有会话共享同一个不可变方案对象。
@@ -145,6 +249,8 @@ pub(crate) struct LastPick {
     key: String,
     word: String,
     at: u64,
+    /// 这次学习归属的提交身份;撤回后不再拿它算误选。
+    commit_id: Option<lueying_memory::event::CommitId>,
 }
 
 /// 文本末尾是不是数字;全角数字也按数字处理,小数点和 IP 地址不必切半角。

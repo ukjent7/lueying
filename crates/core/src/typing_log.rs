@@ -21,6 +21,11 @@ use crate::types::{Event, Key};
 
 /// 句子长度上限(击键串字节数):超过就丢弃,免得没有标点的长段一直积累。
 const MAX_TRAIL: usize = 200;
+/// 上屏文本长度上限(字符数):超出的一律视为不可评测样本并丢弃。
+const MAX_SENTENCE_CHARS: usize = 64;
+
+/// 记录文件的保留期(天)。超过保留期的旧文件在启动时清理,避免无界积累。
+pub const RETENTION_DAYS: u64 = 7;
 
 const CLEAN_FILE: &str = "typing-log.tsv";
 const EDIT_FILE: &str = "typing-edits.tsv";
@@ -101,10 +106,20 @@ impl Recorder {
     }
 
     /// 句子收齐:组出一行并排队。没有拼音或文字的句子不记。
+    ///
+    /// 这里还有一道独立的明文闸门:即使上游误开了记录(隐私状态刚切换、
+    /// 学习开关被绕过),疑似密码/密钥/证件号的句子也绝不写进明文 TSV。
+    /// 该判定与长期记忆的敏感域分类共用同一份纯函数,不读配置、不落盘。
     fn close(&mut self) {
         let pinyin = letters(&self.trail);
         let expected: String = self.text.chars().filter(|c| c.is_alphanumeric()).collect();
-        if !pinyin.is_empty() && !expected.is_empty() {
+        let too_long = expected.chars().count() > MAX_SENTENCE_CHARS;
+        if !pinyin.is_empty()
+            && !expected.is_empty()
+            && !too_long
+            && !sensitive(&expected)
+            && !sensitive(&self.text)
+        {
             let line = if self.clean {
                 format!("user-live\tuser\t{pinyin}\t{expected}\t")
             } else {
@@ -124,6 +139,11 @@ impl Recorder {
         self.text.clear();
         self.clean = true;
     }
+}
+
+/// 明文敏感闸门:与长期记忆共用同一份分类器,避免两处口径漂移。
+fn sensitive(text: &str) -> bool {
+    lueying_memory::consolidate::is_sensitive(text)
 }
 
 /// 击键对应的记录字符。`composing` 区分组合内退格(删拼音)与上屏后的退格(删文字)。
@@ -218,6 +238,37 @@ pub fn append(dir: &Path, sentences: &[Sentence]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// 按保留期清理旧记录文件:只动本模块自己的两份文件,缺失不算错。
+///
+/// 返回删除的文件数。启动时调用一次即可;不做后台定时器,避免额外的
+/// 明文读写与线程。
+pub fn prune(dir: &Path, keep_days: u64) -> std::io::Result<usize> {
+    let max_age = std::time::Duration::from_secs(keep_days.max(1) * 86_400);
+    let now = std::time::SystemTime::now();
+    let mut removed = 0usize;
+    for name in [CLEAN_FILE, EDIT_FILE] {
+        let path = dir.join(name);
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            continue;
+        };
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        let too_old = now
+            .duration_since(modified)
+            .map(|age| age > max_age)
+            .unwrap_or(false);
+        if too_old {
+            match std::fs::remove_file(&path) {
+                Ok(()) => removed += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(removed)
+}
+
 /// 清空记录:删掉两份记录文件,缺失的不算错。
 pub fn clear(dir: &Path) -> std::io::Result<()> {
     for name in [CLEAN_FILE, EDIT_FILE] {
@@ -233,3 +284,37 @@ pub fn clear(dir: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 #[path = "typing_log_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod pkg10_tests {
+    use super::*;
+
+    #[test]
+    fn sensitive_commits_never_reach_the_plaintext_recorder() {
+        let mut recorder = Recorder::default();
+        // 默认关闭:不打开记录器时不会产生任何句子。
+        assert!(!recorder.on);
+        recorder.on = true;
+        recorder.note(
+            Some(Key::Letter('m')),
+            false,
+            false,
+            &[Event::Commit("密码是123456".into())],
+        );
+        // 失焦/回车落定这一句:敏感闸门在 close 里生效。
+        recorder.note(None, false, false, &[]);
+        assert!(
+            recorder.done.is_empty(),
+            "疑似密码/密钥的句子绝不能写进明文记录"
+        );
+        recorder.note(
+            Some(Key::Letter('w')),
+            false,
+            false,
+            &[Event::Commit("微笑".into())],
+        );
+        recorder.note(None, false, false, &[]);
+        assert_eq!(recorder.done.len(), 1, "普通句子照常记录");
+        assert!(recorder.done[0].clean);
+    }
+}

@@ -38,6 +38,9 @@ pub fn queue_commits(pending: &mut Option<Reply>, events: &[Event], view: &Sessi
             Event::Commit(text) => Some(text.clone()),
             _ => None,
         }));
+    // `commits` 是兼容字段;v5 的逐片段边界/身份必须逐项跟上。旧路径还没有
+    // 真实提交 ID,T04 先填未分配身份;T05 接真实 `DoEditSession` 后换掉。
+    reply.align_commit_parts();
     reply.preedit.clone_from(&view.preedit);
     reply.chinese = view.chinese;
     reply.fullwidth = view.fullwidth;
@@ -72,10 +75,10 @@ pub fn sync_page(pending: &mut Option<Reply>, view: &SessionView) {
 }
 
 /// 把队列里的上屏文本并进本次应答:先队列、后本次,顺序与发生顺序一致。
+/// `commit_parts` 跟着同一顺序拼接并重排 ordinal,不会与 `commits` 错位。
 pub fn merge(reply: &mut Reply, carried: Option<Reply>) {
-    if let Some(mut carried) = carried {
-        carried.commits.append(&mut reply.commits);
-        reply.commits = carried.commits;
+    if let Some(carried) = carried {
+        reply.merge_carried(carried);
     }
 }
 
@@ -86,6 +89,7 @@ mod tests {
     use lueying_core::session;
     use lueying_core::{Config, Engine, Key};
     use lueying_dict::Dictionary;
+    use lueying_protocol::CommitPart;
 
     use super::*;
 
@@ -119,8 +123,16 @@ mod tests {
             engine.candidates_detailed().len() > 1,
             "展开棋盘至少要有两格候选"
         );
-        // 棋盘点选按全局序号走 `pick`,不是固定条的 `pick_in_page`。
-        let index = 1;
+        // 棋盘点选按全局序号走 `pick`,不是固定条的 `pick_in_page`。发布器
+        // 会把分段入口排在整句之后,这里选第一条非首位的完整候选。
+        let index = engine
+            .candidates_detailed()
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, cand)| cand.full)
+            .map(|(index, _)| index)
+            .expect("至少一条非首位整串候选");
         let picked = engine.candidates_detailed()[index].text.clone();
         let events = engine.pick(index);
         // 生产路径先 refresh_view,再排队。
@@ -210,6 +222,59 @@ mod tests {
         assert_eq!(reply.commits, ["你好"]);
         assert_eq!(reply.candidates, ["你", "尼"]);
         assert_eq!((reply.page, reply.page_size, reply.highlight), (2, 5, 3));
+    }
+
+    #[test]
+    fn queued_commit_parts_keep_multiple_segments_aligned_with_commits() {
+        let view = fullwidth_view();
+        let mut pending = None;
+        queue_commits(&mut pending, &commits(&["甲", "乙"]), &view);
+        // 第二次点选抢在同一次 Sync 之前:片段按同一顺序追加。
+        queue_commits(&mut pending, &commits(&["丙"]), &view);
+        let reply = take(&mut pending).expect("待写回");
+        assert_eq!(reply.commits, ["甲", "乙", "丙"]);
+        assert_eq!(reply.commit_parts.len(), reply.commits.len());
+        for (ordinal, (part, text)) in reply.commit_parts.iter().zip(&reply.commits).enumerate() {
+            assert_eq!(part.text, *text);
+            assert_eq!(part.ordinal, ordinal as u32);
+            assert_eq!(part.utf16_len, text.encode_utf16().count() as u32);
+            assert_eq!(part.commit_id, lueying_protocol::WireCommitId::UNASSIGNED);
+        }
+        assert_eq!(reply.concat_commits(), "甲乙丙");
+    }
+
+    #[test]
+    fn merging_keeps_carried_commit_parts_before_this_replys_own() {
+        let assigned = |instance, counter, text: &str, ordinal| CommitPart {
+            commit_id: lueying_protocol::WireCommitId { instance, counter },
+            text: text.into(),
+            utf16_len: text.encode_utf16().count() as u32,
+            ordinal,
+        };
+        let mut reply = Reply {
+            commits: vec!["本次".into()],
+            commit_parts: vec![assigned(7, 2, "本次", 1)],
+            ..Reply::default()
+        };
+        let carried = Reply {
+            commits: vec!["点选".into()],
+            commit_parts: vec![assigned(7, 1, "点选", 0)],
+            ..Reply::default()
+        };
+        merge(&mut reply, Some(carried));
+        assert_eq!(reply.commits, ["点选", "本次"]);
+        assert_eq!(reply.commit_parts.len(), 2);
+        assert_eq!(reply.commit_parts[0].text, "点选");
+        assert_eq!(reply.commit_parts[0].commit_id.instance, 7);
+        assert_eq!(reply.commit_parts[0].commit_id.counter, 1);
+        assert_eq!(reply.commit_parts[0].ordinal, 0);
+        assert_eq!(reply.commit_parts[1].text, "本次");
+        assert_eq!(reply.commit_parts[1].commit_id.counter, 2);
+        assert_eq!(reply.commit_parts[1].ordinal, 1, "合并不能重排既有 ordinal");
+        // 没有待写回内容时原样不动。
+        merge(&mut reply, None);
+        assert_eq!(reply.commits, ["点选", "本次"]);
+        assert_eq!(reply.commit_parts.len(), 2);
     }
 
     #[test]

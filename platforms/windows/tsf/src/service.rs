@@ -46,6 +46,8 @@ pub(crate) struct Shared {
     pub probing: Cell<bool>,
     /// 焦点代次;异步读到的旧窗口文本不能覆盖新窗口的上下文。
     pub context_epoch: Cell<u64>,
+    /// 同一焦点代次内的采集序号;晚到的旧查询据此丢弃。
+    pub context_sequence: Cell<u64>,
     /// 会话号:宿主线程 id。
     pub session: u64,
     /// 当前 TSF client id(编辑会话要用)。
@@ -78,6 +80,9 @@ pub(crate) struct Shared {
     pub ui_host_draws: Cell<bool>,
     /// 候选 UI 元素的快照,与 Server 应答同步。
     pub ui_snapshot: RefCell<crate::ui_element::Snapshot>,
+    /// 编辑会话结束后待发送的写回证明。只在离开编辑锁后异步发送,
+    /// 绝不在 `DoEditSession` 内同步往返 Server。
+    pub pending_acks: RefCell<Vec<lueying_protocol::CommitAckBatch>>,
 }
 
 mod keysink;
@@ -95,6 +100,7 @@ impl Shared {
     pub(crate) fn bump_context_epoch(&self) {
         self.context_epoch
             .set(self.context_epoch.get().wrapping_add(1));
+        self.context_sequence.set(0);
         self.caret_generation
             .set(self.caret_generation.get().wrapping_add(1));
         self.caret_pending.set(None);
@@ -102,6 +108,13 @@ impl Shared {
         self.caret_delivered.set(None);
         self.context_transitory.set(false);
         self.probing.set(false);
+    }
+
+    /// 领一个同代次内单调递增的采集序号。
+    pub(crate) fn next_context_sequence(&self) -> u64 {
+        let next = self.context_sequence.get().wrapping_add(1);
+        self.context_sequence.set(next);
+        next
     }
 
     /// 记下中/英,写系统模式 compartment,再让语言栏重绘(只在变化时通知)。
@@ -234,6 +247,7 @@ impl TextServiceState {
                 revision: Cell::new(0),
                 probing: Cell::new(false),
                 context_epoch: Cell::new(0),
+                context_sequence: Cell::new(0),
                 session,
                 tid: Cell::new(0),
                 chinese: Cell::new(true),
@@ -250,6 +264,7 @@ impl TextServiceState {
                 caret_anchor: RefCell::new(Default::default()),
                 caret_delivered: Cell::new(None),
                 ui_snapshot: RefCell::new(crate::ui_element::Snapshot::default()),
+                pending_acks: RefCell::new(Vec::new()),
             }),
             tap: KeyTap::new(),
             pending: RefCell::new(None),
@@ -308,6 +323,8 @@ impl TextServiceState {
 
     /// 把应答写进文档(异步编辑会话,会话里量光标报给 Server 摆候选窗)。
     fn apply(&self, context: &ITfContext, reply: &Reply, key: Option<u32>) {
+        // 编辑会话之外先发掉上一批写回证明,再排新的写回。
+        crate::client::flush_commit_acks(&self.shared, &self.client);
         crate::ui_element::sync(&self.shared, &self.client, reply);
         // 新按键让任何在途的停顿写回失效。
         self.shared.touch();
@@ -326,6 +343,8 @@ impl TextServiceState {
             self.client.clone(),
             edit::Write {
                 commit: (!commit.is_empty()).then_some(commit),
+                parts: reply.commit_parts.clone(),
+                batch: reply.commit_batch,
                 preedit: reply.preedit.clone(),
                 key,
                 guard: None,
@@ -338,6 +357,7 @@ impl TextServiceState {
 
     /// 失焦落定:应答可能在新输入框的按键之后才执行,只上屏、不改新组句。
     fn apply_stale(&self, context: &ITfContext, reply: &Reply) {
+        crate::client::flush_commit_acks(&self.shared, &self.client);
         self.adopt_mode(reply);
         let commit = reply.commits.concat();
         if commit.is_empty() {
@@ -351,6 +371,8 @@ impl TextServiceState {
             self.client.clone(),
             edit::Write {
                 commit: Some(commit),
+                parts: reply.commit_parts.clone(),
+                batch: reply.commit_batch,
                 preedit: String::new(),
                 key: None,
                 guard: None,
@@ -437,6 +459,7 @@ pub(crate) fn request_with(client: &SharedClient, shared: &Shared, req: Request)
 
 /// 用最近一次按键的上下文写回应答(语言栏、系统模式切换走这条路)。
 pub(crate) fn apply_reply(shared: &Rc<Shared>, client: &SharedClient, reply: &Reply) {
+    crate::client::flush_commit_acks(shared, client);
     crate::ui_element::sync(shared, client, reply);
     shared.touch();
     shared.set_chinese(reply.chinese);
@@ -456,6 +479,8 @@ pub(crate) fn apply_reply(shared: &Rc<Shared>, client: &SharedClient, reply: &Re
         Rc::clone(client),
         edit::Write {
             commit: (!commit.is_empty()).then_some(commit),
+            parts: reply.commit_parts.clone(),
+            batch: reply.commit_batch,
             preedit: reply.preedit.clone(),
             key: None,
             guard: None,
@@ -507,6 +532,8 @@ impl TextServiceState {
         if self.secure.get() {
             return;
         }
+        // 焦点变化前先发完上一批写回证明;旧批次会随 Focus 请求一起失效。
+        crate::client::flush_commit_acks(&self.shared, &self.client);
         if focused {
             self.advise_layout(object);
         } else {
@@ -709,6 +736,7 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
             let secure = state.secure.replace(false);
             state.unadvise_layout();
             crate::ui_element::end(&state.shared, &state.client);
+            crate::client::flush_commit_acks(&state.shared, &state.client);
             state.shared.ui_mgr.borrow_mut().take();
             state.poll.borrow_mut().take();
             state.shared.bump_context_epoch();

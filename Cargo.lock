@@ -2240,11 +2240,14 @@ dependencies = [
  "lueying-dict",
  "lueying-ext",
  "lueying-ext-host",
+ "lueying-memory",
+ "lueying-ranking",
  "lueying-render",
  "lueying-rerank",
  "lueying-server",
  "lueying-settings",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -2264,7 +2267,9 @@ name = "lueying-core"
 version = "0.1.0"
 dependencies = [
  "lueying-dict",
+ "lueying-memory",
  "lueying-protocol",
+ "lueying-ranking",
  "lueying-rerank",
 ]
 
@@ -2272,6 +2277,7 @@ dependencies = [
 name = "lueying-dict"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "memmap2",
 ]
 
@@ -2311,6 +2317,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "lueying-memory"
+version = "0.1.0"
+
+[[package]]
 name = "lueying-protocol"
 version = "0.1.0"
 dependencies = [
@@ -2320,6 +2330,10 @@ dependencies = [
  "serde_json",
  "windows 0.101.0",
 ]
+
+[[package]]
+name = "lueying-ranking"
+version = "0.1.0"
 
 [[package]]
 name = "lueying-render"
@@ -2333,6 +2347,7 @@ name = "lueying-rerank"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "lueying-ranking",
  "memmap2",
  "rayon",
  "serde",
@@ -2348,7 +2363,9 @@ dependencies = [
  "lueying-core",
  "lueying-dict",
  "lueying-ext",
+ "lueying-memory",
  "lueying-protocol",
+ "lueying-ranking",
  "lueying-render",
  "lueying-rerank",
  "lueying-win-keys",
@@ -6749,6 +6766,8 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
+ "lueying-ext",
+ "lueying-ranking",
  "rustix 1.1.6",
  "semver",
  "serde_json",

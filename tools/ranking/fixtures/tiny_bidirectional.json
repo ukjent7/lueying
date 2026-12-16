@@ -1,0 +1,715 @@
+{
+  "format_version": 1,
+  "provenance": {
+    "license": "synthetic_edit",
+    "corpus": "tiny-bidirectional-v1",
+    "sources": [
+      "synthetic:t20b-tiny-bidirectional-v1"
+    ]
+  },
+  "feature_buckets": 16,
+  "interaction_buckets": 12,
+  "bias": {
+    "left": 0.05,
+    "input": 0.02,
+    "candidate": 0.1,
+    "right": 0.05,
+    "interaction": 0.0
+  },
+  "intent_bias": [
+    0.0,
+    0.4,
+    0.2,
+    -0.3
+  ],
+  "vocabulary": [
+    [
+      " ",
+      5
+    ],
+    [
+      "a",
+      4
+    ],
+    [
+      "b",
+      7
+    ],
+    [
+      "c",
+      6
+    ],
+    [
+      "d",
+      1
+    ],
+    [
+      "e",
+      0
+    ],
+    [
+      "f",
+      3
+    ],
+    [
+      "g",
+      2
+    ],
+    [
+      "h",
+      13
+    ],
+    [
+      "i",
+      12
+    ],
+    [
+      "j",
+      15
+    ],
+    [
+      "k",
+      14
+    ],
+    [
+      "l",
+      9
+    ],
+    [
+      "m",
+      8
+    ],
+    [
+      "n",
+      11
+    ],
+    [
+      "o",
+      10
+    ],
+    [
+      "p",
+      5
+    ],
+    [
+      "q",
+      4
+    ],
+    [
+      "r",
+      7
+    ],
+    [
+      "s",
+      6
+    ],
+    [
+      "t",
+      1
+    ],
+    [
+      "u",
+      0
+    ],
+    [
+      "v",
+      3
+    ],
+    [
+      "w",
+      2
+    ],
+    [
+      "x",
+      13
+    ],
+    [
+      "y",
+      12
+    ],
+    [
+      "z",
+      15
+    ],
+    [
+      "下",
+      12
+    ],
+    [
+      "了",
+      13
+    ],
+    [
+      "今",
+      1
+    ],
+    [
+      "们",
+      7
+    ],
+    [
+      "会",
+      6
+    ],
+    [
+      "出",
+      4
+    ],
+    [
+      "午",
+      12
+    ],
+    [
+      "启",
+      14
+    ],
+    [
+      "回",
+      13
+    ],
+    [
+      "在",
+      0
+    ],
+    [
+      "复",
+      11
+    ],
+    [
+      "大",
+      5
+    ],
+    [
+      "天",
+      15
+    ],
+    [
+      "好",
+      11
+    ],
+    [
+      "家",
+      6
+    ],
+    [
+      "已",
+      8
+    ],
+    [
+      "开",
+      0
+    ],
+    [
+      "很",
+      8
+    ],
+    [
+      "惠",
+      5
+    ],
+    [
+      "慧",
+      13
+    ],
+    [
+      "我",
+      10
+    ],
+    [
+      "按",
+      13
+    ],
+    [
+      "放",
+      12
+    ],
+    [
+      "方",
+      11
+    ],
+    [
+      "晚",
+      9
+    ],
+    [
+      "案",
+      5
+    ],
+    [
+      "气",
+      5
+    ],
+    [
+      "确",
+      3
+    ],
+    [
+      "经",
+      0
+    ],
+    [
+      "群",
+      4
+    ],
+    [
+      "认",
+      8
+    ],
+    [
+      "请",
+      15
+    ],
+    [
+      "谢",
+      3
+    ],
+    [
+      "转",
+      12
+    ],
+    [
+      "里",
+      14
+    ],
+    [
+      "门",
+      6
+    ],
+    [
+      "闷",
+      1
+    ],
+    [
+      "阴",
+      7
+    ],
+    [
+      "齐",
+      0
+    ]
+  ],
+  "weights": {
+    "left": [
+      -0.4,
+      0.3,
+      -0.1,
+      -0.5,
+      0.2,
+      -0.2,
+      0.5,
+      0.1,
+      -0.3,
+      0.4,
+      0.0,
+      -0.4,
+      0.3,
+      -0.1,
+      -0.5,
+      0.2
+    ],
+    "input": [
+      -0.3,
+      0.4,
+      0.0,
+      -0.4,
+      0.3,
+      -0.1,
+      -0.5,
+      0.2,
+      -0.2,
+      0.5,
+      0.1,
+      -0.3,
+      0.4,
+      0.0,
+      -0.4,
+      0.3
+    ],
+    "candidate": [
+      -0.8,
+      2.0,
+      0.4,
+      -1.2,
+      1.6,
+      0.0,
+      -1.6,
+      1.2,
+      -0.4,
+      -2.0,
+      0.8,
+      -0.8,
+      2.0,
+      0.4,
+      -1.2,
+      1.6
+    ],
+    "right": [
+      -0.1,
+      -0.5,
+      0.2,
+      -0.2,
+      0.5,
+      0.1,
+      -0.3,
+      0.4,
+      0.0,
+      -0.4,
+      0.3,
+      -0.1,
+      -0.5,
+      0.2,
+      -0.2,
+      0.5
+    ],
+    "left_right": [
+      -0.375,
+      0.5,
+      -0.75,
+      0.125,
+      1.0,
+      -0.25,
+      0.625,
+      -0.625,
+      0.25,
+      -1.0,
+      -0.125,
+      0.75
+    ],
+    "intent_head": [
+      [
+        -0.375,
+        0.0,
+        0.375,
+        -0.125
+      ],
+      [
+        0.25,
+        -0.25,
+        0.125,
+        -0.375
+      ],
+      [
+        0.0,
+        0.375,
+        -0.125,
+        0.25
+      ],
+      [
+        -0.25,
+        0.125,
+        -0.375,
+        0.0
+      ]
+    ]
+  },
+  "sentences": [
+    {
+      "text": "我们今天下午开会",
+      "keys": [
+        "wo",
+        "men",
+        "jin",
+        "tian",
+        "xia",
+        "wu",
+        "kai",
+        "hui"
+      ],
+      "replacement": "见",
+      "right_alternative": "已经很晚了",
+      "homophone": "门",
+      "english": "meeting",
+      "english_right": "meeting is on monday"
+    },
+    {
+      "text": "天气很好我们出门",
+      "keys": [
+        "tian",
+        "qi",
+        "hen",
+        "hao",
+        "wo",
+        "men",
+        "chu",
+        "men"
+      ],
+      "replacement": "不错",
+      "right_alternative": "已经转阴了",
+      "homophone": "启",
+      "english": "weather",
+      "english_right": "weather is nice today"
+    },
+    {
+      "text": "请在群里回复确认",
+      "keys": [
+        "qing",
+        "zai",
+        "qun",
+        "li",
+        "hui",
+        "fu",
+        "que",
+        "ren"
+      ],
+      "replacement": "尽快",
+      "right_alternative": "谢谢大家",
+      "homophone": "再",
+      "english": "reply",
+      "english_right": "reply in the group chat"
+    }
+  ],
+  "samples": [
+    {
+      "task": "sentence_start_fill",
+      "variant": "plain",
+      "group": "start-0",
+      "left": "",
+      "input": "wo",
+      "candidate": "我",
+      "right": "们今天下午开会",
+      "edit_intent": "insert",
+      "replaced": "",
+      "source_sentence": 0
+    },
+    {
+      "task": "mid_sentence_insert",
+      "variant": "plain",
+      "group": "mid-0",
+      "left": "我",
+      "input": "men",
+      "candidate": "们",
+      "right": "今天下午开会",
+      "edit_intent": "insert",
+      "replaced": "",
+      "source_sentence": 0
+    },
+    {
+      "task": "selection_replace",
+      "variant": "plain",
+      "group": "replace-0",
+      "left": "我们",
+      "input": "jin",
+      "candidate": "见",
+      "right": "下午开会",
+      "edit_intent": "replace_selection",
+      "replaced": "今天",
+      "source_sentence": 0
+    },
+    {
+      "task": "counterfactual_right",
+      "variant": "right_a",
+      "group": "cf-0",
+      "left": "我",
+      "input": "men",
+      "candidate": "们",
+      "right": "今天下午开会",
+      "edit_intent": "insert",
+      "replaced": "",
+      "source_sentence": 0
+    },
+    {
+      "task": "counterfactual_right",
+      "variant": "right_b",
+      "group": "cf-0",
+      "left": "我",
+      "input": "men",
+      "candidate": "们",
+      "right": "已经很晚了",
+      "edit_intent": "insert",
+      "replaced": "",
+      "source_sentence": 0
+    },
+    {
+      "task": "counterfactual_right",
+      "variant": "homophone",
+      "group": "homophone-0",
+      "left": "我",
+      "input": "men",
+      "candidate": "门",
+      "right": "今天下午开会",
+      "edit_intent": "insert",
+      "replaced": "",
+      "source_sentence": 0
+    },
+    {
+      "task": "counterfactual_right",
+      "variant": "language_switch",
+      "group": "switch-0",
+      "left": "我",
+      "input": "men",
+      "candidate": "们",
+      "right": "meeting is on monday",
+      "edit_intent": "insert",
+      "replaced": "",
+      "source_sentence": 0
+    },
+    {
+      "task": "sentence_start_fill",
+      "variant": "plain",
+      "group": "start-1",
+      "left": "",
+      "input": "tian",
+      "candidate": "天",
+      "right": "气很好我们出门",
+      "edit_intent": "insert",
+      "replaced": "",
+      "source_sentence": 1
+    },
+    {
+      "task": "mid_sentence_insert",
+      "variant": "plain",
+      "group": "mid-1",
+      "left": "天",
+      "input": "qi",
+      "candidate": "气",
+      "right": "很好我们出门",
+      "edit_intent": "insert",
+      "replaced": "",
+      "source_sentence": 1
+    },
+    {
+      "task": "selection_replace",
+      "variant": "plain",
+      "group": "replace-1",
+      "left": "天气",
+      "input": "hen",
+      "candidate": "不错",
+      "right": "我们出门",
+      "edit_intent": "replace_selection",
+      "replaced": "很好",
+      "source_sentence": 1
+    },
+    {
+      "task": "counterfactual_right",
+      "variant": "right_a",
+      "group": "cf-1",
+      "left": "天",
+      "input": "qi",
+      "candidate": "气",
+      "right": "很好我们出门",
+      "edit_intent": "insert",
+      "replaced": "",
+      "source_sentence": 1
+    },
+    {
+      "task": "counterfactual_right",
+      "variant": "right_b",
+      "group": "cf-1",
+      "left": "天",
+      "input": "qi",
+      "candidate": "气",
+      "right": "已经转阴了",
+      "edit_intent": "insert",
+      "replaced": "",
+      "source_sentence": 1
+    },
+    {
+      "task": "counterfactual_right",
+      "variant": "homophone",
+      "group": "homophone-1",
+      "left": "天",
+      "input": "qi",
+      "candidate": "启",
+      "right": "很好我们出门",
+      "edit_intent": "insert",
+      "replaced": "",
+      "source_sentence": 1
+    },
+    {
+      "task": "counterfactual_right",
+      "variant": "language_switch",
+      "group": "switch-1",
+      "left": "天",
+      "input": "qi",
+      "candidate": "气",
+      "right": "weather is nice today",
+      "edit_intent": "insert",
+      "replaced": "",
+      "source_sentence": 1
+    },
+    {
+      "task": "sentence_start_fill",
+      "variant": "plain",
+      "group": "start-2",
+      "left": "",
+      "input": "qing",
+      "candidate": "请",
+      "right": "在群里回复确认",
+      "edit_intent": "insert",
+      "replaced": "",
+      "source_sentence": 2
+    },
+    {
+      "task": "mid_sentence_insert",
+      "variant": "plain",
+      "group": "mid-2",
+      "left": "请",
+      "input": "zai",
+      "candidate": "在",
+      "right": "群里回复确认",
+      "edit_intent": "insert",
+      "replaced": "",
+      "source_sentence": 2
+    },
+    {
+      "task": "selection_replace",
+      "variant": "plain",
+      "group": "replace-2",
+      "left": "请在",
+      "input": "qun",
+      "candidate": "尽快",
+      "right": "回复确认",
+      "edit_intent": "replace_selection",
+      "replaced": "群里",
+      "source_sentence": 2
+    },
+    {
+      "task": "counterfactual_right",
+      "variant": "right_a",
+      "group": "cf-2",
+      "left": "请",
+      "input": "zai",
+      "candidate": "在",
+      "right": "群里回复确认",
+      "edit_intent": "insert",
+      "replaced": "",
+      "source_sentence": 2
+    },
+    {
+      "task": "counterfactual_right",
+      "variant": "right_b",
+      "group": "cf-2",
+      "left": "请",
+      "input": "zai",
+      "candidate": "在",
+      "right": "谢谢大家",
+      "edit_intent": "insert",
+      "replaced": "",
+      "source_sentence": 2
+    },
+    {
+      "task": "counterfactual_right",
+      "variant": "homophone",
+      "group": "homophone-2",
+      "left": "请",
+      "input": "zai",
+      "candidate": "再",
+      "right": "群里回复确认",
+      "edit_intent": "insert",
+      "replaced": "",
+      "source_sentence": 2
+    },
+    {
+      "task": "counterfactual_right",
+      "variant": "language_switch",
+      "group": "switch-2",
+      "left": "请",
+      "input": "zai",
+      "candidate": "在",
+      "right": "reply in the group chat",
+      "edit_intent": "insert",
+      "replaced": "",
+      "source_sentence": 2
+    }
+  ]
+}

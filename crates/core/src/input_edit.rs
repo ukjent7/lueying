@@ -196,6 +196,10 @@ impl Engine {
         self.comp_committed = false;
         self.phrase = None;
         self.cands.clear();
+        self.hidden.clear();
+        self.hidden_reasons.clear();
+        // 组合结束:输入证据视图也随之失效,不能留下上一串的 raw/音节图。
+        self.frame = None;
         self.hl = 0;
         self.page = 0;
         self.bump_revision();
@@ -203,5 +207,17 @@ impl Engine {
 
     pub(crate) fn clear_comp(&mut self) {
         self.end_composition();
+    }
+
+    /// 空闲态退格:组合内退格只编辑拼音(`delete_char`),绝不触发上屏撤回;
+    /// 上屏后的退格按连续链判定是完整删除、部分删除还是无法判断。
+    pub(crate) fn note_idle_backspace(&mut self) {
+        self.handle_host_deletion(1);
+    }
+
+    /// 空闲态前删/整词删除:删除范围无法精确映射到本 IME 片段。
+    /// 断链只禁止跨片段学习与负反馈,按键仍照常直通。
+    pub(crate) fn note_idle_forward_delete(&mut self) {
+        self.break_continuity(lueying_memory::provenance::ChainBreak::UnknownSelection);
     }
 }

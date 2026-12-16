@@ -98,6 +98,7 @@ impl Module for EmojiModule {
                 extra.learned = false;
                 extra.groups = 0;
                 extra.hint = Some("表情".to_string());
+                extra.source = Some(lueying_ranking::Source::Emoji);
                 extra.learn_key = None;
                 extra.quick = false;
                 extra.rejected = false;

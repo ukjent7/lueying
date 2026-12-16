@@ -551,3 +551,169 @@ fn legacy_pyd2_text_and_binary_still_work() {
     let hits = again.lookup(&[Unit::full("hai"), Unit::full("hui"), Unit::full("qu")]);
     assert!(hits.iter().any(|hit| hit.word == "还回去"));
 }
+
+// ---------------------------------------------------------------------------
+// 应急词典与降级组合(T18)
+// ---------------------------------------------------------------------------
+
+fn asset_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "lueying-dict-assets-{tag}-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// 最小可用 LYCL:魔数 + 版本 + 空桶表。
+fn write_minimal_collocation(path: &std::path::Path) {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"LYCL");
+    bytes.extend_from_slice(&2u32.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// 最小可用条件模型:9 个槽,一条 `一` 的转移。
+fn conditional_bytes() -> Vec<u8> {
+    use lueying_dict::conditional::{MAGIC, SLOT, char_key, checksum, slot};
+    let key = char_key(&['一' as u16]);
+    let slots = 9;
+    let mut body = vec![0u8; slots * SLOT];
+    let mut at = slot(key, slots);
+    while body[at * SLOT..at * SLOT + 8] != [0; 8] {
+        at = (at + 1) % slots;
+    }
+    body[at * SLOT..at * SLOT + 8].copy_from_slice(&key.to_le_bytes());
+    body[at * SLOT + 8..at * SLOT + 10].copy_from_slice(&100i16.to_le_bytes());
+    body[at * SLOT + 10..at * SLOT + 12].copy_from_slice(&0i16.to_le_bytes());
+    let mut bytes = Vec::with_capacity(24 + body.len());
+    bytes.extend_from_slice(MAGIC);
+    bytes.extend_from_slice(&(slots as u64).to_le_bytes());
+    bytes.extend_from_slice(&checksum(&body).to_le_bytes());
+    bytes.extend_from_slice(&body);
+    bytes
+}
+
+/// 应急词典是最后一道底线:非空、无坏行、常用基础拼音都能查。
+///
+/// `Dictionary::builtin()` 自己断言解析坏行数为 0,这里再独立核对每条记录
+/// 都完整(有词、有正词频),并把最常用的几个音节走一遍真实查询路径。
+#[test]
+fn builtin_emergency_dictionary_answers_common_syllables() {
+    let dict = Dictionary::builtin();
+    assert!(!dict.is_empty(), "应急词典不能为空");
+    assert!(dict.total_weight() > 0);
+    let mut count = 0;
+    for entry in dict.iter() {
+        assert!(!entry.word.is_empty(), "应急词典有空洞词条");
+        assert!(entry.freq > 0, "{} 的词频必须为正", entry.word);
+        count += 1;
+    }
+    assert_eq!(count, dict.len());
+
+    for (syllable, word) in [
+        ("ni", "你"),
+        ("hao", "好"),
+        ("de", "的"),
+        ("shi", "是"),
+        ("wo", "我"),
+        ("zhong", "中"),
+        ("ren", "人"),
+        ("guo", "国"),
+    ] {
+        let hits = dict.lookup(&[Unit::full(syllable)]);
+        assert!(!hits.is_empty(), "{syllable} 应能查到词");
+        assert!(
+            hits.iter().any(|hit| hit.word == word),
+            "{syllable} 应至少命中 {word}"
+        );
+    }
+    // 缩写路径(只打首字母)也走同一份应急词典。
+    let abbrev = dict.lookup(&[Unit::abbrev("n"), Unit::abbrev("h")]);
+    assert!(!abbrev.is_empty(), "缩写查询应命中 你好");
+    assert!(abbrev.iter().any(|hit| hit.word == "你好"));
+}
+
+/// 主词典与搭配表/条件模型缺失或损坏:返回预期错误或降级状态,零 panic。
+#[test]
+fn missing_or_corrupt_assets_degrade_without_panic() {
+    use lueying_dict::gram::Gram;
+
+    let dir = asset_dir("missing");
+    let dict_path = dir.join("main.pyd4");
+    let collocation = dir.join("collocation.bin");
+
+    // 主词典:缺失 / 空 / 垃圾 / 截断魔数都返回错误,不 panic。
+    assert!(Dictionary::from_pyd4_file(&dict_path).is_err());
+    for bytes in [
+        &b""[..],
+        &b"not a pyd4 dictionary"[..],
+        &b"PYD4"[..],
+        &b"PYD4\x01\x00\x00\x00"[..],
+    ] {
+        std::fs::write(&dict_path, bytes).unwrap();
+        assert!(
+            Dictionary::from_pyd4_file(&dict_path).is_err(),
+            "{:?} 不应被当成合法主词典",
+            bytes
+        );
+    }
+    // 应急词典仍是可用兜底。
+    assert!(!Dictionary::builtin().is_empty());
+
+    // 搭配表:缺失 / 截断都返回错误,调用方按「无搭配表」降级。
+    assert!(Gram::open(&collocation).is_err());
+    std::fs::write(&collocation, b"LYCL").unwrap();
+    assert!(Gram::open(&collocation).is_err());
+    write_minimal_collocation(&collocation);
+
+    // 条件模型缺失:搭配表仍可用,条件状态 missing。
+    let gram = Gram::open(&collocation).expect("搭配表本身完好");
+    assert_eq!(gram.conditional_status().as_str(), "missing");
+    assert_eq!(gram.conditional_index_status().as_str(), "missing");
+    assert!(gram.conditional().is_none());
+    assert!(!gram.has_conditional_index());
+    // 查询路径照常工作,不 panic。
+    let _ = gram.attests_pair("你", "好");
+    let _ = gram.right_boundary_score("你好", "吗");
+    let _ = gram.left_transition("", "你好");
+
+    // 条件模型损坏(魔数后跟垃圾):搭配表仍可用,状态 corrupt。
+    std::fs::write(
+        dir.join("conditional.bin"),
+        b"LYCM\x01\x05\x02\x00garbage-tail",
+    )
+    .unwrap();
+    let gram = Gram::open(&collocation).expect("坏条件模型不影响搭配表");
+    assert_eq!(gram.conditional_status().as_str(), "corrupt");
+    assert!(gram.conditional().is_none());
+    assert_eq!(gram.conditional_revision(), None);
+
+    // 条件模型完好、索引缺失:模型 loaded,索引 missing。
+    std::fs::write(dir.join("conditional.bin"), conditional_bytes()).unwrap();
+    let gram = Gram::open(&collocation).expect("条件模型完好");
+    assert_eq!(gram.conditional_status().as_str(), "loaded");
+    assert_eq!(gram.conditional_index_status().as_str(), "missing");
+    assert!(!gram.has_conditional_index());
+    let revision = gram.conditional_revision().expect("条件模型已加载");
+    assert_ne!(revision, 0);
+
+    // 索引损坏:模型仍 loaded,索引 corrupt,查询退回标量。
+    std::fs::write(dir.join("conditional.lyci"), b"LYCI").unwrap();
+    let gram = Gram::open(&collocation).expect("坏索引不影响条件模型");
+    assert_eq!(gram.conditional_status().as_str(), "loaded");
+    assert_eq!(gram.conditional_index_status().as_str(), "corrupt");
+    assert!(!gram.has_conditional_index());
+    assert_eq!(gram.conditional_revision(), Some(revision));
+
+    // 索引被整个删掉:回到 missing,依然不 panic。
+    std::fs::remove_file(dir.join("conditional.lyci")).unwrap();
+    let gram = Gram::open(&collocation).expect("无索引仍能打开");
+    assert_eq!(gram.conditional_index_status().as_str(), "missing");
+
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -242,7 +242,8 @@ fn sentence_summary_only_reorders() {
     for input in cases {
         let mut plain = fresh();
         typed(&mut plain, input);
-        let mut summarized = fresh_with(|engine| engine.with_sentence_summary(window));
+        // Phase 2: 展示预算由唯一发布器在引擎内完成,不存在第二套摘要窗口。
+        let mut summarized = fresh();
         typed(&mut summarized, input);
         // 只换顺序:候选(含快捷项过滤后的文本)多重集必须一致。
         let mut before: Vec<&str> = typing::eval_texts(&plain);

@@ -65,6 +65,7 @@ pub(crate) fn fill_view(reply: &mut Reply, view: &SessionView) {
     reply.page = view.page;
     reply.page_size = view.page_size;
     reply.highlight = view.highlight;
+    reply.publication_revision = view.publication_revision;
     reply.fullwidth = view.fullwidth;
 }
 
@@ -136,6 +137,8 @@ pub(crate) fn set_global_mode(
             if !commits.is_empty() {
                 let pending = s.ui_reply.get_or_insert_with(Reply::default);
                 pending.commits.extend(commits);
+                // v5 的逐片段元数据必须跟 commits 同步;真实身份由 T05 填。
+                pending.align_commit_parts();
             }
             let preedit = s.view.preedit.clone();
             let fullwidth = s.view.fullwidth;

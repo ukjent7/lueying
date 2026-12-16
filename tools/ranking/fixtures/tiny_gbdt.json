@@ -1,0 +1,47 @@
+{
+  "feature_schema_version": 2,
+  "max_depth": 2,
+  "feature_count": 132,
+  "trees": [
+    {
+      "nodes": [
+        {
+          "kind": "internal",
+          "feature": 62,
+          "threshold": 0.5,
+          "default_left": true,
+          "left": 1,
+          "right": 2
+        },
+        {
+          "kind": "leaf",
+          "weight": -0.5
+        },
+        {
+          "kind": "leaf",
+          "weight": 1.25
+        }
+      ]
+    },
+    {
+      "nodes": [
+        {
+          "kind": "internal",
+          "feature": 100,
+          "threshold": 0.25,
+          "default_left": false,
+          "left": 1,
+          "right": 2
+        },
+        {
+          "kind": "leaf",
+          "weight": 0.125
+        },
+        {
+          "kind": "leaf",
+          "weight": -1.5
+        }
+      ]
+    }
+  ]
+}

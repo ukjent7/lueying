@@ -233,6 +233,66 @@ pub mod ext_stats {
     pub fn get(v: &AtomicU64) -> u64 {
         v.load(Ordering::Relaxed)
     }
+    /// `perf-metrics`:按单元数(1..=8)分档、剪枝/查词时扫过的记录数。
+    /// 未开诊断构建时不存在,调用点编译成空。
+    #[cfg(feature = "perf-metrics")]
+    pub static EXT_RECORDS_BY_LEN: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+    #[cfg(feature = "perf-metrics")]
+    pub static LK_RECORDS_BY_LEN: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+    /// 一次 `has_extension` 扫过的记录数,按查询单元数分档。
+    ///
+    /// 每次查询只做一次原子累加,记录数在调用方局部累加(见 `scan_extension`)。
+    #[inline(always)]
+    pub(crate) fn extension_records(len: usize, records: u64) {
+        #[cfg(feature = "perf-metrics")]
+        if records != 0 {
+            EXT_RECORDS_BY_LEN[len.min(8)].fetch_add(records, Ordering::Relaxed);
+        }
+        #[cfg(not(feature = "perf-metrics"))]
+        let _ = (len, records);
+    }
+
+    /// 一次 `lookup` 扫过的记录数,按查询单元数分档。
+    // 只有 `perf-metrics` 构建会累加 `records`;函数本身恒被调用(空实现)。
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn lookup_records(len: usize, records: u64) {
+        #[cfg(feature = "perf-metrics")]
+        if records != 0 {
+            LK_RECORDS_BY_LEN[len.min(8)].fetch_add(records, Ordering::Relaxed);
+        }
+        #[cfg(not(feature = "perf-metrics"))]
+        let _ = (len, records);
+    }
+
+    /// 分长度记录数;未开 `perf-metrics` 时全为零。
+    #[cfg(feature = "perf-metrics")]
+    pub fn records_by_len() -> ([u64; 9], [u64; 9]) {
+        (
+            std::array::from_fn(|at| EXT_RECORDS_BY_LEN[at].load(Ordering::Relaxed)),
+            std::array::from_fn(|at| LK_RECORDS_BY_LEN[at].load(Ordering::Relaxed)),
+        )
+    }
+
+    /// 分长度记录数;未开 `perf-metrics` 时全为零。
+    #[cfg(not(feature = "perf-metrics"))]
+    pub fn records_by_len() -> ([u64; 9], [u64; 9]) {
+        ([0; 9], [0; 9])
+    }
+
+    /// 清零分长度记录数。
+    #[cfg(feature = "perf-metrics")]
+    pub fn reset_by_len() {
+        for v in EXT_RECORDS_BY_LEN.iter().chain(LK_RECORDS_BY_LEN.iter()) {
+            v.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// 清零分长度记录数。
+    #[cfg(not(feature = "perf-metrics"))]
+    pub fn reset_by_len() {}
+
     pub fn reset() {
         for v in [
             &CALLS,
@@ -254,6 +314,7 @@ pub mod ext_stats {
         for v in WORD_BYTES.iter() {
             v.store(0, Ordering::Relaxed);
         }
+        reset_by_len();
     }
     pub fn dump() -> [(&'static str, u64); 7] {
         [
@@ -1718,12 +1779,19 @@ impl Dictionary3 {
             None
         };
         let mut out = Vec::new();
+        // 诊断:`perf-metrics` 下按桶记录数在局部累加,退出前汇总一次。
+        #[cfg_attr(not(feature = "perf-metrics"), allow(unused_mut))]
+        let mut scanned = 0u64;
         let second = units.get(1).copied();
         let buckets = self.bucket_scan(units.len(), units[0], second);
         if let Buckets::One(bucket) = buckets {
             // 精确键查询:桶内的词按定义词长等于单元数、前两字读音也对得上,
             // 一条记录只属于一个桶,所以**不会重复**;码值等频时文件里的词形
             // 顺序可能逆序，仍交给 `finish_matches` 做一次 O(n) 收口。
+            #[cfg(feature = "perf-metrics")]
+            {
+                scanned += (self.bucket_end(bucket) - self.bucket_start(bucket)) as u64;
+            }
             if probe_on {
                 use std::sync::atomic::Ordering::Relaxed;
                 ext_stats::LK_BUCKETS.fetch_add(1, Relaxed);
@@ -1760,9 +1828,14 @@ impl Dictionary3 {
             if let Some(started) = probe_start {
                 probe::add_nanos(started.elapsed().as_nanos() as u64, abbrev);
             }
+            ext_stats::lookup_records(units.len(), scanned);
             return finish_matches(out, units, false);
         }
         for bucket in buckets.iter() {
+            #[cfg(feature = "perf-metrics")]
+            {
+                scanned += (self.bucket_end(bucket) - self.bucket_start(bucket)) as u64;
+            }
             if probe_on {
                 use std::sync::atomic::Ordering::Relaxed;
                 ext_stats::LK_BUCKETS.fetch_add(1, Relaxed);
@@ -1786,6 +1859,7 @@ impl Dictionary3 {
         if let Some(started) = probe_start {
             probe::add_nanos(started.elapsed().as_nanos() as u64, abbrev);
         }
+        ext_stats::lookup_records(units.len(), scanned);
         out
     }
 
@@ -1951,9 +2025,20 @@ impl Dictionary3 {
         if probe {
             ext_stats::CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        let (found, scanned) = self.scan_extension(units, probe);
+        ext_stats::extension_records(units.len(), scanned);
+        found
+    }
+
+    /// [`Self::has_extension`] 的实际扫描:返回结果,以及扫过的记录数(诊断用)。
+    ///
+    /// 记录数在局部累加,每次查询只在 `has_extension` 里汇总一次。
+    fn scan_extension(&self, units: &[Unit<'_>], probe: bool) -> (bool, u64) {
+        #[cfg_attr(not(feature = "perf-metrics"), allow(unused_mut))]
+        let mut scanned = 0u64;
         let len = units.len();
         if len == 0 || len >= MAX_SYL {
-            return false;
+            return (false, scanned);
         }
         let second = units.get(1).copied();
         // 桶名是「词长 + 首读音 + 0x01 + 次读音」,它担保桶内每个词的**前两个字**
@@ -1972,7 +2057,7 @@ impl Dictionary3 {
                         use std::sync::atomic::Ordering::Relaxed;
                         ext_stats::SCANS.fetch_add(1, Relaxed);
                     }
-                    return true;
+                    return (true, scanned);
                 }
                 continue;
             }
@@ -1989,16 +2074,20 @@ impl Dictionary3 {
                 // 桶按词长分段,桶名第一个字节就是词长。跨词长误配在这里挡掉,
                 // 扫桶内记录时只剩「词长等于 longer」这一种可能。
                 for (_, entry) in self.bucket_entries(bucket) {
+                    #[cfg(feature = "perf-metrics")]
+                    {
+                        scanned += 1;
+                    }
                     if probe {
                         ext_stats::RECORDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     if self.prefix_from(entry.word, units, skip) {
-                        return true;
+                        return (true, scanned);
                     }
                 }
             }
         }
-        false
+        (false, scanned)
     }
 
     /// 词的前 `units.len()` 个字能否读出这串单元(不要求词等长)。

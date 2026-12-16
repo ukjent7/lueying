@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 description = "拼音词典:加载与查询"
 
+[features]
+# 基准诊断用的原子计数器;默认关闭,生产构建为零开销。
+perf-metrics = []
+
 [dependencies]
 # 二进制词典整文件映射:启动零解析。Linux/Windows/macOS 都有实现。
 memmap2 = "0.9.12"
+# LYCI 索引的 payload 校验和。
+crc32fast = "1.5.6"

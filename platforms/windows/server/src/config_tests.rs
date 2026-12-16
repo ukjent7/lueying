@@ -315,6 +315,84 @@ fn update_channel_explicit_only_when_written_by_user() {
     assert_eq!(invalid.update_channel, Channel::Stable);
 }
 
+/// T17：老配置没有 `[long_term_memory]` 时默认开启本地三阶，
+/// 但跨域自动晋升仍保持关闭。
+#[test]
+fn long_term_memory_defaults_on_when_keys_are_absent() {
+    let cfg = load_text("ltm-default", "");
+    assert_eq!(cfg.long_term_memory, LongTermMemoryConfig::default());
+    assert!(cfg.long_term_memory.expose);
+    assert!(cfg.long_term_memory.word_level);
+    assert!(cfg.long_term_memory.transitions);
+    assert!(cfg.long_term_memory.constructed_phrases);
+    assert!(!cfg.long_term_memory.domain_auto_promotion);
+    let engine = cfg.engine();
+    assert!(engine.expose_new_memory);
+    assert_eq!(
+        engine.long_term_rollout,
+        lueying_core::LongTermMemoryRollout::full_local()
+    );
+    // 默认值不写出新键，老文件在保存其它设置后保持原样。
+    let table = crate::config_file::table(&AppConfig::default()).expect("序列化默认配置");
+    assert!(!table.contains_key("long_term_memory"));
+}
+
+/// T17：只写总闸门就能一键关闭，且其余子项与默认值一起完整往返。
+#[test]
+fn long_term_memory_expose_false_is_a_single_switch_and_round_trips() {
+    let cfg = load_text("ltm-off", "[long_term_memory]\nexpose = false\n");
+    assert!(!cfg.long_term_memory.expose);
+    assert!(cfg.long_term_memory.word_level);
+    assert!(cfg.long_term_memory.transitions);
+    assert!(cfg.long_term_memory.constructed_phrases);
+    assert!(!cfg.long_term_memory.domain_auto_promotion);
+    assert!(!cfg.long_term_memory.is_default());
+    let engine = cfg.engine();
+    assert!(!engine.expose_new_memory);
+    assert!(engine.long_term_rollout.is_enabled());
+
+    let table = crate::config_file::table(&cfg).expect("序列化配置");
+    let saved = table["long_term_memory"]
+        .as_table()
+        .expect("long_term_memory 必须仍是表");
+    assert_eq!(saved["expose"].as_bool(), Some(false));
+    assert_eq!(saved["word_level"].as_bool(), Some(true));
+    assert_eq!(saved["constructed_phrases"].as_bool(), Some(true));
+    assert_eq!(saved["domain_auto_promotion"].as_bool(), Some(false));
+
+    let path = temp("ltm-off-roundtrip.toml");
+    save(&path, &AppConfig::default(), &cfg).expect("写配置");
+    let loaded = load(&path);
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(loaded.long_term_memory, cfg.long_term_memory);
+}
+
+/// T17：只覆盖一个子项时，其余本地阶段保持默认开启。
+#[test]
+fn long_term_memory_partial_override_keeps_other_stages_on() {
+    let cfg = load_text(
+        "ltm-partial",
+        "[long_term_memory]\nconstructed_phrases = false\n",
+    );
+    assert!(cfg.long_term_memory.expose);
+    assert!(cfg.long_term_memory.word_level);
+    assert!(cfg.long_term_memory.transitions);
+    assert!(!cfg.long_term_memory.constructed_phrases);
+    assert!(!cfg.long_term_memory.domain_auto_promotion);
+    assert_eq!(
+        cfg.engine().long_term_rollout,
+        lueying_core::LongTermMemoryRollout::word_and_transitions()
+    );
+}
+
+/// 显式全关的便捷值不启用任何读取或分级收益。
+#[test]
+fn long_term_memory_disabled_turns_everything_off() {
+    let disabled = LongTermMemoryConfig::disabled();
+    assert!(!disabled.expose);
+    assert!(!disabled.rollout().is_enabled());
+}
+
 /// TOML 基本字符串转义,测试里嵌任意值用。
 fn toml_string(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))

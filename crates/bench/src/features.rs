@@ -149,14 +149,20 @@ pub fn run(report: &mut String) -> usize {
     letters(&mut promoted, "weixiao");
     let emoji_at = promoted.candidates().iter().position(|text| text == "😊");
     check! {checks, "表情不参与重排", emoji_at.is_some_and(|index| !promoted.promote(index)), format!("表情下标 {emoji_at:?}")}
-    // 单字候选后不插表情,数字选同音字的序号保持不变。
+    // 单字候选后不插表情,数字选同音字的序号保持不变。英文召回是纯召回,
+    // 追加在中文候选之后,不改变中文单字的相对顺序与序号。
     let mut single = mini();
     let mut plain = Engine::new(Arc::new(Dictionary::builtin()), Config::default());
     letters(&mut single, "si");
     letters(&mut plain, "si");
-    let single_list = single.candidates();
+    let single_list: Vec<String> = single
+        .candidates_detailed()
+        .iter()
+        .filter(|cand| cand.hint.as_deref() != Some("英文"))
+        .map(|cand| cand.text.clone())
+        .collect();
     let plain_list = plain.candidates();
-    check! {checks, "单字不插表情", plain_list.iter().any(|text| text == "四") && single_list == plain_list, format!("有表情模块 {single_list:?},无模块 {plain_list:?}")}
+    check! {checks, "单字不插表情", plain_list.iter().any(|text| text == "四") && single_list == plain_list, format!("有表情模块(中文) {single_list:?},无模块 {plain_list:?}")}
     // 英文:非拼音串给出英文词;大小写按词表;半截拼音不出现原文候选。
     let mut english = mini();
     letters(&mut english, "hello");

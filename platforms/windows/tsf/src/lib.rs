@@ -18,6 +18,7 @@ mod client;
 mod context;
 #[cfg(windows)]
 mod context_probe;
+// 隐私探测的三态映射只依赖标准库,Linux 上也能单测 fail-closed。
 #[cfg(windows)]
 mod edit;
 #[cfg(windows)]
@@ -26,10 +27,15 @@ mod factory;
 mod keyfeed;
 #[cfg(windows)]
 mod langbar;
+// 日志只记结构化事件与长度;纯格式辅助在 Linux 上也能单测。
+#[cfg(any(windows, test))]
+mod logfmt;
 #[cfg(windows)]
 mod mode;
 #[cfg(windows)]
 mod poll;
+#[cfg(any(windows, test))]
+mod privacy;
 #[cfg(windows)]
 mod registry;
 #[cfg(windows)]
@@ -38,6 +44,10 @@ mod service;
 mod touch;
 #[cfg(windows)]
 mod ui_element;
+
+// 写回证明归集只依赖协议类型,Linux 上也能单测。
+#[cfg(any(windows, test))]
+mod writeback;
 
 #[cfg(windows)]
 use core::ffi::c_void;

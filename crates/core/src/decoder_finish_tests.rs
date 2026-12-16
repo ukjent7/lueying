@@ -32,7 +32,7 @@ fn pick(e: &mut Engine, text: &str, full: bool) {
 fn shape(e: &Engine) -> (usize, usize) {
     (
         e.charts.charts.iter().map(|c| c.columns.len()).sum(),
-        e.charts.hits.len(),
+        e.charts.lexicon_cache.hits.len(),
     )
 }
 
@@ -53,7 +53,7 @@ fn partial_selection_keeps_the_remainder_and_only_final_learning_discards() {
     assert_eq!(e.charts.user.0, e.user.read().unwrap().revision());
     let caps = (
         e.charts.charts.capacity(),
-        e.charts.hits.capacity(),
+        e.charts.lexicon_cache.hits.capacity(),
         e.cands.capacity(),
     );
     pick(&mut e, "世界", true);
@@ -65,7 +65,7 @@ fn partial_selection_keeps_the_remainder_and_only_final_learning_discards() {
         caps,
         (
             e.charts.charts.capacity(),
-            e.charts.hits.capacity(),
+            e.charts.lexicon_cache.hits.capacity(),
             e.cands.capacity()
         )
     );
@@ -245,12 +245,6 @@ fn segmented_candidates_are_reachable_before_whole_reading_overflow() {
         .unwrap();
     assert!(pair < single);
     assert!(single < 2 * e.page_size());
-    let deep = single + e.cands[single..].iter().take_while(|c| !c.full).count();
-    assert!(
-        e.cands[deep..]
-            .iter()
-            .all(crate::sentence_summary::unlearned_composition)
-    );
     assert_eq!(e.pick(pair), [Event::Commit("你好".into())]);
     assert_eq!(e.composition().unwrap().raw, "ma");
 }
@@ -343,4 +337,112 @@ fn whole_pair_evidence_survives_visible_reorder() {
     drop(gram);
     drop(dict);
     let _ = std::fs::remove_file(path);
+}
+
+/// 候选快照:文本、分数(逐位)、切分、整串标志与词频。
+type Snap = (String, u64, Vec<(usize, usize)>, bool, u64);
+
+fn snapshot(e: &Engine) -> Vec<Snap> {
+    e.cands
+        .iter()
+        .map(|c| {
+            (
+                c.text.clone(),
+                c.score.to_bits(),
+                c.spans.clone(),
+                c.full,
+                c.freq,
+            )
+        })
+        .collect()
+}
+
+fn letters(raw: &str) -> Vec<Key> {
+    raw.chars().map(Key::Letter).collect()
+}
+
+/// 回放一串按键;`cold` 为真时在最后一个键之前丢掉前缀图与 root 缓存,
+/// 让这一次按键与全新进程逐位等价。
+fn replay(keys: &[Key], context: &str, cold: bool) -> (Engine, Vec<Snap>) {
+    let mut e = engine();
+    e.set_context(context);
+    let (last, head) = keys.split_last().expect("至少一个按键");
+    for key in head {
+        e.process(*key);
+    }
+    if cold {
+        e.charts = Default::default();
+    }
+    e.process(*last);
+    let snap = snapshot(&e);
+    (e, snap)
+}
+
+/// 当前组合对应的那张前缀图跳过了几个 root。
+fn skipped_roots(e: &Engine) -> usize {
+    let raw = e.composition().map_or_else(String::new, |c| c.raw.clone());
+    e.charts
+        .charts
+        .iter()
+        .filter(|chart| chart.raw == raw)
+        .map(|chart| chart.roots.skipped)
+        .max()
+        .unwrap_or(0)
+}
+
+#[test]
+fn incremental_roots_match_a_cold_decode() {
+    let mut backspace = letters("nihaoshijie");
+    backspace.push(Key::Backspace);
+    // 延长:整串仍然读得通,只有末尾的可完成性变化。
+    let mut extend = letters("nihaoshijie");
+    extend.push(Key::Letter('n'));
+    let cases = [
+        // 退格:旧终点都在待重算列之前,整段 root 可以跳过。
+        (backspace, "", true),
+        (extend, "今天", true),
+        // 跨界换位:`nhiao` 由一次换位读出 `ni` + `ha` + `o`,手误只占一个名额。
+        (letters("nhiao"), "", false),
+    ];
+    for (keys, context, expect_skip) in cases {
+        let (warm, warm_cands) = replay(&keys, context, false);
+        if expect_skip {
+            assert!(
+                skipped_roots(&warm) > 0,
+                "增量解码没有跳过任何 root: {keys:?}"
+            );
+        }
+        let (_, cold_cands) = replay(&keys, context, true);
+        assert_eq!(warm_cands, cold_cands, "{keys:?}");
+    }
+}
+
+#[test]
+fn root_reuse_follows_context_and_user_revision() {
+    // 上文变化:前缀图与 root 缓存整体作废,重算结果与冷启动一致。
+    let mut warm = engine();
+    warm.set_context("今天");
+    type_into(&mut warm, "nihaoshi");
+    warm.set_context("明天");
+    type_into(&mut warm, "j");
+    let warm_cands = snapshot(&warm);
+    let mut cold = engine();
+    cold.set_context("明天");
+    type_into(&mut cold, "nihaoshij");
+    assert_eq!(warm_cands, snapshot(&cold));
+
+    // 用户词库修订:上屏之后 revision 变了,下一次解码不能再吃旧缓存。
+    let mut learned = engine();
+    type_into(&mut learned, "nihaoshijie");
+    pick(&mut learned, "拟好", false);
+    pick(&mut learned, "世界", true);
+    assert!(learned.composition().is_none());
+    type_into(&mut learned, "nihaoshi");
+    let warm_cands = snapshot(&learned);
+    let context = learned.context().to_string();
+    let mut cold = engine();
+    cold.import_user(&learned.export_user());
+    cold.set_context(&context);
+    type_into(&mut cold, "nihaoshi");
+    assert_eq!(warm_cands, snapshot(&cold));
 }

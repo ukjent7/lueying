@@ -88,8 +88,9 @@ impl Module for Prediction {
             cand.learn_key = Some(key.to_string());
             cand.completion = true;
             cand.hint = Some("联想".to_string());
-            let at = (inserted + 1).min(cands.len());
-            cands.insert(at, cand);
+            cand.source = Some(lueying_ranking::Source::Prediction);
+            // 联想是召回输入,不直接抢占第二位;展示位置交给唯一发布器。
+            cands.push(cand);
             inserted += 1;
             if inserted >= MAX_SUGGESTIONS {
                 break;

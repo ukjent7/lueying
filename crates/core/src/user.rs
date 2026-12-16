@@ -27,7 +27,8 @@ const FORGET_F: f64 = 19.0 / 81.0;
 const INITIAL_STABILITY: f64 = 1.0;
 
 /// 层级达到这个值才抢首位:期望仍记得的使用次数达到两次,即「新词两三次才成为首选」。
-pub(crate) const PROMOTE_LEVEL: f64 = 1.0;
+/// 阈值唯一定义在 `lueying-ranking`,发布器的首位资格约束复用同一常量。
+pub(crate) const PROMOTE_LEVEL: f64 = lueying_ranking::PROMOTE_LEVEL;
 /// 误选惩罚的遗忘门槛:误选记号按初始稳定度衰减,保持率跌破一半即解除。
 const MISS_FLOOR: f64 = 0.5;
 /// 「立刻删掉重打」的时间窗口(秒):上屏后这段时间内同键改选别的词,算误选。
@@ -135,6 +136,12 @@ impl Memory {
     /// 负反馈:撤销一次使用(跳过或误选),稳定度与时刻保持不变。
     pub(crate) fn weaken(&mut self) {
         self.uses = self.uses.saturating_sub(1);
+    }
+
+    /// 撤销一次负反馈:撤回一个 Skip/Mispick 提交时把当时减掉的这次使用还回来。
+    /// 稳定度与时刻同样不变,与 [`Self::weaken`] 对称。
+    pub(crate) fn restore(&mut self) {
+        self.uses = self.uses.saturating_add(1);
     }
 }
 
@@ -314,3 +321,6 @@ fn variants(key: &str) -> Vec<String> {
 mod user_io;
 #[path = "user_learn.rs"]
 mod user_learn;
+
+/// 单条词序记忆的加分;与 [`UserDict::transition_bonus`] 同一口径。
+pub(crate) use user_learn::{TRANSITION_BONUS_MAX, transition_step_gain};

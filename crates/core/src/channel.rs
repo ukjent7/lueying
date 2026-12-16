@@ -75,6 +75,11 @@ impl Unit {
         self.paired.as_ref().map_or(self.span.1, |tail| tail.span.1)
     }
 
+    /// 这个单元(含跨界换位的后半段)是不是简拼。
+    fn reads_as_initial(&self) -> bool {
+        self.abbrev || self.paired.as_deref().is_some_and(|tail| tail.abbrev)
+    }
+
     fn plain(text: String, abbrev: bool, span: (usize, usize)) -> Self {
         Self {
             literal: text.clone(),
@@ -87,6 +92,29 @@ impl Unit {
             typo: false,
             paired: None,
         }
+    }
+}
+
+/// 一次按键的完整音节图分析。英文判断、中文解码与纠错共用这一份结果,
+/// 不再各自重建音节图。
+#[derive(Clone, Debug)]
+pub(crate) struct Lattice {
+    /// 各字节位置出发的读法单元。
+    pub edges: Vec<Vec<Unit>>,
+    /// 规范音节边界(见 [`canonical_bounds`])。
+    pub literal_bounds: Vec<bool>,
+    /// 整串能否只用全拼音节读完。
+    pub complete: bool,
+    /// 整串(去掉末尾隔音符)恰好是一个完整音节。
+    pub single_syllable: bool,
+    /// 只用完整音节读完整串的路径数,饱和计数到 `u16::MAX`。
+    pub full_path_count: u16,
+}
+
+impl Lattice {
+    /// 是否存在一条读完整串、且至少含一个简拼单元的路径。
+    pub(crate) fn has_abbreviation_path(&self, raw: &str) -> bool {
+        abbreviation_path(raw, &self.edges)
     }
 }
 
@@ -159,27 +187,102 @@ fn reads_as_full(raw: &str, edges: &[Vec<Unit>]) -> bool {
 }
 
 /// 整串能否只用全拼音节读完。
+///
+/// 生产路径读 [`Lattice::complete`];这个入口留给需要单独判断的测试。
+#[cfg(test)]
 pub fn is_complete(raw: &str) -> bool {
     reads_as_full(raw, &literal(raw))
 }
 
 /// 建音节图。`typos` 为假时不加手误单元(快捷触发键要秒出)。
+///
+/// 生产路径只经 [`analyze`] 建一次图;这个入口留给需要单独检查单元表的测试。
+#[cfg(test)]
 pub fn lattice(raw: &str, fuzzy: &Fuzzy, typos: bool) -> Vec<Vec<Unit>> {
+    analyze(raw, fuzzy, typos).edges
+}
+
+/// 一次按键的完整分析:字面读法、完整拼音路径数、规范边界与展开后的音节图。
+pub(crate) fn analyze(raw: &str, fuzzy: &Fuzzy, typos: bool) -> Lattice {
     let plain = literal(raw);
     let complete = reads_as_full(raw, &plain);
-    let mut out = vec![Vec::new(); raw.len() + 1];
+    let literal_bounds = canonical_bounds_from(raw, &plain);
+    let full_path_count = full_path_count(raw, &plain);
+    let single_syllable = single_full_syllable(raw);
+    let mut edges = vec![Vec::new(); raw.len() + 1];
     for (pos, units) in plain.into_iter().enumerate() {
         for unit in units {
-            spread(unit, fuzzy, complete, &mut out[pos]);
+            spread(unit, fuzzy, complete, &mut edges[pos]);
         }
     }
     if typos {
-        add_typos(raw, complete, &mut out);
+        add_typos(raw, complete, &mut edges);
         if !complete {
-            add_boundary_swaps(raw, &mut out);
+            add_boundary_swaps(raw, &mut edges);
         }
     }
-    out
+    Lattice {
+        edges,
+        literal_bounds,
+        complete,
+        single_syllable,
+        full_path_count,
+    }
+}
+
+/// 整串(去掉末尾隔音符)是否恰好是一个完整音节。
+fn single_full_syllable(raw: &str) -> bool {
+    let trimmed = raw.trim_end_matches('\'');
+    !trimmed.is_empty() && !trimmed.contains('\'') && is_syllable(canonical(trimmed))
+}
+
+/// 只用完整音节读完整串的路径数;饱和到 `u16::MAX`。
+fn full_path_count(raw: &str, edges: &[Vec<Unit>]) -> u16 {
+    let bytes = raw.as_bytes();
+    let mut counts = vec![0u32; bytes.len() + 1];
+    counts[bytes.len()] = 1;
+    for pos in (0..bytes.len()).rev() {
+        counts[pos] = if bytes[pos] == b'\'' {
+            counts[pos + 1]
+        } else {
+            let mut total = 0u32;
+            for unit in &edges[pos] {
+                if unit.abbrev || unit.typo || unit.paired.is_some() {
+                    continue;
+                }
+                total = total.saturating_add(counts[unit.span.1]);
+            }
+            total.min(u32::from(u16::MAX))
+        };
+    }
+    u16::try_from(counts[0]).unwrap_or(u16::MAX)
+}
+
+/// 是否存在一条读完整串、且至少含一个简拼单元的路径。
+fn abbreviation_path(raw: &str, edges: &[Vec<Unit>]) -> bool {
+    let bytes = raw.as_bytes();
+    let n = bytes.len();
+    let mut reach = vec![false; n + 1];
+    reach[n] = true;
+    for pos in (0..n).rev() {
+        reach[pos] = if bytes[pos] == b'\'' {
+            reach[pos + 1]
+        } else {
+            edges[pos].iter().any(|unit| reach[unit.end()])
+        };
+    }
+    let mut used = vec![false; n + 1];
+    for pos in (0..n).rev() {
+        used[pos] = if bytes[pos] == b'\'' {
+            used[pos + 1]
+        } else {
+            edges[pos].iter().any(|unit| {
+                let end = unit.end();
+                reach[end] && (unit.reads_as_initial() || used[end])
+            })
+        };
+    }
+    used[0]
 }
 
 /// 字面单元展开成它的模糊读法,自身在首位。
@@ -536,7 +639,11 @@ pub fn is_abbrev_sequence(raw: &str) -> bool {
 
 /// 无候选时的回删粒度:按最长音节贪心走一遍图。
 pub fn first_path(raw: &str) -> Vec<(usize, usize)> {
-    let edges = literal(raw);
+    greedy_path(raw, &literal(raw))
+}
+
+/// 按最长音节贪心切一遍给定音节图。
+fn greedy_path(raw: &str, edges: &[Vec<Unit>]) -> Vec<(usize, usize)> {
     // 先算「这个位置还能不能走到串尾」,贪心只在走得通的分叉上选。
     //
     // 旧实现取最长边,走不动就 `pos += 1` 静默丢字节:`shangu`(shan+gu) 会被
@@ -617,10 +724,18 @@ pub(crate) fn splits_into_initials(
 
 /// 用户输入的规范音节边界:`bounds[p]` 为真表示某条规范读法恰好在 `p` 结束,末尾恒为真。
 /// 简拼单元的消费终点必须落在这里,才能给学习加分;切进完整音节内部的前缀读法不算。
+///
+/// 生产路径直接用 [`Analyzed::literal_bounds`],不在解码时重算;这份独立实现只留给测试逐位对照。
+#[cfg(test)]
 pub fn canonical_bounds(raw: &str) -> Vec<bool> {
+    canonical_bounds_from(raw, &literal(raw))
+}
+
+/// 给定音字图时的规范音节边界;避免为此重建第二份字面音节图。
+fn canonical_bounds_from(raw: &str, edges: &[Vec<Unit>]) -> Vec<bool> {
     let mut out = vec![false; raw.len() + 1];
     out[raw.len()] = true;
-    for (_, end) in first_path(raw) {
+    for (_, end) in greedy_path(raw, edges) {
         out[end] = true;
     }
     out
@@ -709,5 +824,90 @@ mod tests {
         assert!(!splits_into_initials("da", &[(0, 2)], &[(0, 1), (1, 2)]));
         assert!(!splits_into_initials("shuo", &[(0, 4)], &[(0, 1), (1, 4)]));
         assert!(!splits_into_initials("yan", &[(0, 3)], &[(0, 1), (1, 3)]));
+    }
+
+    /// 暴力枚举完整音节路径数,给动态规划做对照。
+    fn brute_path_count(raw: &str, edges: &[Vec<Unit>]) -> u64 {
+        fn walk(raw: &str, edges: &[Vec<Unit>], pos: usize) -> u64 {
+            if pos == raw.len() {
+                return 1;
+            }
+            if raw.as_bytes()[pos] == b'\'' {
+                return walk(raw, edges, pos + 1);
+            }
+            edges[pos]
+                .iter()
+                .filter(|unit| !unit.abbrev && !unit.typo && unit.paired.is_none())
+                .map(|unit| walk(raw, edges, unit.span.1))
+                .sum()
+        }
+        walk(raw, edges, 0)
+    }
+
+    #[test]
+    fn analyze_matches_the_legacy_graph_helpers() {
+        let fuzzy = Fuzzy::auto();
+        for raw in [
+            "",
+            "ba",
+            "zmb",
+            "zenmeb",
+            "wojintiantianqihenbucuo",
+            "haoyangmaozhendehaoshuang",
+            "hoa",
+            "ni'hao",
+            "g'aiyx",
+            "code",
+            "cuo'de",
+        ] {
+            let analysis = analyze(raw, &fuzzy, true);
+            assert_eq!(analysis.complete, is_complete(raw), "{raw}");
+            assert_eq!(analysis.literal_bounds, canonical_bounds(raw), "{raw}");
+            let legacy = lattice(raw, &fuzzy, true);
+            assert_eq!(analysis.edges.len(), legacy.len(), "{raw}");
+            for (analyzed, legacy) in analysis.edges.iter().zip(&legacy) {
+                assert_eq!(analyzed.len(), legacy.len(), "{raw}");
+                for (a, b) in analyzed.iter().zip(legacy) {
+                    assert_eq!(a.text, b.text, "{raw}");
+                    assert_eq!(a.span, b.span, "{raw}");
+                    assert_eq!(a.cost, b.cost, "{raw}");
+                    assert_eq!(a.abbrev, b.abbrev, "{raw}");
+                    assert_eq!(a.typo, b.typo, "{raw}");
+                    assert_eq!(a.groups, b.groups, "{raw}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn full_path_count_matches_brute_force_and_saturates() {
+        let fuzzy = Fuzzy::auto();
+        for raw in ["", "ba", "ni'hao", "nihaoma", "zenmeban", "code"] {
+            let analysis = analyze(raw, &fuzzy, true);
+            let expected = brute_path_count(raw, &literal(raw));
+            assert_eq!(
+                u64::from(analysis.full_path_count),
+                expected.min(u64::from(u16::MAX))
+            );
+        }
+        // `xian` 有 `xian` / `xi + an` 两种完整读法;重复多次后必须饱和而不是溢出。
+        let long = "xian".repeat(20);
+        let analysis = analyze(&long, &fuzzy, true);
+        assert_eq!(analysis.full_path_count, u16::MAX);
+    }
+
+    #[test]
+    fn single_syllable_and_abbreviation_paths_are_explicit() {
+        let fuzzy = Fuzzy::auto();
+        assert!(analyze("ba", &fuzzy, true).single_syllable);
+        assert!(analyze("ba'", &fuzzy, true).single_syllable);
+        assert!(!analyze("b", &fuzzy, true).single_syllable);
+        assert!(!analyze("ni'hao", &fuzzy, true).single_syllable);
+
+        assert!(analyze("zmb", &fuzzy, true).has_abbreviation_path("zmb"));
+        assert!(analyze("zenmeb", &fuzzy, true).has_abbreviation_path("zenmeb"));
+        // `yi`/`ni` 的剩余字节没有可用单元,不存在含简拼的完整路径。
+        assert!(!analyze("yi", &fuzzy, true).has_abbreviation_path("yi"));
+        assert!(!analyze("ni", &fuzzy, true).has_abbreviation_path("ni"));
     }
 }

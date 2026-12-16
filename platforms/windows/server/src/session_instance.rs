@@ -63,31 +63,61 @@ pub struct Live<'a> {
     pub expanded: bool,
     /// 当前 Context 序号;中途换了输入范围就作废旧决策。
     pub context_seq: u64,
+    /// 焦点代次;换窗口/输入框后旧决策作废。
+    pub context_epoch: u64,
+    /// 上下文锚点版本;光标/选区/局部提交变化后旧决策作废。
+    pub anchor_revision: u64,
     pub engine: &'a Engine,
 }
 
-/// 后台决策的落地门禁:租约 + 输入代次 + 发起时的引擎版本。
+/// 会话状态是否要求冻结整帧重排:网格展开、翻页、高亮。
+///
+/// 置顶/快捷首位**不在**冻结条件里:用户显式保护了首位,不代表竞争候选
+/// 可以不参与模型评分。模型准入必须看到原始池里的竞争者,只有用户已经开始
+/// 翻页或移动高亮(可见名单不再与旧决策对齐)时才整帧冻结。
+pub const fn freezes_reordering(expanded: bool, page: usize, highlight: usize) -> bool {
+    expanded || page != 0 || highlight != 0
+}
+
+/// 后台决策的落地门禁:租约 + 输入代次 + 发起时的引擎版本 + 隐私代次。
 #[derive(Clone, Copy, Debug)]
 pub struct Gate {
     lease: Lease,
     seq: u64,
+    epoch: u64,
+    anchor: u64,
     revision: u64,
+    privacy_generation: u64,
 }
 
 impl Gate {
-    pub const fn new(lease: Lease, seq: u64, revision: u64) -> Self {
+    pub const fn new(
+        lease: Lease,
+        seq: u64,
+        epoch: u64,
+        anchor: u64,
+        revision: u64,
+        privacy_generation: u64,
+    ) -> Self {
         Self {
             lease,
             seq,
+            epoch,
+            anchor,
             revision,
+            privacy_generation,
         }
     }
 
-    /// 三道核对全过才允许落地:同一会话实例、输入范围没换、引擎状态没动。
+    /// 四道核对全过才允许落地:同一会话实例、输入范围没换、引擎状态没动、
+    /// 隐私代次没变。
     pub fn applies(&self, live: Live<'_>) -> bool {
         self.lease.is_instance(live.session, live.incarnation)
             && !live.expanded
             && live.context_seq == self.seq
+            && live.context_epoch == self.epoch
+            && live.anchor_revision == self.anchor
+            && live.engine.memory_access().privacy_generation == self.privacy_generation
             && lueying_rerank::settle::result_is_current(
                 live.engine.revision(),
                 self.revision,
@@ -102,7 +132,7 @@ impl Gate {
 mod tests {
     use std::sync::Arc;
 
-    use lueying_core::{Config, Engine, Key};
+    use lueying_core::{Config, Engine, Key, PrivacyState};
     use lueying_dict::Dictionary;
 
     use super::*;
@@ -122,8 +152,22 @@ mod tests {
             incarnation,
             expanded: false,
             context_seq: 3,
+            context_epoch: 1,
+            anchor_revision: 2,
             engine,
         }
+    }
+
+    /// 用当前引擎的隐私代次签发门禁。
+    fn gate_for(lease: Lease, seq: u64, epoch: u64, anchor: u64, engine: &Engine) -> Gate {
+        Gate::new(
+            lease,
+            seq,
+            epoch,
+            anchor,
+            engine.revision(),
+            engine.memory_access().privacy_generation,
+        )
     }
 
     #[test]
@@ -151,7 +195,7 @@ mod tests {
     fn a_decision_never_lands_on_a_reconnected_session_with_matching_counters() {
         let engine = composed();
         let lease = Lease::new(7, 1);
-        let gate = Gate::new(lease, 3, engine.revision());
+        let gate = gate_for(lease, 3, 1, 2, &engine);
         assert!(gate.applies(live(7, 1, &engine)), "同一实例:照常落地");
 
         // 同线程号重连:新实例从同样的 revision/context_seq 开始。
@@ -168,7 +212,7 @@ mod tests {
     #[test]
     fn every_older_incarnation_is_rejected_even_when_all_counters_agree() {
         let engine = composed();
-        let gate = Gate::new(Lease::new(7, 5), 3, engine.revision());
+        let gate = gate_for(Lease::new(7, 5), 3, 1, 2, &engine);
         for incarnation in 1..=8u64 {
             let applies = gate.applies(live(7, incarnation, &engine));
             assert_eq!(
@@ -182,16 +226,101 @@ mod tests {
     #[test]
     fn a_changed_context_or_engine_state_still_blocks_the_same_instance() {
         let mut engine = composed();
-        let gate = Gate::new(Lease::new(7, 1), 3, engine.revision());
+        let gate = gate_for(Lease::new(7, 1), 3, 1, 2, &engine);
         assert!(gate.applies(live(7, 1, &engine)));
         let mut other_scope = live(7, 1, &engine);
         other_scope.context_seq = 4;
         assert!(!gate.applies(other_scope), "换了输入范围");
+        let mut other_epoch = live(7, 1, &engine);
+        other_epoch.context_epoch = 2;
+        assert!(!gate.applies(other_epoch), "换了焦点代次");
+        let mut moved = live(7, 1, &engine);
+        moved.anchor_revision = 9;
+        assert!(!gate.applies(moved), "光标/锚点已变化");
         let mut expanded = live(7, 1, &engine);
         expanded.expanded = true;
         assert!(!gate.applies(expanded), "棋盘展开时冻结重排");
         // 又敲了一个键:版本号变了,旧结果不能再落。
         engine.process(Key::Letter('a'));
         assert!(!gate.applies(live(7, 1, &engine)));
+
+        // 用户已经移动高亮/翻页:晚到结果不得覆盖可见名单。
+        let mut interactive = composed();
+        assert!(interactive.candidates_detailed().len() > 1);
+        let frozen = gate_for(Lease::new(7, 1), 3, 1, 2, &interactive);
+        assert!(interactive.set_highlight(1));
+        assert!(!frozen.applies(live(7, 1, &interactive)));
+    }
+
+    /// 隐私代次是会话门禁的一部分:切到私密/未知、再回到普通,旧决策一律作废。
+    #[test]
+    fn a_privacy_switch_rejects_results_from_the_previous_scope() {
+        let mut engine = composed();
+        let gate = gate_for(Lease::new(7, 1), 3, 1, 2, &engine);
+        assert!(gate.applies(live(7, 1, &engine)));
+
+        engine.set_privacy_mode(PrivacyState::Private);
+        assert!(
+            !gate.applies(live(7, 1, &engine)),
+            "切到私密:隐私代次推进,旧决策不能落地"
+        );
+
+        engine.set_privacy_mode(PrivacyState::Unknown);
+        assert!(
+            !gate.applies(live(7, 1, &engine)),
+            "切到未知:受限状态再次变化,代次继续推进"
+        );
+
+        engine.set_privacy_mode(PrivacyState::Normal);
+        assert!(
+            !gate.applies(live(7, 1, &engine)),
+            "回到普通也是新代次,旧决策仍然作废"
+        );
+
+        // 新代次签发的门禁可以正常落地。
+        let current = gate_for(Lease::new(7, 1), 3, 1, 2, &engine);
+        assert!(current.applies(live(7, 1, &engine)));
+    }
+
+    /// 翻页/高亮/展开会冻结整帧;位位置顶不再让整池退出。
+    #[test]
+    fn paging_freezes_the_pool_but_a_pinned_leader_does_not() {
+        let mut engine = composed();
+        assert!(engine.candidates_detailed().len() > 1);
+        let frozen = gate_for(Lease::new(7, 1), 3, 1, 2, &engine);
+
+        assert!(engine.page_by(1), "候选足够翻到下一页");
+        assert_ne!(engine.page(), 0);
+        assert!(
+            !frozen.applies(live(7, 1, &engine)),
+            "翻页后晚到结果不得覆盖可见名单"
+        );
+        assert!(freezes_reordering(false, engine.page(), engine.highlight()));
+
+        let mut expanded = live(7, 1, &engine);
+        expanded.expanded = true;
+        assert!(!frozen.applies(expanded));
+
+        // 置顶首位:用户显式保护了首位,但竞争候选仍要参与模型评分。
+        let mut pinned = composed();
+        assert!(pinned.pin(0), "置顶首位候选");
+        assert!(
+            pinned
+                .candidates_detailed()
+                .iter()
+                .any(|candidate| candidate.pinned || candidate.quick),
+            "前提:存在置顶首位"
+        );
+        assert_eq!(pinned.highlight(), 0);
+        assert_eq!(pinned.page(), 0);
+        assert!(
+            !freezes_reordering(false, pinned.page(), pinned.highlight()),
+            "置顶/快捷首位不能冻结整池"
+        );
+        let pinned_gate = gate_for(Lease::new(7, 1), 3, 1, 2, &pinned);
+        assert!(
+            pinned_gate.applies(live(7, 1, &pinned)),
+            "置顶首位时迟到决策仍可落地"
+        );
     }
 }

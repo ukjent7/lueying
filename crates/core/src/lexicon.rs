@@ -12,6 +12,10 @@ use lueying_dict::syllables::is_syllable;
 use lueying_dict::{Dictionary, Entry, signature};
 
 use crate::channel::Unit;
+use crate::decoder::MAX_WORD_SYL;
+use crate::mask::WordMask;
+#[cfg(feature = "perf-metrics")]
+use crate::perf;
 use crate::query::Candidate;
 use crate::user::{RecentPick, UserDict, fragment_context};
 
@@ -37,6 +41,49 @@ pub(crate) struct Hit {
     pub level: f64,
     /// 用户就在打出的这组音节上学过这个词,不是经模糊读法碰上的。
     pub learned: bool,
+    /// 词面字符数。建节点与单字候选都要用,创建命中时数一次。
+    pub chars: usize,
+    /// 学习带来的语言分,等价于 [`user_gain(level)`],创建命中时算一次。
+    pub personal: f64,
+    /// 召回排序键:`prior + personal`。解码器与排序只比较这一项。
+    pub recall_score: f64,
+}
+
+/// 跨按键保留的词表查询缓存:单元串 → 命中,以及建图剪枝结果。
+///
+/// 失效条件与前缀图相同(上文、用户修订、模糊配置、模型、方案与屏蔽),
+/// 由 [`crate::decoder::Charts`] 整体清空;容量到顶时只在建图之前清空一次。
+#[derive(Default)]
+pub(crate) struct LexiconCache {
+    pub(crate) hits: HashMap<String, Arc<Vec<Hit>>>,
+    pub(crate) extensions: HashMap<String, bool>,
+}
+
+/// 剪枝缓存的条目上限。普通输入一次用到的单元串远少于此;
+/// 达到上限后由下一次 [`LexiconCache::trim_extensions`] 整份丢掉。
+const EXTENSIONS_KEPT: usize = 1 << 15;
+
+impl LexiconCache {
+    /// 命中列表超过上限就丢掉重填:上文长期不变时缓存只增不减。
+    pub(crate) fn trim_hits(&mut self, kept: usize) {
+        if self.hits.len() > kept {
+            self.hits.clear();
+        }
+    }
+
+    /// 剪枝缓存超过上限就丢掉重填。只在这里(每次建图之前)清空,
+    /// 不在 DFS 查询中途清空,避免同一轮建图里反复重算。
+    pub(crate) fn trim_extensions(&mut self) {
+        if self.extensions.len() > EXTENSIONS_KEPT {
+            self.extensions.clear();
+        }
+    }
+
+    /// 前缀图失效时一并作废。
+    pub(crate) fn clear(&mut self) {
+        self.hits.clear();
+        self.extensions.clear();
+    }
 }
 
 /// 一个音节单元能否给学习加分。
@@ -44,7 +91,7 @@ pub(crate) struct Hit {
 /// 精确、未编辑的读音合格。简拼单元(只用声母或首字母匹配、未做编辑)在所敲字母不是完整音节时合格,
 /// 例如 `wm`、`zhd`:这时所有候选都走同一个信道,学习加分只在它们之间排序,不会盖过精确读音。
 /// 本身是完整音节的简拼(如 `a`、`ke`、`wei`)不合格;末音节补全(`a` → `ao`)同样不合格。
-fn unit_eligible(unit: &Unit) -> bool {
+pub(crate) fn unit_eligible(unit: &Unit) -> bool {
     !unit.typo && unit.edits == 0 && (!unit.abbrev || !is_syllable(&unit.literal))
 }
 
@@ -78,9 +125,9 @@ pub(crate) fn cache_gain(level: f64) -> f64 {
     RAW_W * (1.0 + level).ln()
 }
 
-fn prior(word: &str, base: f64, level: f64, total: f64) -> f64 {
+fn prior(word: &str, base: f64, total: f64) -> f64 {
     let chars = word.chars().count().max(1) as f64;
-    (base / total).ln() + CHAR_BONUS * chars + user_gain(level) - WORD_PENALTY
+    (base / total).ln() + CHAR_BONUS * chars - WORD_PENALTY
 }
 
 /// 纯用户词(词典没有词频)按词典最低词频计;学习带来的分数全部来自 [`user_gain`]。
@@ -89,9 +136,11 @@ const USER_ONLY_FREQ: f64 = 1.0;
 
 /// 原样输入记忆给出的整串候选:击键串上屏过的词,读音路径没有它时按用户词先验入列。
 pub(crate) fn raw_candidate(raw_len: usize, word: &str, level: f64, total: f64) -> Candidate {
-    let mut cand = Candidate::whole(raw_len, word, prior(word, USER_ONLY_FREQ, 0.0, total));
-    cand.score += cache_gain(level);
-    cand.personal = cache_gain(level);
+    let mut cand = Candidate::whole(raw_len, word, prior(word, USER_ONLY_FREQ, total));
+    let gain = cache_gain(level);
+    cand.score += gain;
+    cand.personal = gain;
+    cand.personal_split.raw = gain;
     cand.level = level;
     cand.learned = true;
     cand
@@ -113,12 +162,12 @@ pub(crate) fn recall_pick(dict: &Dictionary, pick: &RecentPick, level: f64) -> C
             .map(|hit| (hit.freq, hit.key.to_owned()))
     }
     .unwrap_or_else(|| (0, pick.key.clone()));
+    let gain = user_gain(level);
     let score = prior(
         &pick.word,
         freq.max(1) as f64,
-        level,
         dict.total_weight().max(1) as f64,
-    );
+    ) + gain;
     let cut = pick.spans.last().map_or(0, |span| span.1);
     let mut cand = Candidate::whole(cut, &pick.word, score);
     cand.text.clone_from(&pick.display);
@@ -132,7 +181,8 @@ pub(crate) fn recall_pick(dict: &Dictionary, pick: &RecentPick, level: f64) -> C
     cand.lexical_evidence = cand.trusted;
     cand.learned = true;
     cand.level = level;
-    cand.personal = user_gain(level);
+    cand.personal = gain;
+    cand.personal_split.recent = gain;
     cand
 }
 
@@ -280,10 +330,27 @@ pub(crate) struct Lexicon<'a> {
     pub(crate) fragment_context: Option<[char; 2]>,
     /// 组级习惯的左邻三态(见 [`crate::user::group_scope`])。
     pub(crate) group_scope: Option<Option<[char; 2]>>,
-    /// 单元串 → 命中。跨按键保留,由调用方在上文或用户词库修订变化时清空。
-    hits: HashMap<String, Arc<Vec<Hit>>>,
+    /// 单元串 → 命中,以及整串剪枝结果。跨按键保留,由调用方在上文或用户词库修订
+    /// 变化时清空。
+    cache: LexiconCache,
     /// 同一签名被多串单元共用:模糊读法的声母不变时签名相同。
     signatures: HashMap<String, Rc<Vec<Entry<'a>>>>,
+    /// 诊断用的整词屏蔽视图;只在反事实测试里存在。
+    mask: Option<&'a WordMask>,
+    /// 诊断:本次解码的查词计数,`into_cache` 时一次汇总。
+    #[cfg(feature = "perf-metrics")]
+    stats: LookupStats,
+}
+
+/// 一次解码内的查词局部计数。热循环只做普通 `u64` 加法。
+#[cfg(feature = "perf-metrics")]
+#[derive(Default)]
+struct LookupStats {
+    cache_hits: u64,
+    cache_misses: u64,
+    raw_matches: u64,
+    materialized: u64,
+    calls_by_length: [u64; perf::LENGTH_BINS],
 }
 
 impl<'a> Lexicon<'a> {
@@ -292,7 +359,7 @@ impl<'a> Lexicon<'a> {
         user: &'a UserDict,
         total: f64,
         context: &str,
-        hits: HashMap<String, Arc<Vec<Hit>>>,
+        cache: LexiconCache,
     ) -> Self {
         Self {
             dict,
@@ -300,14 +367,39 @@ impl<'a> Lexicon<'a> {
             total,
             fragment_context: fragment_context(context),
             group_scope: crate::user::group_scope(context),
-            hits,
+            cache,
             signatures: HashMap::new(),
+            mask: None,
+            #[cfg(feature = "perf-metrics")]
+            stats: LookupStats::default(),
         }
     }
 
-    /// 交还命中缓存,供下一次按键复用。
-    pub(crate) fn into_hits(self) -> HashMap<String, Arc<Vec<Hit>>> {
-        self.hits
+    /// 挂上诊断屏蔽视图。命中缓存仍由调用方在上文、用户修订或屏蔽变化时清空。
+    pub(crate) fn with_mask(mut self, mask: Option<&'a WordMask>) -> Self {
+        self.mask = mask;
+        self
+    }
+
+    /// 交还查询缓存,供下一次按键复用。
+    pub(crate) fn into_cache(self) -> LexiconCache {
+        self.flush_stats();
+        self.cache
+    }
+
+    /// 汇总本次解码的查词计数;未开 `perf-metrics` 时是空函数。
+    #[inline]
+    fn flush_stats(&self) {
+        #[cfg(feature = "perf-metrics")]
+        {
+            perf::counts(&[
+                (perf::Counter::LookupCacheHits, self.stats.cache_hits),
+                (perf::Counter::LookupCacheMisses, self.stats.cache_misses),
+                (perf::Counter::DictRawMatches, self.stats.raw_matches),
+                (perf::Counter::DictHitsMaterialized, self.stats.materialized),
+            ]);
+            perf::lookup_calls(&self.stats.calls_by_length);
+        }
     }
 
     /// `bonus` 为假时(简拼切进了完整音节),或单元不合格时,这串单元的用户匹配一律不给学习加分。
@@ -322,28 +414,60 @@ impl<'a> Lexicon<'a> {
                 fallback.as_str()
             }
         };
-        if let Some(hits) = self.hits.get(id) {
+        #[cfg(feature = "perf-metrics")]
+        {
+            self.stats.calls_by_length[units.len().min(perf::LENGTH_BINS - 1)] += 1;
+        }
+        if let Some(hits) = self.cache.hits.get(id) {
+            #[cfg(feature = "perf-metrics")]
+            {
+                self.stats.cache_hits += 1;
+            }
             return Arc::clone(hits);
+        }
+        #[cfg(feature = "perf-metrics")]
+        {
+            self.stats.cache_misses += 1;
         }
         let users = self.user_matches(units, eligible);
         let total = self.total;
         let make_hit = |word: &str, key: Arc<str>, freq: u64| {
             let user = users.get(word);
             let level = user.map_or(0.0, |found| found.level);
+            let prior = prior(word, freq.max(1) as f64, total);
+            let personal = user_gain(level);
             Hit {
                 word: Arc::from(word),
                 key,
-                prior: prior(word, freq.max(1) as f64, level, total),
+                prior,
                 dictionary: true,
                 freq,
                 level,
                 learned: user.is_some(),
+                chars: word.chars().count(),
+                personal,
+                recall_score: prior + personal,
             }
         };
         let mut hits: Vec<Hit> = if let Some(modern) = self.dict.modern() {
-            let dict_units = dict_units(units);
-            modern
-                .lookup(&dict_units)
+            let mut stack = [lueying_dict::Unit {
+                text: "",
+                abbrev: false,
+            }; MAX_WORD_SYL];
+            let heap;
+            let dict_units: &[lueying_dict::Unit<'_>] = if units.len() <= MAX_WORD_SYL {
+                let len = fill_dict_units(units, &mut stack);
+                &stack[..len]
+            } else {
+                heap = dict_units(units);
+                &heap
+            };
+            let found = modern.lookup(dict_units);
+            #[cfg(feature = "perf-metrics")]
+            {
+                self.stats.raw_matches += found.len() as u64;
+            }
+            found
                 .into_iter()
                 .map(|found| {
                     make_hit(
@@ -365,6 +489,10 @@ impl<'a> Lexicon<'a> {
             } else {
                 self.dict.lookup_exact(&key)
             };
+            #[cfg(feature = "perf-metrics")]
+            {
+                self.stats.raw_matches += entries.len() as u64;
+            }
             entries
                 .iter()
                 .map(|entry| make_hit(entry.word, Arc::from(entry.key), entry.freq))
@@ -377,21 +505,35 @@ impl<'a> Lexicon<'a> {
                 continue;
             }
             if !hits.iter().any(|hit| &*hit.word == word.as_str()) {
+                let prior = prior(word, USER_ONLY_FREQ, self.total);
+                let personal = user_gain(found.level);
                 hits.push(Hit {
                     word: Arc::from(word.as_str()),
                     key: Arc::from(found.key.as_str()),
-                    prior: prior(word, USER_ONLY_FREQ, found.level, self.total),
+                    prior,
                     dictionary: false,
                     freq: 0,
                     level: found.level,
                     learned: true,
+                    chars: word.chars().count(),
+                    personal,
+                    recall_score: prior + personal,
                 });
             }
         }
         // 解码只取前面几条,按语言分排好就不用为其余的词建节点。
-        hits.sort_by(|a, b| b.prior.total_cmp(&a.prior));
+        // 诊断屏蔽视图在这里统一过滤:词典命中、用户命中与两者合并后的词形
+        // 都按不存在处理,词图节点枚举与直接整词查询因此看到同一份词表。
+        if let Some(mask) = self.mask {
+            hits.retain(|hit| !mask.contains(hit.word.as_ref()));
+        }
+        hits.sort_by(|a, b| b.recall_score.total_cmp(&a.recall_score));
+        #[cfg(feature = "perf-metrics")]
+        {
+            self.stats.materialized += hits.len() as u64;
+        }
         let hits = Arc::new(hits);
-        self.hits.insert(id.to_string(), Arc::clone(&hits));
+        self.cache.hits.insert(id.to_string(), Arc::clone(&hits));
         hits
     }
 
@@ -461,14 +603,48 @@ impl<'a> Lexicon<'a> {
     }
 
     /// 还能不能接更长的词:用键或签名前缀判断,避免无意义的组合爆炸。
-    pub(crate) fn may_extend(&self, units: &[&Unit]) -> bool {
+    ///
+    /// 结果与查询一样跨按键缓存,`true` 和 `false` 都留:建图时同一串单元会被多次问到,
+    /// 而 PYD4 的长前缀查询要扫桶。剪枝结果不依赖本次 bonus,所以缓存键统一用
+    /// `eligible = false` 构造。
+    pub(crate) fn may_extend(&mut self, units: &[&Unit]) -> bool {
+        let mut stack = [0u8; IDENTITY_MAX];
+        let fallback;
+        let id = match identity_into(&mut stack, units, false) {
+            Some(id) => id,
+            None => {
+                fallback = identity(units, false);
+                fallback.as_str()
+            }
+        };
+        if let Some(&extended) = self.cache.extensions.get(id) {
+            return extended;
+        }
+        let extended = self.compute_extension(units);
+        self.cache.extensions.insert(id.to_string(), extended);
+        extended
+    }
+
+    /// [`Self::may_extend`] 的实际查询。只在前缀缓存没有记录时走到这里。
+    fn compute_extension(&mut self, units: &[&Unit]) -> bool {
         // 用户词可能不在主词典的前缀索引里。只查主词典会在用户独有词的
         // 首个音节之后剪枝,整串查询永远命中不了(如「日期」的 `ri'qi`)。
-        let lookups = [initials_of(units, true), initials_of(units, false)];
-        if self.user.may_extend(&lookups) {
-            return true;
+        // 空词库时两种首字母串都不用生成。
+        if !self.user.is_empty() {
+            let lookups = [initials_of(units, true), initials_of(units, false)];
+            if self.user.may_extend(&lookups) {
+                return true;
+            }
         }
         if let Some(modern) = self.dict.modern() {
+            let mut stack = [lueying_dict::Unit {
+                text: "",
+                abbrev: false,
+            }; MAX_WORD_SYL];
+            if units.len() <= MAX_WORD_SYL {
+                let len = fill_dict_units(units, &mut stack);
+                return modern.has_extension(&stack[..len]);
+            }
             return modern.has_extension(&dict_units(units));
         }
         let key = joined(units);
@@ -479,6 +655,26 @@ impl<'a> Lexicon<'a> {
     }
 }
 
+/// 把单元串填进栈上的字典单位数组,返回填了几个。
+///
+/// 调用方保证 `units` 不超过固定容量;超出时走 [`dict_units`] 的堆分配分支,
+/// 两种路径都不截断单元串。
+fn fill_dict_units<'a>(
+    units: &[&'a Unit],
+    out: &mut [lueying_dict::Unit<'a>; MAX_WORD_SYL],
+) -> usize {
+    let mut len = 0;
+    for (slot, unit) in out.iter_mut().zip(units) {
+        *slot = lueying_dict::Unit {
+            text: &unit.text,
+            abbrev: unit.abbrev,
+        };
+        len += 1;
+    }
+    len
+}
+
+/// 堆上的兼容路径:单元数超过 [`MAX_WORD_SYL`] 时用。
 fn dict_units<'a>(units: &[&'a Unit]) -> Vec<lueying_dict::Unit<'a>> {
     units
         .iter()

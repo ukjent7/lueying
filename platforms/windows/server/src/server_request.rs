@@ -12,6 +12,8 @@ use super::*;
 
 use super::ext::{command_run, commands_list, invoke_extension, sync_action};
 use crate::sync_rerank::page_index;
+use lueying_memory::access::{LearningMode, PrivacyState};
+use lueying_ranking::admission::CancelReason;
 use lueying_server::session_instance::Lease;
 
 /// Shutdown 已完成收尾。管道线程写完并刷新应答后据此退出,不再用定时器赌
@@ -50,9 +52,10 @@ pub(crate) fn toggle_mode(state: &State, session: u64, feedback: ModeFeedback) -
     let reply = handle.with(state, |s| {
         let carried = s.ui_reply.take();
         let before_rev = s.engine.revision();
+        s.sync_commit_scope();
         let events = s.engine.process(Key::Shift);
         if let Some(memory) = &mut s.neural_memory {
-            memory.confirm(None, &events, false);
+            memory.confirm(&s.engine, &events);
         }
         // 组合被落定时动作也随之撤销,避免下一次组合用旧触发词注入。
         sync_action(state, s);
@@ -61,12 +64,11 @@ pub(crate) fn toggle_mode(state: &State, session: u64, feedback: ModeFeedback) -
         }
         let mut reply = reply_from(s, &events);
         if let Some(carried) = carried {
-            let mut commits = carried.commits;
-            commits.extend(reply.commits);
-            reply.commits = commits;
+            reply.merge_carried(carried);
         }
         refresh_view(s);
         fill_view(&mut reply, &s.view);
+        s.bind_reply(&mut reply);
         reply
     });
     set_global_mode(state, reply.chinese, caret, feedback);
@@ -74,6 +76,9 @@ pub(crate) fn toggle_mode(state: &State, session: u64, feedback: ModeFeedback) -
 }
 
 pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
+    // 无论从管道还是测试入口进来,事务起点都只在这里捕获一次;嵌套的
+    // RequestStart 保留最外层时刻,不会给重排层重新发一窗。
+    let _started = crate::sync_rerank::request_start();
     match req {
         Request::Hello { session, host } => {
             println!("会话 {session} 上线({host})");
@@ -84,10 +89,21 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&session);
-            if let Some(previous) = previous
-                && state.sync_tx.as_ref().is_some_and(|tx| tx.memory_enabled())
-            {
-                previous.close_memory();
+            if let Some(previous) = previous {
+                // 旧实例的在途事务与待确认提交都不能留给重连后的新会话,
+                // 更不能在以后被一条迟到 ACK 晋升。
+                let previous_incarnation = previous.lock().incarnation;
+                crate::sync_rerank::cancel_transaction(
+                    session,
+                    previous_incarnation,
+                    CancelReason::Reconnected,
+                );
+                previous
+                    .lock()
+                    .clear_pending_batches(lueying_memory::event::DiscardReason::Cancelled);
+                if state.sync_tx.as_ref().is_some_and(|tx| tx.memory_enabled()) {
+                    previous.close_memory();
+                }
             }
             // 按应用覆盖:apps.toml 已经并进配置层,这里只查表。
             let app = state
@@ -122,15 +138,32 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             engine.set_fullwidth(state.fullwidth.load(Ordering::Relaxed));
             engine.set_now(local_time());
             engine.set_host(&host);
-            if app.learning == Some(false) {
-                engine.set_learning(false);
-            }
+            // 应用禁学只能收紧用户配置;把结果记在会话里,后续普通 Context
+            // 重算权限时仍取同一个应用约束,不能覆盖回 learning=true。
+            let app_learning = if app.learning == Some(false) {
+                LearningMode::Disabled
+            } else {
+                LearningMode::Persistent
+            };
+            let access = engine.apply_memory_policy(&session_memory_policy(
+                &engine,
+                app_learning,
+                true,
+                PrivacyState::Normal,
+            ));
             let chinese = engine.mode() == Mode::Chinese;
             let incarnation = state.incarnations.issue();
-            let handle = SessionHandle::new(Session {
+            // 新实例的请求序号从头开始;旧实例的键带旧 incarnation,无法命中。
+            crate::sync_rerank::forget_transactions(session);
+            // 写回证明是学习生效的唯一入口:v5 回 ACK 才晋升;v3/v4 没有
+            // 证明,提交照常上屏,待确认意图在应答后立即作废。
+            lueying_server::commit_coordinator::CommitCoordinator::defer_learning(&mut engine);
+            let mut session_state = Session {
+                session,
                 expanded: false,
                 grid_clipped_slot: None,
                 incarnation,
+                wire_version: lueying_protocol::PROTOCOL_VERSION,
                 engine,
                 view: SessionView {
                     host,
@@ -140,14 +173,35 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 },
                 ui_reply: None,
                 host_draws: false,
-                private: false,
+                private: access.privacy.is_restricted(),
+                app_learning,
+                focused: true,
+                access,
                 neural_memory: state
                     .sync_tx
                     .as_ref()
                     .and_then(|tx| tx.session_memory(Lease::new(session, incarnation))),
                 context_epoch: 0,
                 context_seq: 0,
-            });
+                anchor_revision: 0,
+                coordinator: lueying_server::commit_coordinator::CommitCoordinator::new(
+                    session,
+                    incarnation,
+                    lueying_protocol::PROTOCOL_VERSION,
+                ),
+                shared_memory: state.shared_memory.clone(),
+                memory_scope: MemoryScope::Global,
+                memory_revision: MemoryRevision(0),
+                memory_expose: false,
+            };
+            // Hello 当帧就安装最新不可变快照;之后的按键只在签名变化时重装。
+            state
+                .shared_memory
+                .apply_snapshot_to_engine(&mut session_state.engine, session_state.memory_scope);
+            let (memory_revision, memory_expose) = state.shared_memory.signature();
+            session_state.memory_revision = memory_revision;
+            session_state.memory_expose = memory_expose;
+            let handle = SessionHandle::new(session_state);
             state
                 .sessions
                 .lock()
@@ -282,9 +336,7 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                     // 不切模式,但要把当前内联文本原样带回,免得 TSF 清掉组合。
                     let mut reply = current_reply(s);
                     if let Some(carried) = carried {
-                        let mut commits = carried.commits;
-                        commits.extend(reply.commits);
-                        reply.commits = commits;
+                        reply.merge_carried(carried);
                     }
                     return reply;
                 }
@@ -294,10 +346,14 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 // 每次按键刷新本地时间,跨午夜/夏令时切换后日期仍然正确。
                 s.engine.set_now(local_time());
                 s.engine.set_typing_log(typing_on(state));
-                let confirmation = s
-                    .neural_memory
-                    .as_ref()
-                    .and_then(|memory| memory.capture_key(&s.engine, engine_key));
+                // 提交归属链的作用域在按键前更新:焦点代次变化会先断链,
+                // 新提交不会与旧焦点下的片段拼成同一条可学习链。
+                s.sync_commit_scope();
+                if carried.is_some() {
+                    // 还有候选窗点选结果没写回时,宿主文档末尾不能证明是
+                    // 本 IME 刚提交的片段:退格不得据此撤回任何学习。
+                    s.engine.invalidate_continuity();
+                }
                 let events = s.engine.process(engine_key);
                 if let Some(memory) = &mut s.neural_memory {
                     if matches!(engine_key, Key::Backspace | Key::SegmentBackspace)
@@ -309,8 +365,9 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                     {
                         memory.withdraw_last();
                     }
-                    memory.confirm(confirmation, &events, engine_key == Key::Space);
+                    memory.confirm(&s.engine, &events);
                 }
+                s.flush_neural_revocations();
                 // TSF 在写回新组句后才报光标,首帧不能沿用上一轮坐标。
                 // 回落通道起句前已量光标,必须保留。
                 if !was_composing
@@ -338,9 +395,7 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                         // 直通键不经过编辑会话,点选结果留给下一次 Sync。
                         s.ui_reply = Some(carried);
                     } else {
-                        let mut commits = carried.commits;
-                        commits.extend(reply.commits);
-                        reply.commits = commits;
+                        reply.merge_carried(carried);
                     }
                 }
                 refresh_view(s);
@@ -349,6 +404,7 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                     s.view.expanded = false;
                 }
                 fill_view(&mut reply, &s.view);
+                s.bind_reply(&mut reply);
                 if s.engine.mode() != before_mode {
                     switched = Some((
                         s.engine.mode() == Mode::Chinese,
@@ -365,75 +421,147 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
         Request::ToggleMode { session } => toggle_mode(state, session, ModeFeedback::Badge),
         Request::Sync { session } => {
             let Some(reply) = state.with_session(session, |s| {
+                // 轮询只暴露已经封口的页:若还有遗留 Pending,先撤销它,
+                // 迟到增强包之后再也无法改写这一版候选。
+                crate::sync_rerank::cancel_transaction(
+                    session,
+                    s.incarnation,
+                    CancelReason::CompositionEnded,
+                );
                 let mut reply = s.ui_reply.take().unwrap_or_default();
                 reply.preedit = s.view.preedit.clone();
                 reply.chinese = state.chinese.load(Ordering::Relaxed);
                 fill_view(&mut reply, &s.view);
+                s.bind_reply(&mut reply);
                 reply
             }) else {
                 return neutral(state);
             };
             reply
         }
-        Request::Context {
-            session,
-            text,
-            private,
-            fallback,
-            hwnd,
-            epoch,
-        } => {
-            let mut want_uia = false;
-            let mut uia_context = String::new();
+        Request::Context { session, payload } => {
+            let mut want_uia = crate::uia::MissingSides::default();
             let mut uia_seq = 0;
             let mut uia_incarnation = 0;
+            let mut uia_anchor = 0;
+            let mut uia_engine_anchor = 0;
             let _ = state.with_session(session, |s| {
-                let before = if let Some(memory) = &mut s.neural_memory {
-                    if private || s.context_epoch != epoch {
+                // 输入范围每次焦点/组合开始都重报;只把它作为一个约束,
+                // 与应用禁学、焦点与授权一起求交集。普通回报不能放宽应用禁学。
+                // v5 三态直接进统一权限:Unknown 按无法判断处理(禁采),
+                // 不再把「未知」误当成普通字段。
+                let privacy = match payload.privacy {
+                    lueying_protocol::WirePrivacyState::Unknown => PrivacyState::Unknown,
+                    lueying_protocol::WirePrivacyState::Normal => PrivacyState::Normal,
+                    lueying_protocol::WirePrivacyState::Private => PrivacyState::Private,
+                };
+                let access = s.apply_privacy(privacy);
+                let private = access.is_restricted();
+                let epoch_changed = s.context_epoch != payload.epoch;
+                if private || epoch_changed {
+                    // 隐私收紧/新焦点代次立即撤销在途增强,旧页不得封口。
+                    crate::sync_rerank::cancel_transaction(
+                        session,
+                        s.incarnation,
+                        CancelReason::PrivacyChanged,
+                    );
+                }
+                // 神经域先按权限与代次失效:旧域里排队的记录/撤回都不再属于
+                // 这次输入流,随后清理待确认批次时也不会把逐条撤回发进旧域。
+                // 词库、协调器与长期记忆的完整撤回链仍然照常传播。
+                if let Some(memory) = &mut s.neural_memory {
+                    if !access.can_use_neural_memory || epoch_changed {
                         memory.reset();
                     }
-                    if !private {
+                }
+                if private {
+                    // 私密切换后旧写回证明不再有效;待确认学习一律丢弃。
+                    s.clear_pending_batches(lueying_memory::event::DiscardReason::PrivacyChanged);
+                }
+                if let Some(memory) = &mut s.neural_memory {
+                    // 应用禁学/失焦同样必须关闭神经记忆,不能只看「非私密」。
+                    if access.can_use_neural_memory {
                         memory.open();
                     }
-                    (!private && (!fallback || !text.is_empty()))
-                        .then(|| s.engine.context().to_owned())
-                } else {
-                    None
-                };
-                // 输入范围每次焦点/组合开始都重报;私密字段不学、不记前文。
-                s.engine.set_learning(!private);
-                s.private = private;
-                s.context_epoch = epoch;
+                }
+                if private {
+                    // 双侧正文与挂起的局部上下文都在切到受限状态时清掉。
+                    s.engine.update_host_context(None);
+                }
+                s.context_epoch = payload.epoch;
                 s.context_seq = s.context_seq.wrapping_add(1);
+                s.anchor_revision = s.anchor_revision.wrapping_add(1);
                 uia_seq = s.context_seq;
                 uia_incarnation = s.incarnation;
-                if private {
-                    s.engine.update_host_context(None);
-                } else {
-                    apply_context(s, &text);
+                uia_anchor = s.anchor_revision;
+                let context_before = s.engine.context().to_owned();
+                if !private {
+                    let mut context = s.engine.surrounding_context().clone();
+                    context.epoch = payload.epoch;
+                    context.sequence = payload.sequence;
+                    context.private = false;
+                    context.left = match &payload.left {
+                        lueying_protocol::ContextText::Known(text) => {
+                            context.left_source = Some(lueying_core::ContextSource::Tsf);
+                            lueying_core::ContextSide::Known(text.clone())
+                        }
+                        lueying_protocol::ContextText::Unknown => {
+                            context.left_source = None;
+                            lueying_core::ContextSide::Unknown
+                        }
+                    };
+                    context.right = match &payload.right {
+                        lueying_protocol::ContextText::Known(text) => {
+                            context.right_source = Some(lueying_core::ContextSource::Tsf);
+                            lueying_core::ContextSide::Known(text.clone())
+                        }
+                        lueying_protocol::ContextText::Unknown => {
+                            context.right_source = None;
+                            lueying_core::ContextSide::Unknown
+                        }
+                    };
+                    // 编辑意图由宿主事实推断(规格 5.8):非空选区 → 选区替换
+                    // (被替换的正文不在包里,也不可能是右文);否则有非空右文
+                    // → 句中插入;其余 → 普通续写。局部补全由 Core 按本会话已
+                    // 提交的局部片段另行判断。
+                    context.edit_intent =
+                        context.infer_edit_intent(payload.selection_non_empty, false);
+                    let _ = s.engine.update_surrounding_context(
+                        context,
+                        lueying_core::ContextUpdateMode::ForNextInput,
+                    );
+                    if s.engine.surrounding_context().has_right_text() {
+                        state.ranking_metrics.right_context_available();
+                    }
                 }
-                if let Some(before) = before
-                    && let Some(memory) = &mut s.neural_memory
+                if let Some(memory) = &mut s.neural_memory
+                    && !private
                 {
-                    memory.observe_context(&before, s.engine.context());
+                    memory.observe_context(&context_before, s.engine.context());
                 }
-                want_uia = !private && fallback && hwnd != 0;
-                if want_uia {
-                    // UIA 回来时若这里已经因为上屏而变化,就丢弃旧文本。
-                    uia_context = s.engine.context().to_string();
-                }
+                uia_engine_anchor = s.engine.anchor_revision();
+                want_uia = crate::uia::MissingSides {
+                    left: !private && payload.fallback_left,
+                    right: !private && payload.fallback_right,
+                };
             });
-            if want_uia && let Some(tx) = state.uia_tx.as_ref() {
-                crate::uia::say(&format!("UIA: 回退受理 hwnd={hwnd}"));
-                // 空上下文已经先应用;UIA 结果回来再按实例/代次/页/高亮
-                // 决定是否采用。队列满时直接丢新任务。
+            if want_uia.any()
+                && payload.hwnd != 0
+                && let Some(tx) = state.uia_tx.as_ref()
+            {
+                crate::uia::say(&format!(
+                    "UIA: 回退受理 hwnd={} 左={} 右={}",
+                    payload.hwnd, want_uia.left, want_uia.right
+                ));
                 let _ = tx.try_send(crate::uia::Work::Caret(crate::uia::Job {
                     session,
                     incarnation: uia_incarnation,
-                    hwnd,
-                    epoch,
+                    hwnd: payload.hwnd,
+                    epoch: payload.epoch,
                     seq: uia_seq,
-                    context: uia_context,
+                    anchor_revision: uia_anchor,
+                    engine_anchor: uia_engine_anchor,
+                    missing: want_uia,
                 }));
             }
             Reply::default()
@@ -448,22 +576,22 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             let reply = handle.with(state, |s| {
                 let carried = s.ui_reply.take();
                 let before_rev = s.engine.revision();
+                s.sync_commit_scope();
                 // 组合中切模式要先把拼音原样落定,不能直接清掉用户敲了一半的内容。
                 let events = switch_mode(s, chinese);
                 if let Some(memory) = &mut s.neural_memory {
-                    memory.confirm(None, &events, false);
+                    memory.confirm(&s.engine, &events);
                 }
                 if s.engine.revision() != before_rev {
                     crate::sync_rerank::apply(state, session, s);
                 }
                 let mut reply = reply_from(s, &events);
                 if let Some(carried) = carried {
-                    let mut commits = carried.commits;
-                    commits.extend(reply.commits);
-                    reply.commits = commits;
+                    reply.merge_carried(carried);
                 }
                 refresh_view(s);
                 fill_view(&mut reply, &s.view);
+                s.bind_reply(&mut reply);
                 reply
             });
             set_global_mode(state, chinese, caret, ModeFeedback::Badge);
@@ -511,10 +639,20 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                     memory.reset();
                 }
                 // 失焦/换输入框时作废在途的 UIA 读取;新 Context 会带来新代次。
-                // 隐私标记属于上一个输入范围,新 Context 上报前先清掉。
-                s.private = false;
+                // 隐私状态属于上一个输入范围:回报前按 Unknown 处理,不读取/采集
+                // 正文,也不允许私密字段里尚未落定的片段被学习。
+                s.focused = focused;
+                let _ = s.apply_privacy(PrivacyState::Unknown);
+                crate::sync_rerank::cancel_transaction(
+                    session,
+                    s.incarnation,
+                    CancelReason::FocusChanged,
+                );
+                // 换焦点/输入范围的旧批次不能等到下一次 ACK 才失效。
+                s.clear_pending_batches(lueying_memory::event::DiscardReason::PrivacyChanged);
                 s.context_epoch = s.context_epoch.wrapping_add(1);
                 s.context_seq = s.context_seq.wrapping_add(1);
+                s.anchor_revision = s.anchor_revision.wrapping_add(1);
                 let carried = s.ui_reply.take();
                 if !focused {
                     // 失焦:把敲了一半的拼音整串落定,再清上下文。
@@ -524,9 +662,7 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                     send_typing(state, &mut s);
                     reply = reply_from(&s, &events);
                     if let Some(carried) = carried {
-                        let mut commits = carried.commits;
-                        commits.extend(reply.commits);
-                        reply.commits = commits;
+                        reply.merge_carried(carried);
                     }
                     s.engine.clear_context();
                 } else {
@@ -544,6 +680,7 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 fill_view(&mut reply, &s.view);
                 // 清组合/换输入框后,待写回的内联文本必须跟上当前状态。
                 sync_ui_reply(&mut s);
+                s.bind_reply(&mut reply);
                 if handle.publish(&s) {
                     touch_view(state);
                 }
@@ -555,6 +692,11 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 if let Some(memory) = &mut s.neural_memory {
                     memory.reset();
                 }
+                crate::sync_rerank::cancel_transaction(
+                    session,
+                    s.incarnation,
+                    CancelReason::CompositionEnded,
+                );
                 let _ = s.engine.process(Key::Esc);
                 // 已点选、还没写回的文本不能丢;下次按键/Sync 继续带上。
                 refresh_view(s);
@@ -578,13 +720,11 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
         Request::Pick { session, slot } => {
             state.activate(session);
             let _ = state.with_session(session, |s| {
+                s.sync_commit_scope();
                 let before = s.engine.revision();
-                let confirmation = s.neural_memory.as_ref().and_then(|memory| {
-                    memory.capture_pick(&s.engine, page_index(&s.engine, slot)?)
-                });
                 let events = s.engine.pick_in_page(slot);
                 if let Some(memory) = &mut s.neural_memory {
-                    memory.confirm(confirmation, &events, true);
+                    memory.confirm(&s.engine, &events);
                 }
                 for event in &events {
                     if let Event::Action(id) = event {
@@ -643,14 +783,11 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             state.activate(session);
             let mut reply = Reply::default();
             if let Some(out) = state.with_session(session, |s| {
+                s.sync_commit_scope();
                 let before = s.engine.revision();
-                let confirmation = s
-                    .neural_memory
-                    .as_ref()
-                    .and_then(|memory| memory.capture_pick(&s.engine, index));
                 let events = s.engine.pick(index);
                 if let Some(memory) = &mut s.neural_memory {
-                    memory.confirm(confirmation, &events, true);
+                    memory.confirm(&s.engine, &events);
                 }
                 for event in &events {
                     if let Event::Action(id) = event {
@@ -666,11 +803,153 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 // 不走候选窗的 Sync 队列。
                 let mut reply = reply_from(s, &events);
                 fill_view(&mut reply, &s.view);
+                s.bind_reply(&mut reply);
                 reply
             }) {
                 reply = out;
             }
             reply
+        }
+        Request::PickAt {
+            session,
+            slot,
+            publication_revision,
+        } => {
+            state.activate(session);
+            let mut reply = Reply::default();
+            if let Some(out) = state.with_session(session, |s| {
+                if s.engine.publication_revision() != publication_revision {
+                    // 过期操作不执行错误候选,只返回当前视图。
+                    let mut reply = current_reply(s);
+                    fill_view(&mut reply, &s.view);
+                    return reply;
+                }
+                let before = s.engine.revision();
+                let events = s.engine.pick_in_page(slot);
+                if let Some(memory) = &mut s.neural_memory {
+                    memory.confirm(&s.engine, &events);
+                }
+                for event in &events {
+                    if let Event::Action(id) = event {
+                        invoke_extension(state, id);
+                    }
+                }
+                if s.engine.revision() != before {
+                    crate::sync_rerank::apply(state, session, s);
+                }
+                refresh_view(s);
+                queue_pick(s, &events);
+                let mut reply = reply_from(s, &events);
+                fill_view(&mut reply, &s.view);
+                s.bind_reply(&mut reply);
+                reply
+            }) {
+                reply = out;
+            }
+            reply
+        }
+        Request::PinAt {
+            session,
+            slot,
+            publication_revision,
+        } => {
+            state.activate(session);
+            let _ = state.with_session(session, |s| {
+                if s.engine.publication_revision() == publication_revision {
+                    s.engine.pin_in_page(slot);
+                    refresh_view(s);
+                }
+            });
+            Reply::default()
+        }
+        Request::DemoteAt {
+            session,
+            slot,
+            publication_revision,
+        } => {
+            state.activate(session);
+            let _ = state.with_session(session, |s| {
+                if s.engine.publication_revision() != publication_revision {
+                    return;
+                }
+                if let Some(memory) = &mut s.neural_memory
+                    && let Some(index) = page_index(&s.engine, slot)
+                {
+                    memory.withdraw_pick(&s.engine, index);
+                }
+                s.engine.demote_in_page(slot);
+                refresh_view(s);
+            });
+            Reply::default()
+        }
+        Request::PickIndexAt {
+            session,
+            index,
+            publication_revision,
+        } => {
+            state.activate(session);
+            let mut reply = Reply::default();
+            if let Some(out) = state.with_session(session, |s| {
+                if s.engine.publication_revision() != publication_revision {
+                    let mut reply = current_reply(s);
+                    fill_view(&mut reply, &s.view);
+                    return reply;
+                }
+                let before = s.engine.revision();
+                let events = s.engine.pick(index);
+                if let Some(memory) = &mut s.neural_memory {
+                    memory.confirm(&s.engine, &events);
+                }
+                for event in &events {
+                    if let Event::Action(id) = event {
+                        invoke_extension(state, id);
+                    }
+                }
+                if s.engine.revision() != before {
+                    crate::sync_rerank::apply(state, session, s);
+                }
+                refresh_view(s);
+                queue_pick(s, &events);
+                let mut reply = reply_from(s, &events);
+                fill_view(&mut reply, &s.view);
+                s.bind_reply(&mut reply);
+                reply
+            }) {
+                reply = out;
+            }
+            reply
+        }
+        Request::PinIndexAt {
+            session,
+            gidx,
+            publication_revision,
+        } => {
+            state.activate(session);
+            let _ = state.with_session(session, |s| {
+                if s.engine.publication_revision() == publication_revision {
+                    s.engine.pin(gidx);
+                    refresh_view(s);
+                }
+            });
+            Reply::default()
+        }
+        Request::DemoteIndexAt {
+            session,
+            gidx,
+            publication_revision,
+        } => {
+            state.activate(session);
+            let _ = state.with_session(session, |s| {
+                if s.engine.publication_revision() != publication_revision {
+                    return;
+                }
+                if let Some(memory) = &mut s.neural_memory {
+                    memory.withdraw_pick(&s.engine, gidx);
+                }
+                s.engine.demote(gidx);
+                refresh_view(s);
+            });
+            Reply::default()
         }
         Request::Finalize { session } => {
             state.activate(session);
@@ -686,13 +965,17 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                     }
                     reply.commits.push(text);
                 }
+                crate::sync_rerank::cancel_transaction(
+                    session,
+                    s.incarnation,
+                    CancelReason::CompositionEnded,
+                );
                 if let Some(carried) = carried {
-                    let mut commits = carried.commits;
-                    commits.extend(reply.commits);
-                    reply.commits = commits;
+                    reply.merge_carried(carried);
                 }
                 refresh_view(s);
                 fill_view(&mut reply, &s.view);
+                s.bind_reply(&mut reply);
                 reply
             }) else {
                 return neutral(state);
@@ -832,12 +1115,47 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
         Request::FuzzyStats => group_reply(&state.user),
         Request::Status => {
             let sync_latency = state.rerank_sync_metrics.snapshot();
+            let rerank_loaded = state.sync_tx.is_some();
+            let mut ranking = state.ranking_metrics.snapshot(sync_latency.timeouts);
+            ranking.dict_source = state.dict_source.to_string();
+            let conditional =
+                lueying_server::ranking_metrics::conditional_summary(state.gram.as_deref());
+            // 统一 5 级标签:搭配表缺失时条件模型必然不可用,归入 no_conditional。
+            ranking.degraded_level =
+                lueying_server::ranking_metrics::degraded_level_with_conditional(
+                    state.dict_source,
+                    state.gram.is_some(),
+                    conditional.status == "loaded",
+                    rerank_loaded,
+                )
+                .to_string();
+            ranking.asset_bundle = lueying_server::ranking_metrics::asset_bundle(
+                state.dict_source,
+                state.gram.is_some(),
+                rerank_loaded,
+            )
+            .to_string();
+            ranking.conditional_status = conditional.status.to_string();
+            ranking.conditional_revision = conditional.revision;
+            ranking.conditional_index = conditional.index.to_string();
+            ranking.assets_manifest_status = state.assets_manifest.as_str().to_string();
+            // 个人记忆是独立维度:公共资产怎么降级都不影响这里。
+            // 长期记忆服务 fail-safe 关闭暴露时,状态也反映为不可用。
+            ranking.memory_availability =
+                if state.memory_availability == MemoryAvailability::Available {
+                    state.shared_memory.availability()
+                } else {
+                    state.memory_availability
+                }
+                .as_str()
+                .to_string();
             Reply {
                 status: Some(EngineStatus {
                     dict_words: state.dict.len(),
                     dict_source: state.dict_source.to_string(),
                     gram: state.gram.is_some(),
-                    rerank_loaded: state.sync_tx.is_some(),
+                    rerank_loaded,
+                    ranking,
                     rerank_latency: RerankLatency {
                         count: sync_latency.count,
                         p50_us: sync_latency.p50_us,
@@ -883,8 +1201,21 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
             if let Some(path) = crate::user_store::path() {
                 crate::user_store::flush(&state.user, &path);
             }
+            // 先让后台整理线程处理完队列并落盘,再做最后一道显式 flush。
+            state.shared_memory.shutdown();
+            if let Ok(mut service) = state.memory_service.lock() {
+                let _ = service.flush();
+            }
             state.ext.terminate_host();
             SHUTDOWN_READY.store(true, Ordering::Release);
+            Reply::default()
+        }
+        Request::CommitAck(batch) => {
+            // 事务协调:校验会话实例、焦点代次与批次号后,才决定是否执行
+            // 学习增量。报文只含提交身份与状态,不含正文。
+            if let Some(handle) = state.session(batch.session) {
+                let _totals = handle.lock().apply_commit_ack(&batch);
+            }
             Reply::default()
         }
         Request::Goodbye { session } => {
@@ -894,9 +1225,19 @@ pub(crate) fn dispatch(state: &State, req: Request) -> Reply {
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&session);
             if let Some(previous) = previous {
+                let previous_incarnation = previous.lock().incarnation;
+                crate::sync_rerank::cancel_transaction(
+                    session,
+                    previous_incarnation,
+                    CancelReason::CompositionEnded,
+                );
+                previous
+                    .lock()
+                    .clear_pending_batches(lueying_memory::event::DiscardReason::Cancelled);
                 if state.sync_tx.as_ref().is_some_and(|tx| tx.memory_enabled()) {
                     previous.close_memory();
                 }
+                crate::sync_rerank::forget_transactions(session);
                 println!("会话 {session} 下线");
             }
             state.active.blur(session);

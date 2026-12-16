@@ -20,13 +20,30 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
-    IUIAutomationTextPattern2, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
-    TextUnit_Character, UIA_EditControlTypeId, UIA_TextPattern2Id, UIA_TextPatternId,
+    IUIAutomationTextPattern2, IUIAutomationTextRange, TextPatternRangeEndpoint_End,
+    TextPatternRangeEndpoint_Start, TextUnit_Character, UIA_EditControlTypeId, UIA_TextPattern2Id,
+    UIA_TextPatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 use windows::core::{Interface, create_instance};
 
 use crate::imp::State;
+
+/// 右侧正文保留字符数;与蓝图 9.1 的 64 字窗口一致。
+const RIGHT_KEEP: usize = 64;
+
+/// TSF 没读到的侧;UIA 只补这些侧,不覆盖已经成功的读数。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct MissingSides {
+    pub(super) left: bool,
+    pub(super) right: bool,
+}
+
+impl MissingSides {
+    pub(super) fn any(self) -> bool {
+        self.left || self.right
+    }
+}
 
 pub(super) struct Job {
     pub(super) session: u64,
@@ -36,8 +53,11 @@ pub(super) struct Job {
     pub(super) epoch: u64,
     /// 发起查询时的 Context 序号;同一焦点代次里的新 Context 也会作废旧查询。
     pub(super) seq: u64,
-    /// 发起查询时的引擎上下文;回来时已被上屏文本改过就丢弃。
-    pub(super) context: String,
+    /// Server 侧锚点版本;光标/选区/局部提交变化后旧结果作废。
+    pub(super) anchor_revision: u64,
+    /// 发起查询时的引擎锚点;局部提交会在这里留下差异。
+    pub(super) engine_anchor: u64,
+    pub(super) missing: MissingSides,
 }
 
 /// 进程是 GUI 子系统,生产环境的 stdout 没人收;调试与 E2E 统一写临时
@@ -149,8 +169,8 @@ fn worker(state: &Arc<State>, rx: &mpsc::Receiver<Work>) {
         match work {
             Work::Caret(job) => {
                 say(&format!("UIA: 收到任务 hwnd={:x}", job.hwnd));
-                let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    read(&automation, &job)
+                let sides = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    read_sides(&automation, &job)
                 }))
                 .unwrap_or_else(|error| {
                     let message = error
@@ -161,8 +181,8 @@ fn worker(state: &Arc<State>, rx: &mpsc::Receiver<Work>) {
                     say(&format!("UIA 读取 panic: {message}"));
                     None
                 });
-                if let Some(text) = text {
-                    crate::imp::apply_uia_context(state, &job, &text);
+                if let Some((left, right)) = sides {
+                    crate::imp::apply_uia_context(state, &job, left.as_deref(), right.as_deref());
                 }
             }
             Work::Selection(done) => {
@@ -181,7 +201,7 @@ fn worker(state: &Arc<State>, rx: &mpsc::Receiver<Work>) {
     unsafe { CoUninitialize() };
 }
 
-fn read(automation: &IUIAutomation, job: &Job) -> Option<String> {
+fn read_sides(automation: &IUIAutomation, job: &Job) -> Option<(Option<String>, Option<String>)> {
     let host_pid = (job.session >> 32) as u32;
     let hwnd = HWND(job.hwnd as usize as *mut c_void);
     debug(&format!("读取开始 host_pid={host_pid} hwnd={:x}", job.hwnd));
@@ -206,7 +226,7 @@ fn read(automation: &IUIAutomation, job: &Job) -> Option<String> {
         pattern = editable_text_pattern(&element, host_pid);
     }
     let Some(pattern) = pattern else {
-        debug("焦点不是可编辑文本控件,跳过 UIA 上文");
+        debug("焦点不是可编辑文本控件,跳过 UIA 上下文");
         return None;
     };
     let ranges = unsafe { pattern.GetSelection() }.ok()?;
@@ -214,12 +234,28 @@ fn read(automation: &IUIAutomation, job: &Job) -> Option<String> {
         return None;
     }
     let caret = unsafe { ranges.GetElement(0) }.ok()?;
+    // 两个方向独立读取:左侧为空或失败不终止右侧。
+    let left = if job.missing.left {
+        read_before(&caret)
+    } else {
+        None
+    };
+    let right = if job.missing.right {
+        read_after(&caret)
+    } else {
+        None
+    };
+    Some((left, right))
+}
+
+/// 光标/选区起点之前的文本,最多 [`CONTEXT_KEEP`] 字。
+fn read_before(caret: &IUIAutomationTextRange) -> Option<String> {
     let before = unsafe { caret.Clone() }.ok()?;
     unsafe {
         before
             .MoveEndpointByRange(
                 TextPatternRangeEndpoint_End,
-                &caret,
+                caret,
                 TextPatternRangeEndpoint_Start,
             )
             .ok()?;
@@ -237,9 +273,35 @@ fn read(automation: &IUIAutomation, job: &Job) -> Option<String> {
         return Some(String::new());
     }
     let text = unsafe { before.GetText((CONTEXT_KEEP * 2) as i32) }.ok()?;
-    let text = sanitize(&String::from_utf16_lossy(&text));
-    debug(&format!("读到 {} 字", text.chars().count()));
-    Some(text)
+    Some(sanitize(&decode_utf16_clean(&text), CONTEXT_KEEP, false))
+}
+
+/// 光标/选区终点之后的文本,最多 64 字。右侧读取失败只影响这一侧。
+fn read_after(caret: &IUIAutomationTextRange) -> Option<String> {
+    let after = unsafe { caret.Clone() }.ok()?;
+    unsafe {
+        after
+            .MoveEndpointByRange(
+                TextPatternRangeEndpoint_Start,
+                caret,
+                TextPatternRangeEndpoint_End,
+            )
+            .ok()?;
+    }
+    let moved = unsafe {
+        after
+            .MoveEndpointByUnit(
+                TextPatternRangeEndpoint_End,
+                TextUnit_Character,
+                RIGHT_KEEP as i32,
+            )
+            .ok()?
+    };
+    if moved == 0 {
+        return Some(String::new());
+    }
+    let text = unsafe { after.GetText((RIGHT_KEEP * 2) as i32) }.ok()?;
+    Some(sanitize(&decode_utf16_clean(&text), RIGHT_KEEP, true))
 }
 
 /// 回落宿主的候选窗锚点:焦点元素的文本光标矩形。XAML 的 RichEditBox
@@ -509,16 +571,64 @@ fn editable_text_pattern(
     text_pattern(element, host_pid)
 }
 
-fn sanitize(text: &str) -> String {
-    let mut text: String = text
+/// 控制字符归一化为空格,换行/制表/中文标点/英文标点保留。左侧留尾部,
+/// 右侧留开头;字符按 Unicode 标量值计数。
+fn sanitize(text: &str, keep: usize, from_start: bool) -> String {
+    let text: String = text
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
     let count = text.chars().count();
-    if count > CONTEXT_KEEP {
-        text = text.chars().skip(count - CONTEXT_KEEP).collect();
+    if count <= keep {
+        return text;
     }
-    text
+    if from_start {
+        text.chars().take(keep).collect()
+    } else {
+        text.chars().skip(count - keep).collect()
+    }
+}
+
+/// 只解码完整的 UTF-16 标量:截断产生的孤立代理项直接剥离,避免把
+/// U+FFFD 注入语言模型。
+fn decode_utf16_clean(units: &[u16]) -> String {
+    let mut out = String::with_capacity(units.len());
+    let mut at = 0;
+    while at < units.len() {
+        let unit = units[at];
+        if (0xD800..=0xDBFF).contains(&unit) {
+            if let Some(&low) = units.get(at + 1)
+                && (0xDC00..=0xDFFF).contains(&low)
+            {
+                if let Some(ch) = char::from_u32(
+                    0x10000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(low) - 0xDC00),
+                ) {
+                    out.push(ch);
+                }
+                at += 2;
+                continue;
+            }
+            // 孤立高位代理项:丢掉受影响的远端字符。
+            at += 1;
+            continue;
+        }
+        if (0xDC00..=0xDFFF).contains(&unit) {
+            // 孤立低位代理项。
+            at += 1;
+            continue;
+        }
+        if let Some(ch) = char::from_u32(u32::from(unit)) {
+            out.push(ch);
+        }
+        at += 1;
+    }
+    out
 }
 
 fn debug(message: &str) {

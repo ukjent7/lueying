@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use lueying_core::schemes::SchemeId;
-use lueying_core::{Config, Fuzzy, Script};
+use lueying_core::{Config, Fuzzy, LongTermMemoryRollout, Script};
+use serde::{Deserialize, Serialize};
 
 /// 一处配置问题:出错的文件层 + 人话。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -273,6 +274,76 @@ impl OcrBackend {
     }
 }
 
+/// 长期记忆分级开关(规格 7.5 T17)。
+///
+/// `expose` 是总闸门;生产宿主默认开启本地三阶(词级、词序、组合表达),
+/// 跨域自动晋升仍按 T17 禁止。老配置没有 `[long_term_memory]` 表时
+/// 采用同一默认;只写 `expose = false` 即可一键关闭读取。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct LongTermMemoryConfig {
+    /// 是否允许读取新记忆索引。
+    #[serde(default = "default_true")]
+    pub expose: bool,
+    /// 第一阶：词级长期收益。
+    #[serde(default = "default_true")]
+    pub word_level: bool,
+    /// 第二阶：词序长期收益。
+    #[serde(default = "default_true")]
+    pub transitions: bool,
+    /// 第三阶：组合表达长期收益。
+    #[serde(default = "default_true")]
+    pub constructed_phrases: bool,
+    /// 自动跨域晋升；T17 保持禁止,默认 `false`。
+    #[serde(default)]
+    pub domain_auto_promotion: bool,
+}
+
+/// serde 缺省值:本地三阶默认开启。
+const fn default_true() -> bool {
+    true
+}
+
+impl Default for LongTermMemoryConfig {
+    fn default() -> Self {
+        Self {
+            expose: true,
+            word_level: true,
+            transitions: true,
+            constructed_phrases: true,
+            domain_auto_promotion: false,
+        }
+    }
+}
+
+impl LongTermMemoryConfig {
+    /// 全部关闭;显式全关与测试用。
+    pub const fn disabled() -> Self {
+        Self {
+            expose: false,
+            word_level: false,
+            transitions: false,
+            constructed_phrases: false,
+            domain_auto_promotion: false,
+        }
+    }
+
+    /// 转成核心引擎的分级开关。
+    pub fn rollout(self) -> LongTermMemoryRollout {
+        LongTermMemoryRollout {
+            word_level: self.word_level,
+            transitions: self.transitions,
+            constructed_phrases: self.constructed_phrases,
+            domain_auto_promotion: self.domain_auto_promotion,
+        }
+    }
+
+    /// 是否仍为默认值;保存时据此决定是否写出配置表。
+    pub fn is_default(self) -> bool {
+        self == Self::default()
+    }
+}
+
 /// 单个应用的覆盖项;`None` 表示跟随全局设置。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AppOverride {
@@ -325,6 +396,8 @@ pub struct AppConfig {
     pub ocr_backend: OcrBackend,
     /// 更新渠道。
     pub update_channel: Channel,
+    /// 长期记忆分级开关;生产宿主默认开启本地三阶,跨域自动晋升默认关闭。
+    pub long_term_memory: LongTermMemoryConfig,
     /// `update_channel` 是否由用户配置文件显式指定。
     ///
     /// 只有显式选择才阻止「预发布版默认走测试渠道」;缺省值不算用户选择,
@@ -368,6 +441,7 @@ impl Default for AppConfig {
             ocr_backend: OcrBackend::System,
             update_channel: Channel::Stable,
             update_channel_explicit: false,
+            long_term_memory: LongTermMemoryConfig::default(),
             punct: BTreeMap::new(),
             apps: BTreeMap::new(),
             ext_settings: BTreeMap::new(),
@@ -396,6 +470,8 @@ impl AppConfig {
             chinese_punct: self.chinese_punct,
             page_size: self.page_size,
             punct: self.punct.clone(),
+            long_term_rollout: self.long_term_memory.rollout(),
+            expose_new_memory: self.long_term_memory.expose,
         }
     }
 

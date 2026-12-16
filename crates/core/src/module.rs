@@ -98,6 +98,9 @@ pub struct CandidateContext<'a> {
     /// 上一个上屏词;用于下一词联想。
     pub previous: Option<&'a str>,
     /// 当前用户词库只读视图;模块可据此学习、联想或做个性化排序。
+    ///
+    /// 这是经过个人数据闸门的视图:私密、未知或显式关闭暴露时是完全空的
+    /// 词库,模块据此天然是零个人命中、零置顶、零个人加分。
     pub user: &'a crate::UserDict,
     /// 用户英文词的只读查询入口,私密输入时为空。
     pub english_user: Option<&'a crate::UserDict>,

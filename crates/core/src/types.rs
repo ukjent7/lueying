@@ -137,6 +137,10 @@ pub struct Config {
     /// 用户自定义标点:键是单个半角符号,输出任意文本。查表先于默认
     /// 中文标点表;映射固定输出,不做引号交替,也不受「数字后半角」影响。
     pub punct: BTreeMap<char, String>,
+    /// 长期记忆分级启用;默认全关，关闭时排序与改动前逐比特一致。
+    pub long_term_rollout: lueying_ranking::LongTermMemoryRollout,
+    /// 是否允许读取新记忆索引;默认关。
+    pub expose_new_memory: bool,
 }
 
 impl Default for Config {
@@ -147,6 +151,8 @@ impl Default for Config {
             chinese_punct: true,
             page_size: 5,
             punct: BTreeMap::new(),
+            long_term_rollout: lueying_ranking::LongTermMemoryRollout::default(),
+            expose_new_memory: false,
         }
     }
 }

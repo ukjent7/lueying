@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::{
-    AppConfig, AppOverride, Channel, ConfigIssue, OcrBackend, Region, UiFont, UiLayout, UiMaterial,
-    accent_by_name, valid_script_id,
+    AppConfig, AppOverride, Channel, ConfigIssue, LongTermMemoryConfig, OcrBackend, Region, UiFont,
+    UiLayout, UiMaterial, accent_by_name, valid_script_id,
 };
 
 /// 用户配置文件 schema。字段都是可选层,合并时只覆盖写了的项。
@@ -42,6 +42,8 @@ pub struct FileConfig {
     pub triggers: Option<BTreeMap<String, String>>,
     pub ocr_engine: Option<String>,
     pub update_channel: Option<String>,
+    /// 长期记忆分级开关;老配置没有这一节时启用本地三阶(跨域晋升仍关闭)。
+    pub long_term_memory: Option<LongTermMemoryConfig>,
     /// 扩展命名空间:`[ext.<id>]` 下的自由键值。
     pub ext: Option<BTreeMap<String, BTreeMap<String, Value>>>,
     #[serde(flatten)]
@@ -229,6 +231,9 @@ pub fn apply(
             None => note(format!("update_channel={value} 不合法")),
         }
     }
+    if let Some(long_term_memory) = file.long_term_memory {
+        cfg.long_term_memory = long_term_memory;
+    }
     if let Some(ext) = file.ext {
         for (id, table) in ext {
             if !valid_script_id(&id) {
@@ -307,6 +312,7 @@ pub fn table(cfg: &AppConfig) -> Result<toml::Table, String> {
         .iter()
         .map(|(trigger, command)| (trigger.as_str(), command.as_str()))
         .collect();
+    let long_term_memory = (!cfg.long_term_memory.is_default()).then_some(cfg.long_term_memory);
     let file = SaveFile {
         page_size: cfg.page_size,
         chinese_punct: cfg.chinese_punct,
@@ -329,6 +335,7 @@ pub fn table(cfg: &AppConfig) -> Result<toml::Table, String> {
         extensions: &cfg.extensions,
         ocr_engine: cfg.ocr_backend.as_str(),
         update_channel: cfg.update_channel.as_str(),
+        long_term_memory,
         bindings,
         triggers,
         ext: &cfg.ext_settings,
@@ -361,6 +368,8 @@ struct SaveFile<'a> {
     extensions: &'a [String],
     ocr_engine: &'static str,
     update_channel: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    long_term_memory: Option<LongTermMemoryConfig>,
     bindings: BTreeMap<&'a str, &'a str>,
     triggers: BTreeMap<&'a str, &'a str>,
     ext: &'a BTreeMap<String, BTreeMap<String, Value>>,

@@ -9,7 +9,7 @@ use crate::lm::forward::{
     BatchContext, BatchRow, BatchScratch, HiddenState, Prefix, TailRun, TerminalState,
 };
 use crate::lm::model::SentenceModel;
-use crate::lm::{CandidateFacts, DICTIONARY_SOURCES};
+use crate::lm::{CandidateFacts, DICTIONARY_SOURCES, continuation};
 /// How many comparable candidates are scored. The engine rarely returns more than a handful that
 /// answer the same key — two in almost every real case — so this is a ceiling on the worst case
 /// rather than a limit that normally binds.
@@ -396,10 +396,12 @@ impl Reranker {
             &mut scores,
             longest_override,
             resume_cap,
+            None,
         );
         scores
     }
 
+    #[cfg(any(test, feature = "bench-api"))]
     pub(crate) fn prefilter_scores(&self, context: &str, words: &[&str]) -> Vec<f32> {
         const BLOCK: usize = 16;
         let longest = words.iter().map(|s| s.chars().count()).max().unwrap_or(0);
@@ -414,6 +416,7 @@ impl Reranker {
     }
 
     /// Test whether the scored left context actually changes the model's preference.
+    #[cfg(any(test, feature = "bench-api"))]
     pub(crate) fn context_reverses(
         &self,
         anchor: &str,
@@ -438,6 +441,7 @@ impl Reranker {
     }
 
     /// Compare connecting the last committed word with starting a new sentence after it.
+    #[cfg(any(test, feature = "bench-api"))]
     pub(crate) fn adjacency_contradicts(&self, left: &str, leader: &str, challenger: &str) -> bool {
         let width = leader.chars().count();
         if left.is_empty()
@@ -468,6 +472,7 @@ impl Reranker {
     }
 
     /// Confirm a local veto against the actual prefix and candidates just scored.
+    #[cfg(any(test, feature = "bench-api"))]
     pub(crate) fn full_context_confirms_veto(
         &self,
         left: &str,
@@ -515,6 +520,70 @@ impl Reranker {
         scores
     }
 
+    /// The accumulated log-probability and the token count of each candidate, in the order given.
+    ///
+    /// [`Self::log_probabilities`] divides this sum by its token count. The scoring service needs
+    /// the sum itself, because a candidate the model cannot read must come back as missing rather
+    /// than as a zero. Both outputs come from the same runs, in the same accumulation order, so the
+    /// mean recovered from a sum is bit-for-bit the score the old call returned.
+    pub(crate) fn log_probability_totals(
+        &mut self,
+        context: &str,
+        candidates: &[&str],
+    ) -> Vec<(f32, u32)> {
+        let mut totals = Vec::with_capacity(candidates.len());
+        let mut scores = Vec::new();
+        self.score_indices_with_options(
+            context,
+            candidates,
+            0..candidates.len(),
+            &mut scores,
+            None,
+            None,
+            Some(&mut totals),
+        );
+        totals
+    }
+
+    /// 右文续写评分:共享左文 KV,`log P(R|L)` 只算一次。
+    ///
+    /// `longest` 必须与主体评分用的一致:[`SentenceModel::prefix_tokens`] 按最长候选裁
+    /// 左文窗口,同一个值才能命中同一份左文 KV,也才不会为了右文挤掉左文。
+    ///
+    /// 右文分支只借用前缀:它的 KV、终态与累计分留在
+    /// [`continuation::score`] 的局部变量里,不进入 `cached` 或 `resume`。缺匹配前缀时
+    /// 本方法会重建前缀(主体候选是在旧前缀之后算的,所以一并清掉续跑记录),恢复
+    /// 的是「只按左文评分也会得到的那份前缀」,右文永远不会写进下一键的缓存。
+    pub(crate) fn right_continuation_totals(
+        &mut self,
+        context: &str,
+        longest: usize,
+        candidates: &[&str],
+        right: &[u32],
+    ) -> Option<continuation::RightContinuationTotals> {
+        let tokens = self.model.prefix_tokens(context, longest);
+        let matched = self
+            .cached
+            .as_ref()
+            .is_some_and(|(cached, _)| *cached == tokens);
+        if !matched {
+            self.clear_prefix();
+            let prefix = self
+                .model
+                .run_prefix_reusing(&tokens, &mut self.scratch.feed_forward);
+            self.cached = Some((tokens, prefix));
+        }
+        let (_, prefix) = self.cached.as_ref()?;
+        continuation::score(
+            &self.model,
+            prefix,
+            longest,
+            candidates,
+            right,
+            &mut self.scratch,
+        )
+    }
+
     fn score_indices_into(
         &mut self,
         context: &str,
@@ -522,9 +591,10 @@ impl Reranker {
         indices: impl Iterator<Item = usize> + Clone,
         scores: &mut Vec<f32>,
     ) {
-        self.score_indices_with_options(context, candidates, indices, scores, None, None);
+        self.score_indices_with_options(context, candidates, indices, scores, None, None, None);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn score_indices_with_options(
         &mut self,
         context: &str,
@@ -533,6 +603,7 @@ impl Reranker {
         scores: &mut Vec<f32>,
         longest_override: Option<usize>,
         resume_cap: Option<usize>,
+        mut totals: Option<&mut Vec<(f32, u32)>>,
     ) {
         let longest = longest_override.unwrap_or_else(|| {
             indices
@@ -790,6 +861,9 @@ impl Reranker {
             for &scored in &candidates_planned {
                 if !scored {
                     scores.push(f32::NEG_INFINITY);
+                    if let Some(totals) = totals.as_deref_mut() {
+                        totals.push((f32::NEG_INFINITY, 0));
+                    }
                     continue;
                 }
                 let (tail, known) = entries.next().expect("one entry per scored candidate");
@@ -800,6 +874,9 @@ impl Reranker {
                 let avg = total / tail.len() as f32;
                 scores.push(avg);
                 planned_scores.push(avg);
+                if let Some(totals) = totals.as_deref_mut() {
+                    totals.push((total, tail.len() as u32));
+                }
             }
         }
 
@@ -1165,6 +1242,7 @@ impl<'a> Batch<'a> {
     }
 }
 
+#[cfg(any(test, feature = "bench-api"))]
 fn opposing_boundary_evidence(adjacent: &[f32], detached: &[f32]) -> bool {
     let ([head, next], [head_detached, next_detached]) = (adjacent, detached) else {
         return false;

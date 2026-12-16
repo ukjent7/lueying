@@ -159,6 +159,8 @@ impl Module for CustomPhrases {
             let mut cand =
                 Candidate::whole(ctx.raw.len(), phrase.text.clone(), 1.0e9 - index as f64);
             cand.quick = true;
+            cand.source = Some(lueying_ranking::Source::CustomPhrase);
+            cand.quick_before_head = true;
             cand.hint = Some("自定义短语".to_string());
             let at = index.min(cands.len());
             cands.insert(at, cand);

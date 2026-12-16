@@ -5,6 +5,7 @@ use lueying_dict::gram::Gram;
 use lueying_dict::syllables::Fuzzy;
 
 use crate::decoder::{self, Charts};
+use crate::personalization::PersonalSplit;
 use crate::user::{RecentPick, UserDict};
 
 /// 展示给上层的候选。
@@ -48,6 +49,10 @@ pub struct Candidate {
     /// `score` 里来自用户学习的部分:词的层级与词序。
     /// 重排给引擎分的权重很小,这一份要单独按完整权重算回去。
     pub personal: f64,
+    /// 条件语言模型分项。只做归因,已包含在 `score` 里,不得再次加入总分。
+    pub language_evidence: lueying_ranking::LanguageEvidence,
+    /// 同文本/同消费终点的等价路径合并条数。只做摘要,不影响排序。
+    pub(crate) merged_paths: u32,
     /// 快捷输入(日期/时间/数字金额/符号):不写词库,也不参与词级转移。
     pub quick: bool,
     /// 用户刚误选过该词、记忆仍清楚:不许占首位。
@@ -80,6 +85,20 @@ pub struct Candidate {
     /// 动作候选要执行的完整命令 id;普通候选为空。动作候选不上屏文字、
     /// 不学习,选中即执行命令。
     pub action: Option<String>,
+    /// 精确召回来源。`None` 表示由适配层按旧字段推断;模块生成的候选
+    /// (快捷、短语、联想、表情、地址、英文、动作、近期选择)必须写明来源,
+    /// 发布器据此划分固定区域与装饰。
+    pub(crate) source: Option<lueying_ranking::Source>,
+    /// 当前输入键下的近期选择。发布器据此提供有限的首页保留偏好。
+    pub(crate) recent_pick: bool,
+    /// 快捷触发项可以越过可信中文首位(旧 `keep_first` 的反面)。
+    pub(crate) quick_before_head: bool,
+    /// `personal` 里已经逐项拆开的来源。解码器写入每一笔的同时记在这里,
+    /// 装配器只翻译、不重算;两者按同一累加顺序求和,关闭新记忆时逐位相等。
+    pub(crate) personal_split: PersonalSplit,
+    /// 批量装配好的结构化个人证据。`None` 表示尚未装配,适配层按
+    /// [`Self::personal_split`] 现算。
+    pub(crate) personal_evidence: Option<lueying_ranking::PersonalEvidence>,
 }
 
 impl Candidate {
@@ -112,6 +131,22 @@ impl Candidate {
         self.learned |= other.learned;
         self.freq = self.freq.max(other.freq);
         self.level = self.level.max(other.level);
+        // 合并只做摘要:赢家的切分、学习键、提示与纠错标记保持原样。
+        self.merged_paths = self
+            .merged_paths
+            .saturating_add(other.merged_paths.saturating_add(1));
+        // 置顶槽可能在英文召回之前就写好了文字。同文的英文召回要接管它,
+        // 才能保留规范大小写与「只有明确选择才写英文记忆」的语义;其余同名
+        // 中文候选仍是中文,不因撞上英文词形改变学习行为。
+        if other.verbatim_english && self.pinned {
+            self.verbatim_english = true;
+            self.words.clear();
+            self.hint = other.hint.clone();
+            self.learn_key = other.learn_key.clone();
+            self.source = other.source;
+            self.score = other.score;
+            self.full = other.full;
+        }
     }
 
     /// 功能模块添加“整串上屏”候选的最小构造:一个区间覆盖整个原始输入,
@@ -138,6 +173,8 @@ impl Candidate {
             correction: false,
             channel: 0.0,
             personal: 0.0,
+            language_evidence: lueying_ranking::LanguageEvidence::default(),
+            merged_paths: 0,
             quick: false,
             rejected: false,
             learn_text: None,
@@ -153,6 +190,11 @@ impl Candidate {
             lexical_evidence: false,
             evidence_anchor: false,
             action: None,
+            source: None,
+            recent_pick: false,
+            quick_before_head: false,
+            personal_split: PersonalSplit::default(),
+            personal_evidence: None,
         }
     }
 
@@ -161,6 +203,7 @@ impl Candidate {
         let mut cand = Self::whole(raw_len, text, score);
         cand.words.clear();
         cand.quick = true;
+        cand.source = Some(lueying_ranking::Source::Quick);
         cand
     }
 }
@@ -173,17 +216,27 @@ pub struct Built {
 /// 一次候选构建的全部输入。
 pub(crate) struct BuildArgs<'a> {
     pub dict: &'a Dictionary,
+    /// 个人数据只读视图。由 [`crate::Engine`] 按「能否暴露个人数据」选定:
+    /// 受限状态是空词库,解码因此没有任何个人命中、置顶或个人加分。
     pub user: &'a UserDict,
     pub fuzzy: &'a Fuzzy,
     pub gram: Option<&'a Gram>,
     /// 上一次解码的前缀图,按键之间复用。
     pub charts: &'a mut Charts,
+    /// 本次按键的音节图分析,由输入证据视图构建并复用。
+    pub lattice: &'a crate::channel::Lattice,
     pub context: &'a str,
+    /// 右侧正文;`None` 表示未知,`Some("")` 表示确认右侧为空。
+    pub right: Option<&'a str>,
     pub previous: Option<&'a str>,
     pub raw: &'a str,
     pub keystrokes: &'a str,
     /// 当前串处于快捷模块的触发会话;触发键要秒出,不加手误读法。
     pub quick_trigger: bool,
+    /// 诊断追踪器;关闭时为 `None`。
+    pub trace: Option<&'a mut crate::trace::Tracer>,
+    /// 诊断用的整词屏蔽视图;生产默认没有。
+    pub word_mask: Option<&'a crate::mask::WordMask>,
 }
 
 /// 候选生成入口。

@@ -74,6 +74,10 @@ chinesesimplified.HelperFailed=掠影安装失败：%1
 english.HelperFailed=Lueying setup failed: %1
 
 [Files]
+; 契约(锁死):安装包自身的文件复制、升级与卸载只操作 {app};
+; 绝不覆盖或删除 %LOCALAPPDATA%\lueying 下的 user.tsv、学习记录与长期记忆目录。
+; 个人记忆格式独立于公共资产版本,换资产清单/模型不得触碰用户数据。
+; 修改本节、[UninstallRun] 或 [Code] 时不要新增任何指向该目录的条目。
 Source: "{#PayloadDir}\lueying-server.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\lueying-ext-host.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\lueying-settings.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -96,6 +100,24 @@ Source: "{#PayloadDir}\main.pyd4"; DestDir: "{app}"; Flags: ignoreversion skipif
 Source: "{#PayloadDir}\collocation.bin"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#PayloadDir}\rerank-unified.safetensors"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#PayloadDir}\rerank-head.safetensors"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+; 正式资产清单:列出逻辑 ID、字节长度、SHA-256 与允许的降级行为。
+; 旧发布包可能没有这份文件,运行时会记录 missing 并逐文件探测。
+Source: "{#PayloadDir}\assets-manifest.json"; DestDir: "{app}"; \
+    Flags: ignoreversion skipifsourcedoesntexist
+; 可选生产资产:条件模型、加速索引与两级训练排序模型。
+; 缺失时运行时按清单声明的降级行为退回标量查询或确定性融合。
+Source: "{#PayloadDir}\conditional.bin"; DestDir: "{app}"; \
+    Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#PayloadDir}\conditional.lyci"; DestDir: "{app}"; \
+    Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#PayloadDir}\rank-fast-v1.bin"; DestDir: "{app}"; \
+    Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#PayloadDir}\rank-fusion-v1.bin"; DestDir: "{app}"; \
+    Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#PayloadDir}\rank-intent-v1.bin"; DestDir: "{app}"; \
+    Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#PayloadDir}\rank-calibration-v1.bin"; DestDir: "{app}"; \
+    Flags: ignoreversion skipifsourcedoesntexist
 ; 一体化零停顿重排模型(约 7.5 MB)随包离线捆绑,装完即可打字即重排。
 ; PP-OCR 模型体积大且很少变动,仍由设置窗按需下载到用户数据目录
 ; (%LOCALAPPDATA%\lueying\models)。
@@ -107,6 +129,7 @@ Name: "{group}\卸载掠影"; Filename: "{uninstallexe}"
 [UninstallRun]
 ; EXE 与进程清理已由 CurUninstallStepChanged 里的 --quiesce-uninstall 完成;
 ; 这里只收回当前用户状态:输入法列表、Run 键、开发证书。
+; 契约:卸载只删 {app},不删 %LOCALAPPDATA%\lueying(个人词库与长期记忆)。
 #ifdef ServerSigned
 Filename: "{app}\lueying-user.exe"; Parameters: "--uninstall"; \
     Flags: runhidden waituntilterminated; RunOnceId: "LueyingUserCleanup"

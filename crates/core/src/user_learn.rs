@@ -3,6 +3,7 @@
 //! 类型与常量在 `user.rs`,这里是子模块,可以直接访问私有字段。
 
 use super::*;
+use lueying_memory::provenance::Contribution;
 
 enum WordOrigin {
     Standalone,
@@ -14,7 +15,12 @@ pub(crate) const DEFAULT_CORRECTION_HALF_LIFE: f64 = 42.0;
 
 /// 词序加分:每个有效层级的对数权重与上限,沿用旧设计的分数尺度。
 const TRANSITION_BONUS_STEP: f64 = 0.2;
-const TRANSITION_BONUS_MAX: f64 = 1.2;
+pub(crate) const TRANSITION_BONUS_MAX: f64 = 1.2;
+
+/// 一条词序记忆的加分;与 [`UserDict::transition_bonus`] 同一口径。
+pub(crate) fn transition_step_gain(level: f64) -> f64 {
+    (1.0 + level).ln() * TRANSITION_BONUS_STEP
+}
 
 fn multi_char(word: &str) -> bool {
     word.chars().nth(1).is_some()
@@ -46,6 +52,12 @@ impl UserDict {
         self.words.get_mut(key)?.iter_mut().find(|e| e.word == word)
     }
 
+    /// 负反馈执行前的可逆状态:使用次数、纠正证据与误选时刻。
+    pub(crate) fn negative_state(&self, key: &str, word: &str) -> Option<(u32, u32, Option<u64>)> {
+        self.entry(key, word)
+            .map(|entry| (entry.memory.uses, entry.corrected.count, entry.miss))
+    }
+
     /// 同键下 `word` 的有效层级(见 `Memory::level`);没有记录为 0。
     pub fn level(&self, key: &str, word: &str) -> f64 {
         self.entry(key, word)
@@ -59,6 +71,19 @@ impl UserDict {
     /// 同键下的词是否已达到首位门槛(与词库首位保护同一标准)。
     pub fn promoted(&self, key: &str, word: &str) -> bool {
         self.level(key, word) >= PROMOTE_LEVEL
+    }
+
+    /// 同键下该词的真实使用次数;没有记录为 0。
+    ///
+    /// 这是个人证据里的 `whole_uses`:它只说明用户选过这个词,不是显式整句确认。
+    /// 旧档案没有确认事件,`whole_confirmations` 永远保持 0。
+    pub(crate) fn entry_uses(&self, key: &str, word: &str) -> u32 {
+        self.entry(key, word).map_or(0, |entry| entry.memory.uses)
+    }
+
+    /// 纠正证据的半衰期(天)。只读记忆索引按同一口径把层级换算成收益。
+    pub(crate) fn correction_half_life(&self) -> f64 {
+        self.correction_half_life
     }
 
     /// 同键下刚被误选过、记忆仍够清楚:这个词不许占首位。
@@ -75,8 +100,15 @@ impl UserDict {
         self.learn_word(key, word, WordOrigin::Standalone);
     }
 
-    pub(crate) fn learn_fragment(&mut self, key: &str, word: &str, context: &str) {
-        self.learn_word(key, word, WordOrigin::Fragment(fragment_context(context)));
+    /// 分段选词:作用域已经在提交时提取好。延迟事务只保存两字左邻作用域,
+    /// 不保存完整宿主左文。
+    pub(crate) fn learn_fragment_scoped(
+        &mut self,
+        key: &str,
+        word: &str,
+        scope: Option<[char; 2]>,
+    ) {
+        self.learn_word(key, word, WordOrigin::Fragment(scope));
     }
 
     fn learn_word(&mut self, key: &str, word: &str, origin: WordOrigin) {
@@ -221,7 +253,7 @@ impl UserDict {
         self.touch();
     }
 
-    pub(crate) fn demote_english(&mut self, word: &str) {
+    pub(crate) fn demote_english(&mut self, word: &str) -> bool {
         let key = word.to_ascii_lowercase();
         if let Some(entry) = self.english.get_mut(&key) {
             entry.uses = entry.uses.saturating_sub(1);
@@ -230,6 +262,9 @@ impl UserDict {
                 self.english.remove(&key);
             }
             self.touch();
+            true
+        } else {
+            false
         }
     }
 
@@ -265,11 +300,15 @@ impl UserDict {
     /// 之前学过的词被越过一次,减弱一次。`context` 是上屏时的左邻,击键缓存只在这些
     /// 左邻下回放(旧档案不限作用域)。
     pub fn learn_raw(&mut self, typed: &str, word: &str, context: &str) {
+        self.learn_raw_scoped(typed, word, fragment_context(context));
+    }
+
+    /// 与 [`Self::learn_raw`] 同效,作用域由提交事务提前提取。
+    pub(crate) fn learn_raw_scoped(&mut self, typed: &str, word: &str, scope: Option<[char; 2]>) {
         if typed.is_empty() || word.is_empty() {
             return;
         }
         let now = now();
-        let scope = fragment_context(context);
         let entries = self.raw.entry(typed.to_string()).or_default();
         for entry in entries.iter_mut().filter(|entry| entry.word != word) {
             entry.memory.weaken();
@@ -368,7 +407,7 @@ impl UserDict {
             {
                 let level = memory.level(now);
                 if level > 0.0 {
-                    bonus += (1.0 + level).ln() * TRANSITION_BONUS_STEP;
+                    bonus += transition_step_gain(level);
                 }
             }
             prev = Some(word.as_str());
@@ -505,7 +544,12 @@ impl UserDict {
     /// 模糊组的打字习惯学习:选中一个模糊读法时调用;`context` 是上屏时的
     /// 左邻,习惯只在这些左邻下回放(旧档案不限作用域,与 `learn_raw` 同规)。
     pub fn learn_groups(&mut self, mask: u8, context: &str) {
-        self.typing.learn_groups(mask, group_scope(context), now());
+        self.learn_groups_scoped(mask, group_scope(context));
+    }
+
+    /// 与 [`Self::learn_groups`] 同效,作用域由提交事务提前提取。
+    pub(crate) fn learn_groups_scoped(&mut self, mask: u8, scope: Option<Option<[char; 2]>>) {
+        self.typing.learn_groups(mask, scope, now());
         self.touch();
     }
 
@@ -524,6 +568,128 @@ impl UserDict {
     pub fn learn_literal(&mut self, key: &str, action: &str) {
         self.typing.learn_literal(key, action, now());
         self.touch();
+    }
+
+    /// 按贡献账本反向撤销一次提交的全部学习结果。
+    ///
+    /// 与 [`apply_learning_delta`](crate::apply_learning_delta) 逐条对应:
+    /// 词记忆/原串记忆减回一次使用,纠正证据减一,跳过与误选恢复当时减掉的
+    /// 使用并抵消纠正,模糊组/快捷字面/词序/近期选择/英文词各自撤回。
+    /// 只用于精确撤回,不是新的打分路径;返回实际变化过的条目数。
+    pub(crate) fn withdraw_contributions(&mut self, contributions: &[Contribution]) -> usize {
+        let now = now();
+        let mut changed = 0usize;
+        for contribution in contributions {
+            let touched = match contribution {
+                Contribution::Word { key, word, .. } => {
+                    if let Some(entry) = self.entry_mut(key, word) {
+                        entry.memory.weaken();
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Contribution::Raw { typed, word, .. } => self
+                    .raw
+                    .get_mut(typed)
+                    .and_then(|entries| entries.iter_mut().find(|entry| entry.word == *word))
+                    .is_some_and(|entry| {
+                        entry.memory.weaken();
+                        true
+                    }),
+                Contribution::Correction { key, word } => {
+                    if let Some(entry) = self.entry_mut(key, word) {
+                        entry.corrected.count = entry.corrected.count.saturating_sub(1);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Contribution::Skip {
+                    key,
+                    word,
+                    restore_uses,
+                    restore_correction,
+                } => {
+                    if let Some(entry) = self.entry_mut(key, word) {
+                        if *restore_uses {
+                            entry.memory.restore();
+                        }
+                        if *restore_correction {
+                            entry.corrected.count = entry.corrected.count.saturating_add(1);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Contribution::Mispick {
+                    key,
+                    word,
+                    restore_uses,
+                    restore_correction,
+                    prior_miss,
+                } => {
+                    if let Some(entry) = self.entry_mut(key, word) {
+                        if *restore_uses {
+                            entry.memory.restore();
+                        }
+                        if *restore_correction {
+                            entry.corrected.count = entry.corrected.count.saturating_add(1);
+                        }
+                        entry.miss = *prior_miss;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Contribution::Groups { mask } => self.typing.withdraw_groups(*mask, now),
+                Contribution::Transition { previous, words } => {
+                    self.withdraw_transitions(previous.as_deref(), words)
+                }
+                Contribution::RecentPick {
+                    scheme,
+                    typed,
+                    word,
+                    ..
+                } => self.forget_pick(scheme, typed, word),
+                Contribution::English { word } => self.demote_english(word),
+                Contribution::Literal { key, action } => {
+                    self.typing.withdraw_literal(key, action, now)
+                }
+                Contribution::Neural { .. } => false,
+            };
+            if touched {
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.touch();
+        }
+        changed
+    }
+
+    /// 与 [`Self::learn_transitions`] 对称:把一次提交记下的相邻词序各减回一次。
+    fn withdraw_transitions(&mut self, previous: Option<&str>, words: &[String]) -> bool {
+        let mut changed = false;
+        let mut prev = previous.map(str::to_owned);
+        for word in words {
+            if word.is_empty() {
+                prev = None;
+                continue;
+            }
+            if let Some(left) = prev.as_deref()
+                && let Some(memory) = self
+                    .transitions
+                    .get_mut(left)
+                    .and_then(|next| next.get_mut(word.as_str()))
+            {
+                memory.weaken();
+                changed = true;
+            }
+            prev = Some(word.clone());
+        }
+        changed
     }
 
     /// 快捷词被选择字面原文的有效次数;够多了就不再注入动作候选。

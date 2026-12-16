@@ -1,0 +1,4804 @@
+//! 双槽原子持久化存储(规格 4.11)。
+//!
+//! 目录布局:
+//!
+//! ```text
+//! <dir>/memory/
+//!   memory.key.dpapi   Windows: DPAPI 封装的 32 字节主密钥 + 库标识
+//!   metadata           认证提交清单(无个人正文)
+//!   snapshot.A
+//!   snapshot.B
+//!   tombstones
+//!   memory.lock        跨会话排他写锁(空文件)
+//! ```
+//!
+//! * 单写者:所有写入都走 `&mut MemoryStore`;进程内也没有后台并发改写。
+//! * 跨会话排他:每次加载/提交都在规范库目录上取 `memory.lock` 的独占锁,
+//!   失锁即拒绝写盘,绝不靠「先 `is_file` 再 `persist`」猜。
+//! * 原子替换:先写同目录独立临时文件并 `sync_all`,再原子改名;随后按长度
+//!   回读校验。临时文件与正式文件里都只有封装后的字节。
+//! * 双槽切换:每次保存写入**非当前槽**,再原子切换认证提交清单;上一份
+//!   完好快照始终保留。
+//! * 崩溃恢复:加载时先验证认证提交清单,再逐槽核对长度与 SHA-256;主槽
+//!   损坏回退另一完好槽位,并把独立的 `tombstones` 合并进状态。真正「墓碑
+//!   优先」的派生重建由调用方走
+//!   [`lueying_memory::consolidate::Consolidator::restore`]。
+//! * **Fail-Closed**:受保护密钥缺失/损坏、认证加密不可用、删除基线无法
+//!   证明(墓碑缺失/被回滚)、清单损坏或双槽都无法解码时,存储在本进程内
+//!   锁存为只读;后续 [`MemoryStore::save`] 一律拒绝,绝不用空状态覆盖旧库。
+//!
+//! # 认证信封
+//!
+//! 所有落盘负载都走同一份固定信封(平台无关的线格式):
+//!
+//! ```text
+//! magic[8] version:u16 scope:u8 nonce_len:u8 plaintext_len:u32
+//! binding_len:u16 reserved:u16 binding[64] nonce[12] ciphertext tag[16]
+//! ```
+//!
+//! 魔数、版本、用途、长度、绑定上下文与 nonce 全部进入 AAD,由认证加密
+//! 一并保护。绑定上下文把以下字段钉进认证头:
+//!
+//! * `store_id`:库随机标识(跨库重放被拒);
+//! * `key_generation`:主密钥代次(换钥后旧密文不可用);
+//! * `artifact_kind`:快照 / 墓碑 / 提交清单(跨用途重放被拒);
+//! * `slot_id`:A/B 槽(跨槽重放被拒);
+//! * `commit_generation`:提交代次(配合清单的槽摘要阻断跨代回滚);
+//! * `nonce_counter`:持久化单调的 nonce 使用计数。
+//!
+//! Windows 上认证加密是 CNG `BCryptEncrypt`/`BCryptDecrypt` 的 AES-256-GCM,
+//! 每次 `seal` 用 `BCryptGenRandom` 生成唯一 96-bit nonce,标签长度固定
+//! 128-bit(`BCRYPT_AUTH_TAG_LENGTH` 只按只读范围结构校验,绝不回写)。
+//! 主密钥由当前用户的 DPAPI(`CryptProtectData`,禁用 UI)封装,密钥文件用
+//! `create-only` 原子创建,并以仅「当前用户 SID + SYSTEM」可访问的受保护
+//! DACL 落盘。
+//!
+//! # 认证提交清单与删除高水位
+//!
+//! `metadata` 不再是无认证的 FNV 结构,而是一份经 AEAD 封装、绑定
+//! `store_id`/`key_generation`/`commit_generation` 的提交清单:它钉住当前
+//! 主槽、备槽的修订号、认证代次、密文长度与 SHA-256 摘要,以及墓碑的
+//! 长度、摘要、代次与删除高水位。
+//!
+//! 提交顺序严格固定:
+//!
+//! 1. 先落盘并 `sync_all` 单调删除墓碑日志;
+//! 2. 再落盘并 `sync_all` 快照槽;
+//! 3. 最后原子切换并 `sync_all` 认证提交清单。
+//!
+//! 只要目录里存在**任何库证据**(认证清单、任一槽、墓碑或旧版元文件;单独
+//! 一份还没配上任何提交的主密钥不算),而认证清单缺失/损坏、墓碑缺失/被
+//! 回滚、或无法证明最新删除高水位下界,
+//! 立即进入隔离拒暴露且锁定禁写:绝不默认空墓碑,绝不回退到可能含已删词
+//! 的旧槽,绝不用空库覆盖旧库。
+//!
+//! # 明确边界
+//!
+//! 本模块没有目录外可信单调锚。把**整个目录(含 DPAPI 密钥文件)一起**
+//! 离线回滚到更早的一致快照,不是仅靠 AEAD 能识别的攻击;要防它需要
+//! 目录外的单调计数器/可信硬件锚,本文不虚构该能力。跨会话排他锁只保证
+//! 同一时刻只有一个进程提交,不提供跨目录的全局新鲜性。
+//!
+//! 旧版(v1)明文 `metadata` 与 v1 信封不会被静默迁移或覆盖:加载时按
+//! 「证据存在但清单不可认证」隔离,由显式的迁移流程验证、加密并重开对比
+//! 后再由用户确认处置遗留副本。
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+
+use lueying_memory::consolidate::{ConsolidatorState, Tombstones};
+use lueying_memory::event::MemoryRevision;
+use lueying_memory::snapshot::{self, SnapshotError};
+
+/// 认证提交清单文件名(沿用历史文件名 `metadata`)。
+pub const METADATA_FILE: &str = "metadata";
+/// 快照 A 文件名。
+pub const SNAPSHOT_A_FILE: &str = "snapshot.A";
+/// 快照 B 文件名。
+pub const SNAPSHOT_B_FILE: &str = "snapshot.B";
+/// 独立墓碑文件名。
+pub const TOMBSTONES_FILE: &str = "tombstones";
+/// Windows 主密钥文件名(DPAPI 封装)。
+pub const KEY_FILE: &str = "memory.key.dpapi";
+/// 跨会话排他写锁文件名。文件本身为空,只承载 OS 文件锁。
+pub const LOCK_FILE: &str = "memory.lock";
+
+const MANIFEST_MAGIC: [u8; 8] = *b"LYMEMMF2";
+const MANIFEST_VERSION: u16 = 2;
+/// 提交清单密文硬上限:超过它一定是坏文件或攻击。
+const MANIFEST_MAX_BYTES: usize = 4096;
+
+/// 认证信封魔数。
+pub const ENVELOPE_MAGIC: [u8; 8] = *b"LYSAEAD2";
+/// 认证信封版本。任何不匹配都直接拒绝,不做降级解析。
+pub const ENVELOPE_VERSION: u16 = 2;
+/// AES-GCM 与测试替身共用 96-bit nonce。
+pub const ENVELOPE_NONCE_LEN: usize = 12;
+/// GCM 认证标签长度。
+pub const ENVELOPE_TAG_LEN: usize = 16;
+/// 绑定上下文长度。
+pub const ENVELOPE_BINDING_LEN: usize = 64;
+/// 信封固定头(不含绑定上下文与 nonce)。
+const ENVELOPE_HEADER_LEN: usize = 20;
+/// 信封前缀(固定头 + 绑定上下文 + nonce),也是 AAD 的长度。
+const ENVELOPE_PREFIX_LEN: usize =
+    ENVELOPE_HEADER_LEN + ENVELOPE_BINDING_LEN + ENVELOPE_NONCE_LEN;
+/// 单份负载的硬上限:超过它一定是坏文件或攻击,绝不尝试分配。
+const ENVELOPE_MAX_PAYLOAD: usize = 64 * 1024 * 1024;
+/// 单份密文的硬上限(负载上限 + 信封开销)。
+const ENVELOPE_MAX_SEALED: usize = ENVELOPE_MAX_PAYLOAD + ENVELOPE_PREFIX_LEN + ENVELOPE_TAG_LEN;
+
+/// 库随机标识长度(16 字节)。
+const STORE_ID_LEN: usize = 16;
+/// SHA-256 摘要长度。
+const DIGEST_LEN: usize = 32;
+/// 主密钥长度(Windows DPAPI 密钥文件)。
+#[cfg(windows)]
+const KEY_LEN: usize = 32;
+/// 密钥文件硬上限(Windows DPAPI 密钥文件)。
+#[cfg(windows)]
+const KEY_FILE_MAX_BYTES: usize = 64 * 1024;
+
+/// NIST SP 800-38D 的 `2^32` 上限之前的安全阈值:到这里就锁定并要求换钥。
+/// 取值 `1 << 28`,留出 16 倍余量,且任何重启都不清零。
+const NONCE_BUDGET_LIMIT: u64 = 1 << 28;
+/// 每次进程启动的保护器自检会额外消耗的认证次数(保守计入预算)。
+#[cfg(windows)]
+const SELF_TEST_SEAL_ALLOWANCE: u64 = 8;
+/// 非 Windows 的恒等保护器不做自检,不占预算。
+#[cfg(not(windows))]
+const SELF_TEST_SEAL_ALLOWANCE: u64 = 0;
+/// 一次提交要封装的工件数:墓碑 + 快照 + 清单。
+const SEALS_PER_COMMIT: u64 = 3;
+
+/// 存储锁存原因:一旦命中,本进程内不再写盘。
+const BLOCK_NONE: u8 = 0;
+const BLOCK_PROTECTION: u8 = 1;
+const BLOCK_EVIDENCE: u8 = 2;
+
+/// 快照槽位。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum Slot {
+    A,
+    B,
+}
+
+impl Slot {
+    /// 另一个槽位。
+    pub const fn other(self) -> Self {
+        match self {
+            Self::A => Self::B,
+            Self::B => Self::A,
+        }
+    }
+
+    /// 对应快照文件名。
+    pub const fn file_name(self) -> &'static str {
+        match self {
+            Self::A => SNAPSHOT_A_FILE,
+            Self::B => SNAPSHOT_B_FILE,
+        }
+    }
+
+    const fn code(self) -> u8 {
+        match self {
+            Self::A => 0,
+            Self::B => 1,
+        }
+    }
+
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::A),
+            1 => Some(Self::B),
+            _ => None,
+        }
+    }
+
+    const fn index(self) -> usize {
+        self.code() as usize
+    }
+}
+
+/// 存储层错误。只表达类别,不含原文。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StoreError {
+    /// 文件系统读写失败。
+    Io,
+    /// 负载保护不可用或认证失败(密钥缺失/损坏、DPAPI/CNG 失败、标签不符)。
+    Protection,
+    /// 解码失败;存储层只关心「不可用」。
+    Decode,
+    /// 没有配置存储。
+    NoStore,
+    /// 存储已被 fail-safe 关闭(墓碑/双槽损坏、证据不可信、陈旧写入)。
+    Disabled,
+    /// 另一个会话持有排他写锁;本次拒绝写盘。
+    Locked,
+}
+
+impl StoreError {
+    /// 是否属于「保护层不可用」。调用方据此暴露清晰的诊断状态。
+    pub const fn is_protection(self) -> bool {
+        matches!(self, Self::Protection)
+    }
+}
+
+impl From<SnapshotError> for StoreError {
+    fn from(_: SnapshotError) -> Self {
+        Self::Decode
+    }
+}
+
+/// 认证信封覆盖的用途作用域。
+///
+/// 同一个主密钥下,快照、墓碑与提交清单的密文不能互换:作用域进 AAD,
+/// 换文件即认证失败。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProtectionScope {
+    /// `snapshot.A` / `snapshot.B`。
+    Snapshot,
+    /// `tombstones`。
+    Tombstones,
+    /// 认证提交清单(`metadata`)。
+    Manifest,
+}
+
+impl ProtectionScope {
+    const fn code(self) -> u8 {
+        match self {
+            Self::Snapshot => 1,
+            Self::Tombstones => 2,
+            Self::Manifest => 3,
+        }
+    }
+
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Snapshot),
+            2 => Some(Self::Tombstones),
+            3 => Some(Self::Manifest),
+            _ => None,
+        }
+    }
+}
+
+/// 主密钥与库的绑定关系(Windows 由 DPAPI 密钥文件提供)。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KeyBinding {
+    /// 库随机标识。
+    pub store_id: [u8; STORE_ID_LEN],
+    /// 主密钥代次。
+    pub key_generation: u64,
+}
+
+/// 一次封装/解封的认证上下文。
+///
+/// 全部字段都进入信封 AAD,任何一项被改动都会让认证标签失效。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EnvelopeContext {
+    /// 库随机标识(16 字节)。
+    pub store_id: [u8; STORE_ID_LEN],
+    /// 主密钥代次。
+    pub key_generation: u64,
+    /// 提交代次。
+    pub commit_generation: u64,
+    /// 持久化单调的 nonce 使用计数。
+    pub nonce_counter: u64,
+    /// 工件用途。
+    pub scope: ProtectionScope,
+    /// 槽位;墓碑与提交清单为 `None`。
+    pub slot: Option<Slot>,
+}
+
+impl EnvelopeContext {
+    /// 不带库绑定的上下文:只用于信封自检与旧接口。
+    const fn unbound(scope: ProtectionScope) -> Self {
+        Self {
+            store_id: [0u8; STORE_ID_LEN],
+            key_generation: 0,
+            commit_generation: 0,
+            nonce_counter: 0,
+            scope,
+            slot: None,
+        }
+    }
+
+    fn encode_binding(self) -> [u8; ENVELOPE_BINDING_LEN] {
+        let mut binding = [0u8; ENVELOPE_BINDING_LEN];
+        binding[0..16].copy_from_slice(&self.store_id);
+        binding[16..24].copy_from_slice(&self.key_generation.to_le_bytes());
+        binding[24..32].copy_from_slice(&self.commit_generation.to_le_bytes());
+        binding[32..40].copy_from_slice(&self.nonce_counter.to_le_bytes());
+        binding[40] = self.scope.code();
+        binding[41] = match self.slot {
+            Some(slot) => slot.code(),
+            None => 0xff,
+        };
+        binding
+    }
+
+    fn decode_binding(binding: &[u8]) -> Result<Self, StoreError> {
+        if binding.len() != ENVELOPE_BINDING_LEN || binding[42..].iter().any(|&byte| byte != 0) {
+            return Err(StoreError::Protection);
+        }
+        let mut store_id = [0u8; STORE_ID_LEN];
+        store_id.copy_from_slice(&binding[0..16]);
+        let scope = ProtectionScope::from_code(binding[40]).ok_or(StoreError::Protection)?;
+        let slot = match binding[41] {
+            0 => Some(Slot::A),
+            1 => Some(Slot::B),
+            0xff => None,
+            _ => return Err(StoreError::Protection),
+        };
+        Ok(Self {
+            store_id,
+            key_generation: u64::from_le_bytes(
+                binding[16..24].try_into().map_err(|_| StoreError::Protection)?,
+            ),
+            commit_generation: u64::from_le_bytes(
+                binding[24..32].try_into().map_err(|_| StoreError::Protection)?,
+            ),
+            nonce_counter: u64::from_le_bytes(
+                binding[32..40].try_into().map_err(|_| StoreError::Protection)?,
+            ),
+            scope,
+            slot,
+        })
+    }
+}
+
+/// 解封前对认证头的期望。
+///
+/// `None` 表示「本次读取还不能钉死该字段」,由调用方在读出头之后自行核对
+/// 跨文件一致性;身份一旦确定就必须按 `Some` 钉死。
+#[derive(Clone, Copy, Debug)]
+pub struct EnvelopeExpectation {
+    /// 期望的库标识。
+    pub store_id: Option<[u8; STORE_ID_LEN]>,
+    /// 期望的主密钥代次。
+    pub key_generation: Option<u64>,
+    /// 期望的用途。
+    pub scope: ProtectionScope,
+    /// 期望的槽位;`None` 表示该工件必须不带槽位。
+    pub slot: Option<Slot>,
+}
+
+impl EnvelopeExpectation {
+    /// 按用途构造不带钉死身份的期望。
+    const fn scoped(scope: ProtectionScope) -> Self {
+        Self {
+            store_id: None,
+            key_generation: None,
+            scope,
+            slot: None,
+        }
+    }
+}
+
+/// 解封结果:明文 + 经过认证的上下文。
+pub struct BoundPlaintext {
+    /// 解密后的明文负载。
+    pub payload: Vec<u8>,
+    /// 从认证头读出的上下文(默认实现按期望回填)。
+    pub context: EnvelopeContext,
+    /// 上下文是否真的经过认证。默认(测试替身)实现返回 `false`,
+    /// 存储层据此跳过只有真实信封才能保证的代次/计数校验。
+    pub authenticated: bool,
+}
+
+/// 负载保护钩子。
+///
+/// 生产环境在 Windows 上必须使用 [`DpapiProtector`];`IdentityProtector`
+/// 只用于非 Windows 与单元测试,不提供机密性。调用方不得把它当成生产保护。
+pub trait PayloadProtector: Send + Sync {
+    /// 封装待落盘字节(默认按快照作用域)。
+    fn seal(&self, payload: &[u8]) -> Result<Vec<u8>, StoreError>;
+    /// 解开落盘字节(默认按快照作用域)。
+    fn open(&self, payload: &[u8]) -> Result<Vec<u8>, StoreError>;
+
+    /// 按用途作用域封装。老实现可以只实现 [`Self::seal`]。
+    fn seal_scoped(&self, _scope: ProtectionScope, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+        self.seal(payload)
+    }
+
+    /// 按用途作用域解开。老实现可以只实现 [`Self::open`]。
+    fn open_scoped(&self, _scope: ProtectionScope, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+        self.open(payload)
+    }
+
+    /// 预检:密钥/后端不可用时必须在读写前明确失败。
+    ///
+    /// 默认实现对无状态保护器恒成功;DPAPI 保护器在这里加载(或确认缺失)
+    /// 主密钥,并跑一次真实的 `seal → open` 加篡改必拒自检。
+    fn preflight(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// 带认证上下文封装。
+    ///
+    /// 默认实现忽略绑定:只有非 Windows 与测试替身会走到这里;信封保护器
+    /// 与 DPAPI 保护器都会覆盖它,把上下文写进认证头。
+    fn seal_bound(&self, ctx: &EnvelopeContext, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+        self.seal_scoped(ctx.scope, payload)
+    }
+
+    /// 带认证上下文解封。
+    fn open_bound(
+        &self,
+        expected: &EnvelopeExpectation,
+        payload: &[u8],
+    ) -> Result<BoundPlaintext, StoreError> {
+        let bytes = self.open_scoped(expected.scope, payload)?;
+        Ok(BoundPlaintext {
+            payload: bytes,
+            context: EnvelopeContext {
+                store_id: expected.store_id.unwrap_or([0u8; STORE_ID_LEN]),
+                key_generation: expected.key_generation.unwrap_or(0),
+                commit_generation: 0,
+                nonce_counter: 0,
+                scope: expected.scope,
+                slot: expected.slot,
+            },
+            authenticated: false,
+        })
+    }
+
+    /// 首次建库时创建(或采纳已存在的)主密钥,返回真实绑定。
+    ///
+    /// 无状态保护器直接把提议绑定原样返回。
+    fn initialize_key(
+        &self,
+        store_id: [u8; STORE_ID_LEN],
+        key_generation: u64,
+    ) -> Result<KeyBinding, StoreError> {
+        Ok(KeyBinding {
+            store_id,
+            key_generation,
+        })
+    }
+
+    /// 已落盘主密钥的库绑定;无状态保护器返回 `None`。
+    fn key_binding(&self) -> Result<Option<KeyBinding>, StoreError> {
+        Ok(None)
+    }
+
+    /// 该保护器是否必须有一份落盘主密钥(Windows DPAPI 为真)。
+    ///
+    /// 为真时「有库证据却没有密钥」是保护层故障,而不是清单损坏。
+    fn key_required(&self) -> bool {
+        false
+    }
+}
+
+/// 恒等封装:非 Windows 与单测的占位实现,不加密。
+///
+/// Windows 生产构建不编译这个类型,也不暴露 `with_protector`,
+/// 因此不存在「误注入明文保护器」的生产路径。
+#[cfg(any(test, not(windows)))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IdentityProtector;
+
+#[cfg(any(test, not(windows)))]
+impl PayloadProtector for IdentityProtector {
+    fn seal(&self, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+        Ok(payload.to_vec())
+    }
+
+    fn open(&self, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+        Ok(payload.to_vec())
+    }
+}
+
+/// 认证加密原语。Windows 生产实现是 CNG AES-256-GCM;测试用确定性替身
+/// 只验证信封/篡改拒绝逻辑,不提供任何密码学强度。
+pub trait AeadCipher {
+    /// 生成唯一的 96-bit nonce。
+    fn random_nonce(&self, nonce: &mut [u8]) -> Result<(), StoreError>;
+    /// 认证加密:返回 `(ciphertext, tag)`。
+    fn seal(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>), StoreError>;
+    /// 认证解密;标签不符必须返回 [`StoreError::Protection`]。
+    fn open(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        ciphertext: &[u8],
+        tag: &[u8],
+    ) -> Result<Vec<u8>, StoreError>;
+}
+
+/// 固定认证信封 + 可替换认证加密原语。
+///
+/// 信封层是平台无关的线格式;Linux 单测与 Windows 生产共用同一份解析,
+/// 因而「改版本号/截断/换作用域/换槽/换库必须拒绝」在所有平台都是同一套
+/// 行为。
+pub struct EnvelopeProtector<C> {
+    cipher: C,
+}
+
+impl<C> EnvelopeProtector<C> {
+    /// 用给定加密原语构造信封保护器。
+    pub const fn new(cipher: C) -> Self {
+        Self { cipher }
+    }
+}
+
+impl<C: AeadCipher + Send + Sync> PayloadProtector for EnvelopeProtector<C> {
+    fn seal(&self, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+        self.seal_scoped(ProtectionScope::Snapshot, payload)
+    }
+
+    fn open(&self, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+        self.open_scoped(ProtectionScope::Snapshot, payload)
+    }
+
+    fn seal_scoped(&self, scope: ProtectionScope, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+        envelope_seal(&self.cipher, &EnvelopeContext::unbound(scope), payload)
+    }
+
+    fn open_scoped(&self, scope: ProtectionScope, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+        envelope_open(&self.cipher, &EnvelopeExpectation::scoped(scope), payload)
+            .map(|bound| bound.payload)
+    }
+
+    fn seal_bound(&self, ctx: &EnvelopeContext, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+        envelope_seal(&self.cipher, ctx, payload)
+    }
+
+    fn open_bound(
+        &self,
+        expected: &EnvelopeExpectation,
+        payload: &[u8],
+    ) -> Result<BoundPlaintext, StoreError> {
+        envelope_open(&self.cipher, expected, payload)
+    }
+}
+
+fn envelope_seal<C: AeadCipher>(
+    cipher: &C,
+    ctx: &EnvelopeContext,
+    payload: &[u8],
+) -> Result<Vec<u8>, StoreError> {
+    if payload.len() > ENVELOPE_MAX_PAYLOAD {
+        return Err(StoreError::Protection);
+    }
+    let plaintext_len = u32::try_from(payload.len()).map_err(|_| StoreError::Protection)?;
+    let mut nonce = [0u8; ENVELOPE_NONCE_LEN];
+    cipher.random_nonce(&mut nonce)?;
+
+    let mut out = Vec::with_capacity(ENVELOPE_PREFIX_LEN + payload.len() + ENVELOPE_TAG_LEN);
+    out.extend_from_slice(&ENVELOPE_MAGIC);
+    out.extend_from_slice(&ENVELOPE_VERSION.to_le_bytes());
+    out.push(ctx.scope.code());
+    out.push(ENVELOPE_NONCE_LEN as u8);
+    out.extend_from_slice(&plaintext_len.to_le_bytes());
+    out.extend_from_slice(&(ENVELOPE_BINDING_LEN as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&ctx.encode_binding());
+    out.extend_from_slice(&nonce);
+
+    // AAD 覆盖魔数、版本、用途、长度、绑定上下文与 nonce:换文件/改版本/
+    // 换槽/换库/跨代重放都会让标签失效。长度本身也在 AAD 里,截断与拼接
+    // 同样被拒。
+    let aad = out.clone();
+    let (ciphertext, tag) = cipher.seal(&nonce, &aad, payload)?;
+    if tag.len() != ENVELOPE_TAG_LEN || ciphertext.len() != payload.len() {
+        return Err(StoreError::Protection);
+    }
+    out.extend_from_slice(&ciphertext);
+    out.extend_from_slice(&tag);
+    Ok(out)
+}
+
+fn envelope_open<C: AeadCipher>(
+    cipher: &C,
+    expected: &EnvelopeExpectation,
+    payload: &[u8],
+) -> Result<BoundPlaintext, StoreError> {
+    if payload.len() < ENVELOPE_PREFIX_LEN + ENVELOPE_TAG_LEN {
+        return Err(StoreError::Protection);
+    }
+    if payload[..8] != ENVELOPE_MAGIC {
+        return Err(StoreError::Protection);
+    }
+    if u16::from_le_bytes([payload[8], payload[9]]) != ENVELOPE_VERSION {
+        return Err(StoreError::Protection);
+    }
+    if payload[10] != expected.scope.code() {
+        return Err(StoreError::Protection);
+    }
+    if payload[11] as usize != ENVELOPE_NONCE_LEN {
+        return Err(StoreError::Protection);
+    }
+    let plaintext_len =
+        u32::from_le_bytes(payload[12..16].try_into().map_err(|_| StoreError::Protection)?)
+            as usize;
+    if plaintext_len > ENVELOPE_MAX_PAYLOAD {
+        return Err(StoreError::Protection);
+    }
+    let binding_len =
+        u16::from_le_bytes(payload[16..18].try_into().map_err(|_| StoreError::Protection)?)
+            as usize;
+    if binding_len != ENVELOPE_BINDING_LEN {
+        return Err(StoreError::Protection);
+    }
+    if u16::from_le_bytes([payload[18], payload[19]]) != 0 {
+        return Err(StoreError::Protection);
+    }
+    let expected_len = ENVELOPE_PREFIX_LEN
+        .checked_add(plaintext_len)
+        .and_then(|value| value.checked_add(ENVELOPE_TAG_LEN))
+        .ok_or(StoreError::Protection)?;
+    if payload.len() != expected_len {
+        return Err(StoreError::Protection);
+    }
+    let binding_start = ENVELOPE_HEADER_LEN;
+    let binding_end = binding_start + ENVELOPE_BINDING_LEN;
+    let context = EnvelopeContext::decode_binding(&payload[binding_start..binding_end])?;
+    if context.scope != expected.scope {
+        return Err(StoreError::Protection);
+    }
+    if let Some(store_id) = expected.store_id
+        && context.store_id != store_id
+    {
+        return Err(StoreError::Protection);
+    }
+    if let Some(generation) = expected.key_generation
+        && context.key_generation != generation
+    {
+        return Err(StoreError::Protection);
+    }
+    match (expected.slot, context.slot) {
+        (Some(expected_slot), Some(actual)) if expected_slot == actual => {}
+        (None, None) => {}
+        _ => return Err(StoreError::Protection),
+    }
+
+    let ciphertext_start = ENVELOPE_PREFIX_LEN;
+    let ciphertext_end = ciphertext_start + plaintext_len;
+    let plaintext = cipher.open(
+        &payload[binding_end..ciphertext_start],
+        &payload[..ciphertext_start],
+        &payload[ciphertext_start..ciphertext_end],
+        &payload[ciphertext_end..],
+    )?;
+    if plaintext.len() != plaintext_len {
+        return Err(StoreError::Protection);
+    }
+    Ok(BoundPlaintext {
+        payload: plaintext,
+        context,
+        authenticated: true,
+    })
+}
+
+/// Windows DPAPI + CNG AES-256-GCM 保护器。
+#[cfg(windows)]
+pub use dpapi::DpapiProtector;
+
+#[cfg(windows)]
+mod dpapi {
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Cryptography::{
+        BCRYPT_AES_ALGORITHM, BCRYPT_ALG_HANDLE, BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO,
+        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION, BCRYPT_AUTH_TAG_LENGTH,
+        BCRYPT_CHAINING_MODE, BCRYPT_CHAIN_MODE_GCM, BCRYPT_FLAGS, BCRYPT_KEY_HANDLE,
+        BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        BCryptCloseAlgorithmProvider, BCryptDecrypt, BCryptDestroyKey, BCryptEncrypt,
+        BCryptGenRandom, BCryptGenerateSymmetricKey, BCryptGetProperty, BCryptOpenAlgorithmProvider,
+        BCryptSetProperty, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
+        CryptUnprotectData,
+    };
+    use windows::core::PCWSTR;
+
+    use super::{
+        AeadCipher, BoundPlaintext, CreateOutcome, DpapiKeySlot, ENVELOPE_BINDING_LEN,
+        ENVELOPE_NONCE_LEN, ENVELOPE_TAG_LEN, EnvelopeContext, EnvelopeExpectation, KEY_FILE,
+        KEY_FILE_MAX_BYTES, KEY_LEN, KeyBinding, PayloadProtector, ProtectionScope, STORE_ID_LEN,
+        StoreError, bounded_read, envelope_open, envelope_seal, sys, zeroize,
+    };
+
+    const KEY_MAGIC: [u8; 8] = *b"LYKEYDP2";
+    const KEY_VERSION: u16 = 2;
+    /// DPAPI 可选熵:不同产品/用途的密文不能互换解密。
+    const KEY_ENTROPY: &[u8] = b"lueying.personal.memory.key.v1";
+    /// DPAPI 输出硬上限:密钥封装后应远小于它。
+    const WRAPPED_MAX_BYTES: usize = 64 * 1024;
+    /// 保护器自检使用的合成负载长度。
+    const SELF_TEST_PAYLOAD: &[u8] = b"lueying.cnng.selftest.v2.synthetic.payload";
+
+    /// 32 字节主密钥;析构时清零。
+    pub(super) struct MasterKey(pub(super) [u8; KEY_LEN]);
+
+    impl MasterKey {
+        /// 复制一份密钥材料(调用方用独立守卫管理生命周期)。
+        fn duplicate(&self) -> Self {
+            Self(self.0)
+        }
+    }
+
+    impl Drop for MasterKey {
+        fn drop(&mut self) {
+            zeroize(&mut self.0);
+        }
+    }
+
+    /// 每库一个 DPAPI 主密钥 + 每次封装的 AES-256-GCM。
+    pub struct DpapiProtector {
+        dir: PathBuf,
+        key: Mutex<DpapiKeySlot>,
+        self_test: OnceLock<Result<(), StoreError>>,
+    }
+
+    impl DpapiProtector {
+        /// 绑定持久化目录;不创建目录,也不做任何 I/O(首次使用才加载密钥)。
+        pub fn new(dir: impl Into<PathBuf>) -> Self {
+            Self {
+                dir: dir.into(),
+                key: Mutex::new(DpapiKeySlot::Unloaded),
+                self_test: OnceLock::new(),
+            }
+        }
+
+        fn slot(&self) -> std::sync::MutexGuard<'_, DpapiKeySlot> {
+            self.key.lock().unwrap_or_else(|error| error.into_inner())
+        }
+
+        /// 若密钥文件已存在则加载;不存在且没有库证据时保持 `Missing`。
+        fn ensure_loaded(&self) -> Result<Option<KeyBinding>, StoreError> {
+            let mut slot = self.slot();
+            if let DpapiKeySlot::Unloaded = *slot {
+                *slot = match self.load_existing()? {
+                    Some((key, binding)) => DpapiKeySlot::Ready(key, binding),
+                    None => DpapiKeySlot::Missing,
+                };
+            }
+            match &*slot {
+                DpapiKeySlot::Ready(_, binding) => Ok(Some(*binding)),
+                DpapiKeySlot::Missing => Ok(None),
+                DpapiKeySlot::Unloaded => Ok(None),
+                DpapiKeySlot::Failed(error) => Err(*error),
+            }
+        }
+
+        fn load_existing(&self) -> Result<Option<(MasterKey, KeyBinding)>, StoreError> {
+            let bytes = match bounded_read(&self.dir.join(KEY_FILE), KEY_FILE_MAX_BYTES)? {
+                Some(bytes) => bytes,
+                None => return Ok(None),
+            };
+            decode_key_file(&bytes).map(Some)
+        }
+
+        fn ready(&self) -> Result<(MasterKey, KeyBinding), StoreError> {
+            let mut slot = self.slot();
+            if let DpapiKeySlot::Unloaded = *slot {
+                *slot = match self.load_existing()? {
+                    Some((key, binding)) => DpapiKeySlot::Ready(key, binding),
+                    None => DpapiKeySlot::Missing,
+                };
+            }
+            match &*slot {
+                DpapiKeySlot::Ready(key, binding) => Ok((key.duplicate(), *binding)),
+                DpapiKeySlot::Missing => Err(StoreError::Protection),
+                DpapiKeySlot::Unloaded => Err(StoreError::Protection),
+                DpapiKeySlot::Failed(error) => Err(*error),
+            }
+        }
+
+        /// 真实加解密自检:合成字节 seal → open 必须一致,篡改 tag 必须被拒。
+        fn run_self_test(&self) -> Result<(), StoreError> {
+            let (key, binding) = self.ready()?;
+            let cipher = CngAesGcm::new(&key.0)?;
+            let ctx = EnvelopeContext {
+                store_id: binding.store_id,
+                key_generation: binding.key_generation,
+                commit_generation: 1,
+                nonce_counter: 1,
+                scope: ProtectionScope::Manifest,
+                slot: None,
+            };
+            let sealed = envelope_seal(&cipher, &ctx, SELF_TEST_PAYLOAD)?;
+            let expectation = EnvelopeExpectation {
+                store_id: Some(binding.store_id),
+                key_generation: Some(binding.key_generation),
+                scope: ProtectionScope::Manifest,
+                slot: None,
+            };
+            let opened = envelope_open(&cipher, &expectation, &sealed)?;
+            if opened.payload != SELF_TEST_PAYLOAD {
+                return Err(StoreError::Protection);
+            }
+            let mut tampered_tag = sealed.clone();
+            let last = tampered_tag.len() - 1;
+            tampered_tag[last] ^= 0x80;
+            if envelope_open(&cipher, &expectation, &tampered_tag).is_ok() {
+                return Err(StoreError::Protection);
+            }
+            let mut tampered_aad = sealed;
+            let binding_start = super::ENVELOPE_HEADER_LEN;
+            tampered_aad[binding_start + ENVELOPE_BINDING_LEN + 1] ^= 0x01;
+            if envelope_open(&cipher, &expectation, &tampered_aad).is_ok() {
+                return Err(StoreError::Protection);
+            }
+            Ok(())
+        }
+    }
+
+    impl PayloadProtector for DpapiProtector {
+        fn seal(&self, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+            self.seal_bound(&EnvelopeContext::unbound(ProtectionScope::Snapshot), payload)
+        }
+
+        fn open(&self, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+            self.open_bound(&EnvelopeExpectation::scoped(ProtectionScope::Snapshot), payload)
+                .map(|bound| bound.payload)
+        }
+
+        fn seal_scoped(&self, scope: ProtectionScope, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+            self.seal_bound(&EnvelopeContext::unbound(scope), payload)
+        }
+
+        fn open_scoped(&self, scope: ProtectionScope, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+            self.open_bound(&EnvelopeExpectation::scoped(scope), payload)
+                .map(|bound| bound.payload)
+        }
+
+        fn preflight(&self) -> Result<(), StoreError> {
+            match self.ensure_loaded() {
+                // 密钥还没有创建(全新库):不算失败,但也自检不了。
+                Ok(None) => Ok(()),
+                Ok(Some(_)) => *self.self_test.get_or_init(|| self.run_self_test()),
+                Err(error) => Err(error),
+            }
+        }
+
+        fn seal_bound(&self, ctx: &EnvelopeContext, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+            let (key, binding) = self.ready()?;
+            if binding.store_id != ctx.store_id || binding.key_generation != ctx.key_generation {
+                return Err(StoreError::Protection);
+            }
+            let cipher = CngAesGcm::new(&key.0)?;
+            envelope_seal(&cipher, ctx, payload)
+        }
+
+        fn open_bound(
+            &self,
+            expected: &EnvelopeExpectation,
+            payload: &[u8],
+        ) -> Result<BoundPlaintext, StoreError> {
+            let (key, binding) = self.ready()?;
+            if let Some(store_id) = expected.store_id
+                && store_id != binding.store_id
+            {
+                return Err(StoreError::Protection);
+            }
+            if let Some(generation) = expected.key_generation
+                && generation != binding.key_generation
+            {
+                return Err(StoreError::Protection);
+            }
+            let cipher = CngAesGcm::new(&key.0)?;
+            envelope_open(&cipher, expected, payload)
+        }
+
+        fn initialize_key(
+            &self,
+            store_id: [u8; STORE_ID_LEN],
+            key_generation: u64,
+        ) -> Result<KeyBinding, StoreError> {
+            // 已有密钥(含上一次半途建库留下的):采纳赢家绑定,绝不覆盖。
+            if let Ok(Some(binding)) = self.ensure_loaded() {
+                return Ok(binding);
+            }
+            let proposed = KeyBinding {
+                store_id,
+                key_generation: key_generation.max(1),
+            };
+            let mut secret = [0u8; KEY_LEN];
+            sys::random_bytes(&mut secret)?;
+            let file = encode_key_file(&mut secret, &proposed)?;
+            let path = self.dir.join(KEY_FILE);
+            let created = match sys::create_new_file(&path, &file) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    zeroize(&mut secret);
+                    return Err(error);
+                }
+            };
+            match created {
+                CreateOutcome::Created => {
+                    *self.slot() = DpapiKeySlot::Ready(MasterKey(secret), proposed);
+                    zeroize(&mut secret);
+                    Ok(proposed)
+                }
+                CreateOutcome::Exists => {
+                    // 竞争失败:重读赢家密钥并校验,绝不覆盖它。
+                    zeroize(&mut secret);
+                    match self.load_existing() {
+                        Ok(Some((key, binding))) => {
+                            *self.slot() = DpapiKeySlot::Ready(key, binding);
+                            Ok(binding)
+                        }
+                        _ => {
+                            *self.slot() = DpapiKeySlot::Failed(StoreError::Protection);
+                            Err(StoreError::Protection)
+                        }
+                    }
+                }
+            }
+        }
+
+        fn key_binding(&self) -> Result<Option<KeyBinding>, StoreError> {
+            self.ensure_loaded()
+        }
+
+        fn key_required(&self) -> bool {
+            true
+        }
+    }
+
+    /// 一次操作一个 CNG 句柄:保存是后台低频路径,不为此引入跨线程句柄。
+    ///
+    /// 句柄用 `Drop` 守卫包装,配置失败、生成失败与成功路径都不会泄漏。
+    struct CngAesGcm {
+        alg: BCRYPT_ALG_HANDLE,
+        key: BCRYPT_KEY_HANDLE,
+    }
+
+    /// provider 支持的认证标签长度范围。
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    struct AuthTagLengths {
+        dw_min_length: u32,
+        dw_max_length: u32,
+        dw_increment: u32,
+    }
+
+    impl CngAesGcm {
+        fn new(secret: &[u8; KEY_LEN]) -> Result<Self, StoreError> {
+            let mut alg = BCRYPT_ALG_HANDLE::default();
+            unsafe {
+                BCryptOpenAlgorithmProvider(
+                    &mut alg,
+                    BCRYPT_AES_ALGORITHM,
+                    PCWSTR::null(),
+                    BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS(0),
+                )
+            }
+            .ok()
+            .map_err(|_| StoreError::Protection)?;
+            // 从这里开始,任何失败都必须先关闭 provider。
+            let alg_guard = AlgGuard(alg);
+
+            // GCM 是链式模式,必须在开算法后显式设置;属性值带结尾 NUL。
+            let chaining = wide_null_terminated(BCRYPT_CHAIN_MODE_GCM);
+            unsafe { BCryptSetProperty(alg.into(), BCRYPT_CHAINING_MODE, &chaining, 0) }
+                .ok()
+                .map_err(|_| StoreError::Protection)?;
+
+            // `BCRYPT_AUTH_TAG_LENGTH` 是**只读范围结构**,不能回写。
+            // 实际标签长度由 `BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO.cbTag`
+            // 指定;这里只按规范读取范围并严格校验它支持 16 字节标签。
+            let mut raw = [0u8; std::mem::size_of::<AuthTagLengths>()];
+            let mut returned = 0u32;
+            unsafe {
+                BCryptGetProperty(
+                    alg.into(),
+                    BCRYPT_AUTH_TAG_LENGTH,
+                    Some(&mut raw),
+                    &mut returned,
+                    0,
+                )
+            }
+            .ok()
+            .map_err(|_| StoreError::Protection)?;
+            if returned as usize != std::mem::size_of::<AuthTagLengths>() {
+                return Err(StoreError::Protection);
+            }
+            let lengths: AuthTagLengths =
+                unsafe { std::ptr::read_unaligned(raw.as_ptr().cast()) };
+            if !tag_length_supported(
+                lengths.dw_min_length,
+                lengths.dw_max_length,
+                lengths.dw_increment,
+                ENVELOPE_TAG_LEN as u32,
+            ) {
+                return Err(StoreError::Protection);
+            }
+            drop(alg_guard);
+
+            // provider 句柄继续由 `Self` 持有;生成密钥失败时显式关闭。
+            let mut key = BCRYPT_KEY_HANDLE::default();
+            unsafe { BCryptGenerateSymmetricKey(alg, &mut key, None, secret, 0) }
+                .ok()
+                .map_err(|_| StoreError::Protection)?;
+            Ok(Self { alg, key })
+        }
+
+        /// 构造真正的同步调用作用域内的认证参数。
+        ///
+        /// 所有指针都指向调用方独占缓冲;该结构绝不返回、绝不跨调用保存。
+        fn auth_info(
+            nonce: &mut [u8; ENVELOPE_NONCE_LEN],
+            aad: &mut [u8],
+            tag: &mut [u8; ENVELOPE_TAG_LEN],
+        ) -> Result<BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO, StoreError> {
+            Ok(BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO {
+                cbSize: u32::try_from(std::mem::size_of::<BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO>())
+                    .map_err(|_| StoreError::Protection)?,
+                dwInfoVersion: BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION,
+                pbNonce: nonce.as_mut_ptr(),
+                cbNonce: u32::try_from(nonce.len()).map_err(|_| StoreError::Protection)?,
+                pbAuthData: aad.as_mut_ptr(),
+                cbAuthData: u32::try_from(aad.len()).map_err(|_| StoreError::Protection)?,
+                pbTag: tag.as_mut_ptr(),
+                cbTag: u32::try_from(tag.len()).map_err(|_| StoreError::Protection)?,
+                pbMacContext: std::ptr::null_mut(),
+                cbMacContext: 0,
+                cbAAD: 0,
+                cbData: 0,
+                dwFlags: 0,
+            })
+        }
+    }
+
+    impl AeadCipher for CngAesGcm {
+        fn random_nonce(&self, nonce: &mut [u8]) -> Result<(), StoreError> {
+            if nonce.len() != ENVELOPE_NONCE_LEN {
+                return Err(StoreError::Protection);
+            }
+            unsafe { BCryptGenRandom(None, nonce, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }
+                .ok()
+                .map_err(|_| StoreError::Protection)
+        }
+
+        fn seal(
+            &self,
+            nonce: &[u8],
+            aad: &[u8],
+            plaintext: &[u8],
+        ) -> Result<(Vec<u8>, Vec<u8>), StoreError> {
+            if nonce.len() != ENVELOPE_NONCE_LEN {
+                return Err(StoreError::Protection);
+            }
+            let plaintext_len =
+                u32::try_from(plaintext.len()).map_err(|_| StoreError::Protection)?;
+            if plaintext.len() > u32::MAX as usize / 2 {
+                return Err(StoreError::Protection);
+            }
+            // 独占缓冲:nonce/aad/tag 都复制成本次调用的局部对象,绝不把共享
+            // 切片转成可能被 CNG 写入的裸指针。
+            let mut nonce_buf = [0u8; ENVELOPE_NONCE_LEN];
+            nonce_buf.copy_from_slice(nonce);
+            let mut aad_buf = aad.to_vec();
+            let mut tag_buf = [0u8; ENVELOPE_TAG_LEN];
+            let mut out = vec![0u8; plaintext.len()];
+            let mut written = 0u32;
+            let status = {
+                let mut info = Self::auth_info(&mut nonce_buf, &mut aad_buf, &mut tag_buf)?;
+                unsafe {
+                    BCryptEncrypt(
+                        self.key,
+                        (!plaintext.is_empty()).then_some(plaintext),
+                        Some((&mut info as *mut BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO).cast()),
+                        None,
+                        (!out.is_empty()).then_some(out.as_mut_slice()),
+                        &mut written,
+                        BCRYPT_FLAGS(0),
+                    )
+                }
+            };
+            zeroize(&mut aad_buf);
+            if status.is_err() || written != plaintext_len || out.len() != plaintext.len() {
+                zeroize(&mut out);
+                zeroize(&mut tag_buf);
+                return Err(StoreError::Protection);
+            }
+            Ok((out, tag_buf.to_vec()))
+        }
+
+        fn open(
+            &self,
+            nonce: &[u8],
+            aad: &[u8],
+            ciphertext: &[u8],
+            tag: &[u8],
+        ) -> Result<Vec<u8>, StoreError> {
+            if nonce.len() != ENVELOPE_NONCE_LEN || tag.len() != ENVELOPE_TAG_LEN {
+                return Err(StoreError::Protection);
+            }
+            let ciphertext_len =
+                u32::try_from(ciphertext.len()).map_err(|_| StoreError::Protection)?;
+            if ciphertext.len() > u32::MAX as usize / 2 {
+                return Err(StoreError::Protection);
+            }
+            let mut nonce_buf = [0u8; ENVELOPE_NONCE_LEN];
+            nonce_buf.copy_from_slice(nonce);
+            let mut aad_buf = aad.to_vec();
+            let mut tag_buf = [0u8; ENVELOPE_TAG_LEN];
+            tag_buf.copy_from_slice(tag);
+            let mut out = vec![0u8; ciphertext.len()];
+            let mut written = 0u32;
+            let status = {
+                let mut info = Self::auth_info(&mut nonce_buf, &mut aad_buf, &mut tag_buf)?;
+                unsafe {
+                    BCryptDecrypt(
+                        self.key,
+                        (!ciphertext.is_empty()).then_some(ciphertext),
+                        Some((&mut info as *mut BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO).cast()),
+                        None,
+                        (!out.is_empty()).then_some(out.as_mut_slice()),
+                        &mut written,
+                        BCRYPT_FLAGS(0),
+                    )
+                }
+            };
+            zeroize(&mut aad_buf);
+            zeroize(&mut tag_buf);
+            if status.is_err() || written != ciphertext_len {
+                zeroize(&mut out);
+                return Err(StoreError::Protection);
+            }
+            Ok(out)
+        }
+    }
+
+    impl Drop for CngAesGcm {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = BCryptDestroyKey(self.key);
+                let _ = BCryptCloseAlgorithmProvider(self.alg, 0);
+            }
+        }
+    }
+
+    /// provider 句柄的 RAII 守卫(只在构造过程中使用)。
+    struct AlgGuard(BCRYPT_ALG_HANDLE);
+
+    impl Drop for AlgGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = BCryptCloseAlgorithmProvider(self.0, 0);
+            }
+        }
+    }
+
+    /// 标签长度是否被 provider 支持。
+    ///
+    /// `dwIncrement == 0` 是固定长度 provider:必须 `min == max` 且等于目标。
+    fn tag_length_supported(min: u32, max: u32, increment: u32, wanted: u32) -> bool {
+        if wanted < min || wanted > max {
+            return false;
+        }
+        if increment == 0 {
+            return min == max && wanted == min;
+        }
+        (wanted - min) % increment == 0
+    }
+
+    /// `PCWSTR` 常量转成 BCrypt 需要的「UTF-16 + 结尾 NUL」字节串。
+    fn wide_null_terminated(text: PCWSTR) -> Vec<u8> {
+        let units = unsafe { text.as_wide() };
+        let mut bytes = Vec::with_capacity((units.len() + 1) * 2);
+        for unit in units {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes
+    }
+
+    /// DPAPI 输出 blob 的 RAII 守卫:先清零再 `LocalFree`,零长度也不碰 null。
+    struct BlobGuard(CRYPT_INTEGER_BLOB);
+
+    impl BlobGuard {
+        fn bytes(&self) -> Result<&[u8], StoreError> {
+            if self.0.cbData == 0 {
+                return Ok(&[]);
+            }
+            if self.0.pbData.is_null() {
+                return Err(StoreError::Protection);
+            }
+            let len = self.0.cbData as usize;
+            if len > WRAPPED_MAX_BYTES {
+                return Err(StoreError::Protection);
+            }
+            Ok(unsafe { std::slice::from_raw_parts(self.0.pbData, len) })
+        }
+
+        fn to_vec_bounded(&self) -> Result<Vec<u8>, StoreError> {
+            Ok(self.bytes()?.to_vec())
+        }
+    }
+
+    impl Drop for BlobGuard {
+        fn drop(&mut self) {
+            if self.0.pbData.is_null() {
+                return;
+            }
+            unsafe {
+                std::ptr::write_bytes(self.0.pbData, 0, self.0.cbData as usize);
+                let _ = LocalFree(Some(HLOCAL(self.0.pbData.cast())));
+            }
+            self.0.pbData = std::ptr::null_mut();
+            self.0.cbData = 0;
+        }
+    }
+
+    fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, StoreError> {
+        if plain.len() > WRAPPED_MAX_BYTES {
+            return Err(StoreError::Protection);
+        }
+        let mut input = plain.to_vec();
+        let mut entropy = KEY_ENTROPY.to_vec();
+        let input_blob = CRYPT_INTEGER_BLOB {
+            cbData: u32::try_from(input.len()).map_err(|_| StoreError::Protection)?,
+            pbData: input.as_mut_ptr(),
+        };
+        let entropy_blob = CRYPT_INTEGER_BLOB {
+            cbData: u32::try_from(entropy.len()).map_err(|_| StoreError::Protection)?,
+            pbData: entropy.as_mut_ptr(),
+        };
+        let mut output = CRYPT_INTEGER_BLOB::default();
+        let protected = unsafe {
+            CryptProtectData(
+                &input_blob,
+                PCWSTR::null(),
+                Some(&entropy_blob),
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        zeroize(&mut input);
+        zeroize(&mut entropy);
+        protected.map_err(|_| StoreError::Protection)?;
+        let guard = BlobGuard(output);
+        guard.to_vec_bounded()
+    }
+
+    fn dpapi_unprotect(blob: &[u8]) -> Result<Vec<u8>, StoreError> {
+        if blob.is_empty() || blob.len() > WRAPPED_MAX_BYTES {
+            return Err(StoreError::Protection);
+        }
+        let mut input = blob.to_vec();
+        let mut entropy = KEY_ENTROPY.to_vec();
+        let input_blob = CRYPT_INTEGER_BLOB {
+            cbData: u32::try_from(input.len()).map_err(|_| StoreError::Protection)?,
+            pbData: input.as_mut_ptr(),
+        };
+        let entropy_blob = CRYPT_INTEGER_BLOB {
+            cbData: u32::try_from(entropy.len()).map_err(|_| StoreError::Protection)?,
+            pbData: entropy.as_mut_ptr(),
+        };
+        let mut output = CRYPT_INTEGER_BLOB::default();
+        let unprotected = unsafe {
+            CryptUnprotectData(
+                &input_blob,
+                None,
+                Some(&entropy_blob),
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        zeroize(&mut input);
+        zeroize(&mut entropy);
+        unprotected.map_err(|_| StoreError::Protection)?;
+        let guard = BlobGuard(output);
+        guard.to_vec_bounded()
+    }
+
+    fn encode_key_file(
+        secret: &mut [u8; KEY_LEN],
+        binding: &KeyBinding,
+    ) -> Result<Vec<u8>, StoreError> {
+        let mut wrapped = dpapi_protect(secret)?;
+        let mut file = Vec::with_capacity(12 + STORE_ID_LEN + 8 + wrapped.len());
+        file.extend_from_slice(&KEY_MAGIC);
+        file.extend_from_slice(&KEY_VERSION.to_le_bytes());
+        file.extend_from_slice(&0u16.to_le_bytes());
+        file.extend_from_slice(&binding.store_id);
+        file.extend_from_slice(&binding.key_generation.to_le_bytes());
+        file.extend_from_slice(&wrapped);
+        zeroize(&mut wrapped);
+        Ok(file)
+    }
+
+    fn decode_key_file(bytes: &[u8]) -> Result<(MasterKey, KeyBinding), StoreError> {
+        let header_len = 12 + STORE_ID_LEN + 8;
+        if bytes.len() <= header_len || bytes[..8] != KEY_MAGIC {
+            return Err(StoreError::Protection);
+        }
+        if u16::from_le_bytes([bytes[8], bytes[9]]) != KEY_VERSION {
+            return Err(StoreError::Protection);
+        }
+        if u16::from_le_bytes([bytes[10], bytes[11]]) != 0 {
+            return Err(StoreError::Protection);
+        }
+        let mut store_id = [0u8; STORE_ID_LEN];
+        store_id.copy_from_slice(&bytes[12..12 + STORE_ID_LEN]);
+        let key_generation = u64::from_le_bytes(
+            bytes[12 + STORE_ID_LEN..header_len]
+                .try_into()
+                .map_err(|_| StoreError::Protection)?,
+        );
+        if key_generation == 0 {
+            return Err(StoreError::Protection);
+        }
+        let mut secret = dpapi_unprotect(&bytes[header_len..])?;
+        if secret.len() != KEY_LEN {
+            zeroize(&mut secret);
+            return Err(StoreError::Protection);
+        }
+        let mut key = [0u8; KEY_LEN];
+        key.copy_from_slice(&secret);
+        zeroize(&mut secret);
+        Ok((
+            MasterKey(key),
+            KeyBinding {
+                store_id,
+                key_generation,
+            },
+        ))
+    }
+}
+
+/// 加载降级原因。出现这些原因时调用方必须按 fail-safe 处理。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DegradedReason {
+    /// 两个快照槽都无法解码;内存状态安全降级为空。
+    BothSnapshotsCorrupt,
+    /// 墓碑文件损坏;无法保证撤回复原,必须关闭个人记忆查询。
+    TombstonesCorrupt,
+    /// 受保护密钥/认证加密不可用;必须禁用持久化,绝不回落到明文。
+    ProtectionUnavailable,
+    /// 快照存在但读取本身失败(权限/介质/路径异常)。
+    ///
+    /// 这**不是**空库:无法证明旧数据不存在时必须禁写,绝不能用空状态覆盖。
+    StorageUnreadable,
+    /// 库存在证据,但认证删除基线(墓碑)缺失、被回滚或与清单不符。
+    ///
+    /// 无法证明最新删除高水位下界,必须隔离:绝不默认空墓碑,绝不回退到
+    /// 可能含已删词的旧槽。
+    DeletionBaselineMissing,
+    /// 认证提交清单缺失/损坏/不可认证,无法证明槽位与删除基线的新鲜性。
+    CommitManifestInvalid,
+}
+
+/// 可恢复但不致命的加载说明。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryReason {
+    /// 元数据缺失,按修订号选择完好槽位。
+    MetadataMissing,
+    /// 元数据损坏,按修订号选择完好槽位。
+    MetadataCorrupt,
+    /// 主槽损坏或长度/修订号不符,已回退到另一完好槽位。
+    ActiveSlotCorrupt,
+}
+
+/// 一次加载的结果。
+#[derive(Clone, Debug)]
+pub struct LoadReport {
+    /// 已合并独立墓碑的原始状态;调用方必须再走 `Consolidator::restore`
+    /// 才会先应用墓碑、再重建索引。
+    pub state: ConsolidatorState,
+    pub slot: Option<Slot>,
+    pub revision: MemoryRevision,
+    pub recovery: Option<RecoveryReason>,
+    pub degraded: Option<DegradedReason>,
+    pub tombstones_loaded: bool,
+}
+
+/// 一次保存的结果。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SaveReport {
+    pub slot: Slot,
+    pub revision: MemoryRevision,
+    pub bytes: usize,
+}
+
+/// 一次提交的进程内身份与预算状态。
+#[derive(Clone, Copy, Debug)]
+struct PersistState {
+    /// 是否已经知道磁盘上的库身份(加载成功或刚完成首建)。
+    loaded: bool,
+    store_id: [u8; STORE_ID_LEN],
+    key_generation: u64,
+    commit_generation: u64,
+    /// 已采纳的删除基线代次(可能比清单新:崩溃在清单切换前)。
+    tombstone_generation: u64,
+    nonce_counter: u64,
+    nonce_budget: u64,
+    self_test_allowance: u64,
+}
+
+impl PersistState {
+    fn fresh() -> Self {
+        Self {
+            loaded: false,
+            store_id: [0u8; STORE_ID_LEN],
+            key_generation: 0,
+            commit_generation: 0,
+            tombstone_generation: 0,
+            nonce_counter: 0,
+            nonce_budget: NONCE_BUDGET_LIMIT,
+            self_test_allowance: SELF_TEST_SEAL_ALLOWANCE,
+        }
+    }
+}
+
+/// 双槽原子持久化存储。
+pub struct MemoryStore {
+    dir: PathBuf,
+    /// 当前主槽。加载恢复后同步到内存,保证下一次写盘不覆盖唯一完好槽。
+    active: AtomicU8,
+    revision: AtomicU64,
+    protector: Box<dyn PayloadProtector>,
+    writes: u64,
+    /// 一旦命中不可恢复的损坏/保护失败,本进程内拒绝一切写盘。
+    blocked: AtomicU8,
+    /// 便于诊断「本进程是否已 fail-closed」。
+    protection_failed: AtomicBool,
+    /// 库身份、代次与 nonce 预算(跨加载/提交保持一致)。
+    state: Mutex<PersistState>,
+}
+
+impl std::fmt::Debug for MemoryStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemoryStore")
+            .field("dir", &self.dir)
+            .field("active", &self.active_slot())
+            .field("revision", &self.revision())
+            .field("writes", &self.writes)
+            .field("blocked", &self.blocked.load(Ordering::Acquire))
+            .finish_non_exhaustive()
+    }
+}
+
+impl MemoryStore {
+    /// 新建存储句柄;不创建目录,也不做任何 I/O。
+    ///
+    /// Windows 上强制使用 [`DpapiProtector`],任何生产调用方都不可能
+    /// 意外落回明文;非 Windows 使用仅测试/占位的 `IdentityProtector`。
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
+        #[cfg(windows)]
+        let protector: Box<dyn PayloadProtector> = Box::new(DpapiProtector::new(dir.clone()));
+        #[cfg(not(windows))]
+        let protector: Box<dyn PayloadProtector> = Box::new(IdentityProtector);
+        Self {
+            dir,
+            active: AtomicU8::new(Slot::A.code()),
+            revision: AtomicU64::new(0),
+            protector,
+            writes: 0,
+            blocked: AtomicU8::new(BLOCK_NONE),
+            protection_failed: AtomicBool::new(false),
+            state: Mutex::new(PersistState::fresh()),
+        }
+    }
+
+    /// 显式无保护存储:只允许非 Windows 与测试使用。
+    ///
+    /// Windows 生产构建里这个函数不存在,避免任何调用方绕过 DPAPI。
+    #[cfg(any(test, not(windows)))]
+    pub fn new_unprotected_for_test(dir: impl Into<PathBuf>) -> Self {
+        Self::with_protector(dir, Box::new(IdentityProtector))
+    }
+
+    /// 新建存储句柄并指定负载保护实现。
+    ///
+    /// 只给非 Windows 与单元测试使用;Windows 生产构建里不存在这个入口,
+    /// 防止任何调用方注入明文保护器。
+    #[cfg(any(test, not(windows)))]
+    pub fn with_protector(dir: impl Into<PathBuf>, protector: Box<dyn PayloadProtector>) -> Self {
+        let mut store = Self::new(dir);
+        store.protector = protector;
+        store
+    }
+
+    /// 仅供测试:把 nonce 预算压到可测范围(同时关掉自检预留)。
+    #[cfg(any(test, not(windows)))]
+    pub fn set_nonce_budget_for_test(&mut self, budget: u64) {
+        let mut state = self.persist_state();
+        state.nonce_budget = budget;
+        state.self_test_allowance = 0;
+    }
+
+    /// 存储目录。
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// 当前主槽(加载恢复后会同步)。
+    pub fn active_slot(&self) -> Slot {
+        Slot::from_code(self.active.load(Ordering::Acquire)).unwrap_or(Slot::A)
+    }
+
+    /// 上次成功写入/加载的修订号。
+    pub fn revision(&self) -> MemoryRevision {
+        MemoryRevision(self.revision.load(Ordering::Acquire))
+    }
+
+    /// 成功写入次数。
+    pub const fn writes(&self) -> u64 {
+        self.writes
+    }
+
+    /// 本进程是否已因保护失败/证据损坏而锁存为禁写。
+    pub fn is_blocked(&self) -> bool {
+        self.blocked.load(Ordering::Acquire) != BLOCK_NONE
+    }
+
+    /// 保护层是否已明确不可用(密钥缺失/损坏/认证失败)。
+    pub fn protection_failed(&self) -> bool {
+        self.protection_failed.load(Ordering::Acquire)
+    }
+
+    /// 已持久化的 nonce 使用计数(诊断/验收用)。
+    pub fn nonce_counter(&self) -> u64 {
+        self.persist_state().nonce_counter
+    }
+
+    /// 已持久化的提交代次(诊断/验收用)。
+    pub fn commit_generation(&self) -> u64 {
+        self.persist_state().commit_generation
+    }
+
+    /// 加载并校验双槽。
+    ///
+    /// 顺序:预检密钥 → 取排他锁 → 读认证提交清单 → 读认证墓碑 → 逐槽核对
+    /// 长度与摘要 → 主槽失败回退备槽 → 合并墓碑。真正「墓碑优先」的派生
+    /// 重建由调用方在 `Consolidator::restore` 中完成。
+    pub fn load(&self) -> LoadReport {
+        self.load_inner().unwrap_or_else(|reason| {
+            self.latch(reason.latch);
+            empty_report(Some(reason.degraded))
+        })
+    }
+
+    fn load_inner(&self) -> Result<LoadReport, LoadFailure> {
+        // 密钥/保护后端不可用:在读任何文件之前 fail-closed。绝不静默回落到
+        // 明文,也绝不把「解不开」当成「空库」继续写。自检失败同样锁存。
+        if self.protector.preflight().is_err() {
+            self.protection_failed.store(true, Ordering::Release);
+            return Err(LoadFailure::protection());
+        }
+
+        match fs::symlink_metadata(&self.dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(LoadFailure::unreadable()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Ok(empty_report(None));
+            }
+            Err(_) => return Err(LoadFailure::unreadable()),
+        }
+
+        let _guard = match acquire_write_lock(&self.dir) {
+            Ok(guard) => guard,
+            // 另一个会话正在提交:本次不暴露、不写盘,但也不锁存——下次还能
+            // 正常加载。写路径仍然一律拒绝。
+            Err(StoreError::Locked) => return Ok(empty_report(Some(DegradedReason::StorageUnreadable))),
+            Err(_) => return Err(LoadFailure::unreadable()),
+        };
+
+        let mut state = self.persist_state();
+        if !evidence_present(&self.dir).map_err(|_| LoadFailure::unreadable())? {
+            *state = PersistState {
+                nonce_budget: state.nonce_budget,
+                self_test_allowance: state.self_test_allowance,
+                ..PersistState::fresh()
+            };
+            return Ok(empty_report(None));
+        }
+
+        // 有证据却没有必需的密钥:保护层故障,绝不当作「清单损坏」。
+        if self.protector.key_required() {
+            match self.protector.key_binding() {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => return Err(LoadFailure::protection()),
+            }
+        }
+
+        // 有证据:必须能证明库身份与删除基线,否则隔离。
+        let manifest = match self.read_manifest(None) {
+            Ok(Some(manifest)) => manifest,
+            Ok(None) => return Err(LoadFailure::manifest()),
+            Err(StoreError::Io) => return Err(LoadFailure::unreadable()),
+            Err(_) => return Err(LoadFailure::manifest()),
+        };
+
+        // 密钥必须属于同一个库与同一代。
+        match self.protector.key_binding() {
+            Ok(Some(binding)) => {
+                if binding.store_id != manifest.store_id
+                    || binding.key_generation != manifest.key_generation
+                {
+                    return Err(LoadFailure::protection());
+                }
+            }
+            Ok(None) => {}
+            Err(_) => return Err(LoadFailure::protection()),
+        }
+
+        let (tombstone, tombstone_generation, mut observed_counter) =
+            match self.read_tombstones(&manifest) {
+            Ok(Some(loaded)) => loaded,
+            // 有库证据却没有墓碑:无法证明最新删除高水位下界,隔离。
+            Ok(None) => {
+                return Err(LoadFailure {
+                    degraded: DegradedReason::DeletionBaselineMissing,
+                    latch: BLOCK_EVIDENCE,
+                });
+            }
+            Err(StoreError::Io) => return Err(LoadFailure::unreadable()),
+            Err(_) => {
+                return Err(LoadFailure {
+                    degraded: DegradedReason::TombstonesCorrupt,
+                    latch: BLOCK_EVIDENCE,
+                });
+            }
+        };
+
+        let active_file = self.read_slot_file(manifest.active);
+        let standby_file = self.read_slot_file(manifest.active.other());
+        // 两个槽绝不可能持有同一份**密封密文**:nonce 唯一且绑定含槽位。
+        // 相同即重放。(恒等测试保护器不产生信封,不能据此判重。)
+        if let (Ok(SlotFile::Bytes(left)), Ok(SlotFile::Bytes(right))) =
+            (&active_file, &standby_file)
+            && left == right
+            && left.starts_with(&ENVELOPE_MAGIC)
+        {
+            return Err(LoadFailure::manifest());
+        }
+        let active_outcome = match self.classify_slot(
+            manifest.active,
+            active_file,
+            &manifest,
+            tombstone_generation,
+            &mut observed_counter,
+        ) {
+            Ok(outcome) => outcome,
+            Err(_) => SlotOutcome::Unreadable,
+        };
+        let standby_outcome = match self.classify_slot(
+            manifest.active.other(),
+            standby_file,
+            &manifest,
+            tombstone_generation,
+            &mut observed_counter,
+        ) {
+            Ok(outcome) => outcome,
+            Err(_) => SlotOutcome::Unreadable,
+        };
+        if matches!(active_outcome, SlotOutcome::ManifestRollback)
+            || matches!(standby_outcome, SlotOutcome::ManifestRollback)
+        {
+            return Err(LoadFailure::manifest());
+        }
+
+        let (mut chosen, slot, recovery) = match (active_outcome, standby_outcome) {
+            (SlotOutcome::Verified(state), _) => (state, Some(manifest.active), None),
+            (_, SlotOutcome::Verified(state)) => (
+                state,
+                Some(manifest.active.other()),
+                Some(RecoveryReason::ActiveSlotCorrupt),
+            ),
+            (SlotOutcome::Unreadable, _) | (_, SlotOutcome::Unreadable) => {
+                return Err(LoadFailure::unreadable())
+            }
+            _ => {
+                return Err(LoadFailure {
+                    degraded: DegradedReason::BothSnapshotsCorrupt,
+                    latch: BLOCK_EVIDENCE,
+                });
+            }
+        };
+        // 铁律落地在加载层:先把合并后的墓碑应用到事件集合,服务层再走
+        // `Consolidator::restore` 重建只读索引。两层都幂等。
+        chosen.tombstones.merge(&tombstone);
+        chosen.apply_tombstones();
+        let revision = chosen.revision;
+
+        state.loaded = true;
+        state.store_id = manifest.store_id;
+        state.key_generation = manifest.key_generation;
+        state.commit_generation = manifest.commit_generation;
+        state.tombstone_generation = tombstone_generation;
+        state.nonce_counter = state
+            .nonce_counter
+            .max(manifest.nonce_counter)
+            .max(observed_counter);
+        self.active.store(slot.unwrap_or(manifest.active).code(), Ordering::Release);
+        self.revision.store(revision.0, Ordering::Release);
+        Ok(LoadReport {
+            state: chosen,
+            slot,
+            revision,
+            recovery,
+            degraded: None,
+            tombstones_loaded: true,
+        })
+    }
+
+    /// 原子保存一份状态。
+    ///
+    /// 写入顺序:认证墓碑 → 非当前槽快照 → 认证提交清单。任何一步失败都
+    /// 不会把之前完好的槽位覆盖掉;已锁存为禁写、失锁或检测到陈旧写入时
+    /// 直接失败,绝不落盘。
+    pub fn save(&mut self, state: &ConsolidatorState) -> Result<SaveReport, StoreError> {
+        if let Some(error) = self.blocked_error() {
+            return Err(error);
+        }
+        if self.protector.preflight().is_err() {
+            self.protection_failed.store(true, Ordering::Release);
+            self.latch(BLOCK_PROTECTION);
+            return Err(StoreError::Protection);
+        }
+        sys::ensure_dir(&self.dir)?;
+        let _guard = acquire_write_lock(&self.dir)?;
+
+        let mut persist = self.persist_state();
+        let previous = if persist.loaded {
+            // 锁内复核磁盘清单:另一会话提交过就必须拒绝陈旧写入,绝不让
+            // 本进程用旧状态覆盖更新的删除结果。
+            let manifest = match self.read_manifest(Some(persist.store_id)) {
+                Ok(Some(manifest))
+                    if manifest.store_id == persist.store_id
+                        && manifest.key_generation == persist.key_generation
+                        && manifest.commit_generation == persist.commit_generation =>
+                {
+                    manifest
+                }
+                _ => {
+                    self.latch(BLOCK_EVIDENCE);
+                    return Err(StoreError::Disabled);
+                }
+            };
+            // 提交前复核删除基线:磁盘墓碑必须正是本次状态已经采纳的那一代。
+            // 否则说明另一会话(或中断的提交)推进过删除,绝不能写出更旧的
+            // 墓碑让已删内容复活。
+            let baseline_matches = matches!(
+                self.read_tombstones(&manifest),
+                Ok(Some((_, generation, _))) if generation == persist.tombstone_generation
+            );
+            if !baseline_matches {
+                self.latch(BLOCK_EVIDENCE);
+                return Err(StoreError::Disabled);
+            }
+            Some(manifest)
+        } else {
+            if evidence_present(&self.dir)? {
+                // 未加载却已有库证据:调用方状态不完整,绝不允许覆盖旧库。
+                self.latch(BLOCK_EVIDENCE);
+                return Err(StoreError::Disabled);
+            }
+            let proposed = random_store_id()?;
+            let binding = self.protector.initialize_key(proposed, 1)?;
+            persist.store_id = binding.store_id;
+            persist.key_generation = binding.key_generation;
+            persist.commit_generation = 0;
+            persist.tombstone_generation = 0;
+            persist.nonce_counter = 0;
+            persist.loaded = true;
+            None
+        };
+
+        // nonce 预算:远低于 NIST 2^32 上限前就锁定并要求换钥。
+        let base = persist.nonce_counter;
+        if base
+            .saturating_add(SEALS_PER_COMMIT)
+            .saturating_add(persist.self_test_allowance)
+            > persist.nonce_budget
+        {
+            self.latch(BLOCK_PROTECTION);
+            return Err(StoreError::Protection);
+        }
+
+        let commit_generation = persist.commit_generation.saturating_add(1);
+        let target = self.active_slot().other();
+        let store_id = persist.store_id;
+        let key_generation = persist.key_generation;
+        let ctx_base = |scope: ProtectionScope, slot: Option<Slot>, counter: u64| EnvelopeContext {
+            store_id,
+            key_generation,
+            commit_generation,
+            nonce_counter: counter,
+            scope,
+            slot,
+        };
+
+        // 先封装、后落盘:封装失败时磁盘上不会有任何半成品。
+        let mut tombstone_plain = snapshot::encode_tombstones(&state.tombstones);
+        let tombstone_sealed = match self
+            .protector
+            .seal_bound(&ctx_base(ProtectionScope::Tombstones, None, base + 1), &tombstone_plain)
+        {
+            Ok(sealed) => sealed,
+            Err(error) => {
+                zeroize(&mut tombstone_plain);
+                return Err(self.note_seal_failure(error));
+            }
+        };
+        zeroize(&mut tombstone_plain);
+
+        let mut snapshot_plain = snapshot::encode_snapshot(state);
+        let snapshot_sealed = match self.protector.seal_bound(
+            &ctx_base(ProtectionScope::Snapshot, Some(target), base + 2),
+            &snapshot_plain,
+        ) {
+            Ok(sealed) => sealed,
+            Err(error) => {
+                zeroize(&mut snapshot_plain);
+                return Err(self.note_seal_failure(error));
+            }
+        };
+        zeroize(&mut snapshot_plain);
+
+        let snapshot_len =
+            u32::try_from(snapshot_sealed.len()).map_err(|_| StoreError::Protection)?;
+        let tombstone_len = u32::try_from(tombstone_sealed.len())
+            .map_err(|_| StoreError::Protection)?;
+        let active_record = SlotRecord {
+            present: true,
+            slot: target,
+            revision: state.revision,
+            commit_generation,
+            len: snapshot_len,
+            digest: sha256::digest(&snapshot_sealed),
+        };
+        let standby_record = previous
+            .as_ref()
+            .map(|manifest| *manifest.record(target.other()))
+            .unwrap_or_else(|| SlotRecord::absent(target.other()));
+        let mut records = [SlotRecord::absent(Slot::A), SlotRecord::absent(Slot::B)];
+        records[target.index()] = active_record;
+        records[target.other().index()] = standby_record;
+
+        let manifest = Manifest {
+            store_id: persist.store_id,
+            key_generation: persist.key_generation,
+            commit_generation,
+            nonce_counter: base + 3,
+            revision: state.revision,
+            tombstone_generation: commit_generation,
+            tombstone_len,
+            tombstone_digest: sha256::digest(&tombstone_sealed),
+            tombstone_high_water: deletion_high_water(&state.tombstones),
+            tombstone_revocations: u32::try_from(state.tombstones.revoked_commits().len())
+                .unwrap_or(u32::MAX),
+            active: target,
+            records,
+        };
+        let mut manifest_plain = manifest.encode();
+        let manifest_sealed = match self.protector.seal_bound(
+            &ctx_base(ProtectionScope::Manifest, None, base + 3),
+            &manifest_plain,
+        ) {
+            Ok(sealed) => sealed,
+            Err(error) => {
+                zeroize(&mut manifest_plain);
+                return Err(self.note_seal_failure(error));
+            }
+        };
+        zeroize(&mut manifest_plain);
+
+        // ① 单调删除墓碑日志。
+        write_atomically(&self.dir.join(TOMBSTONES_FILE), &tombstone_sealed)?;
+        // ② 非当前槽快照。
+        write_atomically(&self.dir.join(target.file_name()), &snapshot_sealed)?;
+        // ③ 最后原子切换认证提交清单。
+        write_atomically(&self.dir.join(METADATA_FILE), &manifest_sealed)?;
+
+        persist.commit_generation = commit_generation;
+        persist.tombstone_generation = commit_generation;
+        persist.nonce_counter = base + 3;
+        drop(persist);
+        self.active.store(target.code(), Ordering::Release);
+        self.revision.store(state.revision.0, Ordering::Release);
+        self.writes = self.writes.saturating_add(1);
+        Ok(SaveReport {
+            slot: target,
+            revision: state.revision,
+            bytes: snapshot_sealed.len(),
+        })
+    }
+
+    fn note_seal_failure(&self, error: StoreError) -> StoreError {
+        if error.is_protection() {
+            self.protection_failed.store(true, Ordering::Release);
+            self.latch(BLOCK_PROTECTION);
+        }
+        error
+    }
+
+    fn persist_state(&self) -> std::sync::MutexGuard<'_, PersistState> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn latch(&self, kind: u8) {
+        let _ = self.blocked.compare_exchange(
+            BLOCK_NONE,
+            kind,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    fn blocked_error(&self) -> Option<StoreError> {
+        match self.blocked.load(Ordering::Acquire) {
+            BLOCK_PROTECTION => Some(StoreError::Protection),
+            BLOCK_EVIDENCE => Some(StoreError::Disabled),
+            _ => None,
+        }
+    }
+
+    fn read_manifest(
+        &self,
+        expected_store: Option<[u8; STORE_ID_LEN]>,
+    ) -> Result<Option<Manifest>, StoreError> {
+        let bytes = match bounded_read(&self.dir.join(METADATA_FILE), MANIFEST_MAX_BYTES)? {
+            Some(bytes) => bytes,
+            None => return Ok(None),
+        };
+        let expectation = EnvelopeExpectation {
+            store_id: expected_store,
+            key_generation: None,
+            scope: ProtectionScope::Manifest,
+            slot: None,
+        };
+        let opened = self
+            .protector
+            .open_bound(&expectation, &bytes)
+            .map_err(corruption)?;
+        let manifest = Manifest::decode(&opened.payload)?;
+        if opened.authenticated {
+            if opened.context.store_id != manifest.store_id {
+                return Err(StoreError::Decode);
+            }
+            if opened.context.key_generation != manifest.key_generation {
+                return Err(StoreError::Decode);
+            }
+            if opened.context.commit_generation != manifest.commit_generation {
+                return Err(StoreError::Decode);
+            }
+            if opened.context.nonce_counter != manifest.nonce_counter {
+                return Err(StoreError::Decode);
+            }
+        }
+        Ok(Some(manifest))
+    }
+
+    /// 读取认证墓碑,返回解码结果与其提交代次。
+    ///
+    /// 提交顺序是「墓碑 → 快照 → 清单」:清单切换前崩溃时,磁盘上的墓碑
+    /// 会比清单**新**。删除只增不减,所以更新的认证墓碑永远是安全的上界;
+    /// 比清单**旧**的墓碑则只可能是回滚,必须隔离。
+    fn read_tombstones(
+        &self,
+        manifest: &Manifest,
+    ) -> Result<Option<(Tombstones, u64, u64)>, StoreError> {
+        let path = self.dir.join(TOMBSTONES_FILE);
+        let bytes = match bounded_read(&path, ENVELOPE_MAX_SEALED)? {
+            Some(bytes) => bytes,
+            None => return Ok(None),
+        };
+        let expectation = EnvelopeExpectation {
+            store_id: Some(manifest.store_id),
+            key_generation: Some(manifest.key_generation),
+            scope: ProtectionScope::Tombstones,
+            slot: None,
+        };
+        let opened = self
+            .protector
+            .open_bound(&expectation, &bytes)
+            .map_err(corruption)?;
+        let generation = if opened.authenticated {
+            let generation = opened.context.commit_generation;
+            if generation < manifest.tombstone_generation {
+                // 删除基线回滚:隔离。
+                return Err(StoreError::Decode);
+            }
+            generation
+        } else {
+            manifest.tombstone_generation
+        };
+        let matches_manifest = generation == manifest.tombstone_generation;
+        if matches_manifest
+            && (bytes.len() != manifest.tombstone_len as usize
+                || sha256::digest(&bytes) != manifest.tombstone_digest)
+        {
+            return Err(StoreError::Decode);
+        }
+        let tombstones =
+            snapshot::decode_tombstones(&opened.payload).map_err(|_| StoreError::Decode)?;
+        if matches_manifest
+            && (deletion_high_water(&tombstones) != manifest.tombstone_high_water
+                || u32::try_from(tombstones.revoked_commits().len()).unwrap_or(u32::MAX)
+                    != manifest.tombstone_revocations)
+        {
+            return Err(StoreError::Decode);
+        }
+        Ok(Some((
+            tombstones,
+            generation,
+            if opened.authenticated {
+                opened.context.nonce_counter
+            } else {
+                0
+            },
+        )))
+    }
+
+    fn read_slot_file(&self, slot: Slot) -> Result<SlotFile, StoreError> {
+        Ok(
+            match bounded_read(&self.dir.join(slot.file_name()), ENVELOPE_MAX_SEALED)? {
+                Some(bytes) => SlotFile::Bytes(bytes),
+                None => SlotFile::Missing,
+            },
+        )
+    }
+
+    /// 解释一份槽文件:只有「清单声明过、长度/摘要/代次全对」才可信。
+    fn classify_slot(
+        &self,
+        slot: Slot,
+        file: Result<SlotFile, StoreError>,
+        manifest: &Manifest,
+        tombstone_generation: u64,
+        observed_counter: &mut u64,
+    ) -> Result<SlotOutcome, StoreError> {
+        let bytes = match file {
+            Ok(SlotFile::Missing) => return Ok(SlotOutcome::Missing),
+            Ok(SlotFile::Bytes(bytes)) => bytes,
+            Err(StoreError::Io) => return Err(StoreError::Io),
+            // 形状不对(目录占位/超大/非普通文件):该槽不可信。
+            Err(_) => return Ok(SlotOutcome::Corrupt),
+        };
+        let expectation = EnvelopeExpectation {
+            store_id: Some(manifest.store_id),
+            key_generation: Some(manifest.key_generation),
+            scope: ProtectionScope::Snapshot,
+            slot: Some(slot),
+        };
+        // 先解认证头:绑定含 store_id/key_generation/槽位/代次。解不开就是
+        // 该槽损坏,不是全局保护失败——预检已经证明密钥可用。
+        let record = manifest.record(slot);
+        let opened = match self.protector.open_bound(&expectation, &bytes) {
+            Ok(opened) => opened,
+            Err(_) => {
+                // 清单没声明、又解不开的槽文件:合法的提交中断只会留下
+                // 认证通过的新快照,绝不会留下坏密文。只可能是篡改/回滚。
+                return Ok(if record.present {
+                    SlotOutcome::Corrupt
+                } else {
+                    SlotOutcome::ManifestRollback
+                });
+            }
+        };
+        if opened.authenticated {
+            // 未切换清单的中断提交也占用了 nonce 预算,必须计入单调计数。
+            *observed_counter = (*observed_counter).max(opened.context.nonce_counter);
+        }
+        let generation = opened.context.commit_generation;
+        if !record.present {
+            // 清单没声明的槽文件(提交在清单切换前中断)。
+            if opened.authenticated && generation > manifest.commit_generation {
+                if generation > tombstone_generation {
+                    // 比任何已落盘墓碑都新:违反提交顺序,只可能是篡改/回滚。
+                    return Ok(SlotOutcome::ManifestRollback);
+                }
+                // 墓碑已覆盖该代的全部删除:忽略这份未切换清单的快照,
+                // 由更新的墓碑保证不复活已删内容。
+                return Ok(SlotOutcome::Corrupt);
+            }
+            return Ok(SlotOutcome::Corrupt);
+        }
+        if opened.authenticated && generation > manifest.commit_generation {
+            // 声明过的槽比清单新:清单被回滚。
+            return Ok(SlotOutcome::ManifestRollback);
+        }
+        if bytes.len() != record.len as usize || sha256::digest(&bytes) != record.digest {
+            return Ok(SlotOutcome::Corrupt);
+        }
+        if opened.authenticated && generation != record.commit_generation {
+            return Ok(SlotOutcome::Corrupt);
+        }
+        let decoded =
+            snapshot::decode_snapshot(&opened.payload).map_err(|_| StoreError::Decode)?;
+        let state = decoded.into_state();
+        if state.revision != record.revision {
+            return Ok(SlotOutcome::Corrupt);
+        }
+        Ok(SlotOutcome::Verified(state))
+    }
+}
+
+/// 槽文件内容。
+enum SlotFile {
+    Missing,
+    Bytes(Vec<u8>),
+}
+
+/// 读槽结果。区分「损坏可回退」「清单被回滚(隔离)」与「读取失败」。
+enum SlotOutcome {
+    Verified(ConsolidatorState),
+    Corrupt,
+    ManifestRollback,
+    Missing,
+    Unreadable,
+}
+
+/// 加载失败:降级原因 + 锁存类别。
+struct LoadFailure {
+    degraded: DegradedReason,
+    latch: u8,
+}
+
+impl LoadFailure {
+    fn protection() -> Self {
+        Self {
+            degraded: DegradedReason::ProtectionUnavailable,
+            latch: BLOCK_PROTECTION,
+        }
+    }
+
+    fn unreadable() -> Self {
+        Self {
+            degraded: DegradedReason::StorageUnreadable,
+            latch: BLOCK_EVIDENCE,
+        }
+    }
+
+    fn manifest() -> Self {
+        Self {
+            degraded: DegradedReason::CommitManifestInvalid,
+            latch: BLOCK_EVIDENCE,
+        }
+    }
+}
+
+/// 把 AEAD 拒绝折叠成「工件损坏」:预检已证明密钥可用,单文件认证失败
+/// 只说明这一份文件坏了(或被篡改),不是全局保护层不可用。
+fn corruption(error: StoreError) -> StoreError {
+    match error {
+        StoreError::Io => StoreError::Io,
+        _ => StoreError::Decode,
+    }
+}
+
+fn empty_report(degraded: Option<DegradedReason>) -> LoadReport {
+    LoadReport {
+        state: ConsolidatorState::default(),
+        slot: None,
+        revision: MemoryRevision(0),
+        recovery: None,
+        degraded,
+        tombstones_loaded: false,
+    }
+}
+
+/// 一个槽位在认证提交清单里的记录。
+#[derive(Clone, Copy, Debug)]
+struct SlotRecord {
+    present: bool,
+    slot: Slot,
+    revision: MemoryRevision,
+    commit_generation: u64,
+    len: u32,
+    digest: [u8; DIGEST_LEN],
+}
+
+impl SlotRecord {
+    fn absent(slot: Slot) -> Self {
+        Self {
+            present: false,
+            slot,
+            revision: MemoryRevision(0),
+            commit_generation: 0,
+            len: 0,
+            digest: [0u8; DIGEST_LEN],
+        }
+    }
+}
+
+/// 认证提交清单:钉住双槽与删除基线的新鲜性。
+#[derive(Clone, Debug)]
+struct Manifest {
+    store_id: [u8; STORE_ID_LEN],
+    key_generation: u64,
+    commit_generation: u64,
+    nonce_counter: u64,
+    revision: MemoryRevision,
+    tombstone_generation: u64,
+    tombstone_len: u32,
+    tombstone_digest: [u8; DIGEST_LEN],
+    tombstone_high_water: u64,
+    tombstone_revocations: u32,
+    active: Slot,
+    records: [SlotRecord; 2],
+}
+
+impl Manifest {
+    fn record(&self, slot: Slot) -> &SlotRecord {
+        &self.records[slot.index()]
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(256);
+        bytes.extend_from_slice(&MANIFEST_MAGIC);
+        bytes.extend_from_slice(&MANIFEST_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&self.store_id);
+        bytes.extend_from_slice(&self.key_generation.to_le_bytes());
+        bytes.extend_from_slice(&self.commit_generation.to_le_bytes());
+        bytes.extend_from_slice(&self.nonce_counter.to_le_bytes());
+        bytes.extend_from_slice(&self.revision.0.to_le_bytes());
+        bytes.extend_from_slice(&self.tombstone_generation.to_le_bytes());
+        bytes.extend_from_slice(&self.tombstone_len.to_le_bytes());
+        bytes.extend_from_slice(&self.tombstone_digest);
+        bytes.extend_from_slice(&self.tombstone_high_water.to_le_bytes());
+        bytes.extend_from_slice(&self.tombstone_revocations.to_le_bytes());
+        bytes.push(self.active.code());
+        bytes.push(0);
+        for record in &self.records {
+            bytes.push(u8::from(record.present));
+            bytes.push(record.slot.code());
+            bytes.extend_from_slice(&0u16.to_le_bytes());
+            bytes.extend_from_slice(&record.revision.0.to_le_bytes());
+            bytes.extend_from_slice(&record.commit_generation.to_le_bytes());
+            bytes.extend_from_slice(&record.len.to_le_bytes());
+            bytes.extend_from_slice(&record.digest);
+        }
+        let checksum = snapshot::checksum64(&bytes);
+        bytes.extend_from_slice(&checksum.to_le_bytes());
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, StoreError> {
+        if bytes.len() < 8 + 2 + 2 + 16 + 8 + 8 + 8 + 8 + 8 + 4 + DIGEST_LEN + 8 + 4 + 2 + 2 * 56 + 8
+        {
+            return Err(StoreError::Decode);
+        }
+        if bytes[..8] != MANIFEST_MAGIC {
+            return Err(StoreError::Decode);
+        }
+        if u16::from_le_bytes([bytes[8], bytes[9]]) != MANIFEST_VERSION {
+            return Err(StoreError::Decode);
+        }
+        if u16::from_le_bytes([bytes[10], bytes[11]]) != 0 {
+            return Err(StoreError::Decode);
+        }
+        let body = &bytes[..bytes.len() - 8];
+        let checksum = u64::from_le_bytes(
+            bytes[bytes.len() - 8..]
+                .try_into()
+                .map_err(|_| StoreError::Decode)?,
+        );
+        if snapshot::checksum64(body) != checksum {
+            return Err(StoreError::Decode);
+        }
+        let mut cursor = Cursor::new(body);
+        cursor.skip(12)?;
+        let mut store_id = [0u8; STORE_ID_LEN];
+        store_id.copy_from_slice(cursor.take(STORE_ID_LEN)?);
+        let key_generation = cursor.u64()?;
+        let commit_generation = cursor.u64()?;
+        let nonce_counter = cursor.u64()?;
+        let revision = MemoryRevision(cursor.u64()?);
+        let tombstone_generation = cursor.u64()?;
+        let tombstone_len = cursor.u32()?;
+        let mut tombstone_digest = [0u8; DIGEST_LEN];
+        tombstone_digest.copy_from_slice(cursor.take(DIGEST_LEN)?);
+        let tombstone_high_water = cursor.u64()?;
+        let tombstone_revocations = cursor.u32()?;
+        let active = Slot::from_code(cursor.u8()?).ok_or(StoreError::Decode)?;
+        if cursor.u8()? != 0 {
+            return Err(StoreError::Decode);
+        }
+        let mut records = [SlotRecord::absent(Slot::A), SlotRecord::absent(Slot::B)];
+        for index in 0..2 {
+            let present = match cursor.u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(StoreError::Decode),
+            };
+            let slot = Slot::from_code(cursor.u8()?).ok_or(StoreError::Decode)?;
+            if cursor.u16()? != 0 {
+                return Err(StoreError::Decode);
+            }
+            let revision = MemoryRevision(cursor.u64()?);
+            let commit_generation = cursor.u64()?;
+            let len = cursor.u32()?;
+            let mut digest = [0u8; DIGEST_LEN];
+            digest.copy_from_slice(cursor.take(DIGEST_LEN)?);
+            if slot.index() != index {
+                return Err(StoreError::Decode);
+            }
+            records[index] = SlotRecord {
+                present,
+                slot,
+                revision,
+                commit_generation,
+                len,
+                digest,
+            };
+        }
+        if !cursor.is_empty() {
+            return Err(StoreError::Decode);
+        }
+        if key_generation == 0 || commit_generation == 0 {
+            return Err(StoreError::Decode);
+        }
+        if tombstone_generation != commit_generation {
+            return Err(StoreError::Decode);
+        }
+        if !records[active.index()].present {
+            return Err(StoreError::Decode);
+        }
+        Ok(Self {
+            store_id,
+            key_generation,
+            commit_generation,
+            nonce_counter,
+            revision,
+            tombstone_generation,
+            tombstone_len,
+            tombstone_digest,
+            tombstone_high_water,
+            tombstone_revocations,
+            active,
+            records,
+        })
+    }
+}
+
+impl SlotRecord {
+    const ENCODED_LEN: usize = 1 + 1 + 2 + 8 + 8 + 4 + DIGEST_LEN;
+}
+
+/// 删除高水位:墓碑里出现过的最大删除水位线与清空代次。
+fn deletion_high_water(tombstones: &Tombstones) -> u64 {
+    let mut high = tombstones.clear_epoch();
+    for words in tombstones.deleted_words().values() {
+        for &watermark in words.values() {
+            high = high.max(watermark);
+        }
+    }
+    for &watermark in tombstones.deleted_scopes().values() {
+        high = high.max(watermark);
+    }
+    high
+}
+
+/// 越界读取即拒绝的游标。
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+impl<'a> Cursor<'a> {
+    const fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, position: 0 }
+    }
+
+    fn take(&mut self, len: usize) -> Result<&'a [u8], StoreError> {
+        let end = self.position.checked_add(len).ok_or(StoreError::Decode)?;
+        let slice = self.bytes.get(self.position..end).ok_or(StoreError::Decode)?;
+        self.position = end;
+        Ok(slice)
+    }
+
+    fn skip(&mut self, len: usize) -> Result<(), StoreError> {
+        self.take(len).map(|_| ())
+    }
+
+    fn u8(&mut self) -> Result<u8, StoreError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, StoreError> {
+        Ok(u16::from_le_bytes(
+            self.take(2)?.try_into().map_err(|_| StoreError::Decode)?,
+        ))
+    }
+
+    fn u32(&mut self) -> Result<u32, StoreError> {
+        Ok(u32::from_le_bytes(
+            self.take(4)?.try_into().map_err(|_| StoreError::Decode)?,
+        ))
+    }
+
+    fn u64(&mut self) -> Result<u64, StoreError> {
+        Ok(u64::from_le_bytes(
+            self.take(8)?.try_into().map_err(|_| StoreError::Decode)?,
+        ))
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.position == self.bytes.len()
+    }
+}
+
+const _: () = assert!(SlotRecord::ENCODED_LEN == 56);
+
+/// 用同目录独立临时文件写完、同步,再原子替换目标文件,并按长度回读校验。
+///
+/// 传进来的是已经封装好的字节;临时文件里不会出现明文记忆。
+fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|_| StoreError::Io)?;
+    temp.write_all(bytes).map_err(|_| StoreError::Io)?;
+    temp.as_file().sync_all().map_err(|_| StoreError::Io)?;
+    temp.persist(path).map_err(|_| StoreError::Io)?;
+    #[cfg(unix)]
+    if let Ok(handle) = File::open(dir) {
+        let _ = handle.sync_all();
+    }
+    verify_on_disk(path, bytes)
+}
+
+/// 回读校验:写入并改名之后,磁盘上的内容必须与刚写的字节完全一致。
+fn verify_on_disk(path: &Path, expected: &[u8]) -> Result<(), StoreError> {
+    let file = File::open(path).map_err(|_| StoreError::Io)?;
+    let mut buffer = Vec::with_capacity(expected.len());
+    let read = file
+        .take(expected.len() as u64 + 1)
+        .read_to_end(&mut buffer)
+        .map_err(|_| StoreError::Io)?;
+    if read != expected.len() || buffer != expected {
+        return Err(StoreError::Io);
+    }
+    Ok(())
+}
+
+/// 有界读取:先看元数据长度,超限直接拒绝,绝不先无界分配再验头。
+///
+/// 只把**明确的 `NotFound`** 当缺失;权限拒绝/介质错误一律返回错误。
+fn bounded_read(path: &Path, max: usize) -> Result<Option<Vec<u8>>, StoreError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(StoreError::Io),
+    };
+    // 符号链接、重解析点替身、目录占位都不是合法的库文件。
+    if !meta.file_type().is_file() {
+        return Err(StoreError::Decode);
+    }
+    if meta.len() > max as u64 {
+        return Err(StoreError::Decode);
+    }
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(StoreError::Io),
+    };
+    let hint = usize::try_from(meta.len()).map_err(|_| StoreError::Decode)?;
+    let mut buffer = Vec::with_capacity(hint);
+    let read = file
+        .take(max as u64 + 1)
+        .read_to_end(&mut buffer)
+        .map_err(|_| StoreError::Io)?;
+    if read > max {
+        return Err(StoreError::Decode);
+    }
+    Ok(Some(buffer))
+}
+
+/// 目录里是否已有任何**库证据**。
+///
+/// 只认清单、槽与墓碑:单独一份尚未配上任何提交的主密钥(首建中途崩溃)
+/// 不含任何个人记忆,可以安全地重新配对,不必把新用户永久锁死。
+/// 读取失败(权限/介质)一律按「有证据」处理:无法证明是空库时绝不当新库。
+fn evidence_present(dir: &Path) -> Result<bool, StoreError> {
+    for name in [
+        METADATA_FILE,
+        SNAPSHOT_A_FILE,
+        SNAPSHOT_B_FILE,
+        TOMBSTONES_FILE,
+    ] {
+        match fs::symlink_metadata(dir.join(name)) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(_) => return Err(StoreError::Io),
+        }
+    }
+    Ok(false)
+}
+
+/// 跨会话排他写锁(整文件 OS 锁),句柄关闭即释放。
+struct LockGuard {
+    file: File,
+}
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn acquire_write_lock(dir: &Path) -> Result<LockGuard, StoreError> {
+    let path = dir.join(LOCK_FILE);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|_| StoreError::Io)?;
+    match file.try_lock() {
+        Ok(()) => Ok(LockGuard { file }),
+        Err(std::fs::TryLockError::WouldBlock) => Err(StoreError::Locked),
+        Err(std::fs::TryLockError::Error(_)) => Err(StoreError::Io),
+    }
+}
+
+fn random_store_id() -> Result<[u8; STORE_ID_LEN], StoreError> {
+    let mut id = [0u8; STORE_ID_LEN];
+    sys::random_bytes(&mut id)?;
+    // 全零标识会让「未初始化」与真实标识混淆,直接拒绝。
+    if id.iter().all(|&byte| byte == 0) {
+        return Err(StoreError::Protection);
+    }
+    Ok(id)
+}
+
+/// 可靠擦除:`write_volatile` + 编译器栅栏,不接受被优化掉。
+fn zeroize(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+/// 新建受保护文件的结果。
+///
+/// Windows 生产路径用它区分「创建成功」与「已存在(绝不覆盖)」;非 Windows
+/// 只在测试里驱动 create-only 语义,因此允许在纯 Linux 构建中暂时未用。
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CreateOutcome {
+    Created,
+    Exists,
+}
+
+/// 平台文件系统原语。
+mod sys {
+    #[cfg(windows)]
+    pub(super) use windows_impl::*;
+    #[cfg(not(windows))]
+    pub(super) use portable_impl::*;
+
+    #[cfg(windows)]
+    mod windows_impl {
+        use std::fs::File;
+        use std::io::Write;
+        use std::mem::size_of;
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::FromRawHandle;
+        use std::path::Path;
+
+        use windows::Win32::Foundation::{ERROR_FILE_EXISTS, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree};
+        use windows::Win32::Security::Authorization::{
+            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+        };
+        use windows::Win32::Security::{
+            ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+            DACL_SECURITY_INFORMATION, GetAclInformation, GetAce, GetLengthSid,
+            GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+            GetTokenInformation, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+            PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED, TOKEN_QUERY,
+            TOKEN_USER, TokenUser,
+        };
+        use windows::Win32::Storage::FileSystem::{
+            CreateDirectoryW, CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_MODE, GetFileAttributesW,
+            INVALID_FILE_ATTRIBUTES,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        use windows::core::PCWSTR;
+
+        use crate::memory_store::{CreateOutcome, StoreError};
+
+        /// `FILE_ALL_ACCESS`:受保护 DACL 里给用户与 SYSTEM 的完整权限。
+        const FILE_ALL_ACCESS: u32 = 0x001f_01ff;
+        /// `ACCESS_ALLOWED_ACE_TYPE`。
+        const ACCESS_ALLOWED: u8 = 0;
+        /// `OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE`:目录 ACE 必须可继承。
+        const INHERIT_CHILDREN: u8 = 0x02 | 0x04;
+        /// Windows SID 长度上限(含将来扩展)。
+        const MAX_SID_BYTES: usize = 68;
+        /// `LOCAL_SYSTEM` 的字符串形式。
+        const SYSTEM_SID: &str = "S-1-5-18";
+
+        fn wide(path: &Path) -> Result<Vec<u16>, StoreError> {
+            let mut units: Vec<u16> = path.as_os_str().encode_wide().collect();
+            if units.is_empty() || units.contains(&0) {
+                return Err(StoreError::Protection);
+            }
+            units.push(0);
+            Ok(units)
+        }
+
+        /// 当前进程实际用户 SID(及其字符串形式)。
+        struct CurrentUser {
+            sid: Vec<u64>,
+            sid_string: String,
+        }
+
+        impl CurrentUser {
+            fn psid(&self) -> PSID {
+                PSID(self.sid.as_ptr().cast_mut().cast())
+            }
+        }
+
+        fn current_user() -> Result<CurrentUser, StoreError> {
+            let mut token = HANDLE::default();
+            unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+                .map_err(|_| StoreError::Protection)?;
+            let token = HandleGuard(token);
+
+            let mut needed = 0u32;
+            let _ = unsafe {
+                GetTokenInformation(token.0, TokenUser, None, 0, &mut needed)
+            };
+            if needed == 0 || needed as usize > 4096 {
+                return Err(StoreError::Protection);
+            }
+            // u64 缓冲保证 TOKEN_USER / SID 的对齐。
+            let mut buffer = vec![0u64; (needed as usize).div_ceil(size_of::<u64>())];
+            unsafe {
+                GetTokenInformation(
+                    token.0,
+                    TokenUser,
+                    Some(buffer.as_mut_ptr().cast()),
+                    needed,
+                    &mut needed,
+                )
+            }
+            .map_err(|_| StoreError::Protection)?;
+            let sid = unsafe { (*(buffer.as_ptr() as *const TOKEN_USER)).User.Sid };
+            if sid.0.is_null() {
+                return Err(StoreError::Protection);
+            }
+            let sid_len = unsafe { GetLengthSid(sid) } as usize;
+            if sid_len == 0 || sid_len > MAX_SID_BYTES {
+                return Err(StoreError::Protection);
+            }
+            let mut copy = vec![0u64; sid_len.div_ceil(size_of::<u64>())];
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    sid.0 as *const u8,
+                    copy.as_mut_ptr().cast::<u8>(),
+                    sid_len,
+                )
+            };
+            let sid_string = sid_to_string(sid)?;
+            Ok(CurrentUser {
+                sid: copy,
+                sid_string,
+            })
+        }
+
+        fn sid_to_string(sid: PSID) -> Result<String, StoreError> {
+            let mut out = windows::core::PWSTR::null();
+            unsafe { ConvertSidToStringSidW(sid, &mut out) }
+                .map_err(|_| StoreError::Protection)?;
+            let text = unsafe { out.to_string() }.map_err(|_| StoreError::Protection);
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(out.0.cast())));
+            }
+            text
+        }
+
+        /// 用 SDDL 构造受保护安全描述符(`D:P` 真正阻断继承)。
+        fn security_descriptor(sddl: &str) -> Result<OwnedDescriptor, StoreError> {
+            let units: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut descriptor = PSECURITY_DESCRIPTOR::default();
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    PCWSTR(units.as_ptr()),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    None,
+                )
+            }
+            .map_err(|_| StoreError::Protection)?;
+            Ok(OwnedDescriptor(descriptor))
+        }
+
+        struct OwnedDescriptor(PSECURITY_DESCRIPTOR);
+
+        impl Drop for OwnedDescriptor {
+            fn drop(&mut self) {
+                if !self.0.0.is_null() {
+                    unsafe {
+                        let _ = LocalFree(Some(HLOCAL(self.0.0)));
+                    }
+                }
+            }
+        }
+
+        struct HandleGuard(HANDLE);
+
+        impl Drop for HandleGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = windows::Win32::Foundation::CloseHandle(self.0);
+                }
+            }
+        }
+
+        fn directory_sddl(user: &CurrentUser) -> String {
+            format!(
+                "O:{sid}G:SYD:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)",
+                sid = user.sid_string
+            )
+        }
+
+        fn file_sddl(user: &CurrentUser) -> String {
+            format!(
+                "O:{sid}G:SYD:P(A;;FA;;;{sid})(A;;FA;;;SY)",
+                sid = user.sid_string
+            )
+        }
+
+        fn security_attributes(descriptor: &OwnedDescriptor) -> SECURITY_ATTRIBUTES {
+            SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: descriptor.0.0,
+                bInheritHandle: windows::core::BOOL(0),
+            }
+        }
+
+        /// 创建或确认「仅当前用户 + SYSTEM」的受保护目录。
+        pub(in crate::memory_store) fn ensure_dir(path: &Path) -> Result<(), StoreError> {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|_| StoreError::Io)?;
+            }
+            let user = current_user()?;
+            let descriptor = security_descriptor(&directory_sddl(&user))?;
+            let attributes = security_attributes(&descriptor);
+            let units = wide(path)?;
+            let created = unsafe { CreateDirectoryW(PCWSTR(units.as_ptr()), Some(&attributes)) };
+            if created.is_err() {
+                let meta = std::fs::symlink_metadata(path).map_err(|_| StoreError::Io)?;
+                if !meta.is_dir() {
+                    return Err(StoreError::Protection);
+                }
+                verify_not_reparse(&units)?;
+            }
+            // 已存在(或刚创建)都重新落一遍受保护 DACL,并核验有效 ACL。
+            apply_protected_dacl(path, &user, &descriptor)?;
+            verify_protected(path, &user, true)
+        }
+
+        /// create-only 原子创建受保护文件:目标已存在时绝不覆盖。
+        pub(in crate::memory_store) fn create_new_file(
+            path: &Path,
+            bytes: &[u8],
+        ) -> Result<CreateOutcome, StoreError> {
+            let user = current_user()?;
+            let descriptor = security_descriptor(&file_sddl(&user))?;
+            let attributes = security_attributes(&descriptor);
+            let units = wide(path)?;
+            let handle = match unsafe {
+                CreateFileW(
+                    PCWSTR(units.as_ptr()),
+                    GENERIC_WRITE.0,
+                    FILE_SHARE_MODE(0),
+                    Some(&attributes),
+                    CREATE_NEW,
+                    FILE_ATTRIBUTE_NORMAL,
+                    None,
+                )
+            } {
+                Ok(handle) => handle,
+                Err(error) => {
+                    let code = (error.code().0 & 0xffff) as u32;
+                    if code == ERROR_FILE_EXISTS.0 || code == 183 {
+                        return Ok(CreateOutcome::Exists);
+                    }
+                    return Err(StoreError::Io);
+                }
+            };
+            let written = (|| {
+                let mut file = unsafe { File::from_raw_handle(handle.0 as _) };
+                file.write_all(bytes).map_err(|_| StoreError::Io)?;
+                file.sync_all().map_err(|_| StoreError::Io)
+            })();
+            if let Err(error) = written {
+                // 半成品绝不能留下:删除后让下一次启动重新建钥。
+                let _ = std::fs::remove_file(path);
+                return Err(error);
+            }
+            if let Err(error) = verify_protected(path, &user, false) {
+                let _ = std::fs::remove_file(path);
+                return Err(error);
+            }
+            Ok(CreateOutcome::Created)
+        }
+
+        /// 用不受限 RNG(系统首选)填充随机字节。
+        pub(in crate::memory_store) fn random_bytes(dst: &mut [u8]) -> Result<(), StoreError> {
+            unsafe {
+                windows::Win32::Security::Cryptography::BCryptGenRandom(
+                    None,
+                    dst,
+                    windows::Win32::Security::Cryptography::BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+                )
+            }
+            .ok()
+            .map_err(|_| StoreError::Protection)
+        }
+
+        fn verify_not_reparse(units: &[u16]) -> Result<(), StoreError> {
+            let attributes = unsafe { GetFileAttributesW(PCWSTR(units.as_ptr())) };
+            if attributes == INVALID_FILE_ATTRIBUTES
+                || attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+            {
+                return Err(StoreError::Protection);
+            }
+            Ok(())
+        }
+
+        fn apply_protected_dacl(
+            path: &Path,
+            user: &CurrentUser,
+            descriptor: &OwnedDescriptor,
+        ) -> Result<(), StoreError> {
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            let mut present = windows::core::BOOL(0);
+            let mut defaulted = windows::core::BOOL(0);
+            unsafe {
+                GetSecurityDescriptorDacl(
+                    descriptor.0,
+                    &mut present,
+                    &mut dacl,
+                    &mut defaulted,
+                )
+            }
+            .map_err(|_| StoreError::Protection)?;
+            if !present.as_bool() || dacl.is_null() || defaulted.as_bool() {
+                return Err(StoreError::Protection);
+            }
+            let units = wide(path)?;
+            let status = unsafe {
+                windows::Win32::Security::Authorization::SetNamedSecurityInfoW(
+                    PCWSTR(units.as_ptr()),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION
+                        | PROTECTED_DACL_SECURITY_INFORMATION
+                        | OWNER_SECURITY_INFORMATION,
+                    Some(user.psid()),
+                    None,
+                    Some(dacl),
+                    None,
+                )
+            };
+            if status.is_err() {
+                return Err(StoreError::Protection);
+            }
+            Ok(())
+        }
+
+        /// 句柄级核验:所有者必须是当前用户、DACL 必须阻断继承、且只有
+        /// 用户与 SYSTEM 两个允许 ACE。
+        fn verify_protected(
+            path: &Path,
+            user: &CurrentUser,
+            directory: bool,
+        ) -> Result<(), StoreError> {
+            let units = wide(path)?;
+            verify_not_reparse(&units)?;
+            let mut owner = PSID::default();
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            let mut descriptor = PSECURITY_DESCRIPTOR::default();
+            let status = unsafe {
+                GetNamedSecurityInfoW(
+                    PCWSTR(units.as_ptr()),
+                    SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                    Some(&mut owner),
+                    None,
+                    Some(&mut dacl),
+                    None,
+                    &mut descriptor,
+                )
+            };
+            if status.is_err() || descriptor.0.is_null() || owner.0.is_null() || dacl.is_null() {
+                return Err(StoreError::Protection);
+            }
+            let descriptor = NamedDescriptor(descriptor);
+            unsafe { windows::Win32::Security::EqualSid(owner, user.psid()) }
+                .map_err(|_| StoreError::Protection)?;
+
+            let mut control = 0u16;
+            let mut revision = 0u32;
+            unsafe {
+                GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision)
+            }
+            .map_err(|_| StoreError::Protection)?;
+            if control & SE_DACL_PROTECTED.0 == 0 {
+                return Err(StoreError::Protection);
+            }
+
+            let mut size = ACL_SIZE_INFORMATION::default();
+            unsafe {
+                GetAclInformation(
+                    dacl,
+                    (&mut size as *mut ACL_SIZE_INFORMATION).cast(),
+                    size_of::<ACL_SIZE_INFORMATION>() as u32,
+                    AclSizeInformation,
+                )
+            }
+            .map_err(|_| StoreError::Protection)?;
+            if size.AceCount != 2 {
+                return Err(StoreError::Protection);
+            }
+            let mut saw_user = false;
+            let mut saw_system = false;
+            for index in 0..size.AceCount {
+                let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
+                unsafe { GetAce(dacl, index, &mut ace) }.map_err(|_| StoreError::Protection)?;
+                if ace.is_null() {
+                    return Err(StoreError::Protection);
+                }
+                let ace = unsafe { &*(ace as *const ACCESS_ALLOWED_ACE) };
+                if ace.Header.AceType != ACCESS_ALLOWED
+                    || ace.Mask & FILE_ALL_ACCESS != FILE_ALL_ACCESS
+                {
+                    return Err(StoreError::Protection);
+                }
+                // 目录 ACE 必须可继承给子对象;文件 ACE 不得再往下继承。
+                let inheritable = ace.Header.AceFlags & INHERIT_CHILDREN == INHERIT_CHILDREN;
+                if inheritable != directory {
+                    return Err(StoreError::Protection);
+                }
+                let sid = PSID((&ace.SidStart as *const u32).cast_mut().cast());
+                let text = sid_to_string(sid)?;
+                if text == user.sid_string {
+                    saw_user = true;
+                } else if text == SYSTEM_SID {
+                    saw_system = true;
+                } else {
+                    return Err(StoreError::Protection);
+                }
+            }
+            if !saw_user || !saw_system {
+                return Err(StoreError::Protection);
+            }
+            Ok(())
+        }
+
+        struct NamedDescriptor(PSECURITY_DESCRIPTOR);
+
+        impl Drop for NamedDescriptor {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = LocalFree(Some(HLOCAL(self.0.0)));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    mod portable_impl {
+        use std::fs::{File, OpenOptions};
+        use std::io::{Read, Write};
+        use std::path::Path;
+
+        use crate::memory_store::{CreateOutcome, StoreError};
+
+        pub(in crate::memory_store) fn ensure_dir(path: &Path) -> Result<(), StoreError> {
+            std::fs::create_dir_all(path).map_err(|_| StoreError::Io)
+        }
+
+        #[allow(dead_code)]
+        pub(in crate::memory_store) fn create_new_file(
+            path: &Path,
+            bytes: &[u8],
+        ) -> Result<CreateOutcome, StoreError> {
+            let mut file = match OpenOptions::new().write(true).create_new(true).open(path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Ok(CreateOutcome::Exists);
+                }
+                Err(_) => return Err(StoreError::Io),
+            };
+            file.write_all(bytes).map_err(|_| StoreError::Io)?;
+            file.sync_all().map_err(|_| StoreError::Io)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            }
+            Ok(CreateOutcome::Created)
+        }
+
+        pub(in crate::memory_store) fn random_bytes(dst: &mut [u8]) -> Result<(), StoreError> {
+            #[cfg(unix)]
+            {
+                let mut file = File::open("/dev/urandom").map_err(|_| StoreError::Protection)?;
+                file.read_exact(dst).map_err(|_| StoreError::Protection)?;
+                return Ok(());
+            }
+            #[cfg(not(unix))]
+            {
+                // 非 Windows 非 Unix 只用于本地验证:用时钟与地址混合,明确
+                // 不构成密码学随机源。
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                std::time::SystemTime::now().hash(&mut hasher);
+                std::process::id().hash(&mut hasher);
+                dst.as_ptr().hash(&mut hasher);
+                let mut state = hasher.finish() | 1;
+                for byte in dst.iter_mut() {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    *byte = state as u8;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// SHA-256(一次性摘要)。只用于把密文钉进认证提交清单,不用于口令派生。
+mod sha256 {
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+
+    pub(super) fn digest(data: &[u8]) -> [u8; 32] {
+        let mut state: [u32; 8] = [
+            0x6a09_e667,
+            0xbb67_ae85,
+            0x3c6e_f372,
+            0xa54f_f53a,
+            0x510e_527f,
+            0x9b05_688c,
+            0x1f83_d9ab,
+            0x5be0_cd19,
+        ];
+        let bit_len = (data.len() as u64).wrapping_mul(8);
+        let mut padded = Vec::with_capacity(data.len() + 72);
+        padded.extend_from_slice(data);
+        padded.push(0x80);
+        while padded.len() % 64 != 56 {
+            padded.push(0);
+        }
+        padded.extend_from_slice(&bit_len.to_be_bytes());
+
+        for chunk in padded.chunks_exact(64) {
+            let mut w = [0u32; 64];
+            for (index, word) in chunk.chunks_exact(4).enumerate() {
+                w[index] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+            }
+            for index in 16..64 {
+                let s0 = w[index - 15].rotate_right(7)
+                    ^ w[index - 15].rotate_right(18)
+                    ^ (w[index - 15] >> 3);
+                let s1 = w[index - 2].rotate_right(17)
+                    ^ w[index - 2].rotate_right(19)
+                    ^ (w[index - 2] >> 10);
+                w[index] = w[index - 16]
+                    .wrapping_add(s0)
+                    .wrapping_add(w[index - 7])
+                    .wrapping_add(s1);
+            }
+            let mut a = state;
+            for index in 0..64 {
+                let s1 = a[4].rotate_right(6) ^ a[4].rotate_right(11) ^ a[4].rotate_right(25);
+                let ch = (a[4] & a[5]) ^ (!a[4] & a[6]);
+                let temp1 = a[7]
+                    .wrapping_add(s1)
+                    .wrapping_add(ch)
+                    .wrapping_add(K[index])
+                    .wrapping_add(w[index]);
+                let s0 = a[0].rotate_right(2) ^ a[0].rotate_right(13) ^ a[0].rotate_right(22);
+                let maj = (a[0] & a[1]) ^ (a[0] & a[2]) ^ (a[1] & a[2]);
+                let temp2 = s0.wrapping_add(maj);
+                a[7] = a[6];
+                a[6] = a[5];
+                a[5] = a[4];
+                a[4] = a[3].wrapping_add(temp1);
+                a[3] = a[2];
+                a[2] = a[1];
+                a[1] = a[0];
+                a[0] = temp1.wrapping_add(temp2);
+            }
+            for index in 0..8 {
+                state[index] = state[index].wrapping_add(a[index]);
+            }
+        }
+
+        let mut out = [0u8; 32];
+        for (index, word) in state.iter().enumerate() {
+            out[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+/// DPAPI 保护器的密钥状态机。
+#[cfg(windows)]
+enum DpapiKeySlot {
+    Unloaded,
+    Ready(dpapi::MasterKey, KeyBinding),
+    Missing,
+    Failed(StoreError),
+}
+
+/// 测试替身:确定性认证加密,**不提供密码学强度**。
+///
+/// 只用来在 Linux 上验证信封/篡改拒绝/作用域绑定/绑定上下文/零明文落盘等
+/// 行为;Windows 生产路径使用 CNG AES-256-GCM。
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    use super::{
+        AeadCipher, ENVELOPE_NONCE_LEN, ENVELOPE_TAG_LEN, EnvelopeProtector, PayloadProtector,
+        ProtectionScope, StoreError,
+    };
+
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    fn mix(seed: u64, bytes: &[u8]) -> u64 {
+        bytes.iter().fold(seed, |state, &byte| {
+            (state ^ u64::from(byte)).wrapping_mul(FNV_PRIME)
+        })
+    }
+
+    /// 固定密钥的确定性测试原语;nonce 由进程内计数器生成。
+    pub(crate) struct TestAead {
+        key: [u8; 32],
+        counter: AtomicU64,
+    }
+
+    impl TestAead {
+        pub(crate) fn new(key: [u8; 32]) -> Self {
+            Self {
+                key,
+                counter: AtomicU64::new(0),
+            }
+        }
+
+        fn stream(&self, nonce: &[u8], len: usize) -> Vec<u8> {
+            let seed = mix(FNV_OFFSET, &self.key) ^ mix(FNV_OFFSET, nonce);
+            let mut out = Vec::with_capacity(len);
+            let mut block = 0u64;
+            while out.len() < len {
+                let word = mix(seed, &block.to_le_bytes()).to_le_bytes();
+                let take = (len - out.len()).min(word.len());
+                out.extend_from_slice(&word[..take]);
+                block = block.wrapping_add(1);
+            }
+            out
+        }
+
+        fn tag(&self, nonce: &[u8], aad: &[u8], ciphertext: &[u8]) -> [u8; ENVELOPE_TAG_LEN] {
+            let seed = mix(FNV_OFFSET, &self.key) ^ mix(FNV_OFFSET, nonce);
+            let first = mix(seed, aad);
+            let second = mix(first, ciphertext);
+            let mut tag = [0u8; ENVELOPE_TAG_LEN];
+            tag[..8].copy_from_slice(&first.to_le_bytes());
+            tag[8..].copy_from_slice(&second.to_le_bytes());
+            tag
+        }
+    }
+
+    impl AeadCipher for TestAead {
+        fn random_nonce(&self, nonce: &mut [u8]) -> Result<(), StoreError> {
+            if nonce.len() != ENVELOPE_NONCE_LEN {
+                return Err(StoreError::Protection);
+            }
+            let counter = self.counter.fetch_add(1, Ordering::Relaxed).to_le_bytes();
+            nonce[..8].copy_from_slice(&counter);
+            nonce[8..].copy_from_slice(&self.key[..4]);
+            Ok(())
+        }
+
+        fn seal(
+            &self,
+            nonce: &[u8],
+            aad: &[u8],
+            plaintext: &[u8],
+        ) -> Result<(Vec<u8>, Vec<u8>), StoreError> {
+            let key_stream = self.stream(nonce, plaintext.len());
+            let ciphertext: Vec<u8> = plaintext
+                .iter()
+                .zip(key_stream)
+                .map(|(byte, key)| byte ^ key)
+                .collect();
+            let tag = self.tag(nonce, aad, &ciphertext);
+            Ok((ciphertext, tag.to_vec()))
+        }
+
+        fn open(
+            &self,
+            nonce: &[u8],
+            aad: &[u8],
+            ciphertext: &[u8],
+            tag: &[u8],
+        ) -> Result<Vec<u8>, StoreError> {
+            if tag.len() != ENVELOPE_TAG_LEN {
+                return Err(StoreError::Protection);
+            }
+            let expected = self.tag(nonce, aad, ciphertext);
+            let mut diff = 0u8;
+            for (a, b) in expected.iter().zip(tag) {
+                diff |= a ^ b;
+            }
+            if diff != 0 {
+                return Err(StoreError::Protection);
+            }
+            let key_stream = self.stream(nonce, ciphertext.len());
+            Ok(ciphertext
+                .iter()
+                .zip(key_stream)
+                .map(|(byte, key)| byte ^ key)
+                .collect())
+        }
+    }
+
+    /// 用固定测试密钥构造认证信封。
+    pub(crate) fn envelope(key: u8) -> EnvelopeProtector<TestAead> {
+        EnvelopeProtector::new(TestAead::new([key; 32]))
+    }
+
+    /// 可在线切换为「保护失败」的保护器;用于故障注入。
+    pub(crate) struct ToggleProtector {
+        inner: EnvelopeProtector<TestAead>,
+        fail: Arc<AtomicBool>,
+    }
+
+    impl ToggleProtector {
+        pub(crate) fn new(fail: Arc<AtomicBool>) -> Self {
+            Self {
+                inner: envelope(0x33),
+                fail,
+            }
+        }
+    }
+
+    impl PayloadProtector for ToggleProtector {
+        fn seal(&self, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+            self.seal_scoped(ProtectionScope::Snapshot, payload)
+        }
+
+        fn open(&self, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+            self.open_scoped(ProtectionScope::Snapshot, payload)
+        }
+
+        fn seal_scoped(
+            &self,
+            scope: ProtectionScope,
+            payload: &[u8],
+        ) -> Result<Vec<u8>, StoreError> {
+            if self.fail.load(Ordering::Acquire) {
+                return Err(StoreError::Protection);
+            }
+            self.inner.seal_scoped(scope, payload)
+        }
+
+        fn open_scoped(
+            &self,
+            scope: ProtectionScope,
+            payload: &[u8],
+        ) -> Result<Vec<u8>, StoreError> {
+            if self.fail.load(Ordering::Acquire) {
+                return Err(StoreError::Protection);
+            }
+            self.inner.open_scoped(scope, payload)
+        }
+
+        fn seal_bound(
+            &self,
+            ctx: &super::EnvelopeContext,
+            payload: &[u8],
+        ) -> Result<Vec<u8>, StoreError> {
+            if self.fail.load(Ordering::Acquire) {
+                return Err(StoreError::Protection);
+            }
+            self.inner.seal_bound(ctx, payload)
+        }
+
+        fn open_bound(
+            &self,
+            expected: &super::EnvelopeExpectation,
+            payload: &[u8],
+        ) -> Result<super::BoundPlaintext, StoreError> {
+            if self.fail.load(Ordering::Acquire) {
+                return Err(StoreError::Protection);
+            }
+            self.inner.open_bound(expected, payload)
+        }
+
+        fn preflight(&self) -> Result<(), StoreError> {
+            if self.fail.load(Ordering::Acquire) {
+                Err(StoreError::Protection)
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{ToggleProtector, envelope};
+    use super::*;
+    use lueying_memory::consolidate::{
+        Consolidator, ControlCommand, MAX_STABLE_QUEUE, MemoryFact, StableEvent,
+    };
+    use lueying_memory::event::CommitId;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    const NOW: u64 = 1_900_000_000;
+    const SENTINEL: &str = "SYNTH_PRIVACY_SENTINEL_9F3A";
+
+    fn commit(counter: u64) -> CommitId {
+        CommitId {
+            instance: 0x5eed,
+            counter,
+        }
+    }
+
+    fn word_event(counter: u64, word: &str) -> StableEvent {
+        StableEvent::new(
+            commit(counter),
+            9,
+            lueying_memory::event::MemoryScope::Global,
+            NOW + counter,
+            vec![MemoryFact::Word {
+                key: "ni".to_owned(),
+                word: word.to_owned(),
+            }],
+        )
+    }
+
+    fn store_in(dir: &tempfile::TempDir) -> MemoryStore {
+        MemoryStore::new(dir.path().join("memory"))
+    }
+
+    fn sealed_store(dir: &tempfile::TempDir, key: u8) -> MemoryStore {
+        MemoryStore::with_protector(dir.path().join("memory"), Box::new(envelope(key)))
+    }
+
+    fn state_with_word(word: &str) -> (Consolidator, ConsolidatorState) {
+        let mut consolidator = Consolidator::new();
+        consolidator.enqueue_stable(word_event(1, word));
+        consolidator.step(MAX_STABLE_QUEUE);
+        let state = consolidator.export_state();
+        (consolidator, state)
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn all_files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut files = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(path) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&path) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    let bytes = fs::read(&path).unwrap();
+                    files.push((path, bytes));
+                }
+            }
+        }
+        // 目录枚举顺序不保证;比较「文件集合」前先固定顺序。
+        files.sort_by(|left, right| left.0.cmp(&right.0));
+        files
+    }
+
+    fn words(store: &LoadReport, key: &str) -> Vec<String> {
+        Consolidator::restore(store.state.clone())
+            .snapshot()
+            .global()
+            .words(key)
+            .iter()
+            .map(|word| word.word.clone())
+            .collect()
+    }
+
+    fn assert_no_plaintext(dir: &Path) {
+        let sentinel = SENTINEL.as_bytes();
+        for (path, bytes) in all_files(dir) {
+            assert!(
+                !bytes.windows(sentinel.len()).any(|window| window == sentinel),
+                "明文标记出现在 {}",
+                path.display()
+            );
+            assert!(
+                !bytes.windows(8).any(|window| window == b"LYMEMSNP"),
+                "快照明文魔数出现在 {}",
+                path.display()
+            );
+            assert!(
+                !bytes.windows(8).any(|window| window == b"LYMEMTMB"),
+                "墓碑明文魔数出现在 {}",
+                path.display()
+            );
+            assert!(
+                !bytes.windows(8).any(|window| window == b"LYMEMMF2"),
+                "清单明文魔数出现在 {}",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn save_load_roundtrip_rotates_two_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+        let (_, first) = state_with_word("你");
+        let first_save = store.save(&first).unwrap();
+
+        let revision = first.revision;
+        let mut state = first.clone();
+        state.revision = revision.next();
+        let second_save = store.save(&state).unwrap();
+        assert_ne!(first_save.slot, second_save.slot, "每次保存切换到另一槽");
+
+        let report = store.load();
+        assert_eq!(report.degraded, None);
+        assert_eq!(report.recovery, None);
+        assert_eq!(report.slot, Some(second_save.slot));
+        assert_eq!(report.revision, revision.next());
+        assert!(report.tombstones_loaded);
+
+        let restored = Consolidator::restore(report.state);
+        assert_eq!(restored.snapshot().global().words("ni").len(), 1);
+    }
+
+    #[test]
+    fn corrupt_active_slot_falls_back_to_previous_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+        let (_, first) = state_with_word("你");
+        let first_save = store.save(&first).unwrap();
+
+        let mut second = first.clone();
+        second.revision = first.revision.next();
+        let second_save = store.save(&second).unwrap();
+        assert_ne!(first_save.slot, second_save.slot);
+
+        let active_path = store.dir().join(second_save.slot.file_name());
+        fs::write(&active_path, b"corrupt").unwrap();
+
+        let report = store.load();
+        assert_eq!(report.degraded, None);
+        assert_eq!(report.recovery, Some(RecoveryReason::ActiveSlotCorrupt));
+        assert_eq!(report.slot, Some(first_save.slot));
+        let restored = Consolidator::restore(report.state);
+        assert_eq!(restored.snapshot().global().words("ni")[0].word, "你");
+    }
+
+    #[test]
+    fn both_slots_corrupt_degrade_to_empty_state_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+        let (_, state) = state_with_word("你");
+        store.save(&state).unwrap();
+        for slot in [Slot::A, Slot::B] {
+            let path = store.dir().join(slot.file_name());
+            if path.exists() {
+                fs::write(path, b"broken").unwrap();
+            }
+        }
+        let before = all_files(store.dir());
+
+        let report = store.load();
+        assert_eq!(report.degraded, Some(DegradedReason::BothSnapshotsCorrupt));
+        assert!(report.state.events.is_empty());
+        assert_eq!(report.slot, None);
+        // 证据不可信:本进程内绝不再写,绝不用空库覆盖旧库。
+        assert!(store.is_blocked());
+        assert_eq!(store.save(&state), Err(StoreError::Disabled));
+        assert_eq!(all_files(store.dir()), before, "损坏证据绝不能被改写");
+    }
+
+    #[test]
+    fn an_unreadable_snapshot_is_never_treated_as_an_empty_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+        let (_, state) = state_with_word("你");
+        store.save(&state).unwrap();
+
+        // 把当前快照文件替换成同名目录:路径确实存在,但读取必然失败。
+        let slot = store.active_slot();
+        let path = store.dir().join(slot.file_name());
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let before = all_files(store.dir());
+
+        let report = store.load();
+        assert!(
+            matches!(
+                report.degraded,
+                Some(DegradedReason::StorageUnreadable) | Some(DegradedReason::BothSnapshotsCorrupt)
+            ),
+            "不可读快照绝不能被当成空库: {:?}",
+            report.degraded
+        );
+        assert!(report.state.events.is_empty());
+        assert!(store.is_blocked());
+        assert_eq!(store.save(&state), Err(StoreError::Disabled));
+        assert_eq!(all_files(store.dir()), before, "读取失败也绝不能改写证据");
+    }
+
+    #[test]
+    fn corrupt_tombstones_degrade_instead_of_exposing_stale_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+        let (_, state) = state_with_word("你");
+        store.save(&state).unwrap();
+        fs::write(store.dir().join(TOMBSTONES_FILE), b"tampered").unwrap();
+        let before = all_files(store.dir());
+
+        let report = store.load();
+        assert_eq!(report.degraded, Some(DegradedReason::TombstonesCorrupt));
+        assert!(report.state.events.is_empty());
+        assert!(!report.tombstones_loaded);
+        assert!(store.is_blocked());
+        assert_eq!(store.save(&state), Err(StoreError::Disabled));
+        assert_eq!(all_files(store.dir()), before, "加载失败绝不能改写证据");
+    }
+
+    #[test]
+    fn missing_tombstones_with_an_existing_store_are_quarantined() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+        let (_, first) = state_with_word("你");
+        store.save(&first).unwrap();
+        let mut second = first.clone();
+        second.revision = first.revision.next();
+        store.save(&second).unwrap();
+        fs::remove_file(store.dir().join(TOMBSTONES_FILE)).unwrap();
+        let before = all_files(store.dir());
+
+        let report = store.load();
+        assert_eq!(
+            report.degraded,
+            Some(DegradedReason::DeletionBaselineMissing),
+            "缺墓碑配旧槽必须隔离,绝不默认空墓碑"
+        );
+        assert!(report.state.events.is_empty());
+        assert!(store.is_blocked());
+        assert_eq!(store.save(&second), Err(StoreError::Disabled));
+        assert_eq!(all_files(store.dir()), before);
+        assert!(
+            !store.dir().join(TOMBSTONES_FILE).exists(),
+            "绝不自动补写空墓碑"
+        );
+    }
+
+    #[test]
+    fn rolled_back_tombstones_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+        let (mut consolidator, first) = state_with_word("你");
+        store.save(&first).unwrap();
+        let old_tombstones = fs::read(store.dir().join(TOMBSTONES_FILE)).unwrap();
+
+        consolidator.enqueue_control(ControlCommand::DeleteWord {
+            scope: lueying_memory::event::MemoryScope::Global,
+            word: "你".to_owned(),
+        });
+        consolidator.step(MAX_STABLE_QUEUE);
+        store.save(&consolidator.export_state()).unwrap();
+        // 回滚到删除前的墓碑:删除基线必须立刻被识别。
+        fs::write(store.dir().join(TOMBSTONES_FILE), old_tombstones).unwrap();
+        let before = all_files(store.dir());
+
+        let report = store.load();
+        assert!(
+            matches!(
+                report.degraded,
+                Some(DegradedReason::DeletionBaselineMissing)
+                    | Some(DegradedReason::TombstonesCorrupt)
+            ),
+            "删除基线回滚必须隔离: {:?}",
+            report.degraded
+        );
+        assert!(report.state.events.is_empty(), "绝不暴露可能已删的内容");
+        assert!(store.is_blocked());
+        assert!(store.save(&first).is_err());
+        assert_eq!(all_files(store.dir()), before);
+    }
+
+    #[test]
+    fn corrupt_commit_manifest_quarantines_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+        let (_, first) = state_with_word("你");
+        store.save(&first).unwrap();
+        fs::write(store.dir().join(METADATA_FILE), b"bad").unwrap();
+        let before = all_files(store.dir());
+
+        let report = store.load();
+        assert_eq!(
+            report.degraded,
+            Some(DegradedReason::CommitManifestInvalid)
+        );
+        assert!(report.state.events.is_empty());
+        assert!(store.is_blocked());
+        assert_eq!(store.save(&first), Err(StoreError::Disabled));
+        assert_eq!(all_files(store.dir()), before);
+    }
+
+    #[test]
+    fn manifest_authentication_is_enforced() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = sealed_store(&dir, 0x31);
+        let (_, first) = state_with_word("你");
+        store.save(&first).unwrap();
+
+        let path = store.dir().join(METADATA_FILE);
+        let mut bytes = fs::read(&path).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0x01;
+        fs::write(&path, &bytes).unwrap();
+
+        let report = store.load();
+        assert_eq!(
+            report.degraded,
+            Some(DegradedReason::CommitManifestInvalid)
+        );
+        assert!(store.is_blocked());
+    }
+
+    #[test]
+    fn revoked_and_deleted_memory_does_not_resurrect_from_the_backup_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+
+        let mut consolidator = Consolidator::new();
+        consolidator.enqueue_stable(word_event(1, "你"));
+        consolidator.enqueue_stable(word_event(2, "好"));
+        consolidator.step(MAX_STABLE_QUEUE);
+        let with_both = consolidator.export_state();
+        let backup_save = store.save(&with_both).unwrap();
+
+        consolidator.enqueue_control(ControlCommand::Revoke { commit: commit(1) });
+        consolidator.enqueue_control(ControlCommand::DeleteWord {
+            scope: lueying_memory::event::MemoryScope::Global,
+            word: "好".to_owned(),
+        });
+        consolidator.step(MAX_STABLE_QUEUE);
+        let cleaned = consolidator.export_state();
+        let primary_save = store.save(&cleaned).unwrap();
+        assert_ne!(backup_save.slot, primary_save.slot);
+
+        // 主槽损坏 → 回退到仍含旧事件与旧快照的备槽。
+        fs::write(
+            store.dir().join(primary_save.slot.file_name()),
+            b"truncated",
+        )
+        .unwrap();
+        let report = store.load();
+        assert_eq!(report.recovery, Some(RecoveryReason::ActiveSlotCorrupt));
+        assert_eq!(report.slot, Some(backup_save.slot));
+
+        let restored = Consolidator::restore(report.state);
+        assert!(
+            restored.snapshot().global().words("ni").is_empty(),
+            "墓碑必须先否决备槽里的旧事实"
+        );
+        assert!(restored.tombstones().revokes(commit(1)));
+        assert!(restored.snapshot().is_empty());
+    }
+
+    #[test]
+    fn revoke_then_immediate_restart_never_resurrects() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut consolidator = Consolidator::new();
+        consolidator.enqueue_stable(word_event(1, SENTINEL));
+        consolidator.enqueue_stable(word_event(2, "保留"));
+        consolidator.step(MAX_STABLE_QUEUE);
+        {
+            let mut store = store_in(&dir);
+            store.save(&consolidator.export_state()).unwrap();
+            consolidator.enqueue_control(ControlCommand::Revoke { commit: commit(1) });
+            consolidator.step(MAX_STABLE_QUEUE);
+            store.save(&consolidator.export_state()).unwrap();
+        }
+        // 立刻重启一个全新实例:撤回必须已经生效。
+        let report = store_in(&dir).load();
+        assert_eq!(report.degraded, None);
+        let restored = Consolidator::restore(report.state);
+        assert!(restored.tombstones().revokes(commit(1)));
+        let visible: Vec<String> = restored
+            .snapshot()
+            .global()
+            .words("ni")
+            .iter()
+            .map(|word| word.word.clone())
+            .collect();
+        assert_eq!(visible, vec!["保留".to_owned()]);
+    }
+
+    #[test]
+    fn only_sealed_bytes_and_expected_files_reach_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = MemoryStore::with_protector(
+            dir.path().join("memory"),
+            Box::new(XorProtector(0x5a)),
+        );
+        let (_, state) = state_with_word("你");
+        store.save(&state).unwrap();
+
+        // 首次保存写入非当前槽(初始为 A),不覆盖任何旧数据。
+        assert_eq!(
+            names_in(store.dir()),
+            [
+                LOCK_FILE.to_owned(),
+                METADATA_FILE.to_owned(),
+                SNAPSHOT_B_FILE.to_owned(),
+                TOMBSTONES_FILE.to_owned(),
+            ]
+        );
+
+        // 快照文件被 XOR 封装,原始魔数不会出现在磁盘上。
+        let raw = fs::read(store.dir().join(SNAPSHOT_B_FILE)).unwrap();
+        assert!(!raw.windows(8).any(|window| window == b"LYMEMSNP"));
+        assert!(raw.iter().any(|&byte| byte != 0));
+
+        let report = store.load();
+        assert_eq!(report.degraded, None);
+        let restored = Consolidator::restore(report.state);
+        assert_eq!(restored.snapshot().global().words("ni")[0].word, "你");
+    }
+
+    #[test]
+    fn authenticated_envelope_never_leaks_the_privacy_sentinel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = sealed_store(&dir, 0x5a);
+        let (_, state) = state_with_word(SENTINEL);
+        store.save(&state).unwrap();
+
+        assert_no_plaintext(store.dir());
+        // 命名临时文件也不得残留。
+        for name in names_in(store.dir()) {
+            assert!(
+                [
+                    METADATA_FILE,
+                    SNAPSHOT_A_FILE,
+                    SNAPSHOT_B_FILE,
+                    TOMBSTONES_FILE,
+                    KEY_FILE,
+                    LOCK_FILE,
+                ]
+                .contains(&name.as_str()),
+                "意外的残留文件: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_single_flipped_ciphertext_byte_is_rejected_and_the_good_slot_survives() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = sealed_store(&dir, 0x11);
+        let (_, first) = state_with_word("你");
+        let backup = store.save(&first).unwrap();
+        let mut second = first.clone();
+        second.revision = first.revision.next();
+        let active = store.save(&second).unwrap();
+        assert_ne!(backup.slot, active.slot);
+
+        let active_path = store.dir().join(active.slot.file_name());
+        let good_path = store.dir().join(backup.slot.file_name());
+        let good_bytes = fs::read(&good_path).unwrap();
+        let mut tampered = fs::read(&active_path).unwrap();
+        let middle = tampered.len() / 2;
+        tampered[middle] ^= 0x01;
+        fs::write(&active_path, &tampered).unwrap();
+
+        let report = store.load();
+        assert_eq!(report.recovery, Some(RecoveryReason::ActiveSlotCorrupt));
+        assert_eq!(report.slot, Some(backup.slot));
+        assert_eq!(report.degraded, None);
+        assert_eq!(
+            fs::read(&good_path).unwrap(),
+            good_bytes,
+            "加载恢复不得改写唯一完好的槽位"
+        );
+
+        // 恢复后的下一次保存必须写到损坏槽,绝不再覆盖唯一好副本。
+        let mut recovered = report.state.clone();
+        recovered.revision = report.revision.next();
+        let saved = store.save(&recovered).unwrap();
+        assert_eq!(saved.slot, active.slot);
+        assert_eq!(
+            fs::read(&good_path).unwrap(),
+            good_bytes,
+            "恢复后的写盘不得覆盖唯一完好槽位"
+        );
+        assert_ne!(fs::read(&active_path).unwrap(), tampered);
+    }
+
+    #[test]
+    fn truncation_version_scope_and_binding_changes_are_rejected() {
+        let protector = envelope(0x22);
+        let context = EnvelopeContext {
+            store_id: [7u8; STORE_ID_LEN],
+            key_generation: 1,
+            commit_generation: 3,
+            nonce_counter: 9,
+            scope: ProtectionScope::Snapshot,
+            slot: Some(Slot::A),
+        };
+        let sealed = protector.seal_bound(&context, b"payload").unwrap();
+        let expectation = EnvelopeExpectation {
+            store_id: Some([7u8; STORE_ID_LEN]),
+            key_generation: Some(1),
+            scope: ProtectionScope::Snapshot,
+            slot: Some(Slot::A),
+        };
+        let opened = protector.open_bound(&expectation, &sealed).unwrap();
+        assert_eq!(opened.payload, b"payload");
+        assert!(opened.authenticated);
+        assert_eq!(opened.context, context);
+
+        let mut truncated = sealed.clone();
+        truncated.pop();
+        assert_eq!(
+            protector.open_bound(&expectation, &truncated).err(),
+            Some(StoreError::Protection)
+        );
+
+        // 改版本号(即使只改 1 位)必须拒绝,不得降级解析。
+        let mut downgraded = sealed.clone();
+        downgraded[8] ^= 0x01;
+        assert_eq!(
+            protector.open_bound(&expectation, &downgraded).err(),
+            Some(StoreError::Protection)
+        );
+
+        // 改 AAD 里的 nonce / 长度同样必须被认证标签拒绝。
+        let nonce_at = ENVELOPE_HEADER_LEN + ENVELOPE_BINDING_LEN;
+        let mut nonce = sealed.clone();
+        nonce[nonce_at] ^= 0x80;
+        assert_eq!(
+            protector.open_bound(&expectation, &nonce).err(),
+            Some(StoreError::Protection)
+        );
+        let mut length = sealed.clone();
+        length[12] ^= 0x01;
+        assert_eq!(
+            protector.open_bound(&expectation, &length).err(),
+            Some(StoreError::Protection)
+        );
+
+        // 跨库 / 跨槽 / 跨代 重放:绑定字节在 AAD 里,必须被拒绝。
+        let mut foreign_store = sealed.clone();
+        foreign_store[ENVELOPE_HEADER_LEN] ^= 0x01;
+        assert_eq!(
+            protector.open_bound(&expectation, &foreign_store).err(),
+            Some(StoreError::Protection)
+        );
+        let mut foreign_slot = sealed.clone();
+        foreign_slot[ENVELOPE_HEADER_LEN + 41] = 1;
+        assert_eq!(
+            protector.open_bound(&expectation, &foreign_slot).err(),
+            Some(StoreError::Protection)
+        );
+        let mut foreign_generation = sealed.clone();
+        foreign_generation[ENVELOPE_HEADER_LEN + 24] ^= 0x01;
+        assert_eq!(
+            protector.open_bound(&expectation, &foreign_generation).err(),
+            Some(StoreError::Protection)
+        );
+
+        // 用途作用域绑定:快照密文不能当墓碑/清单密文用。
+        for scope in [ProtectionScope::Tombstones, ProtectionScope::Manifest] {
+            let cross = EnvelopeExpectation {
+                store_id: Some([7u8; STORE_ID_LEN]),
+                key_generation: Some(1),
+                scope,
+                slot: None,
+            };
+            assert_eq!(
+                protector.open_bound(&cross, &sealed).err(),
+                Some(StoreError::Protection)
+            );
+        }
+    }
+
+    #[test]
+    fn every_seal_uses_a_unique_nonce_and_round_trips() {
+        let protector = envelope(0x44);
+        let first = protector
+            .seal_scoped(ProtectionScope::Snapshot, b"same payload")
+            .unwrap();
+        let second = protector
+            .seal_scoped(ProtectionScope::Snapshot, b"same payload")
+            .unwrap();
+        assert_ne!(first, second, "相同明文每次封装必须使用新 nonce");
+        let nonce_at = ENVELOPE_HEADER_LEN + ENVELOPE_BINDING_LEN;
+        assert_ne!(
+            first[nonce_at..nonce_at + ENVELOPE_NONCE_LEN],
+            second[nonce_at..nonce_at + ENVELOPE_NONCE_LEN],
+            "每次封装必须换 nonce"
+        );
+        assert_eq!(
+            protector
+                .open_scoped(ProtectionScope::Snapshot, &first)
+                .unwrap(),
+            b"same payload"
+        );
+        assert_eq!(
+            protector
+                .open_scoped(ProtectionScope::Snapshot, &second)
+                .unwrap(),
+            b"same payload"
+        );
+    }
+
+    #[test]
+    fn empty_payload_is_authenticated_and_round_trips() {
+        let protector = envelope(0x45);
+        for scope in [
+            ProtectionScope::Snapshot,
+            ProtectionScope::Tombstones,
+            ProtectionScope::Manifest,
+        ] {
+            let sealed = protector.seal_scoped(scope, b"").unwrap();
+            assert_eq!(sealed.len(), ENVELOPE_PREFIX_LEN + ENVELOPE_TAG_LEN);
+            assert_eq!(protector.open_scoped(scope, &sealed).unwrap(), b"");
+            let mut tampered = sealed.clone();
+            let last = tampered.len() - 1;
+            tampered[last] ^= 0x01;
+            assert_eq!(
+                protector.open_scoped(scope, &tampered).err(),
+                Some(StoreError::Protection)
+            );
+        }
+    }
+
+    #[test]
+    fn sha256_matches_the_standard_vectors() {
+        let hex = |bytes: [u8; 32]| {
+            bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        assert_eq!(
+            hex(sha256::digest(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex(sha256::digest(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hex(sha256::digest(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn create_only_files_never_overwrite_an_existing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("create-only.bin");
+        assert_eq!(
+            sys::create_new_file(&path, b"winner").unwrap(),
+            CreateOutcome::Created
+        );
+        assert_eq!(
+            sys::create_new_file(&path, b"loser").unwrap(),
+            CreateOutcome::Exists
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"winner");
+    }
+
+    #[test]
+    fn cross_session_lock_is_exclusive_and_released_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+        let (_, state) = state_with_word("你");
+        store.save(&state).unwrap();
+
+        let lock_path = store.dir().join(LOCK_FILE);
+        let holder = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        holder.try_lock().unwrap();
+
+        let mut second = store_in(&dir);
+        assert_eq!(second.save(&state), Err(StoreError::Locked));
+        assert_eq!(
+            second.load().degraded,
+            Some(DegradedReason::StorageUnreadable),
+            "失锁时绝不假装读到了完整状态"
+        );
+
+        holder.unlock().unwrap();
+        drop(holder);
+        assert!(second.load().degraded.is_none());
+        second.save(&state).unwrap();
+    }
+
+    #[test]
+    fn stale_writer_is_refused_after_another_instance_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut consolidator, first) = state_with_word("你");
+        let mut writer = store_in(&dir);
+        writer.save(&first).unwrap();
+
+        let mut stale = store_in(&dir);
+        assert_eq!(stale.load().degraded, None);
+
+        consolidator.enqueue_stable(word_event(2, "好"));
+        consolidator.step(MAX_STABLE_QUEUE);
+        let newer = consolidator.export_state();
+        writer.save(&newer).unwrap();
+
+        // 陈旧实例必须拒绝写盘,绝不用旧状态覆盖更新的删除结果。
+        assert_eq!(stale.save(&first), Err(StoreError::Disabled));
+        assert!(stale.is_blocked());
+
+        // 全新的、先加载再保存的实例不受影响。
+        let mut reloaded = store_in(&dir);
+        assert_eq!(reloaded.load().degraded, None);
+        reloaded.save(&newer).unwrap();
+    }
+
+    #[test]
+    fn an_unloaded_store_never_overwrites_existing_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+        let (_, state) = state_with_word("你");
+        store.save(&state).unwrap();
+        let before = all_files(store.dir());
+
+        let mut blind = store_in(&dir);
+        assert_eq!(blind.save(&state), Err(StoreError::Disabled));
+        assert_eq!(all_files(store.dir()), before);
+    }
+
+    #[test]
+    fn cross_store_replay_is_rejected() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let mut store_a = sealed_store(&dir_a, 0x71);
+        let mut store_b = sealed_store(&dir_b, 0x71);
+        let (_, first) = state_with_word("甲");
+        store_a.save(&first).unwrap();
+        let mut second = first.clone();
+        second.revision = first.revision.next();
+        let saved_b = store_b.save(&second).unwrap();
+        assert_eq!(store_b.load().degraded, None);
+
+        // 把 A 库的槽密文搬到 B 库:库标识绑定必须拒绝。
+        let stolen = fs::read(store_a.dir().join(SNAPSHOT_B_FILE)).unwrap();
+        fs::write(store_b.dir().join(saved_b.slot.file_name()), stolen).unwrap();
+
+        let report = store_b.load();
+        assert!(
+            report.degraded.is_some() || report.recovery == Some(RecoveryReason::ActiveSlotCorrupt),
+            "跨库重放必须被拒绝: {:?}",
+            report.degraded
+        );
+        if let Some(degraded) = report.degraded {
+            assert_eq!(degraded, DegradedReason::BothSnapshotsCorrupt);
+            assert!(store_b.is_blocked());
+        }
+
+        // 只搬清单:库标识与墓碑不符,同样必须隔离。
+        let dir_c = tempfile::tempdir().unwrap();
+        let mut store_c = sealed_store(&dir_c, 0x71);
+        let (_, state_c) = state_with_word("乙");
+        store_c.save(&state_c).unwrap();
+        let foreign_manifest = fs::read(store_a.dir().join(METADATA_FILE)).unwrap();
+        fs::write(store_c.dir().join(METADATA_FILE), foreign_manifest).unwrap();
+        let report = store_c.load();
+        assert!(report.degraded.is_some());
+        assert!(store_c.is_blocked());
+    }
+
+    #[test]
+    fn oversized_manifest_is_rejected_before_allocating() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+        let (_, state) = state_with_word("你");
+        store.save(&state).unwrap();
+        fs::write(
+            store.dir().join(METADATA_FILE),
+            vec![0x41u8; MANIFEST_MAX_BYTES + 1],
+        )
+        .unwrap();
+        let report = store.load();
+        assert_eq!(
+            report.degraded,
+            Some(DegradedReason::CommitManifestInvalid)
+        );
+        assert!(store.is_blocked());
+    }
+
+    #[test]
+    fn nonce_counter_accumulates_across_restart_and_blocks_at_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+        store.set_nonce_budget_for_test(5);
+        let (_, first) = state_with_word("你");
+        store.save(&first).unwrap();
+        assert_eq!(store.nonce_counter(), SEALS_PER_COMMIT);
+        assert_eq!(store.commit_generation(), 1);
+
+        let mut second = first.clone();
+        second.revision = first.revision.next();
+        assert_eq!(store.save(&second), Err(StoreError::Protection));
+        assert!(store.is_blocked());
+
+        // 计数器跨重启累积,绝不重启清零。
+        let fresh = store_in(&dir);
+        assert_eq!(fresh.load().degraded, None);
+        assert_eq!(fresh.nonce_counter(), SEALS_PER_COMMIT);
+        assert_eq!(fresh.commit_generation(), 1);
+        assert_eq!(fresh.commit_generation(), 1);
+    }
+
+    #[test]
+    fn protection_failure_is_fail_closed_and_never_overwrites_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let fail = Arc::new(AtomicBool::new(false));
+        let mut store = MemoryStore::with_protector(
+            dir.path().join("memory"),
+            Box::new(ToggleProtector::new(Arc::clone(&fail))),
+        );
+        let (_, state) = state_with_word(SENTINEL);
+        store.save(&state).unwrap();
+        let before = all_files(store.dir());
+
+        fail.store(true, Ordering::Release);
+        let report = store.load();
+        assert_eq!(
+            report.degraded,
+            Some(DegradedReason::ProtectionUnavailable)
+        );
+        assert!(report.state.events.is_empty());
+        assert!(store.protection_failed());
+        assert!(store.is_blocked());
+        assert_eq!(
+            store.save(&state),
+            Err(StoreError::Protection),
+            "保护失败后必须拒绝持久化"
+        );
+        assert_eq!(all_files(store.dir()), before, "旧库绝不能被空状态覆盖");
+    }
+
+    #[test]
+    fn deleted_words_do_not_resurrect_through_the_authenticated_envelope() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = sealed_store(&dir, 0x66);
+        let mut consolidator = Consolidator::new();
+        consolidator.enqueue_stable(word_event(1, SENTINEL));
+        consolidator.step(MAX_STABLE_QUEUE);
+        let with_word = consolidator.export_state();
+        let backup = store.save(&with_word).unwrap();
+
+        consolidator.enqueue_control(ControlCommand::DeleteWord {
+            scope: lueying_memory::event::MemoryScope::Global,
+            word: SENTINEL.to_owned(),
+        });
+        consolidator.step(MAX_STABLE_QUEUE);
+        let deleted = consolidator.export_state();
+        let primary = store.save(&deleted).unwrap();
+        assert_ne!(backup.slot, primary.slot);
+
+        // 主槽被截断 → 回退到仍含旧事实的备槽;墓碑仍必须否决已删词。
+        let primary_path = store.dir().join(primary.slot.file_name());
+        let mut truncated = fs::read(&primary_path).unwrap();
+        truncated.truncate(truncated.len() - 1);
+        fs::write(&primary_path, truncated).unwrap();
+
+        let report = store.load();
+        assert_eq!(report.recovery, Some(RecoveryReason::ActiveSlotCorrupt));
+        let restored = Consolidator::restore(report.state);
+        assert!(
+            restored.snapshot().global().words("ni").is_empty(),
+            "认证信封恢复不得复活已删除的词"
+        );
+        assert_no_plaintext(store.dir());
+    }
+
+    #[derive(Clone, Copy)]
+    struct XorProtector(u8);
+
+    impl PayloadProtector for XorProtector {
+        fn seal(&self, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+            Ok(payload.iter().map(|byte| byte ^ self.0).collect())
+        }
+
+        fn open(&self, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+            Ok(payload.iter().map(|byte| byte ^ self.0).collect())
+        }
+    }
+
+    // ---- 1000 轮随机故障组合矩阵 ----
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Self(seed | 1)
+        }
+
+        fn next(&mut self) -> u64 {
+            let mut state = self.0;
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            self.0 = state;
+            state
+        }
+
+        fn below(&mut self, bound: u64) -> u64 {
+            self.next() % bound.max(1)
+        }
+    }
+
+    /// 每轮随机叠加 1..=3 个故障,断言:
+    ///
+    /// * 任何降级都必须锁写、空状态、证据零改写;
+    /// * 未降级时绝不复活已删除/已撤回的词;
+    /// * 槽密文被回滚/挪槽/截断时绝不采纳旧代;
+    /// * 目录里任何时刻都不出现明文标记。
+    #[test]
+    fn fault_matrix_1000_rounds() {
+        const ROUNDS: usize = 1000;
+        const FAULTS: u64 = 11;
+        let mut rng = Rng::new(0x9f3a_c0de_2026_0917);
+        let mut degraded_rounds = 0usize;
+        let mut recovered_rounds = 0usize;
+        let mut clean_rounds = 0usize;
+        let mut rollback_rounds = 0usize;
+
+        for round in 0..ROUNDS {
+            let dir = tempfile::tempdir().unwrap();
+            let key = (round as u8).wrapping_mul(31).wrapping_add(7);
+            let mut store = sealed_store(&dir, key);
+
+            let mut consolidator = Consolidator::new();
+            consolidator.enqueue_stable(word_event(1, &format!("{SENTINEL}-a-{round}")));
+            consolidator.enqueue_stable(word_event(2, &format!("{SENTINEL}-b-{round}")));
+            consolidator.enqueue_stable(word_event(3, &format!("{SENTINEL}-c-{round}")));
+            consolidator.step(MAX_STABLE_QUEUE);
+            let first = consolidator.export_state();
+            let first_save = store.save(&first).unwrap();
+            let gen1_files = all_files(store.dir());
+            let old_slot_bytes = fs::read(store.dir().join(first_save.slot.file_name())).unwrap();
+            let old_manifest = fs::read(store.dir().join(METADATA_FILE)).unwrap();
+            let old_tombstones = fs::read(store.dir().join(TOMBSTONES_FILE)).unwrap();
+
+            consolidator.enqueue_control(ControlCommand::Revoke { commit: commit(1) });
+            consolidator.enqueue_control(ControlCommand::DeleteWord {
+                scope: lueying_memory::event::MemoryScope::Global,
+                word: format!("{SENTINEL}-b-{round}"),
+            });
+            consolidator.step(MAX_STABLE_QUEUE);
+            let second = consolidator.export_state();
+            let second_save = store.save(&second).unwrap();
+            let active_path = store.dir().join(second_save.slot.file_name());
+            let standby_path = store.dir().join(first_save.slot.file_name());
+
+            let count = 1 + rng.below(3);
+            let mut kinds = Vec::new();
+            for _ in 0..count {
+                let kind = rng.below(FAULTS);
+                kinds.push(kind);
+                match kind {
+                    0 => {
+                        // 翻主槽 1 字节。
+                        if let Ok(mut bytes) = fs::read(&active_path) {
+                            let at = rng.below(bytes.len() as u64) as usize;
+                            bytes[at] ^= 0x01;
+                            fs::write(&active_path, bytes).unwrap();
+                        }
+                    }
+                    1 => {
+                        // 截断主槽。
+                        if let Ok(mut bytes) = fs::read(&active_path) {
+                            let cut = 1 + rng.below(bytes.len().max(2) as u64 - 1) as usize;
+                            bytes.truncate(bytes.len().saturating_sub(cut).max(1));
+                            fs::write(&active_path, bytes).unwrap();
+                        }
+                    }
+                    2 => {
+                        let _ = fs::remove_file(&active_path);
+                    }
+                    3 => {
+                        // 损坏备槽。
+                        if let Ok(mut bytes) = fs::read(&standby_path) {
+                            let at = rng.below(bytes.len() as u64) as usize;
+                            bytes[at] ^= 0x80;
+                            fs::write(&standby_path, bytes).unwrap();
+                        }
+                    }
+                    4 => {
+                        let _ = fs::remove_file(store.dir().join(TOMBSTONES_FILE));
+                    }
+                    5 => {
+                        if let Ok(mut bytes) = fs::read(store.dir().join(TOMBSTONES_FILE)) {
+                            let at = rng.below(bytes.len() as u64) as usize;
+                            bytes[at] ^= 0x40;
+                            fs::write(store.dir().join(TOMBSTONES_FILE), bytes).unwrap();
+                        }
+                    }
+                    6 => {
+                        if let Ok(mut bytes) = fs::read(store.dir().join(METADATA_FILE)) {
+                            match rng.below(3) {
+                                0 => {
+                                    let at = rng.below(bytes.len() as u64) as usize;
+                                    bytes[at] ^= 0x04;
+                                    fs::write(store.dir().join(METADATA_FILE), bytes).unwrap();
+                                }
+                                1 => {
+                                    bytes.truncate(bytes.len() / 2);
+                                    fs::write(store.dir().join(METADATA_FILE), bytes).unwrap();
+                                }
+                                _ => {
+                                    let _ = fs::remove_file(store.dir().join(METADATA_FILE));
+                                }
+                            }
+                        }
+                    }
+                    7 => {
+                        // 跨槽重放:旧槽密文搬进主槽。
+                        fs::write(&active_path, &old_slot_bytes).unwrap();
+                    }
+                    8 => {
+                        // 清单回滚到旧副本。
+                        fs::write(store.dir().join(METADATA_FILE), &old_manifest).unwrap();
+                    }
+                    9 => {
+                        // 墓碑回滚到删除前的副本。
+                        fs::write(store.dir().join(TOMBSTONES_FILE), &old_tombstones).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+
+            assert_no_plaintext(store.dir());
+            let before = all_files(store.dir());
+            let report = store.load();
+            let deleted_a = format!("{SENTINEL}-a-{round}");
+            let deleted_b = format!("{SENTINEL}-b-{round}");
+            let survivor = format!("{SENTINEL}-c-{round}");
+
+            // 规格声明的边界:把 manifest + 墓碑 + 新槽一起还原成**完全一致**
+            // 的旧提交,等价于整目录离线镜像回滚。没有目录外可信单调锚就无法
+            // 与「库本来停在这一代」区分。这里不虚报已防御,只断言它最多回到
+            // 真实提交过的旧视图,绝不出现从未提交过的内容。
+            if before == gen1_files {
+                rollback_rounds += 1;
+                assert_eq!(report.degraded, None, "round {round} 陈旧回滚不应损坏");
+                let visible = words(&report, "ni");
+                for word in &visible {
+                    assert!(
+                        word == &deleted_a || word == &deleted_b || word == &survivor,
+                        "round {round} 一致回滚暴露了从未提交的内容 {word}"
+                    );
+                }
+                continue;
+            }
+
+            match report.degraded {
+                Some(_) => {
+                    degraded_rounds += 1;
+                    assert!(
+                        report.state.events.is_empty(),
+                        "round {round} 降级却暴露了事件: {:?}",
+                        kinds
+                    );
+                    assert!(
+                        report.slot.is_none(),
+                        "round {round} 降级却报告了槽位: {:?}",
+                        kinds
+                    );
+                    assert!(store.is_blocked(), "round {round} 降级必须锁写");
+                    assert!(
+                        store.save(&second).is_err(),
+                        "round {round} 降级后仍能写盘"
+                    );
+                    assert_eq!(
+                        all_files(store.dir()),
+                        before,
+                        "round {round} 降级后改写了证据: {:?}",
+                        kinds
+                    );
+                }
+                None => {
+                    let visible = words(&report, "ni");
+                    assert!(
+                        !visible.contains(&deleted_a),
+                        "round {round} 复活了已撤回的提交: {:?}",
+                        kinds
+                    );
+                    assert!(
+                        !visible.contains(&deleted_b),
+                        "round {round} 复活了已删除的词: {:?}",
+                        kinds
+                    );
+                    for word in &visible {
+                        assert!(
+                            word == &survivor,
+                            "round {round} 暴露了未知词 {word}: {:?}",
+                            kinds
+                        );
+                    }
+                    if report.recovery == Some(RecoveryReason::ActiveSlotCorrupt) {
+                        recovered_rounds += 1;
+                        assert_ne!(report.slot, Some(second_save.slot));
+                    } else {
+                        clean_rounds += 1;
+                    }
+                    // 未降级时后续提交必须仍可用且不复活。
+                    let mut next = report.state.clone();
+                    next.revision = report.revision.next();
+                    let loaded_slot = report.slot.expect("未降级必须报告槽位");
+                    let saved = store.save(&next).expect("未降级时必须仍可提交");
+                    assert_eq!(
+                        saved.slot,
+                        loaded_slot.other(),
+                        "round {round} 恢复后的提交必须写非当前槽"
+                    );
+                    let again = store.load();
+                    assert_eq!(again.degraded, None);
+                    let visible = words(&again, "ni");
+                    assert!(!visible.contains(&deleted_a));
+                    assert!(!visible.contains(&deleted_b));
+                }
+            }
+        }
+
+        assert_eq!(
+            degraded_rounds + clean_rounds + recovered_rounds + rollback_rounds,
+            ROUNDS,
+            "故障矩阵必须覆盖全部轮次"
+        );
+        assert!(degraded_rounds > 0, "随机矩阵必须触发隔离路径");
+        assert!(clean_rounds > 0, "随机矩阵必须有无损路径");
+        assert!(recovered_rounds > 0, "随机矩阵必须触发单槽回退");
+        eprintln!(
+            "故障矩阵 1000 轮: 隔离 {degraded_rounds} / 回退 {recovered_rounds} / 完好 {clean_rounds} / 整库一致回滚(已声明边界) {rollback_rounds}"
+        );
+    }
+
+    #[test]
+    fn commit_interrupted_before_manifest_switch_is_recovered_without_resurrection() {
+        // 提交顺序是「墓碑 → 快照 → 清单」。断电发生在清单切换之前时,磁盘上
+        // 的墓碑比清单新;删除只增不减,所以更新的认证墓碑必须被采纳。
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = sealed_store(&dir, 0x52);
+        let mut consolidator = Consolidator::new();
+        consolidator.enqueue_stable(word_event(1, "保留"));
+        consolidator.enqueue_stable(word_event(2, "待删"));
+        consolidator.step(MAX_STABLE_QUEUE);
+        store.save(&consolidator.export_state()).unwrap();
+        let manifest_generation_1 = fs::read(store.dir().join(METADATA_FILE)).unwrap();
+
+        consolidator.enqueue_control(ControlCommand::DeleteWord {
+            scope: lueying_memory::event::MemoryScope::Global,
+            word: "待删".to_owned(),
+        });
+        consolidator.step(MAX_STABLE_QUEUE);
+        store.save(&consolidator.export_state()).unwrap();
+        // 清单退回切换前:墓碑与快照已经是第 2 代。
+        fs::write(store.dir().join(METADATA_FILE), &manifest_generation_1).unwrap();
+
+        let mut recovered = sealed_store(&dir, 0x52);
+        let report = recovered.load();
+        assert_eq!(report.degraded, None, "更新的认证墓碑必须被采纳");
+        let restored = Consolidator::restore(report.state.clone());
+        let visible: Vec<String> = restored
+            .snapshot()
+            .global()
+            .words("ni")
+            .iter()
+            .map(|word| word.word.clone())
+            .collect();
+        assert_eq!(visible, vec!["保留".to_owned()], "更新的墓碑必须否决已删词");
+
+        // 采纳之后仍能继续提交,并把删除基线写回清单。
+        let mut next = report.state.clone();
+        next.revision = report.revision.next();
+        recovered.save(&next).unwrap();
+        assert_eq!(recovered.load().degraded, None);
+    }
+
+    #[test]
+    fn save_refuses_when_the_deletion_baseline_moved_underneath() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = sealed_store(&dir, 0x53);
+        let mut consolidator = Consolidator::new();
+        consolidator.enqueue_stable(word_event(1, "保留"));
+        consolidator.enqueue_stable(word_event(2, "待删"));
+        consolidator.step(MAX_STABLE_QUEUE);
+        first.save(&consolidator.export_state()).unwrap();
+        let manifest_generation_1 = fs::read(first.dir().join(METADATA_FILE)).unwrap();
+        assert_eq!(first.load().degraded, None);
+
+        // 另一会话完成了一次「墓碑已落盘、清单尚未切换」的提交。
+        consolidator.enqueue_control(ControlCommand::DeleteWord {
+            scope: lueying_memory::event::MemoryScope::Global,
+            word: "待删".to_owned(),
+        });
+        consolidator.step(MAX_STABLE_QUEUE);
+        let mut second = sealed_store(&dir, 0x53);
+        second.load();
+        second.save(&consolidator.export_state()).unwrap();
+        fs::write(first.dir().join(METADATA_FILE), &manifest_generation_1).unwrap();
+
+        // 第一会话的删除基线已经过期:绝不能写出更旧的墓碑让已删词复活。
+        assert_eq!(
+            first.save(&consolidator.export_state()),
+            Err(StoreError::Disabled),
+            "删除基线被推进后必须拒绝陈旧写入"
+        );
+        assert!(first.is_blocked());
+    }
+
+    #[test]
+    fn full_directory_rollback_is_a_declared_boundary() {
+        // 整目录(= manifest + 墓碑 + 双槽 + 密钥)一致回滚到更早的提交,在
+        // 没有目录外可信单调锚时无法与「库本来停在这一代」区分。规格要求
+        // 诚实声明边界,而不是虚构已防御整盘快照回滚。
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+        let (mut consolidator, first) = state_with_word(SENTINEL);
+        store.save(&first).unwrap();
+        let gen1 = all_files(store.dir());
+
+        consolidator.enqueue_control(ControlCommand::DeleteWord {
+            scope: lueying_memory::event::MemoryScope::Global,
+            word: SENTINEL.to_owned(),
+        });
+        consolidator.step(MAX_STABLE_QUEUE);
+        store.save(&consolidator.export_state()).unwrap();
+        assert!(store.load().degraded.is_none());
+
+        // 恢复整目录旧镜像:先删掉旧镜像里没有的文件,再逐文件覆盖。
+        for (path, _) in all_files(store.dir()) {
+            if !gen1.iter().any(|(old, _)| old == &path) {
+                fs::remove_file(&path).unwrap();
+            }
+        }
+        for (path, bytes) in &gen1 {
+            fs::write(path, bytes).unwrap();
+        }
+
+        let report = store_in(&dir).load();
+        assert_eq!(
+            report.degraded, None,
+            "整目录一致回滚没有目录外锚,不可能被本文检测"
+        );
+        // 撤回记录随整目录一起消失:这是已声明的边界,不是静默降级。
+        assert!(
+            Consolidator::restore(report.state).tombstones().is_empty(),
+            "回滚后的视图正是当年真实提交过的旧视图"
+        );
+        // 声明必须在模块文档与交付报告里,不能只写在测试注释里。
+        let source = include_str!("memory_store.rs");
+        assert!(
+            source.contains("没有目录外可信单调锚"),
+            "必须诚实声明整盘快照回滚边界"
+        );
+    }
+
+    // ---- 仅 Windows 真机运行:DPAPI + CNG AES-256-GCM ----
+    //
+    // 本宿主机是 Linux,下面三个测试只做 Windows 交叉编译核验;真正的
+    // `CryptProtectData` / `BCryptEncrypt` / `SetNamedSecurityInfoW` 往返必须
+    // 在 Windows CI 或实机上跑一次。它们同时是 Windows 侧 fail-closed 行为的
+    // 验收用例。
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_dpapi_aes_gcm_round_trips_in_a_fresh_process_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory");
+        let (_, state) = state_with_word(SENTINEL);
+        let saved = {
+            let mut store = MemoryStore::new(path.clone());
+            let saved = store.save(&state).unwrap();
+            assert!(
+                store.dir().join(KEY_FILE).is_file(),
+                "Windows 生产路径必须落地 DPAPI 封装的主密钥"
+            );
+            assert_no_plaintext(store.dir());
+            drop(store);
+            saved
+        };
+
+        // 全新实例:没有 OnceLock 命中,必须真正重新 DPAPI 解包并跑自检。
+        let mut fresh = MemoryStore::new(path.clone());
+        let report = fresh.load();
+        assert_eq!(report.degraded, None);
+        assert_eq!(report.revision, saved.revision);
+        assert_eq!(report.slot, Some(saved.slot));
+        let restored = Consolidator::restore(report.state);
+        assert_eq!(restored.snapshot().global().words("ni")[0].word, SENTINEL);
+
+        // 再提交一次,确认新实例能继续推进代次。
+        let mut next = state.clone();
+        next.revision = saved.revision.next();
+        fresh.save(&next).unwrap();
+        assert_eq!(fresh.commit_generation(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_missing_key_fails_closed_without_regenerating_or_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory");
+        let (_, state) = state_with_word(SENTINEL);
+        {
+            let mut store = MemoryStore::new(path.clone());
+            store.save(&state).unwrap();
+        }
+        let before: Vec<(PathBuf, Vec<u8>)> = all_files(&path);
+        assert!(path.join(KEY_FILE).is_file());
+
+        // 删掉密钥后换一个全新存储句柄:绝不能用新密钥覆盖旧库。
+        fs::remove_file(path.join(KEY_FILE)).unwrap();
+        let mut fresh = MemoryStore::new(path.clone());
+        let report = fresh.load();
+        assert_eq!(
+            report.degraded,
+            Some(DegradedReason::ProtectionUnavailable)
+        );
+        assert!(report.state.events.is_empty());
+        assert!(!path.join(KEY_FILE).exists(), "缺失密钥时绝不自动重建");
+        assert!(fresh.is_blocked());
+        assert_eq!(fresh.save(&state), Err(StoreError::Protection));
+        let after: Vec<(PathBuf, Vec<u8>)> = all_files(&path);
+        assert_eq!(
+            after.len(),
+            before.len() - 1,
+            "旧库证据绝不能被覆盖或清空"
+        );
+        for (path, bytes) in &after {
+            if path.file_name().and_then(|name| name.to_str()) == Some(KEY_FILE) {
+                panic!("缺失密钥时绝不重建");
+            }
+            let original = before
+                .iter()
+                .find(|(before_path, _)| before_path == path)
+                .map(|(_, bytes)| bytes);
+            assert_eq!(original, Some(bytes), "旧库文件被改写: {}", path.display());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_tampered_key_file_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory");
+        let (_, state) = state_with_word(SENTINEL);
+        {
+            let mut store = MemoryStore::new(path.clone());
+            store.save(&state).unwrap();
+        }
+        let key_path = path.join(KEY_FILE);
+        let mut bytes = fs::read(&key_path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0x01;
+        fs::write(&key_path, bytes).unwrap();
+
+        let fresh = MemoryStore::new(path.clone());
+        let report = fresh.load();
+        assert_eq!(
+            report.degraded,
+            Some(DegradedReason::ProtectionUnavailable)
+        );
+        assert!(fresh.is_blocked());
+    }
+}

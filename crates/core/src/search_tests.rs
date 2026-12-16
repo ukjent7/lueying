@@ -202,29 +202,39 @@ fn long_homophone_inputs_publish_words_and_singles_before_deferred_sentences() {
             pair[0].consume > pair[1].consume
                 || pair[0].consume == pair[1].consume && pair[0].score >= pair[1].score
         }));
-        let deep = tail + cands[tail..].iter().take_while(|cand| !cand.full).count();
+        // 首轮单字先占 10 个位置,其余单字进入「其他有效候选」,仍然可选。
         assert!(
-            cands[tail..deep]
+            cands[tail..]
                 .iter()
-                .all(|cand| { cand.text.chars().count() == 1 && cand.spans[0].1 > 0 })
+                .take(10)
+                .all(|cand| cand.text.chars().count() == 1 && cand.spans[0].1 > 0)
         );
-        assert!(deep < cands.len(), "{raw}");
+        // 未入选的组合整句不进入普通翻页列表(蓝图 13.4),只在隐藏名单里。
+        assert!(cands[tail..].iter().all(|cand| !cand.full));
         assert!(
-            cands[deep..]
+            engine
+                .hidden_candidates()
                 .iter()
-                .all(|cand| { cand.full && crate::sentence_summary::unlearned_composition(cand) })
+                .any(|cand| cand.full && cand.words.len() > 1),
+            "{raw}: no hidden composition"
         );
-        let snapshot = crate::session::snapshot(&engine).unwrap();
-        assert!(snapshot.facts[deep..].iter().any(|fact| fact.answers_key));
+        // 128 条发布上限之外的同音字进入隐藏名单,不能被静默丢弃。
         for ch in &singles {
-            assert!(
-                cands[tail..deep]
-                    .iter()
-                    .any(|cand| { cand.text.starts_with(*ch) && cand.spans == [(0, 3)] }),
-                "{raw}: {ch}"
-            );
+            let published = cands[tail..]
+                .iter()
+                .any(|cand| cand.text.starts_with(*ch) && cand.spans == [(0, 3)]);
+            let hidden = engine
+                .hidden_candidates()
+                .iter()
+                .any(|cand| cand.text.starts_with(*ch) && cand.spans == [(0, 3)]);
+            assert!(published || hidden, "{raw}: {ch}");
         }
-        let last = singles.last().unwrap().to_string();
+        let last = cands[tail..]
+            .iter()
+            .rev()
+            .find(|cand| singles.iter().any(|ch| cand.text.starts_with(*ch)))
+            .map(|cand| cand.text.clone())
+            .expect("a published single");
         let index = cands.iter().position(|cand| cand.text == last).unwrap();
         engine.set_page_size(5);
         assert!(engine.set_highlight(index));
@@ -346,4 +356,34 @@ fn contextual_typos_and_boundary_swaps_reach_dictionary_sentences() {
     assert!(!engine.candidates_detailed().iter().any(|cand| {
         cand.text == "打游" && cand.spans == [(0, 2), (2, 5)] && cand.correction
     }));
+}
+
+#[test]
+fn conditional_columns_match_cold_decode_with_changing_right_context() {
+    let Some((dict, gram)) = crate::phase0_tests::common::real_assets() else {
+        return;
+    };
+    let make = || Engine::new(dict.clone(), Config::default()).with_gram(gram.clone());
+    let mut warm = make();
+    for (i, ch) in "zenmeban".chars().enumerate() {
+        warm.process(Key::Letter(ch));
+        let context = crate::SurroundingContext {
+            left: crate::ContextSide::Known("你说".into()),
+            right: match i % 4 {
+                0 => crate::ContextSide::Unknown,
+                1 => crate::ContextSide::Known(String::new()),
+                2 => crate::ContextSide::Known("。".into()),
+                _ => crate::ContextSide::Known("才好".into()),
+            },
+            epoch: 1,
+            sequence: (i + 1) as _,
+            ..Default::default()
+        };
+        warm.set_surrounding_context(context.clone());
+        let mut cold = make();
+        cold.set_surrounding_context(context);
+        cold.comp = warm.comp.clone();
+        cold.recompute();
+        assert_eq!(digest(&warm), digest(&cold), "prefix {}", i + 1);
+    }
 }

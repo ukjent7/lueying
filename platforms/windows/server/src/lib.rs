@@ -13,6 +13,10 @@ pub mod accents;
 
 pub mod active_session;
 
+pub mod asset_manifest;
+
+pub mod commit_coordinator;
+
 #[cfg(windows)]
 pub mod capsule;
 
@@ -24,7 +28,13 @@ mod config_file;
 
 pub mod host_panel;
 
+pub mod memory_metrics;
+pub mod memory_service;
+pub mod memory_store;
+
 pub mod pending;
+
+pub mod ranking_metrics;
 
 pub mod session_instance;
 

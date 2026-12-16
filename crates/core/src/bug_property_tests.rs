@@ -10,7 +10,7 @@ use lueying_dict::Dictionary;
 
 use crate::channel::Unit;
 use crate::features::quick::{self, QuickModule};
-use crate::lexicon::Lexicon;
+use crate::lexicon::{Lexicon, LexiconCache};
 use crate::module::Modules;
 use crate::{Candidate, CivilTime, Composition, Config, Engine, Event, Key, Mode, UserDict};
 
@@ -467,8 +467,20 @@ fn zero_frequency_dictionary_entries_score_like_frequency_one() {
         paired: None,
     };
     let units = [&unit_xian, &unit_zai];
-    let mut lex_zero = Lexicon::new(&zero, &user, zero.total_weight() as f64, "", HashMap::new());
-    let mut lex_one = Lexicon::new(&one, &user, one.total_weight() as f64, "", HashMap::new());
+    let mut lex_zero = Lexicon::new(
+        &zero,
+        &user,
+        zero.total_weight() as f64,
+        "",
+        LexiconCache::default(),
+    );
+    let mut lex_one = Lexicon::new(
+        &one,
+        &user,
+        one.total_weight() as f64,
+        "",
+        LexiconCache::default(),
+    );
     let hits_zero = lex_zero.lookup(&units, true);
     let hits_one = lex_one.lookup(&units, true);
     let hit_zero = hits_zero
