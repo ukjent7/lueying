@@ -2701,15 +2701,10 @@ fn b_page(client: &WireSession) -> Vec<String> {
 }
 
 #[test]
-fn h1_real_entry_uses_only_explicit_worker_modes() {
+fn h1_real_entry_defaults_to_predict() {
     use crate::sync_rerank::{EnhanceMode, TEST_MODE, install_test_worker};
-    for raw in [
-        None,
-        Some("base"),
-        Some(""),
-        Some("STATIC"),
-        Some("unknown"),
-    ] {
+    assert_eq!(EnhanceMode::parse(None), EnhanceMode::Predict);
+    for raw in [Some("base"), Some(""), Some("STATIC"), Some("unknown")] {
         assert_eq!(EnhanceMode::parse(raw), EnhanceMode::Base);
     }
     for (session, raw, mode) in [
@@ -2750,5 +2745,49 @@ fn h1_real_entry_uses_only_explicit_worker_modes() {
                 .enhanced
         );
         h0_assert_page(&state, &client, &reply);
+    }
+}
+
+#[test]
+fn fast_tree_seals_once_without_ar_without_a_tier_or_after_timeout() {
+    use crate::sync_rerank::{EnhanceMode, TEST_MODE, install_test_worker};
+    use lueying_ranking::{
+        DecisionTree, FastRanker, MAX_FEATURES, RankFusion, TreeEnsemble, TreeNode,
+    };
+    for (session, worker, us, mode, enhanced) in [
+        (9210, false, 12000, EnhanceMode::Predict, true),
+        (9211, true, 2500, EnhanceMode::Predict, true),
+        (9212, false, 12000, EnhanceMode::Base, false),
+        (9213, false, 0, EnhanceMode::Predict, false),
+        (9214, true, 12000, EnhanceMode::Predict, true),
+    ] {
+        let mut state = h0_state();
+        let init = Arc::get_mut(&mut state).unwrap();
+        let tree = TreeEnsemble::from_trees_residual(
+            vec![DecisionTree::new(vec![TreeNode::leaf(0.5)])],
+            1,
+            MAX_FEATURES as u16,
+        )
+        .unwrap();
+        init.rank_fusion = Arc::new(RankFusion::with_fast_ranker(
+            FastRanker::with_model(tree).unwrap(),
+        ));
+        let _idle = worker.then(|| install_test_worker(init));
+        let client = h0_session(&state, session, "fast-entry.exe");
+        let start = Instant::now();
+        let _clock = H0Clock::at(start);
+        let _deadline = H0Deadline::set(start + Duration::from_micros(us));
+        TEST_MODE.set(Some(mode));
+        let reply = h0_key(&state, &client, KeyMsg::Letter('n'));
+        TEST_MODE.set(None);
+        h0_assert_page(&state, &client, &reply);
+        assert_eq!(
+            state.rerank_sync_metrics.snapshot().timeouts,
+            u64::from(worker && us == 12000)
+        );
+        let audit = state.transactions.audit();
+        assert_eq!(audit.sealed_enhanced, u64::from(enhanced));
+        assert_eq!(audit.sealed_base + audit.sealed_enhanced, 1);
+        assert!(audit.is_clean());
     }
 }

@@ -1406,12 +1406,12 @@ pub enum AdmissionArm {
 }
 
 impl AdmissionArm {
-    /// 读取 `LUEYING_W2_ADMIT_ARM`。off、未设置、非 Unicode 或未知值均走父策略。
+    /// 读取 `LUEYING_W2_ADMIT_ARM`。未设置启用 Round2Rank。off、非 Unicode 或未知值均走父策略。
     pub fn from_env() -> Self {
         match std::env::var("LUEYING_W2_ADMIT_ARM").as_deref() {
             Ok("lead_third") => Self::LeadThird,
             Ok("lead_half") => Self::LeadHalf,
-            Ok("round2_rank") => Self::Round2Rank,
+            Ok("round2_rank") | Err(std::env::VarError::NotPresent) => Self::Round2Rank,
             _ => Self::Off,
         }
     }
@@ -1949,6 +1949,19 @@ pub fn admit_with_arm(
     budget: &ScoreBudget,
     config: AdmissionConfig,
     arm: AdmissionArm,
+    cancelled: impl FnMut() -> bool,
+) -> AdmissionPlan {
+    admit_with_boundary(pool, base_scores, budget, config, arm, [None; 2], cancelled)
+}
+
+/// 已发布基页第 5、4 位的原池 ID。三档共享，不从基础分排名猜测发布位置。
+pub fn admit_with_boundary(
+    pool: &CandidatePool,
+    base_scores: &[(CandidateId, f64)],
+    budget: &ScoreBudget,
+    config: AdmissionConfig,
+    arm: AdmissionArm,
+    boundary: [Option<CandidateId>; 2],
     mut cancelled: impl FnMut() -> bool,
 ) -> AdmissionPlan {
     let halt = move || {
@@ -1958,7 +1971,16 @@ pub fn admit_with_arm(
             AdmissionHalt::Continue
         }
     };
-    let (run, _) = run_plan(pool, base_scores, budget, config, arm, halt, SilentSink);
+    let (run, _) = run_plan(
+        pool,
+        base_scores,
+        budget,
+        config,
+        arm,
+        boundary,
+        halt,
+        SilentSink,
+    );
     run.plan
 }
 
@@ -2024,6 +2046,7 @@ pub fn admit_with_arm_traced(
         budget,
         config,
         arm,
+        [None; 2],
         halt,
         RecordingSink::new(pool.len(), unscorable),
     );
@@ -2568,12 +2591,14 @@ impl SoftHeads {
 /// 顺序固定为「基础分领先段 → 保护桶轮转」,与蓝图一致;记账只观察决定,
 /// 不改决定。追踪关闭时 [`PlanSink::ENABLED`] 为 `false`,补账扫描整段消失,
 /// 也没有任何额外分配。
+#[allow(clippy::too_many_arguments)]
 fn run_plan<S: PlanSink>(
     pool: &CandidatePool,
     base_scores: &[(CandidateId, f64)],
     budget: &ScoreBudget,
     config: AdmissionConfig,
     mut arm: AdmissionArm,
+    boundary: [Option<CandidateId>; 2],
     mut halt: impl FnMut() -> AdmissionHalt,
     mut sink: S,
 ) -> (PlanRun, S) {
@@ -2717,6 +2742,7 @@ fn run_plan<S: PlanSink>(
         let mut credit = 0usize;
         let mut soft_heads = SoftHeads::default();
         let mut first_round = true;
+        let mut protect = arm == AdmissionArm::Round2Rank && boundary.iter().any(Option::is_some);
         'rotation: loop {
             let halted = halt();
             if halted.is_abort() {
@@ -2725,8 +2751,53 @@ fn run_plan<S: PlanSink>(
             }
             let mut progressed = false;
 
+            // 首轮后仅抢一次普通队首，未命中仍由 H 和原排名轮决定。
+            let locked = reserved > 0 && filler.entries.len() + reserved >= config.max_candidates;
+            let protected = if !first_round
+                && std::mem::take(&mut protect)
+                && filler.entries.len() < config.max_candidates
+            {
+                boundary.into_iter().flatten().find_map(|id| {
+                    let anchor = pool.get(id)?;
+                    let covered = |id| {
+                        pool.get(id)
+                            .is_some_and(|c| crate::family::same_family(anchor, c))
+                    };
+                    if !crate::publish::counts_as_composition(anchor)
+                        || filler.entries.iter().any(|entry| covered(entry.id))
+                    {
+                        return None;
+                    }
+                    Bucket::ALL
+                        .into_iter()
+                        .filter_map(|bucket| {
+                            let slot = bucket.index();
+                            if used[slot] >= config.quotas.of(bucket) || locked && !hard(bucket) {
+                                return None;
+                            }
+                            let (offset, &(id, rank)) =
+                                lists[slot][cursors[slot]..].iter().enumerate().find(
+                                    |(_, (id, _))| attempted.is_empty() || !attempted[id.index()],
+                                )?;
+                            let candidate = pool.get(id)?;
+                            (covered(id)
+                                && !sink.unscorable(candidate)
+                                && trie_cost(&candidate.text, &filler.prefixes)
+                                    <= filler.max_trie_nodes - filler.trie_nodes)
+                                .then_some((rank, slot, offset))
+                        })
+                        .min()
+                })
+            } else {
+                None
+            };
+
             // H 加速:取各桶 H 队首里原 rank 最小者;Trie 装不下只跳过自己。
-            if accelerated && h_used < acceleration.h_cap && credit >= ABBREV_ACCEL_CREDIT {
+            if protected.is_none()
+                && accelerated
+                && h_used < acceleration.h_cap
+                && credit >= ABBREV_ACCEL_CREDIT
+            {
                 'head: loop {
                     let halted = halt();
                     if halted.is_abort() {
@@ -2799,7 +2870,10 @@ fn run_plan<S: PlanSink>(
                 first_round = false;
                 let locked =
                     reserved > 0 && filler.entries.len() + reserved >= config.max_candidates;
-                let selected = if by_rank && reserved == 0 {
+                let selected = if let Some((_, slot, offset)) = protected {
+                    cursors[slot] += offset;
+                    Some(slot)
+                } else if by_rank && reserved == 0 {
                     soft_heads.select(&lists, &mut cursors, &attempted, &used, &config.quotas)
                 } else if by_rank {
                     next_ranked_head(
@@ -5521,7 +5595,14 @@ mod tests {
         let legacy = legacy_plan(&pool, &scores(&pool), &budget, config);
         assert_eq!(legacy.len(), 12);
 
-        let traced = admit_traced(&pool, &scores(&pool), &budget);
+        let traced = admit_with_arm_traced(
+            &pool,
+            &scores(&pool),
+            &budget,
+            config,
+            AdmissionArm::Off,
+            TraceOptions::none(),
+        );
         let plan = traced.plan();
         assert_eq!(traced.ledger().verify(plan), Ok(()), "账目逐候选守恒");
         assert_eq!(plan.len(), 12);
@@ -5787,7 +5868,14 @@ mod tests {
         );
         let budget = narrow_budget(12);
         let config = AdmissionConfig::default();
-        let plan = admit_with(&pool, &scores(&pool), &budget, config);
+        let plan = admit_with_arm(
+            &pool,
+            &scores(&pool),
+            &budget,
+            config,
+            AdmissionArm::Off,
+            || false,
+        );
         let report = plan.acceleration();
         assert!(report.triggered, "触发只看读法类型,不看弱读");
         assert_eq!(report.h_pool, 0, "弱读不进 H 队列");
@@ -5963,15 +6051,28 @@ mod tests {
         ];
         for (pool, config, budgets) in cases {
             for budget in budgets {
-                let plan = admit_with(&pool, &scores(&pool), &budget, config);
+                let plan = admit_with_arm(
+                    &pool,
+                    &scores(&pool),
+                    &budget,
+                    config,
+                    AdmissionArm::Off,
+                    || false,
+                );
                 let reference = legacy_plan(&pool, &scores(&pool), &budget, config);
                 assert_eq!(plan, reference, "非触发帧必须与旧路逐位一致");
                 assert_eq!(plan.acceleration(), AccelerationReport::default());
                 assert_eq!(plan.trie_nodes(), reference.trie_nodes());
                 assert_eq!(plan.truncated(), reference.truncated());
                 assert_eq!(plan.deferred(), reference.deferred());
-                let traced =
-                    admit_with_traced(&pool, &scores(&pool), &budget, config, TraceOptions::none());
+                let traced = admit_with_arm_traced(
+                    &pool,
+                    &scores(&pool),
+                    &budget,
+                    config,
+                    AdmissionArm::Off,
+                    TraceOptions::none(),
+                );
                 assert_eq!(traced.ledger().verify(traced.plan()), Ok(()));
                 assert_eq!(traced.plan(), &plan, "追踪不改变计划");
                 assert_eq!(traced.ledger().records().len(), pool.len(), "账目覆盖整池");
@@ -6022,7 +6123,7 @@ mod tests {
         let expected = match std::env::var("LUEYING_W2_ADMIT_ARM").as_deref() {
             Ok("lead_third") => AdmissionArm::LeadThird,
             Ok("lead_half") => AdmissionArm::LeadHalf,
-            Ok("round2_rank") => AdmissionArm::Round2Rank,
+            Ok("round2_rank") | Err(std::env::VarError::NotPresent) => AdmissionArm::Round2Rank,
             _ => AdmissionArm::Off,
         };
         let pool = w2_pool(4);
@@ -6034,6 +6135,65 @@ mod tests {
             admit_traced(&pool, &scores, &budget).plan(),
             explicit.plan()
         );
+    }
+
+    #[test]
+    fn round_two_protects_one_uncovered_boundary_family_at_every_cap() {
+        let mut pool = CandidatePool::new(crate::PoolRevision(1));
+        for i in 0..50 {
+            let text = match i {
+                41 => "她家电话是多少啊".to_owned(),
+                42 => "他家电话是多少啊".to_owned(),
+                _ => format!("组合{i}"),
+            };
+            let mut c = Candidate::new(text, Source::Dictionary);
+            c.legacy_score = -(i as f64);
+            c.coverage = InputCoverage::whole(24, 24, 8);
+            if i >= 38 {
+                mark_composition(&mut c);
+                c.split.syllables = vec![(0, 3); 8];
+                c.learning.key = Some("ta'jia'dian'hua'shi'duo'shao'a".into());
+                if i < 40 {
+                    mark_exact(&mut c);
+                }
+            }
+            pool.insert(c);
+        }
+        for (cap, nodes) in [(12, 128), (20, 256), (32, 512)] {
+            let budget = ScoreBudget {
+                max_candidates: cap,
+                max_trie_nodes: nodes,
+                ..unlimited()
+            };
+            let run = |ids: [u32; 2]| {
+                admit_with_boundary(
+                    &pool,
+                    &scores(&pool),
+                    &budget,
+                    AdmissionConfig::default(),
+                    AdmissionArm::Round2Rank,
+                    ids.map(|id| Some(CandidateId(id))),
+                    || false,
+                )
+            };
+            let plain = admit_with_arm(
+                &pool,
+                &scores(&pool),
+                &budget,
+                AdmissionConfig::default(),
+                AdmissionArm::Round2Rank,
+                || false,
+            );
+            let first = plain.count(Bucket::BaseRank) + 3;
+            let plan = run([42, 39]);
+            assert_eq!(&plan.entries()[..first], &plain.entries()[..first]);
+            assert_eq!(plan.entries()[first].id, CandidateId(41));
+            assert_eq!(plan.entries()[first + 1].id, plain.entries()[first].id);
+            assert_eq!(run([40, 39]).entries()[first].id, CandidateId(39));
+            assert_eq!(run([38, 40]), plain);
+            assert_eq!(plan.len(), cap);
+            assert!(plan.trie_nodes() <= nodes);
+        }
     }
 
     #[test]

@@ -15,7 +15,7 @@ impl EnhanceMode {
     pub(crate) fn parse(value: Option<&str>) -> Self {
         match value {
             Some("static") => Self::Static,
-            Some("predict") => Self::Predict,
+            None | Some("predict") => Self::Predict,
             _ => Self::Base,
         }
     }
@@ -1914,6 +1914,7 @@ pub(crate) fn apply(state: &State, session: u64, s: &mut Session) {
 #[cfg(windows)]
 fn prepared_score_request(
     frozen: &lueying_core::input_frame::FrozenInput,
+    base: Option<&MaterializedPage>,
     ceiling: ScoreBudget,
     score_deadline: Instant,
     cancel: &CancelToken,
@@ -1922,6 +1923,13 @@ fn prepared_score_request(
     use lueying_ranking::policy::{WarmTier, predict_warm_tier};
     let frame = frozen.frame();
     let cfg = CostBudgetConfig::production_ar();
+    use lueying_ranking::admission::{AdmissionArm, AdmissionConfig, admit_with_boundary};
+    let arm = AdmissionArm::from_env();
+    let boundary = if arm == AdmissionArm::Round2Rank {
+        base.map_or([None; 2], |page| frame.base_boundary(page))
+    } else {
+        [None; 2]
+    };
     let mut plans = [None, None, None];
     let mut costs = [WarmTier {
         trie_nodes: 0,
@@ -1939,9 +1947,15 @@ fn prepared_score_request(
             continue;
         }
         let _timer = [Stage::Normal, Stage::Reduced, Stage::Small][i].start();
-        let plan = admit_candidates_until(&frame.pool, &frame.base_scores, &budget, || {
-            cancel.is_cancelled() || now() >= score_deadline
-        });
+        let plan = admit_with_boundary(
+            &frame.pool,
+            &frame.base_scores,
+            &budget,
+            AdmissionConfig::default(),
+            arm,
+            boundary,
+            || cancel.is_cancelled() || now() >= score_deadline,
+        );
         if plan.is_cancelled() || cancel.is_cancelled() {
             return None;
         }
@@ -2233,7 +2247,6 @@ pub(crate) fn run_worker(
             ) == g
     };
     let snapshot = (|| {
-        let tx = state.sync_tx.as_ref()?;
         let frozen = prepared.frozen()?.clone();
         if mode == EnhanceMode::Base
             || frozen.frame().context.private
@@ -2252,21 +2265,17 @@ pub(crate) fn run_worker(
             .neural_memory
             .as_ref()
             .and_then(SessionMemory::domain);
+        let fusion = session.engine.freeze_fusion();
+        let privacy = session.access.privacy_generation;
+        let tx = state.sync_tx.as_ref();
         let epoch = WorkspaceEpoch {
-            clear: tx.slot.clear_generation.load(Ordering::Acquire),
+            clear: tx.map_or(0, |tx| tx.slot.clear_generation.load(Ordering::Acquire)),
             assets: asset_version(state),
-            privacy: session.access.privacy_generation,
+            privacy,
             model: RANK_MODEL_REVISION,
             visible: g.visible_gen,
         };
-        Some((
-            tx,
-            frozen,
-            guard,
-            domain,
-            epoch,
-            session.engine.freeze_fusion(),
-        ))
+        Some((tx, frozen, guard, domain, epoch, fusion))
     })();
     let Some((tx, frozen, guard, domain, epoch, fusion)) = snapshot else {
         return run_prepared(state, prepared, None);
@@ -2280,10 +2289,13 @@ pub(crate) fn run_worker(
         &cfg,
     );
     let valid = || {
-        epoch.clear == tx.slot.clear_generation.load(Ordering::Acquire)
+        tx.is_none_or(|tx| epoch.clear == tx.slot.clear_generation.load(Ordering::Acquire))
             && domain.as_ref().is_none_or(|d| d.live())
     };
+    // 仅在无档或等待超时时放行 L1。坏批次、撤销和队列替换不重试。
+    let retry_fast = Cell::new(false);
     let mut adapter = |request: &ScoreRequest, cancel: &CancelToken| {
+        let tx = tx?;
         let ids: Vec<_> = request.candidates.iter().map(|c| c.id).collect();
         let (result, rx) = mpsc::channel();
         let mut job = Job {
@@ -2300,8 +2312,12 @@ pub(crate) fn run_worker(
         if !job.valid(&tx.slot) {
             return None;
         }
-        let cap = budget_for_cost_remaining_us(remaining_us(deadline), &cfg)?;
+        let Some(cap) = budget_for_cost_remaining_us(remaining_us(deadline), &cfg) else {
+            retry_fast.set(true);
+            return None;
+        };
         if request.budget.max_candidates > cap.max_candidates {
+            retry_fast.set(true);
             return None;
         }
         job.request.budget.remaining_us = cap.remaining_us;
@@ -2315,6 +2331,7 @@ pub(crate) fn run_worker(
         let batch = match recv_deadline(&rx, line) {
             Ok(batch) => batch,
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                retry_fast.set(true);
                 state.rerank_sync_metrics.record_timeout();
                 return None;
             }
@@ -2346,7 +2363,22 @@ pub(crate) fn run_worker(
                 permitted(&session) && session.access.privacy_generation == epoch.privacy
             })
     };
-    run_prepared_mode(state, prepared, Some(&mut adapter), mode, authorized)
+    let fast = |attempted: bool, cancel: &CancelToken| {
+        if (attempted && !retry_fast.get())
+            || !state.rank_fusion.fast_ranker().has_model()
+            || !authorized()
+            || !state.transactions.guard_for(g.session_id, g.incarnation, token.seq())?.is_pending()
+            || cancel.is_cancelled()
+            // 等待超时醒来已消耗部分预留，授权复核后至少保留半窗给快排和构页。
+            || remaining_us(deadline) < cfg.fusion_reserve_us / 2
+        {
+            return None;
+        }
+        let _timer = Stage::Fusion.start();
+        fusion.fast_scores(&frozen.frame(), &state.rank_fusion)
+    };
+    let scorer = tx.map(|_| &mut adapter as &mut dyn PreparedScorer);
+    run_prepared_mode(state, prepared, scorer, mode, authorized, fast)
 }
 
 /// R19S 唯一锁外入口:消费 R15G 的 [`PreparedRequest`],在会话锁外等待与
@@ -2363,7 +2395,14 @@ pub(crate) fn run_prepared(
     prepared: PreparedRequest,
     scorer: Option<&mut dyn PreparedScorer>,
 ) -> PreparedRun {
-    run_prepared_mode(state, prepared, scorer, EnhanceMode::Base, || true)
+    run_prepared_mode(
+        state,
+        prepared,
+        scorer,
+        EnhanceMode::Base,
+        || true,
+        |_, _| None,
+    )
 }
 
 #[cfg(windows)]
@@ -2373,6 +2412,7 @@ fn run_prepared_mode(
     mut scorer: Option<&mut dyn PreparedScorer>,
     mode: EnhanceMode,
     authorized: impl FnOnce() -> bool,
+    fast: impl FnOnce(bool, &CancelToken) -> Option<Vec<(CandidateId, f64)>>,
 ) -> PreparedRun {
     let token = prepared.token();
     let session = token.generations().session_id;
@@ -2426,7 +2466,14 @@ fn run_prepared_mode(
                 if now() > score_deadline {
                     state.ranking_metrics.skipped_budget();
                 } else if let Some(request) = catch_unwind(AssertUnwindSafe(|| {
-                    prepared_score_request(frozen, budget, score_deadline, &cancel, mode)
+                    prepared_score_request(
+                        frozen,
+                        prepared.base(),
+                        budget,
+                        score_deadline,
+                        &cancel,
+                        mode,
+                    )
                 }))
                 .unwrap_or_else(|_| {
                     PreparedAudit::bump(&PREPARED_AUDIT.panics);
@@ -2476,6 +2523,22 @@ fn run_prepared_mode(
                 } else {
                     state.ranking_metrics.skipped_budget();
                 }
+            }
+        }
+    }
+
+    // 不延长绝对截止线，最终仍由 finish_prepared 决定是否只能封基页。
+    if mode != EnhanceMode::Base
+        && scores.is_none()
+        && frozen.is_some()
+        && fallback == SealFallback::NoDraft
+        && !cancel.is_cancelled()
+    {
+        match catch_unwind(AssertUnwindSafe(|| fast(run.scored, &cancel))) {
+            Ok(result) => scores = result,
+            Err(_) => {
+                PreparedAudit::bump(&PREPARED_AUDIT.panics);
+                fallback = SealFallback::DraftPanicked;
             }
         }
     }
@@ -3207,6 +3270,7 @@ mod tests {
         let plan = |us, mode| {
             prepared_score_request(
                 frozen,
+                prepared.base(),
                 ceiling,
                 start + Duration::from_micros(us),
                 prepared.cancel(),

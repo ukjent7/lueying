@@ -152,6 +152,28 @@ impl PendingRankingFrame {
         Arc::make_mut(&mut self.data)
     }
 
+    /// 按已物化基页反查原池身份，避免同文本不同消费的动作混用。歧义时不保护。
+    pub fn base_boundary(
+        &self,
+        page: &crate::input_frame::MaterializedPage,
+    ) -> [Option<CandidateId>; 2] {
+        [4, 3].map(|index| {
+            let row = page.candidates().get(index)?;
+            let mut matches = self.pool.iter().filter(|c| {
+                self.candidate(c.id).is_some_and(|raw| {
+                    raw.text == row.text
+                        && raw.consume == row.consume
+                        && raw.full == row.full
+                        && raw.spans == row.spans
+                        && raw.words == row.words
+                        && raw.score.to_bits() == row.score.to_bits()
+                })
+            });
+            let id = matches.next()?.id;
+            matches.next().is_none().then_some(id)
+        })
+    }
+
     /// 原始召回候选条数。大于等于随后发布的条数。
     pub fn len(&self) -> usize {
         self.pool.len()
@@ -348,7 +370,7 @@ impl PageArm {
         match value {
             Some("fuzzy") => Self::Fuzzy,
             Some("dual") => Self::Dual,
-            Some("dual_mixed") => Self::DualMixed,
+            None | Some("dual_mixed") => Self::DualMixed,
             _ => Self::Off,
         }
     }
@@ -796,7 +818,8 @@ mod page_tests {
 
     #[test]
     fn strict_thresholds_channel_ties_and_missing_evidence() {
-        for s in [None, Some(""), Some("off"), Some("Dual")] {
+        assert_eq!(PageArm::parse(None), DualMixed);
+        for s in [Some(""), Some("off"), Some("Dual")] {
             assert_eq!(PageArm::parse(s), Off);
         }
         let mut r = rows();

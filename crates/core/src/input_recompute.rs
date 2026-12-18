@@ -133,6 +133,27 @@ impl FrozenFusion {
             fusion,
             &mut ApplyStageTimings::default(),
         );
+        Self::checked_scores(frame, ranked)
+    }
+
+    /// 没有 AR 批次时仅使用已加载的快树。
+    pub fn fast_scores(
+        &self,
+        frame: &PendingRankingFrame,
+        fusion: &RankFusion,
+    ) -> Option<Vec<(CandidateId, f64)>> {
+        if !fusion.fast_ranker().has_model() || frame.context.private {
+            return None;
+        }
+        let (ranked, _) =
+            self.rank::<false>(frame, None, fusion, &mut ApplyStageTimings::default());
+        Self::checked_scores(frame, ranked)
+    }
+
+    fn checked_scores(
+        frame: &PendingRankingFrame,
+        ranked: Vec<RankedCandidate>,
+    ) -> Option<Vec<(CandidateId, f64)>> {
         let mut seen = vec![false; frame.pool.len()];
         if ranked.len() != seen.len()
             || ranked.iter().any(|item| {
@@ -1345,6 +1366,33 @@ mod tests {
             })
             .collect();
         batch(frame, scores)
+    }
+
+    #[test]
+    fn frozen_fast_scores_require_a_tree_and_a_public_frame() {
+        use lueying_ranking::{DecisionTree, FastRanker, MAX_FEATURES, TreeEnsemble, TreeNode};
+        let mut engine = tiny();
+        let mut frame = engine.prepare_ranking_frame().unwrap();
+        let frozen = engine.freeze_fusion();
+        assert!(
+            frozen
+                .fast_scores(&frame, &RankFusion::baseline())
+                .is_none()
+        );
+        let tree = TreeEnsemble::from_trees_residual(
+            vec![DecisionTree::new(vec![TreeNode::leaf(0.5)])],
+            1,
+            MAX_FEATURES as u16,
+        )
+        .unwrap();
+        let fusion = RankFusion::with_fast_ranker(FastRanker::with_model(tree).unwrap());
+        let scores = frozen.fast_scores(&frame, &fusion).unwrap();
+        assert_eq!(scores.len(), frame.pool.len());
+        for (id, score) in scores {
+            assert_eq!(score, frame.pool.get(id).unwrap().legacy_score + 0.5);
+        }
+        frame.data_mut().context.private = true;
+        assert!(frozen.fast_scores(&frame, &fusion).is_none());
     }
 
     #[test]
