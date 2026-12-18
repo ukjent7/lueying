@@ -335,6 +335,161 @@ pub(crate) fn publish_legacy(
     publish_scored(input, pool, policy, page_size, None)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PageArm {
+    Off,
+    Fuzzy,
+    Dual,
+    DualMixed,
+}
+
+impl PageArm {
+    fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("fuzzy") => Self::Fuzzy,
+            Some("dual") => Self::Dual,
+            Some("dual_mixed") => Self::DualMixed,
+            _ => Self::Off,
+        }
+    }
+}
+
+// 只检查实际换位的两个端点。中间没有平移，任何保护槽都保持原位。
+fn page_candidate<'a>(
+    input: &'a [Candidate],
+    pool: &CandidatePool,
+    id: CandidateId,
+    placement: lueying_ranking::PlacementReason,
+) -> Option<&'a Candidate> {
+    use lueying_ranking::{Coverage, Language, PlacementReason, Source};
+    let c = input.get(id.index())?;
+    let r = pool.get(id)?;
+    let p = &r.personal;
+    let e = &r.language_evidence;
+    let ordinary = matches!(
+        placement,
+        PlacementReason::Composition | PlacementReason::Whole | PlacementReason::SingleChar
+    ) && !r.placement.is_protected()
+        && r.eligibility.can_lead
+        && matches!(r.source, Source::Dictionary | Source::Composition)
+        && r.language == Language::Chinese;
+    let whole = r.text == c.text
+        && r.reading.exact == c.exact
+        && usize::from(r.reading.edits) == c.edits
+        && r.learning.correction == c.correction
+        && !c.text.is_empty()
+        && c.full
+        && c.consume > 0
+        && c.consume == c.spans.len()
+        && r.coverage.kind == Coverage::Whole
+        && r.coverage.remaining_raw == 0
+        && r.coverage.raw_end > 0
+        && c.spans.last()?.1 == r.coverage.raw_end
+        && r.coverage.consumed_units == c.consume;
+    let unprotected = !c.no_learn
+        && !c.verbatim_english
+        && !c.pinned
+        && !p.pinned
+        && !c.quick
+        && c.action.is_none()
+        && !c.attested_context
+        && !r.dictionary.attested_context
+        && !c.learned
+        && !r.learning.learned
+        && c.level == 0.0
+        && !c.recent_pick
+        && !p.recent_pick
+        && c.personal == 0.0
+        && p.whole_level == 0.0
+        && p.whole_uses == 0
+        && !p.has_whole_confirmation()
+        && p.gain() == 0.0
+        && p.fuzzy_relief == 0.0
+        && c.relief == 0.0
+        && !c.rejected
+        && !p.is_rejected();
+    let reliable = !c.completion
+        && !r.learning.completion
+        && !c.weaker_reading
+        && !r.reading.weaker
+        && !c.needs_clause_prefix
+        && !r.protection.needs_clause_prefix
+        && !c.suppress_promotion
+        && !r.protection.suppress_promotion
+        && e.boundary <= 0.0
+        && e.right_word + e.right_char <= 0.0
+        && c.score.is_finite()
+        && c.language_evidence.char_score.is_finite()
+        && *e != lueying_ranking::LanguageEvidence::default()
+        && c.language_evidence == *e;
+    (ordinary && whole && unprotected && reliable).then_some(c)
+}
+
+fn page_winner(
+    page: &lueying_ranking::Publication,
+    input: &[Candidate],
+    pool: &CandidatePool,
+    intent: InputIntent,
+    page_size: usize,
+    arm: PageArm,
+) -> Option<usize> {
+    use lueying_ranking::ReadingKind;
+    let k = 5.min(page_size).min(page.ids.len());
+    let allowed = intent == InputIntent::Chinese
+        || (arm == PageArm::DualMixed && intent == InputIntent::Mixed);
+    if arm == PageArm::Off || !allowed || k < 2 {
+        return None;
+    }
+    let at = |i: usize| {
+        let c = page_candidate(input, pool, page.ids[i], *page.placements.get(i)?)?;
+        // Language::Chinese 也包含汉字夹数字。新臂要求两个端点逐字为汉字。
+        if arm == PageArm::DualMixed
+            && !c.text.chars().all(|ch| {
+                lueying_ranking::Language::of_text(ch.encode_utf8(&mut [0; 4]))
+                    == lueying_ranking::Language::Chinese
+            })
+        {
+            return None;
+        }
+        Some(c)
+    };
+    let head = at(0)?;
+    if !head.sentence
+        || !head.exact
+        || head.words.len() < 2
+        || head.edits != 0
+        || head.correction
+        || (head.trusted && head.freq > 0)
+    {
+        return None;
+    }
+    // 发布顺序已固定，只有严格胜出才更新；同通道同分保留首次命中。
+    let mut best: Option<(usize, &Candidate)> = None;
+    for i in 1..k {
+        let Some(c) = at(i) else { continue };
+        let ranked = pool.get(page.ids[i])?;
+        if c.consume != head.consume
+            || c.spans.last()?.1 != head.spans.last()?.1
+            || c.edits != 1
+            || c.score - head.score <= 3.0
+            || c.language_evidence.char_score <= head.language_evidence.char_score
+            || !matches!(
+                (ranked.reading.kind, c.correction),
+                (ReadingKind::Fuzzy, false) | (ReadingKind::Typo, true)
+            )
+            || (c.correction && !matches!(arm, PageArm::Dual | PageArm::DualMixed))
+        {
+            continue;
+        }
+        if best.is_none_or(|(_, b)| {
+            c.score > b.score || (c.score == b.score && b.correction && !c.correction)
+        }) {
+            best = Some((i, c));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
 /// 带评分批次的发布。
 ///
 /// `scores` 按 [`CandidateId`] 覆盖池内的基础分;没有列出的候选仍用
@@ -367,8 +522,7 @@ pub(crate) fn publish_scored(
                 }
             }
             // 评分批次自带排序(T15 融合/ T17 分级长期收益都在批次内排好);
-            // 这里保留批次顺序,未列出的候选按原池序接在后面。空批次因此
-            // 与无模型路径逐位一致。
+            // 这里保留批次顺序,未列出的候选按原池序接在后面。空批次也不参加基础页换位。
             let mut seen = vec![false; pool.len()];
             let mut ranked = Vec::with_capacity(pool.len());
             for &(id, _) in scores {
@@ -394,12 +548,19 @@ pub(crate) fn publish_scored(
             ranked
         }
     };
-    let publication = publish(PublishRequest {
+    let mut publication = publish(PublishRequest {
         pool,
         ranked: &ranked,
         page_size,
         policy,
     });
+    if scores.is_none() {
+        let arm = PageArm::parse(std::env::var("LUEYING_W3_PAGE_ARM").ok().as_deref());
+        if let Some(winner) = page_winner(&publication, input, pool, policy.intent, page_size, arm)
+        {
+            publication.ids.swap(0, winner);
+        }
+    }
     let mut candidates = Vec::with_capacity(publication.ids.len());
     for id in &publication.ids {
         if let Some(candidate) = input.get(id.index()) {
@@ -432,6 +593,327 @@ pub(crate) fn pool_of(
     all.extend_from_slice(published);
     all.extend_from_slice(hidden);
     adapt_pool(&all, view)
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+    use PageArm::*;
+    use lueying_ranking::{PlacementReason, Publication};
+
+    fn rows() -> Vec<Candidate> {
+        ["你好", "你号", "拟好", "泥好", "霓好", "你浩", "你好啊"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| {
+                let mut c = Candidate::whole(5, text, if i == 0 { 0.0 } else { 4.0 });
+                c.spans = vec![(0, 2), (2, 5)];
+                c.consume = 2;
+                c.language_evidence.char_score = if i == 0 { -2.0 } else { -1.0 };
+                c.lexical_evidence = true;
+                if i == 0 {
+                    c.words = vec!["你".into(), "好".into()];
+                    c.sentence = true;
+                } else {
+                    c.exact = false;
+                    c.edits = 1;
+                }
+                c
+            })
+            .collect()
+    }
+
+    fn pool(rows: &[Candidate]) -> CandidatePool {
+        adapt_pool(
+            rows,
+            &LegacyView {
+                revision: PoolRevision(1),
+                raw: "nihao",
+                query: "nihao",
+                raw_to_query: &[],
+            },
+        )
+    }
+
+    fn page(n: usize) -> Publication {
+        Publication {
+            ids: (0..n as u32).map(CandidateId).collect(),
+            placements: vec![PlacementReason::Whole; n],
+            ..Default::default()
+        }
+    }
+
+    fn winner(rows: &[Candidate], arm: PageArm) -> Option<usize> {
+        page_winner(
+            &page(rows.len()),
+            rows,
+            &pool(rows),
+            InputIntent::Chinese,
+            5,
+            arm,
+        )
+    }
+
+    #[test]
+    fn installed_page_uses_displayed_actions_and_segments() {
+        use crate::input_frame::{SealContextToken, materialize_frame};
+        use crate::{Config, Engine, Event, Key, phase0_tests::common};
+        use std::time::{Duration, Instant};
+        let enabled = PageArm::parse(std::env::var("LUEYING_W3_PAGE_ARM").ok().as_deref()) != Off;
+        for key in [
+            Key::Digit(1),
+            Key::Space,
+            Key::Digit(2),
+            Key::PageDown,
+            Key::SegmentLeft,
+        ] {
+            let mut engine = Engine::new(
+                common::dict(),
+                Config {
+                    page_size: 2,
+                    ..Default::default()
+                },
+            );
+            common::type_into(&mut engine, "nihao");
+            let mut frame = engine.prepare_ranking_frame().unwrap();
+            let data = frame.data_mut();
+            let mut raw = rows();
+            raw.truncate(4);
+            raw[1].spans = vec![(0, 1), (1, 5)];
+            raw[1].learn_key = Some("ni'hao".into());
+            data.pool = adapt_pool(&raw, &data.input_frame.view());
+            data.raw_candidates = raw;
+            data.policy.intent = InputIntent::Chinese;
+            data.base_scores = data.pool.iter().map(|c| (c.id, c.legacy_score)).collect();
+            let token = SealContextToken::new(
+                engine.seal_generations_with_page(7, 3, 11, 101, 202, 1, 2),
+                Instant::now() + Duration::from_secs(5),
+            );
+            let enhanced =
+                materialize_frame(&frame, Some(&frame.base_scores), token, true, None, true);
+            let mut opaque = frame.clone();
+            opaque.data_mut().pipeline = FramePipeline::Opaque;
+            assert_eq!(
+                materialize_frame(&opaque, None, token, false, None, true).candidates[0].text,
+                "你好"
+            );
+            assert_eq!(enhanced.candidates[0].text, "你好");
+            let calls = publication_calls();
+            let base = materialize_frame(&frame, None, token, false, None, true);
+            assert_eq!(publication_calls(), calls + 1);
+            let head = if enabled { "你号" } else { "你好" };
+            assert_eq!(base.candidates[0].text, head);
+            assert!(base.candidates[0].evidence_anchor);
+            assert_eq!(base.segment_spans.as_ref(), Some(&base.candidates[0].spans));
+            assert_eq!(base.index().unwrap().first_index_of(head), Some(0));
+            assert_eq!(base.view().unwrap().entries()[0].text, head);
+            let target = match key {
+                Key::Digit(2) => 1,
+                Key::PageDown => 2,
+                _ => 0,
+            };
+            let text = base
+                .index()
+                .unwrap()
+                .slot(target / 2, target % 2)
+                .unwrap()
+                .text
+                .clone();
+            drop(engine.install_prepared(base));
+            if key == Key::SegmentLeft {
+                // 移动取方案最长匹配，隔音符准入才取当前首位的切分。
+                assert_eq!(
+                    engine.comp.as_ref().unwrap().seg_spans,
+                    engine.cands[0].spans
+                );
+                engine.process(key);
+                assert_eq!(engine.comp.as_ref().unwrap().cursor, 2);
+                engine.process(Key::Punct('\''));
+                assert_eq!(
+                    engine.comp.as_ref().unwrap().raw,
+                    if enabled { "nihao" } else { "ni'hao" }
+                );
+                continue;
+            }
+            let commit = if key == Key::PageDown {
+                engine.process(key);
+                Key::Digit(1)
+            } else {
+                key
+            };
+            assert_eq!(engine.process(commit), [Event::Commit(text.clone())]);
+            let uses = |engine: &Engine| {
+                engine
+                    .user
+                    .read()
+                    .unwrap()
+                    .entries("ni'hao")
+                    .iter()
+                    .find(|e| e.word == text)
+                    .map_or(0, |e| e.memory.uses)
+            };
+            assert!(uses(&engine) > 0);
+            for _ in text.chars() {
+                engine.process(Key::Backspace);
+            }
+            assert_eq!(uses(&engine), 0);
+        }
+    }
+
+    #[test]
+    fn all_short_pages_and_challenger_subsets() {
+        for n in 0..=7 {
+            for mask in 0..(1 << n) {
+                let mut rows = rows();
+                rows.truncate(n);
+                for (i, c) in rows.iter_mut().enumerate() {
+                    c.score = i as f64 * 4.0;
+                    c.rejected = mask & (1 << i) != 0;
+                }
+                let pool = pool(&rows);
+                for size in (0..=9).chain([usize::MAX]) {
+                    let mut p = page(n);
+                    let k = 5.min(size).min(n);
+                    // 发布名次与池下标故意不一致。
+                    if n > 1 {
+                        p.ids[1..].reverse();
+                    }
+                    let mut expected = p.ids.clone();
+                    if mask & 1 == 0
+                        && let Some(i) = (1..k).find(|&i| !rows[p.ids[i].index()].rejected)
+                    {
+                        expected.swap(0, i);
+                    }
+                    if let Some(i) = page_winner(&p, &rows, &pool, InputIntent::Chinese, size, Dual)
+                    {
+                        p.ids.swap(0, i);
+                    }
+                    assert_eq!(p.ids, expected, "n={n} size={size} mask={mask}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strict_thresholds_channel_ties_and_missing_evidence() {
+        for s in [None, Some(""), Some("off"), Some("Dual")] {
+            assert_eq!(PageArm::parse(s), Off);
+        }
+        let mut r = rows();
+        r[1].correction = true;
+        assert_eq!(winner(&r, Off), None);
+        assert_eq!(winner(&r, Dual), Some(2));
+        r[1].score = 5.0;
+        assert_eq!(winner(&r, Dual), Some(1));
+        assert_eq!(winner(&r, Fuzzy), Some(2));
+        r.truncate(2);
+        assert_eq!(winner(&r, Fuzzy), None);
+        for score in [3.0, f64::NAN, f64::INFINITY] {
+            r[1].score = score;
+            assert_eq!(winner(&r, Dual), None);
+        }
+        r[1].score = 3.000001;
+        assert_eq!(winner(&r, Dual), Some(1));
+        for chars in [-2.0, -3.0, 0.0, f64::NAN] {
+            r[1].language_evidence.char_score = chars;
+            assert_eq!(winner(&r, Dual), None);
+        }
+    }
+
+    #[test]
+    fn mixed_requires_dual_mixed_and_two_chinese_endpoints() {
+        assert_eq!(PageArm::parse(Some("dual_mixed")), DualMixed);
+        let mut r = rows();
+        r.truncate(2);
+        let mixed = |rows: &[Candidate], arm| {
+            page_winner(&page(2), rows, &pool(rows), InputIntent::Mixed, 5, arm)
+        };
+        for arm in [Off, Fuzzy, Dual] {
+            assert_eq!(mixed(&r, arm), None);
+        }
+        for intent in [InputIntent::English, InputIntent::Unknown] {
+            assert_eq!(
+                page_winner(&page(2), &r, &pool(&r), intent, 5, DualMixed),
+                None
+            );
+        }
+        for correction in [false, true] {
+            r[1].correction = correction;
+            assert_eq!(mixed(&r, DualMixed), Some(1));
+            assert_eq!(winner(&r, DualMixed), Some(1));
+        }
+        for i in 0..2 {
+            for text in ["你A", "你1", "你９", "你。"] {
+                let mut modified = r.clone();
+                modified[i].text = text.into();
+                assert_eq!(mixed(&modified, DualMixed), None);
+            }
+        }
+    }
+
+    #[test]
+    fn both_endpoints_require_unprotected_whole_readings() {
+        let r = &rows()[..2];
+        for intent in [
+            InputIntent::Unknown,
+            InputIntent::Mixed,
+            InputIntent::English,
+        ] {
+            assert_eq!(page_winner(&page(2), r, &pool(r), intent, 5, Dual), None);
+        }
+        let changes: &[fn(&mut Candidate)] = &[
+            |c| c.pinned = true,
+            |c| c.quick = true,
+            |c| c.rejected = true,
+            |c| c.learned = true,
+            |c| c.recent_pick = true,
+            |c| c.attested_context = true,
+            |c| c.completion = true,
+            |c| c.needs_clause_prefix = true,
+            |c| c.weaker_reading = true,
+            |c| c.relief = 0.1,
+            |c| c.full = false,
+            |c| c.spans.clear(),
+            |c| c.consume = 1,
+            |c| c.edits = 2,
+            |c| c.language_evidence.boundary = 1.0,
+            |c| c.language_evidence.right_word = 1.0,
+            |c| {
+                c.personal_evidence = Some(lueying_ranking::PersonalEvidence {
+                    whole_confirmations: 1,
+                    ..Default::default()
+                })
+            },
+        ];
+        for i in 0..2 {
+            for change in changes {
+                let mut modified = r.to_vec();
+                change(&mut modified[i]);
+                assert_eq!(winner(&modified, Dual), None);
+                assert_eq!(
+                    page_winner(
+                        &page(2),
+                        &modified,
+                        &pool(&modified),
+                        InputIntent::Mixed,
+                        5,
+                        DualMixed
+                    ),
+                    None
+                );
+            }
+            let mut p = page(2);
+            p.placements[i] = PlacementReason::Locked;
+            assert_eq!(
+                page_winner(&p, r, &pool(r), InputIntent::Mixed, 5, DualMixed),
+                None
+            );
+            assert_eq!(
+                page_winner(&p, r, &pool(r), InputIntent::Chinese, 5, Dual),
+                None
+            );
+        }
+    }
 }
 
 #[cfg(test)]

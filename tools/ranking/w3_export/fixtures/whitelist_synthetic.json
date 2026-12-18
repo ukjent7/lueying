@@ -1,0 +1,21 @@
+{
+  "schema": "lueying-w3-export-whitelist-v1",
+  "notes": [
+    "只有显式列出的来源允许进入 W3 导出;逐路径匹配规范化的绝对路径。",
+    "upload_allowed=false:合成包只在本机自检,禁止上传。",
+    "封存盲测、个人记忆与 replay2 三类路径在打开文件之前就被导出器拒绝。"
+  ],
+  "entries": [
+    {
+      "id": "synthetic_w3_pool",
+      "kind": "synthetic_fixture",
+      "path": "tools/ranking/w3_export/fixtures/synthetic_w3_pool.json",
+      "sha256": "b33b169592ef0419d80781c89001412e22990c3c1173cc9e8300c1d65f6398d8",
+      "license": "synthetic_edit",
+      "version": "w3-e-synthetic-v1",
+      "train_allowed": true,
+      "upload_allowed": false,
+      "derived_model_allowed": true
+    }
+  ]
+}

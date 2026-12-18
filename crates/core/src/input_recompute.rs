@@ -101,6 +101,107 @@ struct FusionPlan {
     trace: Option<PageTrace>,
 }
 
+/// 只复制策略值，不保留引擎、词库或模型引用。
+#[derive(Clone, Copy)]
+pub struct FrozenFusion {
+    rollout: LongTermMemoryRollout,
+    scope: lueying_ranking::ScopeCategory,
+    memory_available: bool,
+}
+
+impl FrozenFusion {
+    /// 锁外融合只接受本次准入计划的完整、有序回包。
+    pub fn scores(
+        &self,
+        frame: &PendingRankingFrame,
+        batch: &ScoreBatch,
+        model_revision: u64,
+        ids: &[CandidateId],
+        fusion: &RankFusion,
+    ) -> Option<Vec<(CandidateId, f64)>> {
+        if !frame.accepts_batch(batch)
+            || batch.model_revision != model_revision
+            || model_revision == 0
+            || batch.completion_status != CompletionStatus::Complete
+            || !batch.scores.iter().map(|(id, _)| id).eq(ids.iter())
+        {
+            return None;
+        }
+        let (ranked, _) = self.rank::<false>(
+            frame,
+            Some(batch),
+            fusion,
+            &mut ApplyStageTimings::default(),
+        );
+        let mut seen = vec![false; frame.pool.len()];
+        if ranked.len() != seen.len()
+            || ranked.iter().any(|item| {
+                !item.score.is_finite()
+                    || frame.pool.get(item.id).is_none()
+                    || std::mem::replace(&mut seen[item.id.index()], true)
+            })
+        {
+            return None;
+        }
+        Some(
+            ranked
+                .into_iter()
+                .map(|item| (item.id, item.score))
+                .collect(),
+        )
+    }
+
+    fn rank<const PROFILE: bool>(
+        &self,
+        frame: &PendingRankingFrame,
+        valid_batch: Option<&ScoreBatch>,
+        fusion: &RankFusion,
+        timings: &mut ApplyStageTimings,
+    ) -> (Vec<RankedCandidate>, Option<FusionDecision>) {
+        let rollout = self.rollout;
+        let request = FusionRequest {
+            pool: &frame.pool,
+            context: &frame.context,
+            intent: frame.policy.intent,
+            scope: self.scope,
+            context_reliability: ContextReliability::classify(&frame.context),
+            memory_available: self.memory_available,
+            frame_identity: frame.identity,
+            scores: valid_batch,
+        };
+        // 走了融合器就保留完整决策,诊断才能说清「没应用」是哪一条原因。
+        let (ranked, decision) = if valid_batch.is_none() || fusion.has_model() {
+            let started = perf::Phase::start();
+            let ranking = if PROFILE {
+                let (ranking, stages) = fusion.rank_profiled_with_rollout(request, rollout);
+                timings.fusion = stages;
+                ranking
+            } else {
+                fusion.rank_with_rollout(request, rollout)
+            };
+            started.done_stage(perf::STAGE_FUSION);
+            (ranking.ranked, Some(ranking.decision))
+        } else {
+            let started = perf::Phase::start();
+            let ranked = deterministic_neural_scores(&request, fusion, rollout);
+            started.done_stage(perf::STAGE_FUSION);
+            (ranked, None)
+        };
+        (ranked, decision)
+    }
+}
+
+impl Engine {
+    pub fn freeze_fusion(&self) -> FrozenFusion {
+        let memory = self.memory_view();
+        FrozenFusion {
+            rollout: self.long_term_rollout,
+            scope: memory_scope(&memory),
+            memory_available: memory.new_memory_enabled(),
+        }
+    }
+}
+
 impl Engine {
     /// 重算候选与音节切分。任何组合变化后必须调用。
     ///
@@ -847,38 +948,9 @@ impl Engine {
                 trace: None,
             });
         }
-        // 长期记忆分级是引擎配置,融合器只读它。按帧显式传入,绝不为了
-        // 替换一个四字节开关而深拷贝整棵融合器(模型与预编译计划可能很大)。
-        let rollout = self.long_term_rollout;
-        let memory = self.memory_view();
-        let request = FusionRequest {
-            pool: &frame.pool,
-            context: &frame.context,
-            intent: frame.policy.intent,
-            scope: memory_scope(&memory),
-            context_reliability: ContextReliability::classify(&frame.context),
-            memory_available: memory.new_memory_enabled(),
-            frame_identity: frame.identity,
-            scores: valid_batch,
-        };
-        // 走了融合器就保留完整决策,诊断才能说清「没应用」是哪一条原因。
-        let (ranked, decision) = if valid_batch.is_none() || fusion.has_model() {
-            let started = perf::Phase::start();
-            let ranking = if PROFILE {
-                let (ranking, stages) = fusion.rank_profiled_with_rollout(request, rollout);
-                timings.fusion = stages;
-                ranking
-            } else {
-                fusion.rank_with_rollout(request, rollout)
-            };
-            started.done_stage(perf::STAGE_FUSION);
-            (ranking.ranked, Some(ranking.decision))
-        } else {
-            let started = perf::Phase::start();
-            let ranked = deterministic_neural_scores(&request, fusion, rollout);
-            started.done_stage(perf::STAGE_FUSION);
-            (ranked, None)
-        };
+        let (ranked, decision) =
+            self.freeze_fusion()
+                .rank::<PROFILE>(frame, valid_batch, fusion, timings);
         // 模型看过的窗口与融合后的顺序记进同一套追踪阶段;开关没开时不执行。
         // 追踪器本身是引擎状态,这里只暂存记录,落位时才写进追踪器。
         let trace = self.trace.is_some().then(|| {
@@ -1411,7 +1483,48 @@ mod tests {
         fn publish_with(engine: &mut Engine, fusion: &RankFusion) -> (Vec<String>, Vec<String>) {
             let frame = frame_with_evidence(engine);
             let batch = uniform_batch(&frame);
+            let ids: Vec<_> = batch.scores.iter().map(|(id, _)| *id).collect();
+            let frozen = engine.freeze_fusion();
+            let scores = frozen
+                .scores(&frame, &batch, batch.model_revision, &ids, fusion)
+                .unwrap();
+            let sync = engine
+                .plan_score_batch::<false>(
+                    &frame,
+                    Some(&batch),
+                    fusion,
+                    &mut ApplyStageTimings::default(),
+                )
+                .unwrap();
+            let bits = |v: &[(CandidateId, f64)]| {
+                v.iter()
+                    .map(|(id, s)| (*id, s.to_bits()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(bits(&scores), bits(&sync.scores));
+            assert!(frozen.scores(&frame, &batch, 0, &ids, fusion).is_none());
+            assert!(
+                frozen
+                    .scores(&frame, &batch, batch.model_revision, &ids[1..], fusion)
+                    .is_none()
+            );
+            let page = engine
+                .freeze_for_seal(&frame, engine.page_token(&frame))
+                .build_draft(Some(&scores), &CancelToken::new())
+                .unwrap()
+                .into_selected();
             assert!(engine.apply_score_batch(frame, Some(&batch), fusion));
+            assert_eq!(
+                page.page_identity(0, engine.cfg.page_size, 0).actions,
+                engine.current_page_actions()
+            );
+            assert_eq!(page.hidden_reasons(), engine.hidden_reasons.as_slice());
+            assert!(
+                page.hidden()
+                    .iter()
+                    .map(|c| &c.text)
+                    .eq(engine.hidden.iter().map(|c| &c.text))
+            );
             let visible = engine.candidates().to_vec();
             let hidden = engine
                 .hidden_candidates()

@@ -1965,3 +1965,790 @@ fn r15x_e2e_private_marker_never_leaks_into_replies_exports_or_snapshot() {
     assert!(stamp.visible_gen >= client.handle.lock().memory_visible_gen);
     assert_eq!(stamp.visible_gen, state.shared_memory.visible_generation());
 }
+
+// ---------------------------------------------------------------------------
+// H0:真实封页入口的增强计数基线
+//
+// H0 保留无模型真实入口与可控评分器两组对照。H1 另用纯批次驱动真实入口。
+// 记录与评分器只存在于测试构建;线程局部,并行用例互不污染。
+// ---------------------------------------------------------------------------
+
+use lueying_ranking::{CandidateId, ScoreRequest};
+
+/// H0 用的极小词典:ni → 你/尼,hao → 好/号。
+fn h0_state() -> Arc<State> {
+    let mut state = crate::imp::visual_state();
+    let (dict, bad) =
+        Dictionary::from_text("你\t1000\tni\n尼\t100\tni\n好\t1000\thao\n号\t100\thao\n");
+    assert_eq!(bad, 0);
+    Arc::get_mut(&mut state).expect("新状态独占").dict = Arc::new(dict);
+    state
+}
+
+/// H0 会话上线:Hello + 明确非私密上下文(否则基础页根本不封)。
+fn h0_session(state: &Arc<State>, session: u64, host: &str) -> WireSession {
+    let client = WireSession::hello(state, session, SessionGrant::in_process(), host);
+    client.send(state, normal_context(session, 1));
+    client
+}
+
+fn h0_key(state: &Arc<State>, client: &WireSession, key: KeyMsg) -> Reply {
+    client.send(
+        state,
+        Request::Key {
+            session: client.session,
+            key,
+        },
+    )
+}
+
+/// 轮询入口:只暴露已经封口的页,用来把锁外封页的结果投影成回包。
+fn h0_sync(state: &Arc<State>, client: &WireSession) -> Reply {
+    client.send(
+        state,
+        Request::Sync {
+            session: client.session,
+        },
+    )
+}
+
+/// 与生产 seal_prepared_page 同构的两段式装配。
+///
+/// 生产那一行的评分内核是字面量 None(本包禁止改);这里的测试装置只有在
+/// 显式安装评分器/记录之后才接管,没有装置时执行的仍是生产那一行。
+fn h0_seal(state: &Arc<State>, client: &WireSession) -> crate::sync_rerank::PreparedRun {
+    let instance = client.instance();
+    let prepared = client
+        .handle
+        .prepare(state, instance, CapabilitySet::BASIC_INPUT)
+        .expect("活页上 prepare 必须成功");
+    match crate::sync_rerank::entry_test_seam(state, &client.handle, prepared) {
+        Ok(run) => run,
+        Err(prepared) => crate::sync_rerank::run_prepared(state, prepared, None),
+    }
+}
+
+/// 逻辑时钟守卫:钉住本线程预算刻度,离开作用域立刻恢复真实时钟。
+struct H0Clock(Option<Instant>);
+
+impl H0Clock {
+    fn at(instant: Instant) -> Self {
+        Self(crate::sync_rerank::freeze_entry_clock(instant))
+    }
+}
+
+impl Drop for H0Clock {
+    fn drop(&mut self) {
+        crate::sync_rerank::restore_entry_clock(self.0);
+    }
+}
+
+/// 最终绝对截止线覆盖守卫。
+struct H0Deadline(Option<Instant>);
+
+impl H0Deadline {
+    fn set(deadline: Instant) -> Self {
+        Self(crate::sync_rerank::override_entry_deadline(deadline))
+    }
+}
+
+impl Drop for H0Deadline {
+    fn drop(&mut self) {
+        crate::sync_rerank::restore_entry_deadline(self.0);
+    }
+}
+
+/// 评分交回之后的一次性注入点守卫。
+struct H0AfterScore;
+
+impl Drop for H0AfterScore {
+    fn drop(&mut self) {
+        crate::sync_rerank::disarm_entry_after_score();
+    }
+}
+
+/// 入口装置守卫:卸下评分器 / 停止记录,panic 时也不留给后续用例。
+struct H0Seam {
+    scorer: bool,
+    recording: bool,
+}
+
+impl H0Seam {
+    fn recording() -> Self {
+        crate::sync_rerank::clear_entry_runs();
+        crate::sync_rerank::start_entry_recording();
+        Self {
+            scorer: false,
+            recording: true,
+        }
+    }
+
+    fn scoring_and_recording<F>(scorer: F) -> Self
+    where
+        F: FnMut(&ScoreRequest, &CancelToken) -> Option<Vec<(CandidateId, f64)>> + 'static,
+    {
+        crate::sync_rerank::clear_entry_runs();
+        crate::sync_rerank::install_entry_scorer(scorer);
+        crate::sync_rerank::start_entry_recording();
+        Self {
+            scorer: true,
+            recording: true,
+        }
+    }
+}
+
+impl Drop for H0Seam {
+    fn drop(&mut self) {
+        if self.scorer {
+            crate::sync_rerank::clear_entry_scorer();
+        }
+        if self.recording {
+            crate::sync_rerank::stop_entry_recording();
+        }
+    }
+}
+
+/// 可控评分内核:「尼」「号」第一,「你」「好」最后,其余保持 0。
+fn h0_favor_second(request: &ScoreRequest) -> Option<Vec<(CandidateId, f64)>> {
+    Some(
+        request
+            .candidates
+            .iter()
+            .map(|candidate| {
+                let score = match candidate.text.as_str() {
+                    "尼" | "号" => 1_000.0,
+                    "你" | "好" => -1_000.0,
+                    _ => 0.0,
+                };
+                (candidate.id, score)
+            })
+            .collect(),
+    )
+}
+
+/// 已封页必须同时满足:回包、入口句柄发布页、读者可读页、引擎页身份逐项一致。
+fn h0_assert_page(state: &Arc<State>, client: &WireSession, reply: &Reply) {
+    let identity = client
+        .handle
+        .lock()
+        .engine
+        .current_page_identity()
+        .expect("重算后的请求必须有页身份");
+    let expected: Vec<String> = identity
+        .actions
+        .iter()
+        .map(|action| action.text.clone())
+        .collect();
+    assert_eq!(reply.candidates, expected, "回包必须来自已封页身份");
+    assert_eq!(reply.page, identity.page);
+    assert_eq!(reply.page_size, identity.page_size);
+    assert_eq!(reply.highlight, identity.highlight);
+    assert_eq!(
+        client.handle.published().view.candidates,
+        expected,
+        "入口句柄发布页必须与引擎页一致"
+    );
+    assert_eq!(
+        state
+            .live_published(client.session)
+            .expect("活页可读")
+            .view
+            .candidates,
+        expected,
+        "读者取到的页必须与引擎页一致"
+    );
+}
+
+/// 计数对照:真实封页入口在没有评分内核时增强恰好 0 次。
+#[test]
+fn h0_real_seal_entry_without_a_scorer_seals_base_only() {
+    let state = h0_state();
+    let session = 9101;
+    let client = h0_session(&state, session, "h0-entry-count.exe");
+    let _clock = H0Clock::at(Instant::now());
+
+    // (1) 真实入口:dispatch 的每一条重算请求都由生产 seal_prepared_page 封页。
+    for key in [
+        KeyMsg::Letter('n'),
+        KeyMsg::Letter('i'),
+        KeyMsg::Backspace,
+        KeyMsg::Letter('i'),
+    ] {
+        let reply = h0_key(&state, &client, key);
+        let identity = client
+            .handle
+            .lock()
+            .engine
+            .current_page_identity()
+            .expect("每条重算后的请求都必须有一页身份");
+        assert!(!identity.enhanced, "None 入口不得换增强页");
+        h0_assert_page(&state, &client, &reply);
+        assert!(!reply.candidates.is_empty(), "基础键必须照常出候选");
+    }
+    assert!(
+        crate::sync_rerank::entry_runs().is_empty(),
+        "没有装置时不得接管真实入口"
+    );
+    let txn = state.transactions.audit();
+    assert_eq!(
+        txn.sealed_base, 4,
+        "真实入口四次封页必须全是基础页: {txn:?}"
+    );
+    assert_eq!(txn.sealed_enhanced, 0, "真实入口增强必须为 0: {txn:?}");
+    assert!(txn.is_clean(), "{txn:?}");
+
+    // (2) 同一帧上逐次核对 None 装配的结论码:只装记录器,不装评分器。
+    let seam = H0Seam::recording();
+    let run = h0_seal(&state, &client);
+    let reply = h0_sync(&state, &client);
+    let runs = crate::sync_rerank::entry_runs();
+    drop(seam);
+
+    assert!(run.installed && !run.enhanced, "{run:?}");
+    assert!(!run.scored, "{run:?}");
+    assert!(run.published_identity_ok, "{run:?}");
+    assert_eq!(runs.len(), 1, "一次两段式封页只记录一条: {runs:?}");
+    let record = &runs[0];
+    assert_eq!(record.session, session);
+    assert_eq!(record.instance, client.instance());
+    assert_eq!(record.verdict, "base", "{record:?}");
+    assert_eq!(record.rejection, "none", "{record:?}");
+    assert!(record.installed && !record.enhanced, "{record:?}");
+    assert!(!record.scored && !record.score_on_time, "{record:?}");
+    assert!(record.published_identity_ok, "{record:?}");
+    assert!(record.retired_len > 0, "{record:?}");
+    assert!(record.engine_live && !record.engine_enhanced, "{record:?}");
+    assert!(
+        record.engine_token_matches,
+        "封页令牌必须是本次令牌: {record:?}"
+    );
+    assert_eq!(record.engine_candidates, reply.candidates);
+    assert_eq!(record.published_candidates, reply.candidates);
+    assert_eq!(
+        record.readable_candidates.as_ref(),
+        Some(&reply.candidates),
+        "{record:?}"
+    );
+    assert_eq!(record.engine_page, reply.page);
+    assert_eq!(record.engine_page_size, reply.page_size);
+    assert_eq!(record.engine_highlight, reply.highlight);
+    h0_assert_page(&state, &client, &reply);
+
+    let txn = state.transactions.audit();
+    assert_eq!(txn.sealed_base, 5, "真实入口 4 次 + 同构装配 1 次: {txn:?}");
+    assert_eq!(txn.sealed_enhanced, 0, "None 装配增强必须为 0: {txn:?}");
+    assert!(txn.is_clean(), "{txn:?}");
+    let audit = crate::sync_rerank::prepared_audit();
+    assert_eq!(audit.late_enhanced, 0, "{audit:?}");
+    assert_eq!(audit.partial_writes, 0, "{audit:?}");
+    assert_eq!(audit.double_seal, 0, "{audit:?}");
+    assert!(audit.is_clean(), "{audit:?}");
+}
+
+/// 正控:给定合法评分器时,同一帧恰好一次可见增强,页身份三处一致。
+#[test]
+fn h0_controllable_scorer_enhances_exactly_once_on_the_same_frame() {
+    let state = h0_state();
+    let session = 9102;
+    let client = h0_session(&state, session, "h0-entry-positive.exe");
+    let _clock = H0Clock::at(Instant::now());
+
+    // 真实入口先封出这一帧的基础页(ni → 你 第一)。
+    h0_key(&state, &client, KeyMsg::Letter('n'));
+    let base = h0_key(&state, &client, KeyMsg::Letter('i'));
+    assert_eq!(base.candidates[0], "你", "基础页必须保持原顺序");
+
+    // 同一帧、同一条装配,只把评分内核换成可控实现:只允许这一次增强。
+    let calls = Arc::new(AtomicU64::new(0));
+    let seam = H0Seam::scoring_and_recording({
+        let calls = Arc::clone(&calls);
+        move |request: &ScoreRequest, cancel: &CancelToken| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            assert!(!cancel.is_cancelled(), "正控不得在评分前被取消");
+            h0_favor_second(request)
+        }
+    });
+    let run = h0_seal(&state, &client);
+    let reply = h0_sync(&state, &client);
+    let runs = crate::sync_rerank::entry_runs();
+    drop(seam);
+
+    assert!(run.installed && run.enhanced, "{run:?}");
+    assert!(run.published_identity_ok, "{run:?}");
+    assert_eq!(calls.load(Ordering::Relaxed), 1, "评分器必须恰好调用一次");
+    assert_eq!(runs.len(), 1, "一次两段式封页只记录一条: {runs:?}");
+    let record = &runs[0];
+    assert_eq!(record.session, session);
+    assert_eq!(record.verdict, "enhanced", "{record:?}");
+    assert_eq!(record.rejection, "none", "{record:?}");
+    assert!(record.installed && record.enhanced, "{record:?}");
+    assert!(
+        record.scored && record.score_on_time,
+        "评分必须按时交回: {record:?}"
+    );
+    assert!(record.published_identity_ok, "{record:?}");
+    assert!(record.engine_live && record.engine_enhanced, "{record:?}");
+    assert!(
+        record.engine_token_matches,
+        "增强页必须属于本次令牌: {record:?}"
+    );
+    assert_eq!(reply.candidates[0], "尼", "增强必须真的换到用户可见的页");
+    h0_assert_page(&state, &client, &reply);
+    assert_eq!(record.engine_candidates, reply.candidates);
+    assert_eq!(record.published_candidates, reply.candidates);
+    assert_eq!(
+        record.readable_candidates.as_ref(),
+        Some(&reply.candidates),
+        "{record:?}"
+    );
+    assert_eq!(record.engine_page, reply.page);
+    assert_eq!(record.engine_page_size, reply.page_size);
+    assert_eq!(record.engine_highlight, reply.highlight);
+    assert_eq!(
+        base.page_size, reply.page_size,
+        "同一帧的页容量不得因增强而改变"
+    );
+    assert_ne!(
+        base.candidates[0], reply.candidates[0],
+        "增强必须真的换到不同的首位"
+    );
+
+    // 恰好一次:卸下评分器后再封同一帧,必须回到基础页且不再调用内核。
+    let run = h0_seal(&state, &client);
+    let reply = h0_sync(&state, &client);
+    assert!(run.installed && !run.enhanced, "{run:?}");
+    assert!(!run.scored, "{run:?}");
+    assert_eq!(calls.load(Ordering::Relaxed), 1, "卸下之后不得再调用内核");
+    assert_eq!(reply.candidates[0], "你", "卸下评分器后必须回到基础页");
+    h0_assert_page(&state, &client, &reply);
+    let txn = state.transactions.audit();
+    assert_eq!(txn.sealed_enhanced, 1, "增强必须恰好一次: {txn:?}");
+    assert_eq!(
+        txn.sealed_base, 3,
+        "n/ni 两次真实入口 + 最后一次基础页: {txn:?}"
+    );
+    assert!(txn.is_clean(), "{txn:?}");
+    let audit = crate::sync_rerank::prepared_audit();
+    assert_eq!(audit.late_enhanced, 0, "{audit:?}");
+    assert_eq!(audit.partial_writes, 0, "{audit:?}");
+    assert_eq!(audit.published_mismatch, 0, "{audit:?}");
+    assert!(audit.is_clean(), "{audit:?}");
+}
+
+/// 负控(超时/迟到):评分按时交回,但最终门禁越线 → 只封基础页,零迟到写入。
+#[test]
+fn h0_late_enhancement_after_the_deadline_never_writes() {
+    let state = h0_state();
+    let session = 9103;
+    let client = h0_session(&state, session, "h0-entry-late.exe");
+    let _clock = H0Clock::at(Instant::now());
+    h0_key(&state, &client, KeyMsg::Letter('n'));
+    h0_key(&state, &client, KeyMsg::Letter('i'));
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let _deadline = H0Deadline::set(deadline);
+    let late = deadline + Duration::from_secs(1);
+    crate::sync_rerank::arm_entry_after_score(move || crate::sync_rerank::set_entry_clock(late));
+    let _hook = H0AfterScore;
+    let crossed_before = crate::sync_rerank::prepared_audit().deadline_crossed;
+    let calls = Arc::new(AtomicU64::new(0));
+    let seam = H0Seam::scoring_and_recording({
+        let calls = Arc::clone(&calls);
+        move |request: &ScoreRequest, cancel: &CancelToken| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            assert!(!cancel.is_cancelled());
+            h0_favor_second(request)
+        }
+    });
+    let run = h0_seal(&state, &client);
+    let reply = h0_sync(&state, &client);
+    let runs = crate::sync_rerank::entry_runs();
+    drop(seam);
+
+    assert!(run.installed && !run.enhanced, "迟到增强不得落地: {run:?}");
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let record = &runs[0];
+    assert_eq!(record.verdict, "base_over_deadline", "{record:?}");
+    assert_eq!(record.rejection, "none", "{record:?}");
+    assert!(record.installed && !record.enhanced, "{record:?}");
+    assert!(
+        record.scored && record.score_on_time,
+        "评分必须按时交回: {record:?}"
+    );
+    assert!(record.final_over_deadline, "{record:?}");
+    assert!(record.published_identity_ok, "{record:?}");
+    assert!(record.engine_live && !record.engine_enhanced, "{record:?}");
+    assert!(record.engine_token_matches, "{record:?}");
+    assert_eq!(calls.load(Ordering::Relaxed), 1, "评分只提交一次");
+    assert_eq!(reply.candidates[0], "你", "越线只封基础页");
+    assert_eq!(record.engine_candidates, reply.candidates);
+    assert_eq!(record.published_candidates, reply.candidates);
+    h0_assert_page(&state, &client, &reply);
+
+    let audit = crate::sync_rerank::prepared_audit();
+    assert!(
+        audit.deadline_crossed > crossed_before,
+        "越线必须被如实计数: {audit:?}"
+    );
+    assert_eq!(audit.late_enhanced, 0, "迟到增强必须是 0: {audit:?}");
+    assert_eq!(audit.partial_writes, 0, "{audit:?}");
+    assert!(audit.is_clean(), "{audit:?}");
+    let txn = state.transactions.audit();
+    assert_eq!(txn.sealed_enhanced, 0, "{txn:?}");
+    assert_eq!(txn.sealed_base, 3, "{txn:?}");
+    assert!(txn.is_clean(), "{txn:?}");
+}
+
+/// 负控(取消):锁外等待期间取消源置位 → 回包再合法也不得升级。
+#[test]
+fn h0_cancellation_during_the_lock_free_wait_seals_base_only() {
+    let state = h0_state();
+    let session = 9104;
+    let client = h0_session(&state, session, "h0-entry-cancel.exe");
+    let _clock = H0Clock::at(Instant::now());
+    h0_key(&state, &client, KeyMsg::Letter('n'));
+    h0_key(&state, &client, KeyMsg::Letter('i'));
+
+    let cancelled_before = crate::sync_rerank::prepared_audit().cancelled;
+    let seam =
+        H0Seam::scoring_and_recording(move |request: &ScoreRequest, cancel: &CancelToken| {
+            // 隐私收紧/新键到达:取消源置位,本次回包不得再构增强页。
+            cancel.cancel();
+            assert!(cancel.is_cancelled());
+            h0_favor_second(request)
+        });
+    let run = h0_seal(&state, &client);
+    let reply = h0_sync(&state, &client);
+    let runs = crate::sync_rerank::entry_runs();
+    drop(seam);
+
+    assert!(run.installed && !run.enhanced, "{run:?}");
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let record = &runs[0];
+    assert_eq!(record.verdict, "base", "{record:?}");
+    assert_eq!(record.rejection, "none", "{record:?}");
+    assert!(record.installed && !record.enhanced, "{record:?}");
+    assert!(record.scored, "取消前必须真的进过评分: {record:?}");
+    assert!(!record.engine_enhanced, "{record:?}");
+    assert!(record.engine_token_matches, "{record:?}");
+    assert!(record.published_identity_ok, "{record:?}");
+    assert_eq!(reply.candidates[0], "你", "取消只能封基础页");
+    assert_eq!(record.engine_candidates, reply.candidates);
+    h0_assert_page(&state, &client, &reply);
+
+    let audit = crate::sync_rerank::prepared_audit();
+    assert!(
+        audit.cancelled > cancelled_before,
+        "取消必须被如实计数: {audit:?}"
+    );
+    assert_eq!(audit.late_enhanced, 0, "{audit:?}");
+    assert_eq!(audit.partial_writes, 0, "{audit:?}");
+    assert!(audit.is_clean(), "{audit:?}");
+    let txn = state.transactions.audit();
+    assert_eq!(txn.sealed_enhanced, 0, "{txn:?}");
+    assert_eq!(txn.sealed_base, 3, "{txn:?}");
+    assert!(txn.is_clean(), "{txn:?}");
+}
+
+/// 负控(代际切换):评分期间同一会话又来了一条真实按键,旧草案一个字节都不落地。
+#[test]
+fn h0_generation_switch_during_scoring_rejects_the_stale_page() {
+    let state = h0_state();
+    let session = 9105;
+    let client = h0_session(&state, session, "h0-entry-generation.exe");
+    let _clock = H0Clock::at(Instant::now());
+    h0_key(&state, &client, KeyMsg::Letter('n'));
+    h0_key(&state, &client, KeyMsg::Letter('i'));
+
+    let rejected_before = crate::sync_rerank::prepared_audit().rejected_session;
+    let nested_page = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seam = H0Seam::scoring_and_recording({
+        let state = Arc::clone(&state);
+        let nested_page = Arc::clone(&nested_page);
+        move |request: &ScoreRequest, cancel: &CancelToken| {
+            assert!(!cancel.is_cancelled());
+            // 评分期间新键到达:新代际的页经真实入口先落地,旧草案必须失效。
+            let nested = dispatch(
+                &state,
+                Request::Key {
+                    session,
+                    key: KeyMsg::Backspace,
+                },
+            );
+            assert!(!nested.candidates.is_empty(), "新键必须封出候选页");
+            *nested_page.lock().unwrap() = nested.candidates.clone();
+            h0_favor_second(request)
+        }
+    });
+    let run = h0_seal(&state, &client);
+    let reply = h0_sync(&state, &client);
+    let runs = crate::sync_rerank::entry_runs();
+    drop(seam);
+
+    assert!(
+        !run.installed && !run.enhanced,
+        "旧代一个字节都不落地: {run:?}"
+    );
+    assert_eq!(runs.len(), 1, "只记录外层一条: {runs:?}");
+    let record = &runs[0];
+    assert_eq!(record.verdict, "rejected", "{record:?}");
+    assert_eq!(
+        record.rejection, "session",
+        "旧代必须按会话维拒绝: {record:?}"
+    );
+    assert!(!record.installed && !record.enhanced, "{record:?}");
+    assert!(record.scored, "{record:?}");
+    assert!(record.published_identity_ok, "{record:?}");
+    assert!(record.engine_live, "{record:?}");
+    assert!(
+        !record.engine_token_matches,
+        "活页必须属于新代际,而不是旧令牌: {record:?}"
+    );
+    let nested = nested_page.lock().unwrap().clone();
+    assert_eq!(record.engine_candidates, nested, "活页必须是新代际的页");
+    assert!(!record.engine_enhanced, "旧草案不得把新代际的页改成增强页");
+    assert_eq!(reply.candidates, nested, "回包必须投影当前活页");
+    h0_assert_page(&state, &client, &reply);
+
+    let audit = crate::sync_rerank::prepared_audit();
+    assert!(
+        audit.rejected_session > rejected_before,
+        "旧代拒绝必须被如实计数: {audit:?}"
+    );
+    assert_eq!(audit.partial_writes, 0, "零部分写入: {audit:?}");
+    assert_eq!(audit.late_enhanced, 0, "零迟到写入: {audit:?}");
+    assert_eq!(audit.double_seal, 0, "{audit:?}");
+    assert_eq!(audit.published_mismatch, 0, "{audit:?}");
+    assert!(audit.is_clean(), "{audit:?}");
+    let txn = state.transactions.audit();
+    assert_eq!(txn.sealed_enhanced, 0, "外层草案绝不可写成增强: {txn:?}");
+    assert!(txn.is_clean(), "{txn:?}");
+}
+
+/// 负控(跨会话/跨域):两条会话的页与代次互不串,私密切换只作废自己。
+#[test]
+fn h0_cross_session_and_private_switch_never_mix_pages() {
+    let state = h0_state();
+    let a = h0_session(&state, 9106, "h0-cross-a.exe");
+    let b = h0_session(&state, 9107, "h0-cross-b.exe");
+    let _clock = H0Clock::at(Instant::now());
+
+    // 两条会话各自的输入帧:ni 与 hao,先由真实入口封出基础页。
+    h0_key(&state, &a, KeyMsg::Letter('n'));
+    h0_key(&state, &a, KeyMsg::Letter('i'));
+    let a_base = a
+        .handle
+        .lock()
+        .engine
+        .current_page_identity()
+        .expect("A 基础页");
+    assert_eq!(a_base.actions[0].text, "你");
+    h0_key(&state, &b, KeyMsg::Letter('h'));
+    h0_key(&state, &b, KeyMsg::Letter('a'));
+    h0_key(&state, &b, KeyMsg::Letter('o'));
+    let b_base = b
+        .handle
+        .lock()
+        .engine
+        .current_page_identity()
+        .expect("B 基础页");
+    assert_eq!(b_base.actions[0].text, "好");
+
+    // 第一阶段:两条会话各封一次,增强只落在自己的页上。
+    let enhanced_before = state.transactions.audit().sealed_enhanced;
+    let inputs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let calls = Arc::new(AtomicU64::new(0));
+    let seam = H0Seam::scoring_and_recording({
+        let calls = Arc::clone(&calls);
+        let inputs = Arc::clone(&inputs);
+        move |request: &ScoreRequest, cancel: &CancelToken| {
+            assert!(!cancel.is_cancelled());
+            calls.fetch_add(1, Ordering::Relaxed);
+            inputs.lock().unwrap().push(request.input_raw.clone());
+            h0_favor_second(request)
+        }
+    });
+    let run_a = h0_seal(&state, &a);
+    let reply_a = h0_sync(&state, &a);
+    let run_b = h0_seal(&state, &b);
+    let reply_b = h0_sync(&state, &b);
+    let runs = crate::sync_rerank::entry_runs();
+    assert!(run_a.enhanced && run_b.enhanced, "{run_a:?} {run_b:?}");
+    assert_eq!(runs.len(), 2, "两条会话各一次封页: {runs:?}");
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        inputs.lock().unwrap().clone(),
+        vec!["ni".to_string(), "hao".to_string()],
+        "评分请求必须分别属于各自的会话帧"
+    );
+    assert_eq!(runs[0].session, a.session);
+    assert_eq!(runs[1].session, b.session);
+    assert_ne!(runs[0].instance, runs[1].instance);
+    for record in &runs {
+        assert_eq!(record.verdict, "enhanced", "{record:?}");
+        assert!(record.installed && record.enhanced, "{record:?}");
+        assert!(record.engine_live && record.engine_enhanced, "{record:?}");
+        assert!(record.engine_token_matches, "{record:?}");
+        assert!(record.published_identity_ok, "{record:?}");
+    }
+    assert_eq!(reply_a.candidates[0], "尼");
+    assert_eq!(reply_b.candidates[0], "号");
+    assert_eq!(runs[0].engine_candidates, reply_a.candidates);
+    assert_eq!(runs[1].engine_candidates, reply_b.candidates);
+    assert!(
+        !reply_a
+            .candidates
+            .iter()
+            .any(|text| text == "好" || text == "号"),
+        "A 的页不得出现 B 的候选: {:?}",
+        reply_a.candidates
+    );
+    assert!(
+        !reply_b
+            .candidates
+            .iter()
+            .any(|text| text == "你" || text == "尼"),
+        "B 的页不得出现 A 的候选: {:?}",
+        reply_b.candidates
+    );
+    h0_assert_page(&state, &a, &reply_a);
+    h0_assert_page(&state, &b, &reply_b);
+    assert_eq!(
+        state.transactions.audit().sealed_enhanced,
+        enhanced_before + 2,
+        "两条会话各恰好一次增强"
+    );
+    // 先卸下评分器:第二阶段必须重新显式安装,不许沿用上一轮的装置。
+    drop(seam);
+
+    // 第二阶段:评分期间把 B 切到私密,只能作废 B 自己的页。
+    let seam = H0Seam::scoring_and_recording({
+        let state = Arc::clone(&state);
+        move |request: &ScoreRequest, cancel: &CancelToken| {
+            assert!(!cancel.is_cancelled());
+            let reply = dispatch(&state, private_context(9107, 2));
+            assert!(reply.candidates.is_empty(), "私密切换不得发布候选");
+            h0_favor_second(request)
+        }
+    });
+    let run = h0_seal(&state, &a);
+    let reply = h0_sync(&state, &a);
+    let runs = crate::sync_rerank::entry_runs();
+    drop(seam);
+
+    assert!(run.enhanced && run.installed, "{run:?}");
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let record = &runs[0];
+    assert_eq!(record.session, a.session, "私密切换不得抢走 A 的封页");
+    assert_eq!(record.verdict, "enhanced", "{record:?}");
+    assert!(record.installed && record.enhanced, "{record:?}");
+    assert!(
+        record.engine_enhanced && record.engine_token_matches,
+        "{record:?}"
+    );
+    assert_eq!(reply.candidates[0], "尼");
+    assert_eq!(record.engine_candidates, reply.candidates);
+    assert!(
+        !reply
+            .candidates
+            .iter()
+            .any(|text| text == "好" || text == "号"),
+        "A 的页不得因 B 的私密切换而串域: {:?}",
+        reply.candidates
+    );
+    h0_assert_page(&state, &a, &reply);
+    assert!(
+        state.live_published(9107).is_none(),
+        "私密切换后 B 的旧页必须不可读"
+    );
+    let b_page_after = b_page(&b);
+    assert_eq!(
+        b_page_after.first().map(String::as_str),
+        Some("号"),
+        "B 的引擎页不得被 A 的评分或封页改写: {b_page_after:?}"
+    );
+    assert!(
+        !b_page_after.iter().any(|text| text == "你" || text == "尼"),
+        "B 的页不得串入 A 的候选: {b_page_after:?}"
+    );
+    assert_eq!(
+        state.transactions.audit().sealed_enhanced,
+        enhanced_before + 3,
+        "跨会话竞态下仍然各一次: {:?}",
+        state.transactions.audit()
+    );
+    let audit = crate::sync_rerank::prepared_audit();
+    assert_eq!(audit.late_enhanced, 0, "{audit:?}");
+    assert_eq!(audit.partial_writes, 0, "{audit:?}");
+    assert!(audit.is_clean(), "{audit:?}");
+}
+
+/// 会话当下引擎页的候选文本(不做可见代过滤,只看引擎页本身)。
+fn b_page(client: &WireSession) -> Vec<String> {
+    client
+        .handle
+        .lock()
+        .engine
+        .current_page_identity()
+        .map(|identity| {
+            identity
+                .actions
+                .iter()
+                .map(|action| action.text.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn h1_real_entry_uses_only_explicit_worker_modes() {
+    use crate::sync_rerank::{EnhanceMode, TEST_MODE, install_test_worker};
+    for raw in [
+        None,
+        Some("base"),
+        Some(""),
+        Some("STATIC"),
+        Some("unknown"),
+    ] {
+        assert_eq!(EnhanceMode::parse(raw), EnhanceMode::Base);
+    }
+    for (session, raw, mode) in [
+        (9201, "static", EnhanceMode::Static),
+        (9202, "predict", EnhanceMode::Predict),
+    ] {
+        assert_eq!(EnhanceMode::parse(Some(raw)), mode);
+        let mut state = h0_state();
+        let worker = install_test_worker(Arc::get_mut(&mut state).unwrap());
+        let client = h0_session(&state, session, "h1-entry.exe");
+        let start = Instant::now();
+        let _clock = H0Clock::at(start);
+        let _deadline = H0Deadline::set(start + Duration::from_secs(1));
+        TEST_MODE.set(Some(EnhanceMode::Base));
+        h0_key(&state, &client, KeyMsg::Letter('n'));
+        assert!(
+            !client
+                .handle
+                .lock()
+                .engine
+                .current_page_identity()
+                .unwrap()
+                .enhanced
+        );
+        let worker = std::thread::spawn(worker);
+        TEST_MODE.set(Some(mode));
+        let reply = h0_key(&state, &client, KeyMsg::Letter('i'));
+        TEST_MODE.set(None);
+        let budget = worker.join().unwrap();
+        assert_eq!((budget.max_candidates, budget.max_trie_nodes), (32, 512));
+        assert!(
+            client
+                .handle
+                .lock()
+                .engine
+                .current_page_identity()
+                .unwrap()
+                .enhanced
+        );
+        h0_assert_page(&state, &client, &reply);
+    }
+}

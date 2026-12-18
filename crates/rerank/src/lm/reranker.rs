@@ -6,7 +6,7 @@
 use std::sync::{Arc, OnceLock};
 
 use crate::lm::forward::{
-    BatchContext, BatchRow, BatchScratch, HiddenState, Prefix, TailRun, TerminalState,
+    BatchContext, BatchRow, BatchScratch, BatchStates, HiddenState, Prefix, TailRun, TerminalState,
 };
 use crate::lm::model::SentenceModel;
 use crate::lm::{CandidateFacts, DICTIONARY_SOURCES, continuation};
@@ -397,6 +397,7 @@ impl Reranker {
             longest_override,
             resume_cap,
             None,
+            None,
         );
         scores
     }
@@ -531,6 +532,15 @@ impl Reranker {
         context: &str,
         candidates: &[&str],
     ) -> Vec<(f32, u32)> {
+        self.totals_until(context, candidates, None)
+    }
+
+    pub(crate) fn totals_until(
+        &mut self,
+        context: &str,
+        candidates: &[&str],
+        stop: Option<&mut dyn FnMut() -> bool>,
+    ) -> Vec<(f32, u32)> {
         let mut totals = Vec::with_capacity(candidates.len());
         let mut scores = Vec::new();
         self.score_indices_with_options(
@@ -541,6 +551,7 @@ impl Reranker {
             None,
             None,
             Some(&mut totals),
+            stop,
         );
         totals
     }
@@ -591,7 +602,9 @@ impl Reranker {
         indices: impl Iterator<Item = usize> + Clone,
         scores: &mut Vec<f32>,
     ) {
-        self.score_indices_with_options(context, candidates, indices, scores, None, None, None);
+        self.score_indices_with_options(
+            context, candidates, indices, scores, None, None, None, None,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -604,6 +617,7 @@ impl Reranker {
         longest_override: Option<usize>,
         resume_cap: Option<usize>,
         mut totals: Option<&mut Vec<(f32, u32)>>,
+        mut stop: Option<&mut dyn FnMut() -> bool>,
     ) {
         let longest = longest_override.unwrap_or_else(|| {
             indices
@@ -756,8 +770,33 @@ impl Reranker {
                 batch.runs[run].rows.push(batch.rows.len() - 1);
             }
         }
-        let states =
-            model.run_batch_reusing(prefix, &batch.contexts, &batch.rows, &mut self.scratch);
+        let interrupted =
+            |stop: &mut Option<&mut dyn FnMut() -> bool>| stop.as_mut().is_some_and(|f| f());
+        if interrupted(&mut stop) {
+            return;
+        }
+        let combined;
+        let states = if batch.rows.len() > NODE_BATCH
+            && let Some(check) = stop.as_mut()
+        {
+            let Some(all) = bounded_forward(
+                model,
+                prefix,
+                &batch.contexts,
+                &batch.rows,
+                &mut self.scratch,
+                *check,
+            ) else {
+                return;
+            };
+            combined = all;
+            &combined
+        } else {
+            model.run_batch_reusing(prefix, &batch.contexts, &batch.rows, &mut self.scratch)
+        };
+        if interrupted(&mut stop) {
+            return;
+        }
         let kv_w = model.config.n_embd;
         let hid_w = kv_w;
         let hidden: Vec<Arc<HiddenState>> = states
@@ -799,15 +838,24 @@ impl Reranker {
             }
         }
         if !pending.is_empty() && !model.variant.self_normalized {
-            let mut gathered = Vec::with_capacity(pending.len() * hid_w);
-            for state in &pending {
-                gathered.extend_from_slice(&state.values);
-            }
-            let mut normalizers = Vec::with_capacity(pending.len());
-            model.log_normalizers_into(&gathered, &mut normalizers);
-            for (state, normalizer) in pending.iter().zip(normalizers) {
-                // Unset a moment ago, and nothing else holds this decision's states.
-                let _ = state.log_normalizer.set(normalizer);
+            for pending in pending.chunks(if stop.is_some() {
+                NODE_BATCH
+            } else {
+                pending.len()
+            }) {
+                if interrupted(&mut stop) {
+                    return;
+                }
+                let mut gathered = Vec::with_capacity(pending.len() * hid_w);
+                for state in pending {
+                    gathered.extend_from_slice(&state.values);
+                }
+                let mut normalizers = Vec::with_capacity(pending.len());
+                model.log_normalizers_into(&gathered, &mut normalizers);
+                for (state, normalizer) in pending.iter().zip(normalizers) {
+                    // Unset a moment ago, and nothing else holds this decision's states.
+                    let _ = state.log_normalizer.set(normalizer);
+                }
             }
         }
 
@@ -1323,4 +1371,109 @@ fn warm_totals_match_cold_batch_after_partial_tail_reuse() {
             assert_eq!((sum.to_bits(), count), (expected.to_bits(), tokens));
         }
     }
+}
+
+// Preserve the original row order and attention order. A parent in a previous
+// chunk becomes stored KV, exactly as for a resumed candidate.
+const NODE_BATCH: usize = 32;
+fn bounded_forward(
+    model: &SentenceModel,
+    prefix: &Prefix<'_>,
+    contexts: &[BatchContext<'_>],
+    rows: &[BatchRow],
+    scratch: &mut BatchScratch,
+    stop: &mut dyn FnMut() -> bool,
+) -> Option<BatchStates> {
+    let mut all = BatchStates::default();
+    let w = model.config.n_embd;
+    for (part, chunk) in rows.chunks(NODE_BATCH).enumerate() {
+        if stop() {
+            return None;
+        }
+        let offset = part * NODE_BATCH;
+        let mut storage = Vec::new();
+        let mut local: Vec<BatchRow> = Vec::new();
+        for row in chunk {
+            let mut chain = row
+                .parent
+                .map(|p| all.chains[p].clone())
+                .unwrap_or_default();
+            chain.push(all.chains.len());
+            all.chains.push(chain);
+            let mut context = row.context;
+            let mut depth = row.depth;
+            let parent = if let Some(p) = row.parent {
+                if p >= offset {
+                    context = local[p - offset].context;
+                    depth = local[p - offset].depth + 1;
+                    Some(p - offset)
+                } else {
+                    let base = contexts[context];
+                    let collect =
+                        |stored: &[Vec<f32>], terminal: Option<&[Vec<f32>]>, prior: &[Vec<f32>]| {
+                            prior
+                                .iter()
+                                .enumerate()
+                                .map(|(layer, data)| {
+                                    let mut kv = Vec::new();
+                                    if base.stored > 0 {
+                                        kv.extend_from_slice(&stored[layer][..base.stored * w]);
+                                    }
+                                    if let Some(t) = terminal {
+                                        kv.extend_from_slice(&t[layer]);
+                                    }
+                                    for &i in &all.chains[p] {
+                                        kv.extend_from_slice(&data[i * w..(i + 1) * w]);
+                                    }
+                                    kv
+                                })
+                                .collect::<Vec<_>>()
+                        };
+                    context = contexts.len() + storage.len();
+                    storage.push((
+                        collect(
+                            base.keys,
+                            base.terminal.map(|t| t.keys.as_slice()),
+                            &all.keys,
+                        ),
+                        collect(
+                            base.values,
+                            base.terminal.map(|t| t.values.as_slice()),
+                            &all.values,
+                        ),
+                        base.length() + row.depth,
+                    ));
+                    depth = 0;
+                    None
+                }
+            } else {
+                None
+            };
+            local.push(BatchRow {
+                token: row.token,
+                parent,
+                depth,
+                context,
+            });
+        }
+        let mut ctx = contexts.to_vec();
+        ctx.extend(storage.iter().map(|(keys, values, n)| BatchContext {
+            keys,
+            values,
+            stored: *n,
+            terminal: None,
+        }));
+        let result = model.run_batch_reusing(prefix, &ctx, &local, scratch);
+        for (out, src) in [
+            (&mut all.keys, &result.keys),
+            (&mut all.values, &result.values),
+        ] {
+            out.resize_with(src.len(), Vec::new);
+            for (dst, layer) in out.iter_mut().zip(src) {
+                dst.extend_from_slice(layer);
+            }
+        }
+        all.hidden.extend_from_slice(&result.hidden);
+    }
+    Some(all)
 }

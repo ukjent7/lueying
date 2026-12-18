@@ -1,0 +1,6015 @@
+{
+  "schema": "lueying-w3-frozen-pool-v1",
+  "provenance": {
+    "license": "synthetic_edit",
+    "version": "w3-e-synthetic-v1",
+    "generator": "tools/ranking/w3_export/make_fixture.py",
+    "seed": 20261218,
+    "sources": [
+      "synthetic:w3-e-handwritten-pool"
+    ],
+    "notes": [
+      "全部句子、拼音与竞争者均由本脚本手写生成;不读任何语料、个人记忆或盲测集。",
+      "同一冻结池同时导出 L1(phase6 Schema v3)与 N(phase8 JSONL)。",
+      "包含 16 条故意非法的帧,用于验证拒因与 fail-closed 来源校验。"
+    ],
+    "expected_rejections": {
+      "gold_not_in_pool": 1,
+      "ambiguous_gold": 1,
+      "unknown_field": 1,
+      "non_inference_feature": 1,
+      "unknown_feature": 1,
+      "intent_mismatch": 1,
+      "input_not_pinyin": 1,
+      "single_candidate": 1,
+      "state_mismatch": 1,
+      "unknown_task": 1,
+      "empty_gold": 1,
+      "non_finite_score": 1,
+      "candidate_not_han": 1,
+      "gold_not_han": 1,
+      "candidate_budget": 1,
+      "non_finite_feature": 1
+    }
+  },
+  "frames": [
+    {
+      "frame_id": "f-000-a",
+      "doc_id": "doc-001",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "jintiantianqi",
+      "gold": "今天天气",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "金天天气",
+          "base_score": 2.82,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "今天天气",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "今天天汽",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        },
+        {
+          "text": "今田天气",
+          "base_score": 2.24,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        }
+      ],
+      "family": "fam-00"
+    },
+    {
+      "frame_id": "f-000-b",
+      "doc_id": "doc-001",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "jintiantianqi",
+      "gold": "今天天气",
+      "style": "typo",
+      "candidates": [
+        {
+          "text": "金天天气",
+          "base_score": 2.82,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "今天天气",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "今天天汽",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        },
+        {
+          "text": "今田天气",
+          "base_score": 2.24,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        }
+      ],
+      "family": "fam-00"
+    },
+    {
+      "frame_id": "f-000-c",
+      "doc_id": "doc-101",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "jintiantianqi",
+      "gold": "今天天气",
+      "style": "mixed",
+      "candidates": [
+        {
+          "text": "金天天气",
+          "base_score": 3.04,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "今天天汽",
+          "base_score": 2.82,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        },
+        {
+          "text": "今天天气",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "今田天气",
+          "base_score": 2.42,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-000-d",
+      "doc_id": "doc-101",
+      "task": "continuation",
+      "intent": 0,
+      "left": "刚才说到",
+      "left_state": "text",
+      "right": "",
+      "right_state": "empty",
+      "input_raw": "jintiantianqi",
+      "gold": "今天天气",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "今天天气",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "金天天气",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "今天天汽",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        },
+        {
+          "text": "今田天气",
+          "base_score": 2.06,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-001-a",
+      "doc_id": "doc-002",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "xiawukaihui",
+      "gold": "下午开会",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "下午开会",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "下午开惠",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "夏午开会",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        },
+        {
+          "text": "下午开会吧",
+          "base_score": 2.06,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-001-b",
+      "doc_id": "doc-002",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "xiawukaihui",
+      "gold": "下午开会",
+      "style": "fuzzy",
+      "candidates": [
+        {
+          "text": "下午开会",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "下午开惠",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "夏午开会",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        },
+        {
+          "text": "下午开会吧",
+          "base_score": 2.06,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-001-c",
+      "doc_id": "doc-102",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "xiawukaihui",
+      "gold": "下午开会",
+      "style": "initials",
+      "candidates": [
+        {
+          "text": "下午开会",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "下午开惠",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "夏午开会",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        },
+        {
+          "text": "下午开会吧",
+          "base_score": 2.06,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-002-a",
+      "doc_id": "doc-003",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "mingtianzaoshang",
+      "gold": "明天早上",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "明天早上",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "名天早上",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "明天枣上",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        },
+        {
+          "text": "明早天小",
+          "base_score": 2.06,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-002-b",
+      "doc_id": "doc-003",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "mingtianzaoshang",
+      "gold": "明天早上",
+      "style": "typo",
+      "candidates": [
+        {
+          "text": "明天早上",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "名天早上",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "明天枣上",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        },
+        {
+          "text": "明早天小",
+          "base_score": 2.06,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-002-c",
+      "doc_id": "doc-103",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "mingtianzaoshang",
+      "gold": "明天早上",
+      "style": "mixed",
+      "candidates": [
+        {
+          "text": "明天早上",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "名天早上",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "明天枣上",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        },
+        {
+          "text": "明早天小",
+          "base_score": 2.06,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-003-a",
+      "doc_id": "doc-004",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "huiyishi",
+      "gold": "会议室",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "会意室",
+          "base_score": 2.82,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "会议室",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "回议室",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        },
+        {
+          "text": "会一室",
+          "base_score": 2.24,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-003-b",
+      "doc_id": "doc-004",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "huiyishi",
+      "gold": "会议室",
+      "style": "fuzzy",
+      "candidates": [
+        {
+          "text": "会议室",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "会意室",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "回议室",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        },
+        {
+          "text": "会一室",
+          "base_score": 2.06,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-003-c",
+      "doc_id": "doc-104",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "huiyishi",
+      "gold": "会议室",
+      "style": "initials",
+      "candidates": [
+        {
+          "text": "会议室",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "会意室",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "回议室",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        },
+        {
+          "text": "会一室",
+          "base_score": 2.06,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        }
+      ],
+      "near_dup": "我们昨天讨论过会议室以后再说"
+    },
+    {
+      "frame_id": "f-004-a",
+      "doc_id": "doc-005",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "hengaoxingrenshini",
+      "gold": "很高兴认识你",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "很高兴认识你",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "很搞兴认识你",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "很高兴任识你",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-004-b",
+      "doc_id": "doc-005",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "hengaoxingrenshini",
+      "gold": "很高兴认识你",
+      "style": "typo",
+      "candidates": [
+        {
+          "text": "很搞兴认识你",
+          "base_score": 2.82,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "很高兴认识你",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "很高兴任识你",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-004-c",
+      "doc_id": "doc-105",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "hengaoxingrenshini",
+      "gold": "很高兴认识你",
+      "style": "mixed",
+      "candidates": [
+        {
+          "text": "很高兴认识你",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "很搞兴认识你",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "很高兴任识你",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-005-a",
+      "doc_id": "doc-006",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "tianqiyubao",
+      "gold": "天气预报",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "天气预报",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "天汽预报",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "天启预报",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        },
+        {
+          "text": "天奇预报",
+          "base_score": 2.06,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-005-b",
+      "doc_id": "doc-006",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "tianqiyubao",
+      "gold": "天气预报",
+      "style": "fuzzy",
+      "candidates": [
+        {
+          "text": "天气预报",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "天汽预报",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "天启预报",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        },
+        {
+          "text": "天奇预报",
+          "base_score": 2.06,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-005-c",
+      "doc_id": "doc-106",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "tianqiyubao",
+      "gold": "天气预报",
+      "style": "initials",
+      "candidates": [
+        {
+          "text": "天汽预报",
+          "base_score": 3.04,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "天启预报",
+          "base_score": 2.82,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        },
+        {
+          "text": "天气预报",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "天奇预报",
+          "base_score": 2.42,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-006-a",
+      "doc_id": "doc-007",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "wenjianyijingfasong",
+      "gold": "文件已经发送",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "文件以经发送",
+          "base_score": 2.82,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "文件已经发送",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "问件已经发送",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-006-b",
+      "doc_id": "doc-007",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "wenjianyijingfasong",
+      "gold": "文件已经发送",
+      "style": "typo",
+      "candidates": [
+        {
+          "text": "文件已经发送",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "文件以经发送",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "问件已经发送",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-006-c",
+      "doc_id": "doc-107",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "wenjianyijingfasong",
+      "gold": "文件已经发送",
+      "style": "mixed",
+      "candidates": [
+        {
+          "text": "文件已经发送",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "文件以经发送",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "问件已经发送",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-006-d",
+      "doc_id": "doc-107",
+      "task": "continuation",
+      "intent": 0,
+      "left": "刚才说到",
+      "left_state": "text",
+      "right": "",
+      "right_state": "empty",
+      "input_raw": "wenjianyijingfasong",
+      "gold": "文件已经发送",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "文件已经发送",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "文件以经发送",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "问件已经发送",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-007-a",
+      "doc_id": "doc-008",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "zhoumoqugongyuan",
+      "gold": "周末去公园",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "周末去公园",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "周未去公园",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "周末去公圆",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        },
+        {
+          "text": "周么去公园",
+          "base_score": 2.06,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        }
+      ],
+      "family": "fam-07"
+    },
+    {
+      "frame_id": "f-007-b",
+      "doc_id": "doc-008",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "zhoumoqugongyuan",
+      "gold": "周末去公园",
+      "style": "fuzzy",
+      "candidates": [
+        {
+          "text": "周末去公园",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "周未去公园",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "周末去公圆",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        },
+        {
+          "text": "周么去公园",
+          "base_score": 2.06,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        }
+      ],
+      "family": "fam-07"
+    },
+    {
+      "frame_id": "f-007-c",
+      "doc_id": "doc-108",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "zhoumoqugongyuan",
+      "gold": "周末去公园",
+      "style": "initials",
+      "candidates": [
+        {
+          "text": "周末去公园",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "周未去公园",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "周末去公圆",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        },
+        {
+          "text": "周么去公园",
+          "base_score": 2.06,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-008-a",
+      "doc_id": "doc-009",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "zhegefangankeyi",
+      "gold": "这个方案可以",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "这个方案可以",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "这个方按可以",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "这各方案可以",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-008-b",
+      "doc_id": "doc-009",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "zhegefangankeyi",
+      "gold": "这个方案可以",
+      "style": "typo",
+      "candidates": [
+        {
+          "text": "这个方按可以",
+          "base_score": 2.82,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "这个方案可以",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "这各方案可以",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-008-c",
+      "doc_id": "doc-109",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "zhegefangankeyi",
+      "gold": "这个方案可以",
+      "style": "mixed",
+      "candidates": [
+        {
+          "text": "这个方案可以",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "这个方按可以",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "这各方案可以",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-009-a",
+      "doc_id": "doc-010",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "qingshaodengyixia",
+      "gold": "请稍等一下",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "请少等一下",
+          "base_score": 2.82,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "请稍等一下",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "请稍等一吓",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-009-b",
+      "doc_id": "doc-010",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "qingshaodengyixia",
+      "gold": "请稍等一下",
+      "style": "fuzzy",
+      "candidates": [
+        {
+          "text": "请稍等一下",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "请少等一下",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "请稍等一吓",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-009-c",
+      "doc_id": "doc-110",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "qingshaodengyixia",
+      "gold": "请稍等一下",
+      "style": "initials",
+      "candidates": [
+        {
+          "text": "请稍等一下",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "请少等一下",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "请稍等一吓",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-010-a",
+      "doc_id": "doc-011",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "wotongyinidekanfa",
+      "gold": "我同意你的看法",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "我同意你的看法",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "我同义你的看法",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "我统一你的看法",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-010-b",
+      "doc_id": "doc-011",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "wotongyinidekanfa",
+      "gold": "我同意你的看法",
+      "style": "typo",
+      "candidates": [
+        {
+          "text": "我同意你的看法",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "我同义你的看法",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "我统一你的看法",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-010-c",
+      "doc_id": "doc-111",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "wotongyinidekanfa",
+      "gold": "我同意你的看法",
+      "style": "mixed",
+      "candidates": [
+        {
+          "text": "我同义你的看法",
+          "base_score": 3.04,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "我统一你的看法",
+          "base_score": 2.82,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        },
+        {
+          "text": "我同意你的看法",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-011-a",
+      "doc_id": "doc-012",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "xiangmujinduzhengchang",
+      "gold": "项目进度正常",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "项目进度正常",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "项目经度正常",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "巷目进度正常",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-011-b",
+      "doc_id": "doc-012",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "xiangmujinduzhengchang",
+      "gold": "项目进度正常",
+      "style": "fuzzy",
+      "candidates": [
+        {
+          "text": "项目进度正常",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "项目经度正常",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "巷目进度正常",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-011-c",
+      "doc_id": "doc-112",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "xiangmujinduzhengchang",
+      "gold": "项目进度正常",
+      "style": "initials",
+      "candidates": [
+        {
+          "text": "项目进度正常",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "项目经度正常",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "巷目进度正常",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ],
+      "near_dup": "我们昨天讨论过项目进度正常以后再说"
+    },
+    {
+      "frame_id": "f-012-a",
+      "doc_id": "doc-013",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "shujuhaiyougengxin",
+      "gold": "数据还没有更新",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "数据还有没更新",
+          "base_score": 2.82,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "数据还没有更新",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "书据还没有更新",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-012-b",
+      "doc_id": "doc-013",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "shujuhaiyougengxin",
+      "gold": "数据还没有更新",
+      "style": "typo",
+      "candidates": [
+        {
+          "text": "数据还有没更新",
+          "base_score": 2.82,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "数据还没有更新",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "书据还没有更新",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-012-c",
+      "doc_id": "doc-113",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "shujuhaiyougengxin",
+      "gold": "数据还没有更新",
+      "style": "mixed",
+      "candidates": [
+        {
+          "text": "数据还没有更新",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "数据还有没更新",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "书据还没有更新",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-012-d",
+      "doc_id": "doc-113",
+      "task": "continuation",
+      "intent": 0,
+      "left": "刚才说到",
+      "left_state": "text",
+      "right": "",
+      "right_state": "empty",
+      "input_raw": "shujuhaiyougengxin",
+      "gold": "数据还没有更新",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "数据还没有更新",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "数据还有没更新",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "书据还没有更新",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-013-a",
+      "doc_id": "doc-014",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "mingtiandehuiyi",
+      "gold": "明天的会议",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "明天的会议",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "名天的会议",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "明天的会意",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        },
+        {
+          "text": "明天得会议",
+          "base_score": 2.06,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-013-b",
+      "doc_id": "doc-014",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "mingtiandehuiyi",
+      "gold": "明天的会议",
+      "style": "fuzzy",
+      "candidates": [
+        {
+          "text": "明天的会议",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "名天的会议",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "明天的会意",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        },
+        {
+          "text": "明天得会议",
+          "base_score": 2.06,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-013-c",
+      "doc_id": "doc-114",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "mingtiandehuiyi",
+      "gold": "明天的会议",
+      "style": "initials",
+      "candidates": [
+        {
+          "text": "明天的会议",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "名天的会议",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "明天的会意",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        },
+        {
+          "text": "明天得会议",
+          "base_score": 2.06,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-014-a",
+      "doc_id": "doc-015",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "fasongyoujian",
+      "gold": "发送邮件",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "发送邮件",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "发送由件",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "法送邮件",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ],
+      "family": "fam-14"
+    },
+    {
+      "frame_id": "f-014-b",
+      "doc_id": "doc-015",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "fasongyoujian",
+      "gold": "发送邮件",
+      "style": "typo",
+      "candidates": [
+        {
+          "text": "发送邮件",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "发送由件",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "法送邮件",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ],
+      "family": "fam-14"
+    },
+    {
+      "frame_id": "f-014-c",
+      "doc_id": "doc-115",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "fasongyoujian",
+      "gold": "发送邮件",
+      "style": "mixed",
+      "candidates": [
+        {
+          "text": "发送邮件",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "发送由件",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "法送邮件",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-015-a",
+      "doc_id": "doc-016",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "xitongtishicuowu",
+      "gold": "系统提示错误",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "系统题是错误",
+          "base_score": 2.82,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "系统提示错误",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "希统提示错误",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-015-b",
+      "doc_id": "doc-016",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "xitongtishicuowu",
+      "gold": "系统提示错误",
+      "style": "fuzzy",
+      "candidates": [
+        {
+          "text": "系统提示错误",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "系统题是错误",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "希统提示错误",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-015-c",
+      "doc_id": "doc-116",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "xitongtishicuowu",
+      "gold": "系统提示错误",
+      "style": "initials",
+      "candidates": [
+        {
+          "text": "系统题是错误",
+          "base_score": 3.04,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "希统提示错误",
+          "base_score": 2.82,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        },
+        {
+          "text": "系统提示错误",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-016-a",
+      "doc_id": "doc-017",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "yonghufankuihenhao",
+      "gold": "用户反馈很好",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "用户反馈很好",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "用户反溃很好",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "用护反馈很好",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-016-b",
+      "doc_id": "doc-017",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "yonghufankuihenhao",
+      "gold": "用户反馈很好",
+      "style": "typo",
+      "candidates": [
+        {
+          "text": "用户反溃很好",
+          "base_score": 2.82,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "用户反馈很好",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "用护反馈很好",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-016-c",
+      "doc_id": "doc-117",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "yonghufankuihenhao",
+      "gold": "用户反馈很好",
+      "style": "mixed",
+      "candidates": [
+        {
+          "text": "用户反馈很好",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "用户反溃很好",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "用护反馈很好",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-017-a",
+      "doc_id": "doc-018",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "wangluolianjieshibai",
+      "gold": "网络连接失败",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "网络连接失败",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "网络连节失败",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "网洛连接失败",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-017-b",
+      "doc_id": "doc-018",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "wangluolianjieshibai",
+      "gold": "网络连接失败",
+      "style": "fuzzy",
+      "candidates": [
+        {
+          "text": "网络连接失败",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "网络连节失败",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "网洛连接失败",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-017-c",
+      "doc_id": "doc-118",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "wangluolianjieshibai",
+      "gold": "网络连接失败",
+      "style": "initials",
+      "candidates": [
+        {
+          "text": "网络连接失败",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "网络连节失败",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "网洛连接失败",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-018-a",
+      "doc_id": "doc-019",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "yinpinshuru",
+      "gold": "音频输入",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "音瓶输入",
+          "base_score": 2.82,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "音频输入",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "因频输入",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-018-b",
+      "doc_id": "doc-019",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "yinpinshuru",
+      "gold": "音频输入",
+      "style": "typo",
+      "candidates": [
+        {
+          "text": "音频输入",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "音瓶输入",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "因频输入",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-018-c",
+      "doc_id": "doc-119",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "yinpinshuru",
+      "gold": "音频输入",
+      "style": "mixed",
+      "candidates": [
+        {
+          "text": "音频输入",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "音瓶输入",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "因频输入",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-018-d",
+      "doc_id": "doc-119",
+      "task": "continuation",
+      "intent": 0,
+      "left": "刚才说到",
+      "left_state": "text",
+      "right": "",
+      "right_state": "empty",
+      "input_raw": "yinpinshuru",
+      "gold": "音频输入",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "音频输入",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "音瓶输入",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "因频输入",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-019-a",
+      "doc_id": "doc-020",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "womenxuyaoqueren",
+      "gold": "我们需要确认",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "我们需要确认",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "我们需要却认",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "我门需要确认",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-019-b",
+      "doc_id": "doc-020",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "womenxuyaoqueren",
+      "gold": "我们需要确认",
+      "style": "fuzzy",
+      "candidates": [
+        {
+          "text": "我们需要确认",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "我们需要却认",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "我门需要确认",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-019-c",
+      "doc_id": "doc-120",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "womenxuyaoqueren",
+      "gold": "我们需要确认",
+      "style": "initials",
+      "candidates": [
+        {
+          "text": "我们需要确认",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "我们需要却认",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "我门需要确认",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-020-a",
+      "doc_id": "doc-021",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "mingtianjianmian",
+      "gold": "明天见面",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "明天见面",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "名天见面",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "明天建面",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-020-b",
+      "doc_id": "doc-021",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "mingtianjianmian",
+      "gold": "明天见面",
+      "style": "typo",
+      "candidates": [
+        {
+          "text": "名天见面",
+          "base_score": 2.82,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "明天见面",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "明天建面",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-020-c",
+      "doc_id": "doc-121",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "mingtianjianmian",
+      "gold": "明天见面",
+      "style": "mixed",
+      "candidates": [
+        {
+          "text": "名天见面",
+          "base_score": 3.04,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "明天建面",
+          "base_score": 2.82,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        },
+        {
+          "text": "明天见面",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-021-a",
+      "doc_id": "doc-022",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "shurufahenhaoyong",
+      "gold": "输入法很好用",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "输入发很好用",
+          "base_score": 2.82,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "输入法很好用",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "数入法很好用",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-021-b",
+      "doc_id": "doc-022",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "shurufahenhaoyong",
+      "gold": "输入法很好用",
+      "style": "fuzzy",
+      "candidates": [
+        {
+          "text": "输入法很好用",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "输入发很好用",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "数入法很好用",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-021-c",
+      "doc_id": "doc-122",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "shurufahenhaoyong",
+      "gold": "输入法很好用",
+      "style": "initials",
+      "candidates": [
+        {
+          "text": "输入法很好用",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "输入发很好用",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "数入法很好用",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-022-a",
+      "doc_id": "doc-023",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "qingquerenyixia",
+      "gold": "请确认一下",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "请确认一下",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "请却认一下",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "请确认一吓",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-022-b",
+      "doc_id": "doc-023",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "qingquerenyixia",
+      "gold": "请确认一下",
+      "style": "typo",
+      "candidates": [
+        {
+          "text": "请确认一下",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "请却认一下",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "请确认一吓",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-022-c",
+      "doc_id": "doc-123",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "qingquerenyixia",
+      "gold": "请确认一下",
+      "style": "mixed",
+      "candidates": [
+        {
+          "text": "请确认一下",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "请却认一下",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "请确认一吓",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-023-a",
+      "doc_id": "doc-024",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "dayinjihuaile",
+      "gold": "打印机坏了",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "打印机坏了",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "打因机坏了",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "打印机怀了",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-023-b",
+      "doc_id": "doc-024",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "dayinjihuaile",
+      "gold": "打印机坏了",
+      "style": "fuzzy",
+      "candidates": [
+        {
+          "text": "打印机坏了",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "打因机坏了",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "打印机怀了",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-023-c",
+      "doc_id": "doc-124",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "dayinjihuaile",
+      "gold": "打印机坏了",
+      "style": "initials",
+      "candidates": [
+        {
+          "text": "打印机坏了",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "打因机坏了",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "打印机怀了",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-024-a",
+      "doc_id": "doc-025",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "huiyijilu",
+      "gold": "会议记录",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "会意记录",
+          "base_score": 2.82,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "会议记录",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "回忆记录",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-024-b",
+      "doc_id": "doc-025",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "huiyijilu",
+      "gold": "会议记录",
+      "style": "typo",
+      "candidates": [
+        {
+          "text": "会意记录",
+          "base_score": 2.82,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "会议记录",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "回忆记录",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-024-c",
+      "doc_id": "doc-125",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "huiyijilu",
+      "gold": "会议记录",
+      "style": "mixed",
+      "candidates": [
+        {
+          "text": "会议记录",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "会意记录",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "回忆记录",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-024-d",
+      "doc_id": "doc-125",
+      "task": "continuation",
+      "intent": 0,
+      "left": "刚才说到",
+      "left_state": "text",
+      "right": "",
+      "right_state": "empty",
+      "input_raw": "huiyijilu",
+      "gold": "会议记录",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "会议记录",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "会意记录",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "回忆记录",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-025-a",
+      "doc_id": "doc-026",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "tuijianyigefangan",
+      "gold": "推荐一个方案",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "推荐一个方案",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "推见一个方案",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "推荐一个方按",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-025-b",
+      "doc_id": "doc-026",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "tuijianyigefangan",
+      "gold": "推荐一个方案",
+      "style": "fuzzy",
+      "candidates": [
+        {
+          "text": "推荐一个方案",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "推见一个方案",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "推荐一个方按",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-025-c",
+      "doc_id": "doc-126",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "tuijianyigefangan",
+      "gold": "推荐一个方案",
+      "style": "initials",
+      "candidates": [
+        {
+          "text": "推见一个方案",
+          "base_score": 3.04,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "推荐一个方按",
+          "base_score": 2.82,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        },
+        {
+          "text": "推荐一个方案",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-026-a",
+      "doc_id": "doc-027",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "mafankanyixia",
+      "gold": "麻烦看一下",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "麻烦看一下",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "麻凡看一下",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "麻烦砍一下",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-026-b",
+      "doc_id": "doc-027",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "mafankanyixia",
+      "gold": "麻烦看一下",
+      "style": "typo",
+      "candidates": [
+        {
+          "text": "麻烦看一下",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "麻凡看一下",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "麻烦砍一下",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-026-c",
+      "doc_id": "doc-127",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "mafankanyixia",
+      "gold": "麻烦看一下",
+      "style": "mixed",
+      "candidates": [
+        {
+          "text": "麻烦看一下",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "麻凡看一下",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "麻烦砍一下",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-027-a",
+      "doc_id": "doc-028",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "womashanghuifu",
+      "gold": "我马上回复",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "我码上回复",
+          "base_score": 2.82,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "我马上回复",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "我马上回付",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-027-b",
+      "doc_id": "doc-028",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "womashanghuifu",
+      "gold": "我马上回复",
+      "style": "fuzzy",
+      "candidates": [
+        {
+          "text": "我马上回复",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "我码上回复",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "我马上回付",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-027-c",
+      "doc_id": "doc-128",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "womashanghuifu",
+      "gold": "我马上回复",
+      "style": "initials",
+      "candidates": [
+        {
+          "text": "我马上回复",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "我码上回复",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "我马上回付",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-028-a",
+      "doc_id": "doc-029",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "fuwuqizhongqi",
+      "gold": "服务器重启",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "服务器重启",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "服务起重启",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "服务器的重启",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-028-b",
+      "doc_id": "doc-029",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "fuwuqizhongqi",
+      "gold": "服务器重启",
+      "style": "typo",
+      "candidates": [
+        {
+          "text": "服务起重启",
+          "base_score": 2.82,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "服务器重启",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "服务器的重启",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-028-c",
+      "doc_id": "doc-129",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "fuwuqizhongqi",
+      "gold": "服务器重启",
+      "style": "mixed",
+      "candidates": [
+        {
+          "text": "服务器重启",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "服务起重启",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "服务器的重启",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-029-a",
+      "doc_id": "doc-030",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "jieguoyijingqueren",
+      "gold": "结果已经确认",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "结果已经确认",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "结果以经确认",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "接果已经确认",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-029-b",
+      "doc_id": "doc-030",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "jieguoyijingqueren",
+      "gold": "结果已经确认",
+      "style": "fuzzy",
+      "candidates": [
+        {
+          "text": "结果已经确认",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "结果以经确认",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "接果已经确认",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-029-c",
+      "doc_id": "doc-130",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "jieguoyijingqueren",
+      "gold": "结果已经确认",
+      "style": "initials",
+      "candidates": [
+        {
+          "text": "结果已经确认",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "结果以经确认",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "接果已经确认",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-030-a",
+      "doc_id": "doc-031",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "xiazhouanpaijihua",
+      "gold": "下周安排计划",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "下周按排计划",
+          "base_score": 2.82,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "下周安排计划",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "下周安拍计划",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-030-b",
+      "doc_id": "doc-031",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "xiazhouanpaijihua",
+      "gold": "下周安排计划",
+      "style": "typo",
+      "candidates": [
+        {
+          "text": "下周安排计划",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "下周按排计划",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "下周安拍计划",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-030-c",
+      "doc_id": "doc-131",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "xiazhouanpaijihua",
+      "gold": "下周安排计划",
+      "style": "mixed",
+      "candidates": [
+        {
+          "text": "下周按排计划",
+          "base_score": 3.04,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "下周安拍计划",
+          "base_score": 2.82,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        },
+        {
+          "text": "下周安排计划",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-030-d",
+      "doc_id": "doc-131",
+      "task": "continuation",
+      "intent": 0,
+      "left": "刚才说到",
+      "left_state": "text",
+      "right": "",
+      "right_state": "empty",
+      "input_raw": "xiazhouanpaijihua",
+      "gold": "下周安排计划",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "下周安排计划",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "下周按排计划",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "下周安拍计划",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-031-a",
+      "doc_id": "doc-032",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们昨天讨论过",
+      "left_state": "text",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "qinglihuancunwenjian",
+      "gold": "清理缓存文件",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "清理缓存文件",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "清里缓存文件",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "清理还存文件",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-031-b",
+      "doc_id": "doc-032",
+      "task": "selection_replace",
+      "intent": 2,
+      "left": "把这一段改成",
+      "left_state": "text",
+      "right": "整体重写",
+      "right_state": "text",
+      "input_raw": "qinglihuancunwenjian",
+      "gold": "清理缓存文件",
+      "style": "fuzzy",
+      "candidates": [
+        {
+          "text": "清理缓存文件",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "清里缓存文件",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "清理还存文件",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-031-c",
+      "doc_id": "doc-132",
+      "task": "sentence_start_fill",
+      "intent": 1,
+      "left": null,
+      "left_state": "unknown",
+      "right": "以后再说",
+      "right_state": "text",
+      "input_raw": "qinglihuancunwenjian",
+      "gold": "清理缓存文件",
+      "style": "initials",
+      "candidates": [
+        {
+          "text": "清理缓存文件",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "清里缓存文件",
+          "base_score": 2.42,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "清理还存文件",
+          "base_score": 2.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-null-base",
+      "doc_id": "doc-201",
+      "task": "standalone",
+      "intent": 0,
+      "left": null,
+      "left_state": "unknown",
+      "right": null,
+      "right_state": "unknown",
+      "input_raw": "zhegefangankeyi",
+      "gold": "这个方案可以",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "这个方案可以",
+          "base_score": 2.5,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "这个方按可以",
+          "base_score": null,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "这各方案可以",
+          "base_score": 1.9,
+          "coverage": "prefix",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-wide-pool",
+      "doc_id": "doc-204",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "翻一下",
+      "left_state": "text",
+      "right": "那份",
+      "right_state": "text",
+      "input_raw": "huiyijilu",
+      "gold": "会议记录",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "会议记录",
+          "base_score": 2.7,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "会议记录表",
+          "base_score": 2.5,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "会议纪绿",
+          "base_score": 2.45,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "会意记录",
+          "base_score": 2.4,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "回忆记录",
+          "base_score": 2.35,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "汇议记录",
+          "base_score": 2.3,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "会议记路",
+          "base_score": 2.25,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "会议己录",
+          "base_score": 2.2,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "灰议记录",
+          "base_score": 2.15,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "会议记录单",
+          "base_score": 2.1,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "会议记得",
+          "base_score": 2.05,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "会已记录",
+          "base_score": 2.0,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "会议纪事",
+          "base_score": 1.95,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "会意记绿",
+          "base_score": 1.9,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "会议计录",
+          "base_score": 1.85,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "慧议记录",
+          "base_score": 1.8,
+          "coverage": "prefix",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-truncation-conflict",
+      "doc_id": "doc-205",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "先看",
+      "left_state": "text",
+      "right": "的清单",
+      "right_state": "text",
+      "input_raw": "huiyijiluzhengli",
+      "gold": "会议记录整理",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "会议记录整理",
+          "base_score": 2.6,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "会议记录整理归档清单甲乙丙丁戊己庚辛",
+          "base_score": 2.3,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "会议记录整理归档清单甲乙丙丁戊己庚壬",
+          "base_score": 2.2,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "会议记录整理归当",
+          "base_score": 1.9,
+          "coverage": "prefix",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "f-duplicate-candidate",
+      "doc_id": "doc-202",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "我们先看",
+      "left_state": "text",
+      "right": "的结果",
+      "right_state": "text",
+      "input_raw": "mingtiandehuiyi",
+      "gold": "明天的会议",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "明天的会议",
+          "base_score": 2.4,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "名天的会议",
+          "base_score": 2.1,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "名天的会议",
+          "base_score": 2.1,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "明天的会意",
+          "base_score": 1.7,
+          "coverage": "prefix",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "bad-gold-missing",
+      "doc_id": "doc-bad-01",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "看",
+      "left_state": "text",
+      "right": "吧",
+      "right_state": "text",
+      "input_raw": "jintiandehuiyi",
+      "gold": "今天的会议",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "今田的会议",
+          "base_score": 2.0,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "今天的会意",
+          "base_score": 1.8,
+          "coverage": "prefix",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "bad-gold-ambiguous",
+      "doc_id": "doc-bad-02",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "看",
+      "left_state": "text",
+      "right": "吧",
+      "right_state": "text",
+      "input_raw": "jintiandehuiyi",
+      "gold": "今天的会议",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "今天的会议",
+          "base_score": 2.2,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "今田的会议",
+          "base_score": 2.0,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "今天的会意",
+          "base_score": 1.8,
+          "coverage": "prefix",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        },
+        {
+          "text": "今天的会议",
+          "base_score": 1.5,
+          "coverage": "prefix",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "reading_weaker": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "bad-unknown-field",
+      "doc_id": "doc-bad-03",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "看",
+      "left_state": "text",
+      "right": "吧",
+      "right_state": "text",
+      "input_raw": "jintiandehuiyi",
+      "gold": "今天的会议",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "今天的会议",
+          "base_score": 2.2,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "今田的会议",
+          "base_score": 2.0,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          },
+          "ar_score": 0.75
+        }
+      ]
+    },
+    {
+      "frame_id": "bad-non-inference",
+      "doc_id": "doc-bad-04",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "看",
+      "left_state": "text",
+      "right": "吧",
+      "right_state": "text",
+      "input_raw": "jintiandehuiyi",
+      "gold": "今天的会议",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "今天的会议",
+          "base_score": 2.2,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0,
+            "fusion_bidirectional_gain": 0.4
+          }
+        },
+        {
+          "text": "今田的会议",
+          "base_score": 2.0,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "bad-unknown-feature",
+      "doc_id": "doc-bad-05",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "看",
+      "left_state": "text",
+      "right": "吧",
+      "right_state": "text",
+      "input_raw": "jintiandehuiyi",
+      "gold": "今天的会议",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "今天的会议",
+          "base_score": 2.2,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0,
+            "teacher_logit": 1.0
+          }
+        },
+        {
+          "text": "今田的会议",
+          "base_score": 2.0,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "bad-intent",
+      "doc_id": "doc-bad-06",
+      "task": "mid_sentence_insert",
+      "intent": 0,
+      "left": "看",
+      "left_state": "text",
+      "right": "吧",
+      "right_state": "text",
+      "input_raw": "jintiandehuiyi",
+      "gold": "今天的会议",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "今天的会议",
+          "base_score": 2.2,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "今田的会议",
+          "base_score": 2.0,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "今天的会意",
+          "base_score": 1.8,
+          "coverage": "prefix",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "bad-input",
+      "doc_id": "doc-bad-07",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "看",
+      "left_state": "text",
+      "right": "吧",
+      "right_state": "text",
+      "input_raw": "JinTianDeHuiYi",
+      "gold": "今天的会议",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "今天的会议",
+          "base_score": 2.2,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "今田的会议",
+          "base_score": 2.0,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "今天的会意",
+          "base_score": 1.8,
+          "coverage": "prefix",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "bad-single",
+      "doc_id": "doc-bad-08",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "看",
+      "left_state": "text",
+      "right": "吧",
+      "right_state": "text",
+      "input_raw": "jintiandehuiyi",
+      "gold": "今天的会议",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "今天的会议",
+          "base_score": 2.2,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "bad-state",
+      "doc_id": "doc-bad-09",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": null,
+      "left_state": "text",
+      "right": "吧",
+      "right_state": "text",
+      "input_raw": "jintiandehuiyi",
+      "gold": "今天的会议",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "今天的会议",
+          "base_score": 2.2,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "今田的会议",
+          "base_score": 2.0,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "今天的会意",
+          "base_score": 1.8,
+          "coverage": "prefix",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "bad-task",
+      "doc_id": "doc-bad-10",
+      "task": "counterfactual_right",
+      "intent": 1,
+      "left": "看",
+      "left_state": "text",
+      "right": "吧",
+      "right_state": "text",
+      "input_raw": "jintiandehuiyi",
+      "gold": "今天的会议",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "今天的会议",
+          "base_score": 2.2,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "今田的会议",
+          "base_score": 2.0,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "今天的会意",
+          "base_score": 1.8,
+          "coverage": "prefix",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "bad-empty-gold",
+      "doc_id": "doc-bad-11",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "看",
+      "left_state": "text",
+      "right": "吧",
+      "right_state": "text",
+      "input_raw": "jintiandehuiyi",
+      "gold": "",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "今天的会议",
+          "base_score": 2.2,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "今田的会议",
+          "base_score": 2.0,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "今天的会意",
+          "base_score": 1.8,
+          "coverage": "prefix",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "bad-score",
+      "doc_id": "doc-bad-12",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "看",
+      "left_state": "text",
+      "right": "吧",
+      "right_state": "text",
+      "input_raw": "jintiandehuiyi",
+      "gold": "今天的会议",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "今天的会议",
+          "base_score": 2.2,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "今田的会议",
+          "base_score": "NaN",
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "bad-candidate",
+      "doc_id": "doc-bad-13",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "看",
+      "left_state": "text",
+      "right": "吧",
+      "right_state": "text",
+      "input_raw": "jintiandehuiyi",
+      "gold": "今天的会议",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "今天的会议",
+          "base_score": 2.2,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "abc",
+          "base_score": 2.0,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "bad-gold-han",
+      "doc_id": "doc-bad-14",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "看",
+      "left_state": "text",
+      "right": "吧",
+      "right_state": "text",
+      "input_raw": "jintiandehuiyi",
+      "gold": "jintian",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "今天的会议",
+          "base_score": 2.2,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "今田的会议",
+          "base_score": 2.0,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "今天的会意",
+          "base_score": 1.8,
+          "coverage": "prefix",
+          "fast": {
+            "reading_typo": 1.0,
+            "reading_edits": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "bad-budget",
+      "doc_id": "doc-bad-15",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "看",
+      "left_state": "text",
+      "right": "吧",
+      "right_state": "text",
+      "input_raw": "jintiandehuiyi",
+      "gold": "今天的会议",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "今天的会议",
+          "base_score": 2.2,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0
+          }
+        },
+        {
+          "text": "候选00",
+          "base_score": 1.0,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选01",
+          "base_score": 1.01,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选02",
+          "base_score": 1.02,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选03",
+          "base_score": 1.03,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选04",
+          "base_score": 1.04,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选05",
+          "base_score": 1.05,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选06",
+          "base_score": 1.06,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选07",
+          "base_score": 1.07,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选08",
+          "base_score": 1.08,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选09",
+          "base_score": 1.09,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选10",
+          "base_score": 1.1,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选11",
+          "base_score": 1.11,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选12",
+          "base_score": 1.12,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选13",
+          "base_score": 1.13,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选14",
+          "base_score": 1.1400000000000001,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选15",
+          "base_score": 1.15,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选16",
+          "base_score": 1.16,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选17",
+          "base_score": 1.17,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选18",
+          "base_score": 1.18,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选19",
+          "base_score": 1.19,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选20",
+          "base_score": 1.2,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选21",
+          "base_score": 1.21,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选22",
+          "base_score": 1.22,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选23",
+          "base_score": 1.23,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选24",
+          "base_score": 1.24,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选25",
+          "base_score": 1.25,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选26",
+          "base_score": 1.26,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选27",
+          "base_score": 1.27,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选28",
+          "base_score": 1.28,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选29",
+          "base_score": 1.29,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选30",
+          "base_score": 1.3,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        },
+        {
+          "text": "候选31",
+          "base_score": 1.31,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "frame_id": "bad-fast-value",
+      "doc_id": "doc-bad-16",
+      "task": "mid_sentence_insert",
+      "intent": 1,
+      "left": "看",
+      "left_state": "text",
+      "right": "吧",
+      "right_state": "text",
+      "input_raw": "jintiandehuiyi",
+      "gold": "今天的会议",
+      "style": "full",
+      "candidates": [
+        {
+          "text": "今天的会议",
+          "base_score": 2.2,
+          "coverage": "whole",
+          "fast": {
+            "reading_full_pinyin": 1.0,
+            "dictionary_trusted_reading": 1.0,
+            "lexical_dictionary_whole": 1.0,
+            "dictionary_freq": "Infinity"
+          }
+        },
+        {
+          "text": "今田的会议",
+          "base_score": 2.0,
+          "coverage": "whole",
+          "fast": {
+            "reading_fuzzy": 1.0,
+            "reading_edits": 1.0,
+            "dictionary_freq": 2.0
+          }
+        }
+      ]
+    }
+  ]
+}

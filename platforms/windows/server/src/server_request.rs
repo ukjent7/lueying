@@ -41,6 +41,7 @@ fn toggle_mode_with(
     feedback: ModeFeedback,
 ) -> Reply {
     let _started = crate::sync_rerank::request_start();
+    let _deadline = request_deadline_scope();
     // 会话不存在(焦点在桌面、设置窗这类没有掠影会话的窗口,active 已被
     // Focus{false} 清零)时工具栏与全局热键仍要能切模式:只翻全局位并
     // 遍历所有存活会话,新会话上线时跟随(current_mode)。
@@ -246,16 +247,21 @@ fn seal_after_rerank(state: &State, session: u64, s: &Session, reranked: bool) -
 
 /// 锁外两段式封页的唯一入口:`prepare` → 释放会话锁 → `run_prepared`。
 ///
-/// 生产没有可取消的评分内核,传 `None` 后增强严格 N=0:最终只由唯一
-/// `finish` 落地一页仍合法的安全基础页,或者一个字节都不落地。旧同步
-/// `sync_rerank::apply` 不再有请求入口。
+/// 仅显式启用的宿主允许向同一个封页事务提交增强。
 fn seal_prepared_page(state: &State, handle: &Arc<SessionHandle>, instance: u64) {
-    match handle.prepare(state, instance, CapabilitySet::BASIC_INPUT) {
-        Ok(prepared) => {
-            // `prepare` 返回时会话锁已经释放;评分与最终换页都在锁外。
-            let run = crate::sync_rerank::run_prepared(state, prepared, None);
-            debug_assert!(!run.enhanced, "生产没有可取消评分内核,增强必须为 0");
-        }
+    use crate::sync_rerank::{self, EnhanceMode, Stage};
+    let freeze = Stage::Freeze.start();
+    let result = handle.prepare(state, instance, CapabilitySet::BASIC_INPUT);
+    drop(freeze);
+    match result {
+        Ok(prepared) => match EnhanceMode::host() {
+            EnhanceMode::Base => {
+                sync_rerank::run_prepared(state, prepared, None);
+            }
+            mode => {
+                sync_rerank::run_worker(state, handle, prepared, mode);
+            }
+        },
         Err(rejection) => {
             // 旧页/旧槽/旧代:一个字节都不落地,只记匿名原因。
             println!("封页拒绝({}): 会话实例={instance}", rejection.label());
@@ -593,6 +599,7 @@ fn dispatch_inner(
     // 无论从管道还是测试入口进来,事务起点都只在这里捕获一次;嵌套的
     // RequestStart 保留最外层时刻,不会给重排层重新发一窗。
     let _started = crate::sync_rerank::request_start();
+    let _deadline = request_deadline_scope();
     if let Some(reason) = authorize_request(state, &req, grant, pinned.as_ref()) {
         println!(
             "拒绝会话请求 {}({}): 会话={:?}",
@@ -797,7 +804,9 @@ fn dispatch_inner(
                     // 本 IME 刚提交的片段:退格不得据此撤回任何学习。
                     s.engine.invalidate_continuity();
                 }
+                let pool = crate::sync_rerank::Stage::Process.start();
                 let events = s.engine.process(engine_key);
+                drop(pool);
                 if let Some(memory) = &mut s.neural_memory {
                     if matches!(engine_key, Key::Backspace | Key::SegmentBackspace)
                         && !was_composing

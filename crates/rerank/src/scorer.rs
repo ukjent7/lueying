@@ -58,6 +58,37 @@ impl NeuralScorer {
 
     /// 评分一个请求。返回顺序与请求的候选顺序一致,超出预算的尾项不返回。
     pub fn score_request(&mut self, request: &ScoreRequest) -> ScoreBatch {
+        self.score_inner(request, None).expect("uninterruptible")
+    }
+
+    /// Cancellation discards the entire batch, including any partial prefix reuse.
+    pub fn score_request_until(
+        &mut self,
+        request: &ScoreRequest,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Option<ScoreBatch> {
+        let mut stopped = false;
+        let mut check = || {
+            stopped |= cancelled();
+            stopped
+        };
+        let batch = self.score_inner(request, Some(&mut check));
+        if check() {
+            self.reranker.clear_history();
+            None
+        } else {
+            batch
+        }
+    }
+
+    fn score_inner(
+        &mut self,
+        request: &ScoreRequest,
+        mut stop: Option<&mut dyn FnMut() -> bool>,
+    ) -> Option<ScoreBatch> {
+        if stop.as_mut().is_some_and(|f| f()) {
+            return None;
+        }
         let selected = self.select_within_budget(request);
         let truncated = selected.len() < request.candidates.len();
 
@@ -69,12 +100,12 @@ impl NeuralScorer {
                     ModelEvidence::unscored(self.known_ratio(&candidate.text)),
                 ));
             }
-            return ScoreBatch {
+            return Some(ScoreBatch {
                 frame_identity: request.frame_identity,
                 model_revision: self.model_revision,
                 scores,
                 completion_status: CompletionStatus::Unavailable,
-            };
+            });
         }
 
         // 隐私输入或未取得左文时按句首评分:不把没确认的正文当作条件。
@@ -96,7 +127,15 @@ impl NeuralScorer {
         let totals = if texts.is_empty() {
             Vec::new()
         } else {
-            self.reranker.log_probability_totals(context, &texts)
+            if let Some(check) = stop.as_mut() {
+                let result = self.reranker.totals_until(context, &texts, Some(*check));
+                if check() {
+                    return None;
+                }
+                result
+            } else {
+                self.reranker.log_probability_totals(context, &texts)
+            }
         };
 
         // 右文:未知侧、已知空串与首字未知都在这里变成 `None`,不会产生任何特征。
@@ -135,7 +174,15 @@ impl NeuralScorer {
                 .take(max_candidates)
                 .map(|(index, candidate)| (index, candidate.text.as_str()))
                 .collect();
-            if !picked.is_empty() {
+            let batch_size = if stop.is_some() {
+                DEFAULT_MAX_RIGHT_CANDIDATES
+            } else {
+                picked.len().max(1)
+            };
+            for picked in picked.chunks(batch_size) {
+                if stop.as_mut().is_some_and(|f| f()) {
+                    return None;
+                }
                 let picked_texts: Vec<&str> = picked.iter().map(|(_, text)| *text).collect();
                 // 与主体评分同一个 `longest`,才能命中同一份左文 KV。
                 if let Some(totals) =
@@ -178,7 +225,7 @@ impl NeuralScorer {
             scores.push((candidate.id, evidence));
         }
 
-        ScoreBatch {
+        Some(ScoreBatch {
             frame_identity: request.frame_identity,
             model_revision: self.model_revision,
             scores,
@@ -187,7 +234,7 @@ impl NeuralScorer {
             } else {
                 CompletionStatus::Complete
             },
-        }
+        })
     }
 
     /// 按顺序装入候选,超出候选数或 Trie 节点预算即截断。
@@ -793,6 +840,74 @@ mod tests {
         for (_, evidence) in &batch.scores {
             assert_eq!(evidence.candidate_logp_sum, None);
             assert!(!evidence.has_model_outputs());
+        }
+    }
+
+    #[test]
+    fn interrupted_batches_are_atomic_and_recover_bitwise() {
+        use crate::lm::fixtures::{Spec, model};
+        let model = Arc::new(model(&Spec::indexed(8, 2, 2, 32)));
+        let texts: Vec<_> = (0..64)
+            .map(|i| {
+                (0..6)
+                    .map(|j| if i & (1 << j) == 0 { '你' } else { '好' })
+                    .collect::<String>()
+            })
+            .collect();
+        let mut req = right_request(
+            SurroundingContext::with_right("我", "吗你"),
+            candidates(&texts.iter().map(String::as_str).collect::<Vec<_>>()),
+        );
+        req.budget.max_right_candidates = Some(20);
+        req.budget.max_candidates = 64;
+        req.budget.max_trie_nodes = 512;
+        let expected = NeuralScorer::new(model.clone(), 7).score_request(&req);
+        assert_eq!(
+            expected
+                .scores
+                .iter()
+                .filter(|(_, e)| e.right_tokens > 0)
+                .count(),
+            20
+        );
+        let mut checks = 0;
+        let actual = NeuralScorer::new(model.clone(), 7)
+            .score_request_until(&req, || {
+                checks += 1;
+                false
+            })
+            .unwrap();
+        assert_bitwise_equal(&actual, &expected);
+        assert!(checks >= 6);
+        for at in 1..=checks {
+            let mut scorer = NeuralScorer::new(model.clone(), 7);
+            let mut n = 0;
+            assert!(
+                scorer
+                    .score_request_until(&req, || {
+                        n += 1;
+                        n == at
+                    })
+                    .is_none()
+            );
+            assert_bitwise_equal(&scorer.score_request(&req), &expected);
+        }
+
+        let mut hot = NeuralScorer::new(model.clone(), 7);
+        for (left, right, limit) in [
+            ("我", "你", 32),
+            ("我好", "", 20),
+            ("我", "好", 12),
+            ("你", "吗", 32),
+            ("你", "我", 64),
+        ] {
+            req.context = SurroundingContext::with_right(left, right);
+            req.budget.max_candidates = limit;
+            req.budget.allow_right_context = limit >= 32;
+            req.candidates.rotate_left(3);
+            let actual = hot.score_request_until(&req, || false).unwrap();
+            let cold = NeuralScorer::new(model.clone(), 7).score_request(&req);
+            assert_bitwise_equal(&actual, &cold);
         }
     }
 }

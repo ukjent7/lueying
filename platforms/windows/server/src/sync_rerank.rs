@@ -5,6 +5,115 @@ use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum EnhanceMode {
+    Base,
+    Static,
+    Predict,
+}
+impl EnhanceMode {
+    pub(crate) fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("static") => Self::Static,
+            Some("predict") => Self::Predict,
+            _ => Self::Base,
+        }
+    }
+    #[cfg(windows)]
+    pub(crate) fn host() -> Self {
+        #[cfg(all(test, debug_assertions))]
+        if let Some(mode) = TEST_MODE.get() {
+            return mode;
+        }
+        static MODE: OnceLock<EnhanceMode> = OnceLock::new();
+        *MODE
+            .get_or_init(|| Self::parse(std::env::var("LUEYING_W3_SERVER_ENHANCE").ok().as_deref()))
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+pub(crate) enum Stage {
+    Process,
+    Freeze,
+    Normal,
+    Reduced,
+    Small,
+    Queue,
+    Score,
+    Fusion,
+    Publish,
+    Fallback,
+    Seal,
+    Reply,
+}
+#[cfg(windows)]
+static ELAPSED: [(AtomicU64, AtomicU64); Stage::Reply as usize + 1] =
+    [const { (AtomicU64::new(0), AtomicU64::new(0)) }; Stage::Reply as usize + 1];
+#[cfg(windows)]
+pub(crate) struct Timer(Stage, Instant);
+#[cfg(windows)]
+impl Stage {
+    pub(crate) fn start(self) -> Option<Timer> {
+        (EnhanceMode::host() != EnhanceMode::Base).then(|| Timer(self, Instant::now()))
+    }
+    /// 匿名诊断只读累计次数与总纳秒。
+    #[allow(dead_code)]
+    pub(crate) fn snapshot(self) -> (u64, u64) {
+        let (count, total_ns) = &ELAPSED[self as usize];
+        (
+            count.load(Ordering::Relaxed),
+            total_ns.load(Ordering::Relaxed),
+        )
+    }
+    fn record(self, started: Instant) {
+        let (count, total_ns) = &ELAPSED[self as usize];
+        count.fetch_add(1, Ordering::Relaxed);
+        total_ns.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+#[cfg(windows)]
+impl Drop for Timer {
+    fn drop(&mut self) {
+        self.0.record(self.1);
+    }
+}
+
+#[cfg(all(windows, test, debug_assertions))]
+thread_local! {
+    pub(crate) static TEST_MODE: Cell<Option<EnhanceMode>> = const { Cell::new(None) };
+}
+
+#[cfg(all(windows, test, debug_assertions))]
+pub(crate) fn install_test_worker(
+    state: &mut State,
+) -> impl FnOnce() -> ScoreBudget + Send + use<> {
+    let (tx, rx) = latest_channel::<Job>();
+    state.sync_tx = Some(tx);
+    move || {
+        let job = rx.recv(Some(Duration::from_secs(2))).unwrap().unwrap();
+        assert!(job.pending.is_pending());
+        let batch = ScoreBatch {
+            frame_identity: job.request.frame_identity,
+            model_revision: RANK_MODEL_REVISION,
+            scores: job
+                .request
+                .candidates
+                .iter()
+                .map(|c| {
+                    (
+                        c.id,
+                        lueying_ranking::ModelEvidence::left_context(-1.0, 1, 1.0),
+                    )
+                })
+                .collect(),
+            completion_status: lueying_ranking::CompletionStatus::Complete,
+        };
+        job.result.send(batch).unwrap();
+        job.request.budget
+    }
+}
+
 struct Slot<T> {
     pending: AtomicPtr<T>,
     clear_generation: AtomicU64,
@@ -62,10 +171,16 @@ fn latest_channel<T: Send>() -> (LatestSender<T>, LatestReceiver<T>) {
 
 impl<T> LatestSender<T> {
     fn submit(&self, job: T) -> bool {
-        if self.slot.replace(Some(Box::new(job))).is_some() {
+        self.submit_counted(job).0
+    }
+
+    fn submit_counted(&self, job: T) -> (bool, bool) {
+        // Dropping the displaced job disconnects its sole reply sender immediately.
+        let replaced = self.slot.replace(Some(Box::new(job))).is_some();
+        if replaced {
             self.replaced.fetch_add(1, Ordering::Relaxed);
         }
-        self.notify()
+        (self.notify(), replaced)
     }
 
     /// 提交时替换待处理任务的累计次数。
@@ -793,6 +908,274 @@ fn prepared_deadline(prepared: &PreparedRequest) -> Instant {
     prepared.deadline()
 }
 
+// ---------------------------------------------------------------------------
+// 仅测试:真实封页入口(H0 基线)的可控装配
+//
+// 生产构建里这一段整体被编译掉。H0 保留基础模式的对照。
+// 测试构建里,这组装置让用例驱动同一条 prepare → run_prepared 装配:没装
+// 评分器/记录时 entry_test_seam 把令牌原样交回,调用方执行的就是生产那一行;
+// 装了评分器时用可控内核评分,装了记录时逐次留下匿名结论码与页身份。
+// 所有状态都是线程局部的:并行测试各用各的评分器与记录,互不污染。
+// ---------------------------------------------------------------------------
+
+#[cfg(all(windows, test, debug_assertions))]
+use std::cell::RefCell;
+
+#[cfg(all(windows, test, debug_assertions))]
+type EntryScorer = Box<dyn FnMut(&ScoreRequest, &CancelToken) -> Option<Vec<(CandidateId, f64)>>>;
+
+/// 一次真实入口封页的匿名记录:只有计数、结论码与页身份,不含上下文正文。
+#[cfg(all(windows, test, debug_assertions))]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct EntryRunRecord {
+    pub(crate) session: u64,
+    pub(crate) instance: u64,
+    /// PreparedVerdict::label
+    pub(crate) verdict: &'static str,
+    /// FinishRejection::label
+    pub(crate) rejection: &'static str,
+    pub(crate) installed: bool,
+    pub(crate) enhanced: bool,
+    pub(crate) scored: bool,
+    pub(crate) score_on_time: bool,
+    pub(crate) final_over_deadline: bool,
+    pub(crate) published_identity_ok: bool,
+    pub(crate) retired_len: usize,
+    /// 入口句柄的实例代仍是本次 prepare 的那一份。
+    pub(crate) engine_live: bool,
+    pub(crate) engine_enhanced: bool,
+    /// 引擎当前页令牌仍是本次 prepare 的那一份。
+    pub(crate) engine_token_matches: bool,
+    pub(crate) engine_candidates: Vec<String>,
+    pub(crate) engine_page: usize,
+    pub(crate) engine_page_size: usize,
+    pub(crate) engine_highlight: usize,
+    /// 入口句柄自己发布的那一页。
+    pub(crate) published_candidates: Vec<String>,
+    /// 读者此刻从 State::live_published 取到的页;旧代被拒时为 None。
+    pub(crate) readable_candidates: Option<Vec<String>>,
+}
+
+#[cfg(all(windows, test, debug_assertions))]
+struct EntrySeam {
+    scorer: Option<EntryScorer>,
+    recording: bool,
+    /// 正在执行一次入口封页:嵌套封页(测试在评分期间再发请求)不得重入。
+    busy: bool,
+    runs: Vec<EntryRunRecord>,
+}
+
+#[cfg(all(windows, test, debug_assertions))]
+thread_local! {
+    static ENTRY_SEAM: RefCell<EntrySeam> = const {
+        RefCell::new(EntrySeam {
+            scorer: None,
+            recording: false,
+            busy: false,
+            runs: Vec::new(),
+        })
+    };
+}
+
+#[cfg(all(windows, test, debug_assertions))]
+struct EntryScorerAdapter<'a>(&'a mut EntryScorer);
+
+#[cfg(all(windows, test, debug_assertions))]
+impl PreparedScorer for EntryScorerAdapter<'_> {
+    fn score(
+        &mut self,
+        request: &ScoreRequest,
+        cancel: &CancelToken,
+    ) -> Option<Vec<(CandidateId, f64)>> {
+        (self.0)(request, cancel)
+    }
+}
+
+#[cfg(all(windows, test, debug_assertions))]
+struct EntrySeamBusy;
+
+#[cfg(all(windows, test, debug_assertions))]
+impl Drop for EntrySeamBusy {
+    fn drop(&mut self) {
+        ENTRY_SEAM.with(|cell| cell.borrow_mut().busy = false);
+    }
+}
+
+/// 安装本线程的可控评分器:入口不再传 None,而是用这份内核评分。
+#[cfg(all(windows, test, debug_assertions))]
+pub(crate) fn install_entry_scorer(
+    scorer: impl FnMut(&ScoreRequest, &CancelToken) -> Option<Vec<(CandidateId, f64)>> + 'static,
+) {
+    ENTRY_SEAM.with(|cell| {
+        cell.borrow_mut().scorer = Some(Box::new(scorer));
+    });
+}
+
+/// 卸下可控评分器;下一次入口请求回到生产 None 口径。
+#[cfg(all(windows, test, debug_assertions))]
+pub(crate) fn clear_entry_scorer() {
+    ENTRY_SEAM.with(|cell| {
+        cell.borrow_mut().scorer = None;
+    });
+}
+
+/// 开始逐次记录真实入口封页(不改变评分口径)。
+#[cfg(all(windows, test, debug_assertions))]
+pub(crate) fn start_entry_recording() {
+    ENTRY_SEAM.with(|cell| cell.borrow_mut().recording = true);
+}
+
+#[cfg(all(windows, test, debug_assertions))]
+pub(crate) fn stop_entry_recording() {
+    ENTRY_SEAM.with(|cell| cell.borrow_mut().recording = false);
+}
+
+/// 本线程已记录的入口封页(按发生顺序)。
+#[cfg(all(windows, test, debug_assertions))]
+pub(crate) fn entry_runs() -> Vec<EntryRunRecord> {
+    ENTRY_SEAM.with(|cell| cell.borrow().runs.clone())
+}
+
+#[cfg(all(windows, test, debug_assertions))]
+pub(crate) fn clear_entry_runs() {
+    ENTRY_SEAM.with(|cell| cell.borrow_mut().runs.clear());
+}
+
+/// 真实封页入口的可控装配点(仅测试)。
+///
+/// 生产入口 seal_prepared_page 的评分内核是字面量 None,本包不允许改它;用例
+/// 因此在这里驱动同一条 prepare → run_prepared 装配。
+///
+/// 返回 Err(prepared) 表示本线程没有任何测试装置,调用方必须原样执行生产
+/// 那一行 run_prepared(state, prepared, None);返回 Ok(run) 表示装置已经
+/// 消费掉这份不可复用的令牌并完成一次封页,调用方不得再次 finish 它。
+#[cfg(all(windows, test, debug_assertions))]
+pub(crate) fn entry_test_seam(
+    state: &State,
+    handle: &Arc<crate::imp::SessionHandle>,
+    prepared: PreparedRequest,
+) -> Result<PreparedRun, PreparedRequest> {
+    let (mut scorer, recording) = ENTRY_SEAM.with(|cell| {
+        let mut seam = cell.borrow_mut();
+        // 没有装置,或正在处理一条更外层的入口请求(测试在评分期间又发了
+        // 一条):一律交给生产口径,不重入、也不往别人的记录里插一条。
+        if seam.busy || (seam.scorer.is_none() && !seam.recording) {
+            return (None, false);
+        }
+        seam.busy = true;
+        (seam.scorer.take(), seam.recording)
+    });
+    if scorer.is_none() && !recording {
+        return Err(prepared);
+    }
+    let _busy = EntrySeamBusy;
+    let token = prepared.token();
+    let session = token.generations().session_id;
+    let instance = token.instance();
+    let run = match scorer.as_mut() {
+        Some(scorer) => {
+            let mut adapter = EntryScorerAdapter(scorer);
+            run_prepared(state, prepared, Some(&mut adapter))
+        }
+        None => run_prepared(state, prepared, None),
+    };
+    // 记录只读入口句柄自己的发布页与引擎页身份:读者看到的页由 state 决定,
+    // 二者不一致就是「发布了别人取不到的页」。
+    let record = {
+        let s = handle.lock();
+        let engine_live = s.incarnation == instance;
+        let identity = s.engine.current_page_identity();
+        let published = handle.published();
+        EntryRunRecord {
+            session,
+            instance,
+            verdict: run.verdict.label(),
+            rejection: run.rejection.label(),
+            installed: run.installed,
+            enhanced: run.enhanced,
+            scored: run.scored,
+            score_on_time: run.score_on_time,
+            final_over_deadline: run.final_over_deadline,
+            published_identity_ok: run.published_identity_ok,
+            retired_len: run.retired_len,
+            engine_live,
+            engine_enhanced: identity.as_ref().is_some_and(|identity| identity.enhanced),
+            engine_token_matches: identity
+                .as_ref()
+                .is_some_and(|identity| identity.token == Some(token)),
+            engine_candidates: identity
+                .as_ref()
+                .map(|identity| {
+                    identity
+                        .actions
+                        .iter()
+                        .map(|action| action.text.clone())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            engine_page: identity.as_ref().map_or(0, |identity| identity.page),
+            engine_page_size: identity.as_ref().map_or(0, |identity| identity.page_size),
+            engine_highlight: identity.as_ref().map_or(0, |identity| identity.highlight),
+            published_candidates: published.view.candidates.clone(),
+            readable_candidates: state
+                .live_published(session)
+                .map(|published| published.view.candidates.clone()),
+        }
+    };
+    ENTRY_SEAM.with(|cell| {
+        let mut seam = cell.borrow_mut();
+        if seam.scorer.is_none() {
+            seam.scorer = scorer;
+        }
+        if recording {
+            seam.runs.push(record);
+        }
+    });
+    Ok(run)
+}
+
+/// 仅测试:钉住本线程的逻辑时刻(H0 入口用例)。
+#[cfg(all(windows, test, debug_assertions))]
+pub(crate) fn freeze_entry_clock(instant: Instant) -> Option<Instant> {
+    TEST_NOW.with(|cell| cell.replace(Some(instant)))
+}
+
+#[cfg(all(windows, test, debug_assertions))]
+pub(crate) fn set_entry_clock(instant: Instant) {
+    TEST_NOW.set(Some(instant));
+}
+
+#[cfg(all(windows, test, debug_assertions))]
+pub(crate) fn restore_entry_clock(previous: Option<Instant>) {
+    TEST_NOW.set(previous);
+}
+
+/// 仅测试:替换最终绝对截止线,确定性覆盖「评分按时、终检越线」。
+#[cfg(all(windows, test, debug_assertions))]
+pub(crate) fn override_entry_deadline(deadline: Instant) -> Option<Instant> {
+    PREPARED_DEADLINE_OVERRIDE.with(|cell| cell.replace(Some(deadline)))
+}
+
+#[cfg(all(windows, test, debug_assertions))]
+pub(crate) fn restore_entry_deadline(previous: Option<Instant>) {
+    PREPARED_DEADLINE_OVERRIDE.with(|cell| cell.set(previous));
+}
+
+/// 仅测试:在评分交回之后、最终门禁之前插入一次可控事件。
+#[cfg(all(windows, test, debug_assertions))]
+pub(crate) fn arm_entry_after_score(hook: impl FnOnce() + 'static) {
+    PREPARED_AFTER_SCORE_HOOK.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
+#[cfg(all(windows, test, debug_assertions))]
+pub(crate) fn disarm_entry_after_score() {
+    PREPARED_AFTER_SCORE_HOOK.with(|cell| {
+        cell.borrow_mut().take();
+    });
+}
+
 /// 进程内只有一份不可变模型权重;版本号只用来区分「有模型」与「没有模型」。
 /// `0` 保留给没有模型,`ScoreBatch::validate` 也以 `0` 拒绝模型产物。
 #[cfg(windows)]
@@ -818,6 +1201,12 @@ pub(crate) fn request_start() -> RequestStart {
 #[cfg(windows)]
 impl Drop for RequestStart {
     fn drop(&mut self) {
+        if self.0.is_none()
+            && EnhanceMode::host() != EnhanceMode::Base
+            && let Some(start) = REQUEST_START.get()
+        {
+            Stage::Reply.record(start);
+        }
         REQUEST_START.set(self.0);
     }
 }
@@ -1043,8 +1432,10 @@ fn seal_base_now(
 pub(crate) struct Job {
     lease: Lease,
     domain: Option<Arc<memory::Domain>>,
-    /// 本帧的完整事务键;回包前后都据此核对是否仍是当前 Pending。
-    key: TransactionKey,
+    // 持有原注册表的只读检查句柄。不得用兼容路径的全局表检查 prepare 的事务。
+    pending: lueying_ranking::admission::PendingGuard,
+    epoch: WorkspaceEpoch,
+    queued: Instant,
     /// 协作取消令牌:新键到达/隐私收紧后后台不必再把这一批算完。
     cancel: CancelToken,
     deadline: Instant,
@@ -1052,6 +1443,27 @@ pub(crate) struct Job {
     request: ScoreRequest,
     /// 原子地回传带身份的评分批次;帧在这个通道之外。
     result: mpsc::Sender<ScoreBatch>,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WorkspaceEpoch {
+    clear: u64,
+    assets: u64,
+    privacy: u64,
+    model: u64,
+    visible: u64,
+}
+
+#[cfg(windows)]
+impl Job {
+    fn valid(&self, slot: &Slot<Job>) -> bool {
+        Instant::now() < self.deadline
+            && !self.cancel.is_cancelled()
+            && self.epoch.clear == slot.clear_generation.load(Ordering::Acquire)
+            && self.domain.as_ref().is_none_or(|d| d.live())
+            && self.pending.is_pending()
+    }
 }
 
 /// 一个工作区槽位的身份:会话租约 + 神经域指针。
@@ -1097,6 +1509,7 @@ struct Worker<'a> {
     metrics: &'a Arc<LatencyMetrics>,
     /// 纯评分服务:只在会话内复用左文 KV,从不做决策。
     scorer: Option<(WorkspaceScope, NeuralScorer)>,
+    epoch: Option<WorkspaceEpoch>,
     /// 短期神经记忆缓存:只负责记录与撤回上屏绑定,不参与排序。
     memory: Option<(WorkspaceScope, Rerank)>,
     last_used: Option<Instant>,
@@ -1109,6 +1522,7 @@ impl<'a> Worker<'a> {
             model,
             metrics,
             scorer: None,
+            epoch: None,
             memory: None,
             last_used: None,
         }
@@ -1418,10 +1832,21 @@ pub(crate) fn apply(state: &State, session: u64, s: &mut Session) {
     // 窗口执行融合与发布而不穿透 12ms 截止线。
     let score_deadline = request_budget.score_deadline(&cost_cfg);
     let replaced = tx.replaced();
+    let Some(pending) = registry.pending_guard(key) else {
+        return;
+    };
     let submitted = tx.submit(Job {
         lease,
         domain: s.neural_memory.as_ref().and_then(SessionMemory::domain),
-        key,
+        pending,
+        queued: Instant::now(),
+        epoch: WorkspaceEpoch {
+            clear: tx.slot.clear_generation.load(Ordering::Acquire),
+            assets: key.asset_version,
+            privacy: key.privacy_epoch,
+            model: RANK_MODEL_REVISION,
+            visible: key.memory_epoch,
+        },
         cancel: cancel.clone(),
         deadline: score_deadline,
         request,
@@ -1489,17 +1914,65 @@ pub(crate) fn apply(state: &State, session: u64, s: &mut Session) {
 #[cfg(windows)]
 fn prepared_score_request(
     frozen: &lueying_core::input_frame::FrozenInput,
-    budget: ScoreBudget,
+    ceiling: ScoreBudget,
     score_deadline: Instant,
     cancel: &CancelToken,
+    mode: EnhanceMode,
 ) -> Option<ScoreRequest> {
+    use lueying_ranking::policy::{WarmTier, predict_warm_tier};
     let frame = frozen.frame();
-    let plan = admit_candidates_until(&frame.pool, &frame.base_scores, &budget, || {
-        cancel.is_cancelled() || now() > score_deadline
-    });
-    if plan.is_empty() || plan.is_cancelled() {
-        return None;
+    let cfg = CostBudgetConfig::production_ar();
+    let mut plans = [None, None, None];
+    let mut costs = [WarmTier {
+        trie_nodes: 0,
+        candidates: 0,
+    }; 3];
+    let thresholds = [
+        cfg.normal_threshold_us,
+        cfg.reduced_threshold_us,
+        cfg.min_score_us + cfg.fusion_reserve_us,
+    ];
+    for (i, threshold) in thresholds.into_iter().enumerate() {
+        let mut budget = budget_for_cost_remaining_us(threshold, &cfg)?;
+        budget.remaining_us = ceiling.remaining_us;
+        if budget.max_candidates > ceiling.max_candidates {
+            continue;
+        }
+        let _timer = [Stage::Normal, Stage::Reduced, Stage::Small][i].start();
+        let plan = admit_candidates_until(&frame.pool, &frame.base_scores, &budget, || {
+            cancel.is_cancelled() || now() >= score_deadline
+        });
+        if plan.is_cancelled() || cancel.is_cancelled() {
+            return None;
+        }
+        if !plan.is_empty() {
+            costs[i] = WarmTier {
+                trie_nodes: plan.trie_nodes(),
+                candidates: plan.len(),
+            };
+            plans[i] = Some((budget, plan));
+        }
+        if mode != EnhanceMode::Predict {
+            break;
+        }
     }
+    let window = remaining_us(score_deadline);
+    let cap = budget_for_cost_remaining_us(window + cfg.fusion_reserve_us, &cfg)?;
+    for (i, item) in plans.iter().enumerate() {
+        if item
+            .as_ref()
+            .is_some_and(|(budget, _)| budget.max_candidates > cap.max_candidates)
+        {
+            costs[i].candidates = 0;
+        }
+    }
+    let index = if mode == EnhanceMode::Predict {
+        predict_warm_tier(&costs, window)?
+    } else {
+        costs.iter().position(|c| c.candidates > 0)?
+    };
+    let (mut budget, plan) = plans[index].take()?;
+    budget.remaining_us = cap.remaining_us;
     let candidates: Vec<ScoreCandidate> = plan
         .ids()
         .filter_map(|id| {
@@ -1514,7 +1987,7 @@ fn prepared_score_request(
             Some(scored)
         })
         .collect();
-    if candidates.is_empty() {
+    if candidates.len() != plan.len() || cancel.is_cancelled() || now() >= score_deadline {
         return None;
     }
     Some(ScoreRequest {
@@ -1584,6 +2057,7 @@ fn finish_prepared(
 ) -> PreparedRun {
     let session = token.generations().session_id;
     let cancel = prepared.cancel().clone();
+    let _publish = Stage::Publish.start();
     let mut selected = selected;
     // 先把两种发布快照都预建好,再在紧邻 `finish` 的位置做最后一次采样。
     // 快照构建是纯锁外分配,不改变任何身份;采样之后只剩选择与一次 `finish`。
@@ -1641,7 +2115,13 @@ fn finish_prepared(
     } else {
         (base_expected, base_reply)
     };
+    let _fallback = (!enhanced_requested).then(|| Stage::Fallback.start());
     let mut finished = prepared.finish(state, selected, Arc::clone(&expected), reply);
+    if EnhanceMode::host() != EnhanceMode::Base
+        && let Some(start) = REQUEST_START.get()
+    {
+        Stage::Seal.record(start);
+    }
     let installed = finished.installed;
     let rejection = finished.rejection;
     let retired_len = finished.retired_len();
@@ -1719,6 +2199,156 @@ fn finish_prepared(
     run
 }
 
+/// 锁内只取权限、工作区身份与融合策略值。模型和冻结帧留在调用线程。
+#[cfg(windows)]
+pub(crate) fn run_worker(
+    state: &State,
+    handle: &Arc<crate::imp::SessionHandle>,
+    prepared: PreparedRequest,
+    mode: EnhanceMode,
+) -> PreparedRun {
+    let token = prepared.token();
+    let g = token.generations();
+    // 两次短锁持有相同的准入条件。最终事务终态仍只由 finish 写入。
+    let permitted = |session: &Session| {
+        !session.private
+            && !session.access.is_restricted()
+            && session.access.can_read_host
+            && session
+                .verify_ticket(lueying_protocol::CapabilitySet::BASIC_INPUT)
+                .is_ok()
+            && !freezes_reordering(
+                session.expanded,
+                session.engine.page(),
+                session.engine.highlight(),
+            )
+            && session.engine.seal_generations_with_page(
+                g.session_id,
+                g.incarnation,
+                g.instance,
+                g.seq,
+                g.visible_gen,
+                session.context_seq,
+                session.context_epoch,
+            ) == g
+    };
+    let snapshot = (|| {
+        let tx = state.sync_tx.as_ref()?;
+        let frozen = prepared.frozen()?.clone();
+        if mode == EnhanceMode::Base
+            || frozen.frame().context.private
+            || REQUEST_START.get().is_none()
+        {
+            return None;
+        }
+        let guard = state
+            .transactions
+            .guard_for(g.session_id, g.incarnation, token.seq())?;
+        let session = handle.lock_live(g.incarnation)?;
+        if !permitted(&session) {
+            return None;
+        }
+        let domain = session
+            .neural_memory
+            .as_ref()
+            .and_then(SessionMemory::domain);
+        let epoch = WorkspaceEpoch {
+            clear: tx.slot.clear_generation.load(Ordering::Acquire),
+            assets: asset_version(state),
+            privacy: session.access.privacy_generation,
+            model: RANK_MODEL_REVISION,
+            visible: g.visible_gen,
+        };
+        Some((
+            tx,
+            frozen,
+            guard,
+            domain,
+            epoch,
+            session.engine.freeze_fusion(),
+        ))
+    })();
+    let Some((tx, frozen, guard, domain, epoch, fusion)) = snapshot else {
+        return run_prepared(state, prepared, None);
+    };
+    let mut pending = Some(guard);
+    let cfg = CostBudgetConfig::production_ar();
+    let deadline = prepared_deadline(&prepared);
+    let line = scoring_deadline(
+        deadline,
+        deadline.checked_sub(timeout()).unwrap_or(deadline),
+        &cfg,
+    );
+    let valid = || {
+        epoch.clear == tx.slot.clear_generation.load(Ordering::Acquire)
+            && domain.as_ref().is_none_or(|d| d.live())
+    };
+    let mut adapter = |request: &ScoreRequest, cancel: &CancelToken| {
+        let ids: Vec<_> = request.candidates.iter().map(|c| c.id).collect();
+        let (result, rx) = mpsc::channel();
+        let mut job = Job {
+            lease: Lease::new(g.session_id, g.incarnation),
+            domain: domain.clone(),
+            pending: pending.take()?,
+            epoch,
+            queued: Instant::now(),
+            cancel: cancel.clone(),
+            deadline: line,
+            request: request.clone(),
+            result,
+        };
+        if !job.valid(&tx.slot) {
+            return None;
+        }
+        let cap = budget_for_cost_remaining_us(remaining_us(deadline), &cfg)?;
+        if request.budget.max_candidates > cap.max_candidates {
+            return None;
+        }
+        job.request.budget.remaining_us = cap.remaining_us;
+        job.queued = Instant::now();
+        let (sent, replaced) = tx.submit_counted(job);
+        state.ranking_metrics.queue_replaced(u64::from(replaced));
+        if !sent {
+            return None;
+        }
+        state.ranking_metrics.submitted();
+        let batch = match recv_deadline(&rx, line) {
+            Ok(batch) => batch,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                state.rerank_sync_metrics.record_timeout();
+                return None;
+            }
+            Err(_) => return None,
+        };
+        if cancel.is_cancelled()
+            || !valid()
+            || !state
+                .transactions
+                .guard_for(g.session_id, g.incarnation, token.seq())?
+                .is_pending()
+        {
+            return None;
+        }
+        let _timer = Stage::Fusion.start();
+        let scores = fusion.scores(
+            &frozen.frame(),
+            &batch,
+            epoch.model,
+            &ids,
+            &state.rank_fusion,
+        )?;
+        state.ranking_metrics.completed();
+        valid().then_some(scores)
+    };
+    let authorized = || {
+        valid()
+            && handle.lock_live(g.incarnation).is_some_and(|session| {
+                permitted(&session) && session.access.privacy_generation == epoch.privacy
+            })
+    };
+    run_prepared_mode(state, prepared, Some(&mut adapter), mode, authorized)
+}
+
 /// R19S 唯一锁外入口:消费 R15G 的 [`PreparedRequest`],在会话锁外等待与
 /// 融合,再由两段式 `finish` 持齐三道守卫落地一次。
 ///
@@ -1731,7 +2361,18 @@ fn finish_prepared(
 pub(crate) fn run_prepared(
     state: &State,
     prepared: PreparedRequest,
+    scorer: Option<&mut dyn PreparedScorer>,
+) -> PreparedRun {
+    run_prepared_mode(state, prepared, scorer, EnhanceMode::Base, || true)
+}
+
+#[cfg(windows)]
+fn run_prepared_mode(
+    state: &State,
+    prepared: PreparedRequest,
     mut scorer: Option<&mut dyn PreparedScorer>,
+    mode: EnhanceMode,
+    authorized: impl FnOnce() -> bool,
 ) -> PreparedRun {
     let token = prepared.token();
     let session = token.generations().session_id;
@@ -1771,7 +2412,6 @@ pub(crate) fn run_prepared(
     let mut scores: Option<Vec<(CandidateId, f64)>> = None;
     let frozen = prepared.frozen().cloned();
     if scorer.is_none() || frozen.is_none() {
-        // 没有可取消内核/没有冻结输入:生产增强数 N=0,只留安全基础页。
         state.ranking_metrics.skipped_budget();
     } else if let Some(scorer) = scorer.as_deref_mut() {
         let frozen = frozen.as_ref().expect("上面已判空");
@@ -1785,17 +2425,26 @@ pub(crate) fn run_prepared(
                 let score_deadline = scoring_deadline(deadline, started, &cfg);
                 if now() > score_deadline {
                     state.ranking_metrics.skipped_budget();
-                } else if let Some(request) =
-                    prepared_score_request(frozen, budget, score_deadline, &cancel)
-                {
+                } else if let Some(request) = catch_unwind(AssertUnwindSafe(|| {
+                    prepared_score_request(frozen, budget, score_deadline, &cancel, mode)
+                }))
+                .unwrap_or_else(|_| {
+                    PreparedAudit::bump(&PREPARED_AUDIT.panics);
+                    fallback = SealFallback::DraftPanicked;
+                    None
+                }) {
                     state.ranking_metrics.eligible();
                     run.scored = true;
                     let result = catch_unwind(AssertUnwindSafe(|| scorer.score(&request, &cancel)));
                     match result {
                         Ok(Some(scored)) if !scored.is_empty() => {
-                            state.ranking_metrics.submitted();
-                            state.ranking_metrics.completed();
-                            run.score_on_time = now() <= score_deadline;
+                            if mode == EnhanceMode::Base {
+                                state.ranking_metrics.submitted();
+                                state.ranking_metrics.completed();
+                            }
+                            // Worker 模式的 recv_deadline 已验证原始回包时刻，融合可以使用预留。
+                            run.score_on_time =
+                                mode != EnhanceMode::Base || now() <= score_deadline;
                             if run.score_on_time && !cancel.is_cancelled() {
                                 scores = Some(scored);
                             } else if cancel.is_cancelled() {
@@ -1804,8 +2453,10 @@ pub(crate) fn run_prepared(
                             }
                         }
                         Ok(_) => {
-                            state.ranking_metrics.submitted();
-                            state.ranking_metrics.completed();
+                            if mode == EnhanceMode::Base {
+                                state.ranking_metrics.submitted();
+                                state.ranking_metrics.completed();
+                            }
                             if cancel.is_cancelled() {
                                 PreparedAudit::bump(&PREPARED_AUDIT.cancelled);
                                 fallback = SealFallback::Cancelled;
@@ -1813,11 +2464,17 @@ pub(crate) fn run_prepared(
                         }
                         Err(_) => {
                             // 评分内核 panic:没有写入引擎,仍然只封基础页。
+                            // Worker 模式的 recv_deadline 已验证原始回包时刻，融合可以使用预留。
                             run.score_on_time = false;
                             PreparedAudit::bump(&PREPARED_AUDIT.panics);
                             fallback = SealFallback::DraftPanicked;
                         }
                     }
+                } else if cancel.is_cancelled() {
+                    PreparedAudit::bump(&PREPARED_AUDIT.cancelled);
+                    fallback = SealFallback::Cancelled;
+                } else {
+                    state.ranking_metrics.skipped_budget();
                 }
             }
         }
@@ -1865,6 +2522,12 @@ pub(crate) fn run_prepared(
         }
     }
 
+    if selected.is_some() && !authorized() {
+        cancel.cancel();
+        PreparedAudit::bump(&PREPARED_AUDIT.cancelled);
+        selected = None;
+        fallback = SealFallback::Cancelled;
+    }
     // 最后一次采样与门禁在 `finish_prepared` 内紧邻 `finish` 完成。
     finish_prepared(state, prepared, token, deadline, selected, fallback, run)
 }
@@ -1908,6 +2571,7 @@ pub(crate) fn spawn(model: Model, metrics: Arc<LatencyMetrics>) -> LatestSender<
                 {
                     continue;
                 }
+                let slot = &*rx.slot;
                 let run = || {
                     worker.discard_revoked();
                     if let Some(events) = cache_rx.as_mut() {
@@ -1917,40 +2581,34 @@ pub(crate) fn spawn(model: Model, metrics: Arc<LatencyMetrics>) -> LatestSender<
                         }
                         worker.discard_revoked();
                     }
-                    let job = job.filter(|job| {
-                        Instant::now() < job.deadline
-                            && !job.cancel.is_cancelled()
-                            && transactions().is_current(job.key)
-                            && job.domain.as_ref().is_none_or(|domain| domain.live())
-                    })?;
+                    let job = job.filter(|job| job.valid(slot))?;
+                    Stage::Queue.record(job.queued);
+                    if worker.epoch != Some(job.epoch) || job.domain.is_none() {
+                        worker.drop_scorer();
+                        worker.epoch = Some(job.epoch);
+                    }
                     let scorer = worker.scorer(job.lease, job.domain.as_ref());
                     let started = Instant::now();
-                    let batch = scorer.score_request(&job.request);
+                    let batch = scorer.score_request_until(&job.request, || {
+                        !job.valid(slot) || !slot.pending.load(Ordering::Acquire).is_null()
+                    });
                     worker.metrics.record(started.elapsed());
-                    // 推理期间可能换了键/超时:旧结果不再属于当前 Pending,
-                    // 连同同一帧的重复回包一起丢弃。
-                    if Instant::now() >= job.deadline
-                        || job.cancel.is_cancelled()
-                        || !transactions().is_current(job.key)
-                        || job.domain.as_ref().is_some_and(|domain| !domain.live())
-                    {
-                        return None;
+                    Stage::Score.record(started);
+                    if job.domain.is_none() || batch.is_none() || !job.valid(slot) {
+                        worker.drop_scorer();
                     }
+                    let batch = batch?;
                     Some((job, batch))
                 };
                 match catch_unwind(AssertUnwindSafe(|| match &pool {
                     Ok(pool) => pool.install(run),
                     Err(_) => run(),
                 })) {
-                    Ok(Some((job, batch)))
-                        if Instant::now() < job.deadline
-                            && !job.cancel.is_cancelled()
-                            && transactions().is_current(job.key)
-                            && job.domain.as_ref().is_none_or(|domain| domain.live()) =>
-                    {
+                    Ok(Some((job, batch))) if job.valid(slot) => {
                         let _ = job.result.send(batch);
                     }
                     Err(_) => {
+                        PreparedAudit::bump(&PREPARED_AUDIT.panics);
                         worker.scorer = None;
                         worker.memory = None;
                     }
@@ -2537,6 +3195,37 @@ mod tests {
         (handle, prepared)
     }
 
+    #[test]
+    fn predictive_planning_rechecks_the_cap_after_admission() {
+        let state = tiny_state();
+        let (_handle, prepared) = prepared_session(&state, 9301);
+        let frozen = prepared.frozen().unwrap();
+        let start = Instant::now();
+        let _clock = FrozenClock::at(start);
+        let ceiling =
+            budget_for_cost_remaining_us(12000, &CostBudgetConfig::production_ar()).unwrap();
+        let plan = |us, mode| {
+            prepared_score_request(
+                frozen,
+                ceiling,
+                start + Duration::from_micros(us),
+                prepared.cancel(),
+                mode,
+            )
+        };
+        for (window, cap, nodes) in [(10000, 32, 512), (5999, 20, 256), (2999, 12, 128)] {
+            let req = plan(window, EnhanceMode::Predict).unwrap();
+            assert_eq!(req.budget.max_candidates, cap);
+            assert_eq!(req.budget.max_trie_nodes, nodes);
+            assert_eq!(req.budget.allow_right_context, cap == 32);
+            assert_eq!(req.budget.remaining_us as u64, window);
+        }
+        assert!(plan(1499, EnhanceMode::Predict).is_none());
+        assert!(plan(2999, EnhanceMode::Static).is_none());
+        prepared.cancel().cancel();
+        assert!(plan(10000, EnhanceMode::Predict).is_none());
+    }
+
     fn favor_nie(request: &ScoreRequest) -> Option<Vec<(CandidateId, f64)>> {
         Some(
             request
@@ -3037,6 +3726,65 @@ mod tests {
         assert!(audit.is_clean(), "{audit:?}");
     }
 
+    /// H0:入口测试装置默认完全不存在;开启记录后接管的口径与生产 None 逐项相同。
+    ///
+    /// 这条用例守住两件事:没有装置时 `entry_test_seam` 必须把令牌原样交回
+    /// 生产那一行;有装置时它用的仍是同一个 `run_prepared`、同一份结论码。
+    #[test]
+    fn the_entry_seam_stays_out_of_the_way_until_a_test_installs_it() {
+        let state = tiny_state();
+        let session = 20;
+        let (handle, prepared) = prepared_session(&state, session);
+        clear_entry_runs();
+        let bound = prepared.token().generations().session_id;
+        assert_eq!(bound, session);
+        // 没有装置:必须把令牌原样交回生产那一行。
+        let prepared = match entry_test_seam(&state, &handle, prepared) {
+            Err(prepared) => prepared,
+            Ok(run) => panic!("未安装装置时不得接管入口: {run:?}"),
+        };
+        assert!(entry_runs().is_empty(), "{:?}", entry_runs());
+        // 只开记录:接管,但评分口径仍是生产 None。
+        start_entry_recording();
+        let run = entry_test_seam(&state, &handle, prepared)
+            .ok()
+            .expect("记录模式必须接管入口");
+        stop_entry_recording();
+        let runs = entry_runs();
+        clear_entry_runs();
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert_eq!(
+            run.verdict,
+            PreparedVerdict::Base(SealFallback::NoDraft),
+            "{run:?}"
+        );
+        let record = &runs[0];
+        assert_eq!(record.session, session);
+        assert_eq!(record.verdict, "base", "{record:?}");
+        assert_eq!(record.rejection, "none", "{record:?}");
+        assert!(
+            record.installed && !record.enhanced && !record.scored,
+            "{record:?}"
+        );
+        assert!(
+            record.published_identity_ok && record.engine_live,
+            "{record:?}"
+        );
+        assert!(record.engine_token_matches, "{record:?}");
+        assert!(!record.engine_enhanced, "{record:?}");
+        assert_eq!(record.engine_candidates, record.published_candidates);
+        assert_eq!(
+            record.readable_candidates.as_deref(),
+            Some(record.published_candidates.as_slice()),
+            "{record:?}"
+        );
+        assert!(record.retired_len > 0, "{record:?}");
+        assert!(prepared_audit().is_clean(), "{:?}", prepared_audit());
+        let txn = state.transactions.audit();
+        assert_eq!(txn.sealed_enhanced, 0, "{txn:?}");
+        assert!(txn.is_clean(), "{txn:?}");
+    }
+
     /// 同一帧的两份 `prepare` 不能双封:第一份落地后,第二份在会话
     /// 发布序号/事务槽两处被拒,只允许一个终态。
     #[test]
@@ -3074,6 +3822,16 @@ mod tests {
 #[cfg(test)]
 mod scheduling_tests {
     use super::*;
+
+    #[test]
+    fn replacing_a_pending_reply_disconnects_the_waiter() {
+        let (tx, _jobs) = latest_channel();
+        let (first, waiting) = mpsc::channel::<()>();
+        assert!(tx.submit(first));
+        assert!(tx.submit(mpsc::channel().0));
+        assert_eq!(waiting.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        assert_eq!(tx.replaced(), 1);
+    }
 
     #[test]
     fn a_busy_worker_does_not_extend_the_callers_deadline() {
