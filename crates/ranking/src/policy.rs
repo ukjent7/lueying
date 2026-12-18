@@ -224,3 +224,117 @@ mod tests {
         assert!(PublishRefusal::FoldedBelowStaircase.is_fold());
     }
 }
+
+/// 热 AR 的帧内负载。只使用准入计划，不需要候选文本或评分结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WarmTier {
+    pub trie_nodes: usize,
+    pub candidates: usize,
+}
+
+impl WarmTier {
+    /// 用候选数近似末端节点数。末端不必继续展开，按较低单价估算。
+    pub fn estimated_us(self) -> u64 {
+        let internal = self.trie_nodes.saturating_sub(self.candidates);
+        400u64
+            .saturating_add((internal as u64).saturating_mul(300))
+            .saturating_add((self.candidates as u64).saturating_mul(100))
+    }
+}
+
+/// 按 32、20、12 顺序返回首个预计能装进评分窗口的下标。
+/// 全部超窗时仍给最小非空档一次机会（热缓存可能命中），绝不重试。
+/// 空窗口或无候选时直接回基。调用方仍须检查实际截止时间。
+pub fn predict_warm_tier(plans: &[WarmTier; 3], window_us: u64) -> Option<usize> {
+    if window_us == 0 {
+        return None;
+    }
+    let mut smallest = None;
+    for (index, plan) in plans.iter().enumerate() {
+        if plan.candidates == 0 {
+            continue;
+        }
+        smallest = Some(index);
+        if plan.estimated_us() <= window_us {
+            break;
+        }
+    }
+    smallest
+}
+
+#[cfg(test)]
+mod tier_tests {
+    use super::*;
+
+    const PLANS: [WarmTier; 3] = [
+        WarmTier {
+            trie_nodes: 54,
+            candidates: 32,
+        },
+        WarmTier {
+            trie_nodes: 45,
+            candidates: 20,
+        },
+        WarmTier {
+            trie_nodes: 30,
+            candidates: 12,
+        },
+    ];
+
+    #[test]
+    fn exact_window_and_priority() {
+        assert_eq!(PLANS.map(WarmTier::estimated_us), [10200, 9900, 7000]);
+        for (window, expected) in [
+            (10200, 0),
+            (10199, 1),
+            (10000, 1),
+            (9900, 1),
+            (9899, 2),
+            (7000, 2),
+            (1, 2),
+        ] {
+            assert_eq!(predict_warm_tier(&PLANS, window), Some(expected));
+        }
+        assert_eq!(predict_warm_tier(&PLANS, 0), None);
+    }
+
+    #[test]
+    fn empty_plans_and_best_effort() {
+        let empty = WarmTier {
+            trie_nodes: 0,
+            candidates: 0,
+        };
+        assert_eq!(predict_warm_tier(&[empty; 3], 10000), None);
+        let sparse = [empty, PLANS[1], empty];
+        assert_eq!(predict_warm_tier(&sparse, 10000), Some(1));
+        assert_eq!(predict_warm_tier(&sparse, 5000), Some(1));
+    }
+
+    #[test]
+    fn independent_plans_need_not_have_monotone_costs() {
+        let plans = [PLANS[2], PLANS[0], PLANS[1]];
+        assert_eq!(predict_warm_tier(&plans, 10000), Some(0));
+        assert_eq!(predict_warm_tier(&[PLANS[2]; 3], 7000), Some(0));
+    }
+
+    #[test]
+    fn extreme_counts_do_not_wrap() {
+        let huge = WarmTier {
+            trie_nodes: usize::MAX,
+            candidates: 1,
+        };
+        assert!(huge.estimated_us() > 10000);
+        assert_eq!(
+            WarmTier {
+                trie_nodes: 1,
+                candidates: 2
+            }
+            .estimated_us(),
+            600
+        );
+        assert_eq!(
+            predict_warm_tier(&[huge, PLANS[1], PLANS[2]], 10000),
+            Some(1)
+        );
+    }
+}

@@ -525,7 +525,7 @@ impl Reranker {
     /// [`Self::log_probabilities`] divides this sum by its token count. The scoring service needs
     /// the sum itself, because a candidate the model cannot read must come back as missing rather
     /// than as a zero. Both outputs come from the same runs, in the same accumulation order, so the
-    /// mean recovered from a sum is bit-for-bit the score the old call returned.
+    /// mean recovered from a sum matches the old call on a fresh workspace.
     pub(crate) fn log_probability_totals(
         &mut self,
         context: &str,
@@ -820,38 +820,12 @@ impl Reranker {
         for (run, start) in batch.runs.iter().zip(&starts) {
             let (tail, _) = &planned[run.entry];
             let own = run.rows.iter().map(|&row| &hidden[row]);
-            let (agreed, carried) = match run.from {
-                Some((Known::Previous(index), agreed)) => {
-                    (agreed, Some(previous[index].1.cumulative[agreed - 1]))
-                }
-                Some((Known::Computed(earlier), agreed)) => {
-                    (agreed, Some(run_cumulatives[earlier][agreed - 1]))
-                }
-                None => (0, None),
+            let shared = match run.from {
+                Some((Known::Previous(index), agreed)) => &previous[index].1.cumulative[..agreed],
+                Some((Known::Computed(earlier), agreed)) => &run_cumulatives[earlier][..agreed],
+                None => &[][..],
             };
-            let mut running = model.log_probability(start, tail[agreed]);
-            let mut rest = Vec::with_capacity(tail.len() - agreed);
-            rest.push(running);
-            for (state, &next) in own.zip(&tail[agreed + 1..]) {
-                running += model.log_probability(state, next);
-                rest.push(running);
-            }
-            let cumulative = match (run.from, carried) {
-                (Some((Known::Previous(index), agreed)), Some(carried)) => {
-                    previous[index].1.cumulative[..agreed]
-                        .iter()
-                        .copied()
-                        .chain(rest.iter().map(|value| carried + value))
-                        .collect()
-                }
-                (Some((Known::Computed(earlier), agreed)), Some(carried)) => run_cumulatives
-                    [earlier][..agreed]
-                    .iter()
-                    .copied()
-                    .chain(rest.iter().map(|value| carried + value))
-                    .collect(),
-                _ => rest,
-            };
+            let cumulative = accumulate_tail(model, shared, tail, start, own);
             run_cumulatives.push(cumulative);
         }
 
@@ -1041,6 +1015,46 @@ impl Reranker {
                 }
             };
             self.resume.push((tail, run));
+        }
+        // KV reuse may select a longer prefix from the previous decision than a
+        // cold batch would. Recreate only the cold arithmetic for service evidence.
+        // Totals always retain the entire batch, in order, excluding empty tails.
+        if !previous.is_empty()
+            && let Some(totals) = totals
+        {
+            debug_assert!(resume_cap.is_none());
+            let mut cold: Vec<Vec<f32>> = Vec::with_capacity(self.resume.len());
+            let mut valid = totals.iter_mut().filter(|(_, count)| *count != 0);
+            for (i, (tail, run)) in self.resume.iter().enumerate() {
+                let prior = &self.resume[..i];
+                let sums = if let Some(j) = prior.iter().position(|(tokens, _)| tokens == tail) {
+                    cold[j].clone()
+                } else {
+                    let shared = prior
+                        .iter()
+                        .zip(&cold)
+                        .map(|((tokens, _), sums)| {
+                            let n = tokens
+                                .iter()
+                                .zip(tail)
+                                .take(tail.len() - 1)
+                                .take_while(|(a, b)| a == b)
+                                .count();
+                            &sums[..n]
+                        })
+                        .max_by_key(|sums| sums.len())
+                        .unwrap_or_default();
+                    let n = shared.len();
+                    let start = if n == 0 {
+                        &prefix.last_hidden
+                    } else {
+                        &run.hidden[n - 1]
+                    };
+                    accumulate_tail(model, shared, tail, start, run.hidden[n..].iter())
+                };
+                valid.next().expect("one total per retained tail").0 = sums[tail.len() - 1];
+                cold.push(sums);
+            }
         }
         previous.clear();
         self.resume_scratch = previous;
@@ -1265,5 +1279,48 @@ mod adjacency_tests {
         assert!(!disagrees(&[-6.7, -5.66], &[-6.62, -5.08]));
         assert!(!disagrees(&[-6.30, f32::NEG_INFINITY], &[-6.62, -5.08]));
         assert!(!disagrees(&[-6.30], &[-6.62, -5.08]));
+    }
+}
+
+// Preserve the sequential reference's grouping: left-fold the suffix, then
+// add the shared total to each partial sum without feeding it back.
+fn accumulate_tail<'a>(
+    model: &SentenceModel,
+    shared: &[f32],
+    tail: &[u32],
+    start: &HiddenState,
+    states: impl Iterator<Item = &'a Arc<HiddenState>>,
+) -> Vec<f32> {
+    let mut cumulative = Vec::with_capacity(tail.len());
+    cumulative.extend_from_slice(shared);
+    let mut running = model.log_probability(start, tail[shared.len()]);
+    cumulative.push(running);
+    for (state, &next) in states.zip(&tail[shared.len() + 1..]) {
+        running += model.log_probability(state, next);
+        cumulative.push(running);
+    }
+    if let Some(&total) = shared.last() {
+        for value in &mut cumulative[shared.len()..] {
+            *value = total + *value;
+        }
+    }
+    cumulative
+}
+
+#[test]
+fn warm_totals_match_cold_batch_after_partial_tail_reuse() {
+    let model = crate::lm::fixtures::rerank_model();
+    let mut warm = Reranker::new(model.clone());
+    warm.log_probability_totals("我", &["你好", "你吗", "很好", "你很好"]);
+    for words in [
+        &["你很好", "", "你很吗我好", "你很好"],
+        &["你很吗我好", "你好吗", "你很", "你很好"],
+    ] {
+        let cold = Reranker::new(model.clone()).log_probability_totals("我", words);
+        let hot = warm.log_probability_totals("我", words);
+        assert_eq!(hot.len(), cold.len());
+        for ((sum, count), (expected, tokens)) in hot.into_iter().zip(cold) {
+            assert_eq!((sum.to_bits(), count), (expected.to_bits(), tokens));
+        }
     }
 }

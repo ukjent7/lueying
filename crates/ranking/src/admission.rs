@@ -1395,6 +1395,37 @@ impl AdmissionConfig {
     }
 }
 
+/// W2 固定预算实验。显式传臂可在同一进程配对回放,不改环境或 H 策略。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AdmissionArm {
+    #[default]
+    Off,
+    LeadThird,
+    LeadHalf,
+    Round2Rank,
+}
+
+impl AdmissionArm {
+    /// 读取 `LUEYING_W2_ADMIT_ARM`。off、未设置、非 Unicode 或未知值均走父策略。
+    pub fn from_env() -> Self {
+        match std::env::var("LUEYING_W2_ADMIT_ARM").as_deref() {
+            Ok("lead_third") => Self::LeadThird,
+            Ok("lead_half") => Self::LeadHalf,
+            Ok("round2_rank") => Self::Round2Rank,
+            _ => Self::Off,
+        }
+    }
+
+    fn leading(self, config: AdmissionConfig, original: usize) -> usize {
+        let share = match self {
+            Self::LeadThird => config.max_candidates / 3,
+            Self::LeadHalf => config.max_candidates / 2,
+            _ => 0,
+        };
+        original.max(share.min(config.quotas.base_rank))
+    }
+}
+
 /// 一条准入结果:池内身份与把它拉进来的保护桶。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Admission {
@@ -1896,11 +1927,30 @@ pub fn admit_with_until<F>(
     base_scores: &[(CandidateId, f64)],
     budget: &ScoreBudget,
     config: AdmissionConfig,
-    mut cancelled: F,
+    cancelled: F,
 ) -> AdmissionPlan
 where
     F: FnMut() -> bool,
 {
+    admit_with_arm(
+        pool,
+        base_scores,
+        budget,
+        config,
+        AdmissionArm::from_env(),
+        cancelled,
+    )
+}
+
+/// 显式选择实验臂,忽略环境变量。无取消探针时传入 `|| false`。
+pub fn admit_with_arm(
+    pool: &CandidatePool,
+    base_scores: &[(CandidateId, f64)],
+    budget: &ScoreBudget,
+    config: AdmissionConfig,
+    arm: AdmissionArm,
+    mut cancelled: impl FnMut() -> bool,
+) -> AdmissionPlan {
     let halt = move || {
         if cancelled() {
             AdmissionHalt::Cancelled
@@ -1908,7 +1958,7 @@ where
             AdmissionHalt::Continue
         }
     };
-    let (run, _) = run_plan(pool, base_scores, budget, config, halt, SilentSink);
+    let (run, _) = run_plan(pool, base_scores, budget, config, arm, halt, SilentSink);
     run.plan
 }
 
@@ -1943,6 +1993,25 @@ pub fn admit_with_traced(
     config: AdmissionConfig,
     options: TraceOptions<'_>,
 ) -> TracedAdmission {
+    admit_with_arm_traced(
+        pool,
+        base_scores,
+        budget,
+        config,
+        AdmissionArm::from_env(),
+        options,
+    )
+}
+
+/// 显式选择实验臂并生成逐候选账目,忽略环境变量。
+pub fn admit_with_arm_traced(
+    pool: &CandidatePool,
+    base_scores: &[(CandidateId, f64)],
+    budget: &ScoreBudget,
+    config: AdmissionConfig,
+    arm: AdmissionArm,
+    options: TraceOptions<'_>,
+) -> TracedAdmission {
     let TraceOptions { halt, unscorable } = options;
     let mut halt = halt;
     let halt = move || match halt.as_mut() {
@@ -1954,6 +2023,7 @@ pub fn admit_with_traced(
         base_scores,
         budget,
         config,
+        arm,
         halt,
         RecordingSink::new(pool.len(), unscorable),
     );
@@ -1996,15 +2066,33 @@ struct Filler<'pool> {
 impl<'pool> Filler<'pool> {
     /// 准入一条候选;装不进节点预算时只跳过自己。
     fn try_admit(&mut self, candidate: &'pool Candidate, bucket: Bucket) -> AdmitAttempt {
+        self.try_admit_head(candidate, bucket, false)
+    }
+
+    fn try_admit_head(
+        &mut self,
+        candidate: &'pool Candidate,
+        bucket: Bucket,
+        ranked_head: bool,
+    ) -> AdmitAttempt {
         if self.admitted.contains(&candidate.id) {
             return AdmitAttempt::Duplicate;
         }
-        let cost = trie_cost(&candidate.text, &self.prefixes);
-        if self.trie_nodes + cost > self.max_trie_nodes {
-            self.truncated = true;
-            return AdmitAttempt::TrieBudget;
-        }
-        trie_add(&candidate.text, &mut self.prefixes);
+        // 排名轮常连续选入长词。字节数是新增字符前缀数的上界,肯定装得下时
+        // 一次插入即可按集合增量精确计费。否则先只读探测,拒绝不污染前缀集。
+        let cost = if ranked_head && candidate.text.len() <= self.max_trie_nodes - self.trie_nodes {
+            let before = self.prefixes.len();
+            trie_add(&candidate.text, &mut self.prefixes);
+            self.prefixes.len() - before
+        } else {
+            let cost = trie_cost(&candidate.text, &self.prefixes);
+            if self.trie_nodes + cost > self.max_trie_nodes {
+                self.truncated = true;
+                return AdmitAttempt::TrieBudget;
+            }
+            trie_add(&candidate.text, &mut self.prefixes);
+            cost
+        };
         self.trie_nodes += cost;
         self.admitted.insert(candidate.id);
         let slot = u32::try_from(self.entries.len()).unwrap_or(u32::MAX);
@@ -2297,34 +2385,109 @@ fn is_acceleration_candidate(candidate: &Candidate) -> bool {
         && !needs_correction(candidate)
 }
 
-/// 各桶 H 队首里原 `rank` 最小的一项;配额已满的桶不参与,已尝试的旧项跳过。
+type BucketLists = [Vec<(CandidateId, usize)>; Bucket::COUNT];
+
+fn hard(bucket: Bucket) -> bool {
+    matches!(bucket, Bucket::WholeConfirmation | Bucket::RightBoundary)
+}
+
+fn collect_buckets(
+    pool: &CandidatePool,
+    ranked: &[(CandidateId, f64)],
+    leading: usize,
+    lists: &mut BucketLists,
+) {
+    for (rank, &(id, _)) in ranked.iter().enumerate().skip(leading) {
+        if let Some(candidate) = pool.get(id) {
+            let bucket = protection_of(candidate).unwrap_or(Bucket::Other);
+            lists[bucket.index()].push((id, rank));
+        }
+    }
+}
+
+// 仅硬桶非空时需要证明。排名是全池排列,按池序累加相同的非负超额即可。
+fn trie_bound_fits(pool: &CandidatePool, config: AdmissionConfig) -> bool {
+    let cap = config.max_candidates;
+    let allowance = config.max_trie_nodes / cap.max(1) / 4 * 3;
+    let mut bound = allowance * cap;
+    for candidate in pool.iter() {
+        if candidate.text.len() > allowance {
+            bound = bound.saturating_add(candidate.text.chars().count().saturating_sub(allowance));
+            if bound > config.max_trie_nodes {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// 只为实际非空的硬桶留位。不能证明所有硬项都能装入时沿用父调度,
+/// 避免为找出父计划的入选 ID 再填充一次。Trie 上界忽略共享前缀。
+fn hard_reserve(
+    pool: &CandidatePool,
+    lists: &BucketLists,
+    config: AdmissionConfig,
+    leading: usize,
+) -> Option<usize> {
+    // 用原领先段分桶检查,避免扩大的领先段吞掉硬项后漏检。
+    if lists[Bucket::WholeConfirmation.index()].is_empty()
+        && lists[Bucket::RightBoundary.index()].is_empty()
+    {
+        return Some(0);
+    }
+    if !trie_bound_fits(pool, config) {
+        return None;
+    }
+    let mut reserve = 0;
+    let mut first_soft = 0;
+    for bucket in Bucket::ALL {
+        let list = &lists[bucket.index()];
+        let start = list.partition_point(|&(_, rank)| rank < leading);
+        let count = list.len() - start;
+        if hard(bucket) {
+            if count > config.quotas.of(bucket) {
+                return None;
+            }
+            reserve += count;
+        } else if count > 0 && config.quotas.of(bucket) > 0 {
+            first_soft += 1;
+        }
+    }
+    if reserve > 0 && leading + reserve + first_soft > config.max_candidates {
+        return None;
+    }
+    Some(reserve)
+}
+
+/// 各桶未尝试队首里原 `rank` 最小的一项;配额已满的桶不参与,已尝试的旧项跳过。
 ///
 /// 返回 `(桶下标, 候选, 原 rank)`;同 rank 不可能出现(名次唯一),平手按
 /// [`Bucket::ALL`] 的轮转顺序,保持确定。
-fn next_acceleration_head(
-    h_lists: &[Vec<(CandidateId, usize)>; Bucket::COUNT],
-    h_cursors: &mut [usize; Bucket::COUNT],
+fn next_ranked_head(
+    lists: &[Vec<(CandidateId, usize)>; Bucket::COUNT],
+    cursors: &mut [usize; Bucket::COUNT],
     attempted: &[bool],
     used: &[usize; Bucket::COUNT],
     quotas: &BucketQuotas,
+    hard_only: bool,
 ) -> Option<(usize, CandidateId, usize)> {
     let mut best: Option<(usize, CandidateId, usize)> = None;
     for bucket in Bucket::ALL {
         let slot = bucket.index();
-        if used[slot] >= quotas.of(bucket) {
+        if (hard_only && !hard(bucket)) || used[slot] >= quotas.of(bucket) {
             continue;
         }
-        let mut cursor = h_cursors[slot];
+        let mut cursor = cursors[slot];
         let mut head = None;
-        while let Some(&(id, rank)) = h_lists[slot].get(cursor) {
-            if attempted.get(id.index()).copied().unwrap_or(true) {
+        while let Some(&(id, rank)) = lists[slot].get(cursor) {
+            if attempted.get(id.index()).copied().unwrap_or(false) {
                 cursor += 1;
             } else {
                 head = Some((id, rank));
                 break;
             }
         }
-        h_cursors[slot] = cursor;
+        cursors[slot] = cursor;
         let Some((id, rank)) = head else {
             continue;
         };
@@ -2334,6 +2497,70 @@ fn next_acceleration_head(
         }
     }
     best
+}
+
+/// 预留清零后,普通排名轮只剩软桶。按 rank 降序存放,最小项在末尾。
+/// 每桶队首只会后移,H 插队也只会令缓存的 rank 偏小,故只需校验最小项。
+#[derive(Default)]
+struct SoftHeads {
+    heads: [(usize, usize); Bucket::COUNT],
+    len: usize,
+}
+
+impl SoftHeads {
+    fn insert(&mut self, rank: usize, slot: usize) {
+        let mut pos = self.len;
+        while pos > 0 && self.heads[pos - 1].0 < rank {
+            self.heads[pos] = self.heads[pos - 1];
+            pos -= 1;
+        }
+        self.heads[pos] = (rank, slot);
+        self.len += 1;
+    }
+
+    fn select(
+        &mut self,
+        lists: &BucketLists,
+        cursors: &mut [usize; Bucket::COUNT],
+        attempted: &[bool],
+        used: &[usize; Bucket::COUNT],
+        quotas: &BucketQuotas,
+    ) -> Option<usize> {
+        // 队列清空即为末轮,后续不会再有新桶加入。
+        if self.len == 0 {
+            for bucket in Bucket::ALL {
+                let slot = bucket.index();
+                // H 可能已取走最后的硬项,仍要推进其普通游标以保持末轮取消点。
+                if used[slot] < quotas.of(bucket) {
+                    if let Some(&(_, rank)) = lists[slot].get(cursors[slot]) {
+                        self.insert(rank, slot);
+                    }
+                }
+            }
+        }
+        while self.len > 0 {
+            let (cached, slot) = self.heads[self.len - 1];
+            self.len -= 1;
+            if used[slot] >= quotas.of(Bucket::ALL[slot]) {
+                continue;
+            }
+            while let Some(&(id, rank)) = lists[slot].get(cursors[slot]) {
+                if !attempted.is_empty() && attempted[id.index()] {
+                    cursors[slot] += 1;
+                    continue;
+                }
+                // 上轮胜者出队后仅更新该桶。若仍是最小项,直接复用末位。
+                if rank == cached || self.len == 0 || rank < self.heads[self.len - 1].0 {
+                    self.heads[self.len] = (rank, slot);
+                    self.len += 1;
+                    return Some(slot);
+                }
+                self.insert(rank, slot);
+                break;
+            }
+        }
+        None
+    }
 }
 
 /// 一次准入的唯一实现:两段式计划 + 可选只读记账。
@@ -2346,17 +2573,47 @@ fn run_plan<S: PlanSink>(
     base_scores: &[(CandidateId, f64)],
     budget: &ScoreBudget,
     config: AdmissionConfig,
+    mut arm: AdmissionArm,
     mut halt: impl FnMut() -> AdmissionHalt,
     mut sink: S,
 ) -> (PlanRun, S) {
     let config = config.within_budget(budget);
     let ranked = rank_by_base_score(pool, base_scores);
-    let leading = config.leading_slots(pool.len());
+    let original = config.leading_slots(pool.len());
+    let mut leading = original;
+    let mut lists: BucketLists = std::array::from_fn(|_| Vec::new());
+    // 排名臂不改变领先段,可以与 Off 一样推迟分桶,领先段取消时无需准备。
+    if pool.len() <= config.max_candidates {
+        arm = AdmissionArm::Off;
+    }
+    let prepared = matches!(arm, AdmissionArm::LeadThird | AdmissionArm::LeadHalf);
+    let mut reserved = 0;
+    if prepared {
+        collect_buckets(pool, &ranked, original, &mut lists);
+        let proposed = arm.leading(config, original);
+        if let Some(count) = hard_reserve(pool, &lists, config, proposed) {
+            reserved = count;
+            leading = proposed;
+            if leading > original {
+                for list in &mut lists {
+                    list.drain(..list.partition_point(|&(_, rank)| rank < leading));
+                }
+            }
+        } else {
+            arm = AdmissionArm::Off;
+        }
+    }
     let mut stop = PlanStop::Completed;
+    // 排名轮按每项六个前缀估算初始容量,受两档预算约束,不改变实际配额。
+    let hint = if arm == AdmissionArm::Round2Rank {
+        config.max_candidates.min(MAX_CANDIDATES)
+    } else {
+        0
+    };
     let mut filler = Filler {
         entries: Vec::with_capacity(config.max_candidates.min(pool.len())),
-        admitted: HashSet::new(),
-        prefixes: HashSet::new(),
+        admitted: HashSet::with_capacity(hint),
+        prefixes: HashSet::with_capacity((hint * 6).min(config.max_trie_nodes)),
         trie_nodes: 0,
         max_trie_nodes: config.max_trie_nodes,
         truncated: false,
@@ -2411,14 +2668,14 @@ fn run_plan<S: PlanSink>(
     // 这一段与旧路逐位一致。
     let mut acceleration = AccelerationReport::default();
     if stop == PlanStop::Completed {
-        let mut lists: [Vec<(CandidateId, usize)>; Bucket::COUNT] =
-            std::array::from_fn(|_| Vec::new());
-        for (rank, &(id, _)) in ranked.iter().enumerate().skip(leading) {
-            let Some(candidate) = pool.get(id) else {
-                continue;
-            };
-            let bucket = protection_of(candidate).unwrap_or(Bucket::Other);
-            lists[bucket.index()].push((id, rank));
+        if !prepared {
+            collect_buckets(pool, &ranked, leading, &mut lists);
+            if arm == AdmissionArm::Round2Rank {
+                match hard_reserve(pool, &lists, config, leading) {
+                    Some(count) => reserved = count,
+                    None => arm = AdmissionArm::Off,
+                }
+            }
         }
 
         // 触发条件:池超限 + 默认准入策略 + 采样窗口给出简拼竞争证据。
@@ -2458,6 +2715,8 @@ fn run_plan<S: PlanSink>(
         let mut h_used = 0usize;
         // 已入账但还没换成 H 名额的成功数;第一轮永远是旧轮转,故初值为 0。
         let mut credit = 0usize;
+        let mut soft_heads = SoftHeads::default();
+        let mut first_round = true;
         'rotation: loop {
             let halted = halt();
             if halted.is_abort() {
@@ -2474,12 +2733,13 @@ fn run_plan<S: PlanSink>(
                         stop = halted.stop();
                         break 'rotation;
                     }
-                    let Some((slot, id, rank)) = next_acceleration_head(
+                    let Some((slot, id, rank)) = next_ranked_head(
                         &h_lists,
                         &mut h_cursors,
                         &attempted,
                         &used,
                         &config.quotas,
+                        reserved > 0 && filler.entries.len() + reserved >= config.max_candidates,
                     ) else {
                         break 'head;
                     };
@@ -2494,6 +2754,9 @@ fn run_plan<S: PlanSink>(
                         continue 'head;
                     };
                     let bucket = Bucket::ALL[slot];
+                    if hard(bucket) {
+                        reserved = reserved.saturating_sub(1);
+                    }
                     if sink.unscorable(candidate) {
                         sink.rejected(
                             candidate,
@@ -2528,13 +2791,41 @@ fn run_plan<S: PlanSink>(
                 }
             }
 
-            // 旧轮转一轮:每个非空桶一次机会;H 已尝试过的项按位图跳过。
-            // 没有 H 或 H 用尽时,这一段就是普通回填。
+            // 首轮每桶一次机会。Round2Rank 此后每次重选最靠前的未尝试队首。
+            // 仅剩预留槽时,普通轮转和 H 都只允许确认或右边界入选。
             if !progressed {
                 let mut accepted = 0usize;
-                for (slot, bucket) in Bucket::ALL.into_iter().enumerate() {
-                    let quota = config.quotas.of(bucket);
-                    while used[slot] < quota {
+                let by_rank = arm == AdmissionArm::Round2Rank && !first_round;
+                first_round = false;
+                let locked =
+                    reserved > 0 && filler.entries.len() + reserved >= config.max_candidates;
+                let selected = if by_rank && reserved == 0 {
+                    soft_heads.select(&lists, &mut cursors, &attempted, &used, &config.quotas)
+                } else if by_rank {
+                    next_ranked_head(
+                        &lists,
+                        &mut cursors,
+                        &attempted,
+                        &used,
+                        &config.quotas,
+                        locked,
+                    )
+                    .map(|(slot, _, _)| slot)
+                } else {
+                    None
+                };
+                // 无队首时保留原来的末轮探测,包括取消回调的调用次序。
+                let slots = selected.map_or(0..Bucket::COUNT, |slot| slot..slot + 1);
+                for slot in slots {
+                    let bucket = Bucket::ALL[slot];
+                    if reserved > 0
+                        && filler.entries.len() + reserved >= config.max_candidates
+                        && !hard(bucket)
+                    {
+                        continue;
+                    }
+                    // 已选队首通过了配额与 attempted 检查,只试一次。
+                    while selected.is_some() || used[slot] < config.quotas.of(bucket) {
                         let halted = halt();
                         if halted.is_abort() {
                             stop = halted.stop();
@@ -2544,12 +2835,11 @@ fn run_plan<S: PlanSink>(
                             break;
                         };
                         cursors[slot] += 1;
-                        let retried = !attempted.is_empty() && attempted[id.index()];
                         if !attempted.is_empty() {
+                            if selected.is_none() && attempted[id.index()] {
+                                continue;
+                            }
                             attempted[id.index()] = true;
-                        }
-                        if retried {
-                            continue;
                         }
                         if filler.entries.len() >= config.max_candidates {
                             filler.truncated = true;
@@ -2559,6 +2849,14 @@ fn run_plan<S: PlanSink>(
                         let Some(candidate) = pool.get(id) else {
                             continue;
                         };
+                        if hard(bucket) && reserved > 0 {
+                            reserved -= 1;
+                            progressed = true;
+                        }
+                        // 排名轮每次只试一个队首。拒绝后重新比较,不能让同桶下一项插队。
+                        if selected.is_some() {
+                            progressed = true;
+                        }
                         if sink.unscorable(candidate) {
                             sink.rejected(
                                 candidate,
@@ -2566,9 +2864,12 @@ fn run_plan<S: PlanSink>(
                                 bucket,
                                 AdmissionRejectReason::OutOfVocabulary,
                             );
+                            if selected.is_some() {
+                                break;
+                            }
                             continue;
                         }
-                        match filler.try_admit(candidate, bucket) {
+                        match filler.try_admit_head(candidate, bucket, selected.is_some()) {
                             AdmitAttempt::Admitted {
                                 slot: entry,
                                 trie_cost,
@@ -2591,6 +2892,9 @@ fn run_plan<S: PlanSink>(
                                 bucket,
                                 AdmissionRejectReason::Duplicate,
                             ),
+                        }
+                        if selected.is_some() {
+                            break;
                         }
                     }
                 }
@@ -5672,6 +5976,218 @@ mod tests {
                 assert_eq!(traced.plan(), &plan, "追踪不改变计划");
                 assert_eq!(traced.ledger().records().len(), pool.len(), "账目覆盖整池");
             }
+        }
+    }
+
+    const W2_ARMS: [AdmissionArm; 3] = [
+        AdmissionArm::LeadThird,
+        AdmissionArm::LeadHalf,
+        AdmissionArm::Round2Rank,
+    ];
+
+    fn w2_pool(strong: usize) -> CandidatePool {
+        let mut candidates = Vec::new();
+        for i in 0..60 + strong {
+            let mut c = Candidate::new(format!("词{i}"), Source::Dictionary);
+            c.legacy_score = -(i as f64);
+            match i {
+                0..40 => {}
+                40..60 => mark_exact(&mut c),
+                _ if i % 2 == 0 => mark_boundary(&mut c),
+                _ => mark_whole(&mut c),
+            }
+            candidates.push(c);
+        }
+        pool_of(candidates, 71)
+    }
+
+    fn w2_run(pool: &CandidatePool, budget: &ScoreBudget, arm: AdmissionArm) -> TracedAdmission {
+        let scores = scores(pool);
+        let config = AdmissionConfig::default();
+        let traced =
+            admit_with_arm_traced(pool, &scores, budget, config, arm, TraceOptions::none());
+        let plan = traced.plan();
+        assert_eq!(
+            plan,
+            &admit_with_arm(pool, &scores, budget, config, arm, || false)
+        );
+        assert_eq!(traced.ledger().verify(plan), Ok(()));
+        assert_eq!(plan.ids().collect::<HashSet<_>>().len(), plan.len());
+        assert!(plan.len() <= budget.max_candidates && plan.trie_nodes() <= budget.max_trie_nodes);
+        traced
+    }
+
+    #[test]
+    fn w2_environment_routes_both_entry_points() {
+        let expected = match std::env::var("LUEYING_W2_ADMIT_ARM").as_deref() {
+            Ok("lead_third") => AdmissionArm::LeadThird,
+            Ok("lead_half") => AdmissionArm::LeadHalf,
+            Ok("round2_rank") => AdmissionArm::Round2Rank,
+            _ => AdmissionArm::Off,
+        };
+        let pool = w2_pool(4);
+        let budget = narrow_budget(20);
+        let explicit = w2_run(&pool, &budget, expected);
+        let scores = scores(&pool);
+        assert_eq!(&admit_candidates(&pool, &scores, &budget), explicit.plan());
+        assert_eq!(
+            admit_traced(&pool, &scores, &budget).plan(),
+            explicit.plan()
+        );
+    }
+
+    #[test]
+    fn w2_fixed_slots_and_locked_ids_at_each_budget() {
+        let pool = w2_pool(4);
+        for (cap, nodes, old) in [(12, 128, 1), (20, 256, 2), (32, 512, 3)] {
+            let budget = ScoreBudget {
+                max_candidates: cap,
+                max_trie_nodes: nodes,
+                ..unlimited()
+            };
+            let off = w2_run(&pool, &budget, AdmissionArm::Off);
+            assert_eq!(
+                off.plan(),
+                &legacy_plan(&pool, &scores(&pool), &budget, AdmissionConfig::default())
+            );
+            assert_eq!(off.ledger().leading_slots(), old);
+            let locked: Vec<_> = off.plan().ids().filter(|id| id.index() >= 60).collect();
+            assert_eq!(locked.len(), 4);
+            for (arm, leading) in W2_ARMS.into_iter().zip([cap / 3, cap / 2, old]) {
+                let result = w2_run(&pool, &budget, arm);
+                assert_eq!(result.ledger().leading_slots(), leading);
+                let plan = result.plan();
+                assert_eq!(plan.len(), cap);
+                assert_eq!(plan.count(Bucket::BaseRank), leading);
+                assert!(plan.ids().take(leading).map(|id| id.index()).eq(0..leading));
+                assert!(locked.iter().all(|id| plan.ids().any(|got| got == *id)));
+                if arm == AdmissionArm::Round2Rank {
+                    let first = old + 4;
+                    assert_eq!(&plan.entries()[..first], &off.plan().entries()[..first]);
+                    assert_eq!(plan.entries()[first].id.index(), old + 1);
+                    assert_eq!(off.plan().entries()[first].id.index(), 41);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w2_roomy_custom_and_dense_protection() {
+        for (pool, cap) in [(w2_pool(4), 64), (w2_pool(32), 12)] {
+            let budget = narrow_budget(cap);
+            let off = w2_run(&pool, &budget, AdmissionArm::Off);
+            for arm in W2_ARMS {
+                assert_eq!(w2_run(&pool, &budget, arm).plan(), off.plan());
+            }
+        }
+        let config = AdmissionConfig {
+            max_candidates: 20,
+            leading_percent: 75,
+            ..AdmissionConfig::default()
+        };
+        for arm in W2_ARMS {
+            assert_eq!(arm.leading(config, config.leading_slots(64)), 15);
+        }
+    }
+
+    #[test]
+    fn w2_tight_trie_protects_even_a_promoted_confirmation() {
+        let mut candidates = Vec::new();
+        for i in 0..40 {
+            let text = match i {
+                0 => "甲".to_owned(),
+                1 => "乙丙丁".to_owned(),
+                2 => "戊".to_owned(),
+                _ => format!("尾{i}"),
+            };
+            let mut c = Candidate::new(text, Source::Dictionary);
+            c.legacy_score = -(i as f64);
+            if i == 2 {
+                mark_whole(&mut c);
+            }
+            candidates.push(c);
+        }
+        let pool = pool_of(candidates, 72);
+        let budget = ScoreBudget {
+            max_candidates: 12,
+            max_trie_nodes: 4,
+            ..unlimited()
+        };
+        let off = w2_run(&pool, &budget, AdmissionArm::Off);
+        assert!(off.plan().ids().any(|id| id.index() == 2));
+        for arm in W2_ARMS {
+            assert_eq!(w2_run(&pool, &budget, arm).plan(), off.plan());
+            let plain = w2_run(&w2_pool(0), &budget, arm);
+            assert!(plain.plan().truncated());
+        }
+    }
+
+    #[test]
+    fn w2_rank_recompares_heads_after_vocabulary_rejection() {
+        let pool = w2_pool(0);
+        // Other 队首 2 被拒后,Exact 的 41 应先于 Other 的 3。
+        let mut ranked_scores = scores(&pool);
+        ranked_scores[40].1 = -1.5;
+        ranked_scores[41].1 = -2.5;
+        let reject = |c: &Candidate| c.id.index() == 2;
+        let result = admit_with_arm_traced(
+            &pool,
+            &ranked_scores,
+            &narrow_budget(12),
+            AdmissionConfig::default(),
+            AdmissionArm::Round2Rank,
+            TraceOptions::none().with_unscorable(&reject),
+        );
+        assert_eq!(result.ledger().verify(result.plan()), Ok(()));
+        assert_eq!(
+            result
+                .ledger()
+                .rejected_count_of(AdmissionRejectReason::OutOfVocabulary),
+            1
+        );
+        assert_eq!(result.plan().entries()[3].id.index(), 41);
+    }
+
+    #[test]
+    fn w2_h_credit_and_cancellation() {
+        let pool = frame(
+            FrameSpec {
+                abbreviation: 12,
+                mixed: 4,
+                exact_prefixes: 20,
+                plain_prefixes: 10,
+                ..FrameSpec::default()
+            },
+            73,
+        );
+        let budget = narrow_budget(12);
+        for arm in [AdmissionArm::Off].into_iter().chain(W2_ARMS) {
+            let result = w2_run(&pool, &budget, arm);
+            let report = result.plan().acceleration();
+            assert!(report.triggered && report.h_admitted > 0 && report.h_admitted <= 4);
+            if arm == AdmissionArm::Off {
+                assert_eq!(report.h_admitted, 3);
+                assert_eq!(report.h_pool, 12);
+            }
+            let mut checks = 0;
+            let mut halt = || {
+                checks += 1;
+                if checks > 8 {
+                    AdmissionHalt::Cancelled
+                } else {
+                    AdmissionHalt::Continue
+                }
+            };
+            let stopped = admit_with_arm_traced(
+                &pool,
+                &scores(&pool),
+                &budget,
+                AdmissionConfig::default(),
+                arm,
+                TraceOptions::none().with_halt(&mut halt),
+            );
+            assert!(stopped.plan().is_cancelled());
+            assert_eq!(stopped.ledger().verify(stopped.plan()), Ok(()));
         }
     }
 }
