@@ -14,7 +14,6 @@ fn package(raw: &[u8]) -> Vec<u8> {
 fn each_card_previews_its_checked_in_manifest() {
     let manifests = [
         include_bytes!("../../../../extensions/shot-ocr/manifest.json").as_slice(),
-        include_bytes!("../../../../extensions/voice-asr/manifest.json").as_slice(),
         include_bytes!("../../../../extensions/clipboard-history/manifest.json").as_slice(),
         include_bytes!("../../../../extensions/shuangpin/manifest.json").as_slice(),
     ];
@@ -41,7 +40,7 @@ fn rejects_unlisted_native_and_wrong_version_metadata() {
     for id in ["local-addon", "ppocr", "sensevoice"] {
         assert!(find(id).is_none());
     }
-    let other = find("voice-asr").unwrap();
+    let other = find("clipboard-history").unwrap();
     let native = include_bytes!("../../../../extensions/ppocr/manifest.json");
     for bad_card in [
         Official {

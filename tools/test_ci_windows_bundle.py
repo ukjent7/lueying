@@ -42,7 +42,7 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(manifest["commit"], SHA)
         self.assertEqual(manifest["artifact"], f"{bundle.SCHEMA}-{SHA}")
         self.assertEqual({entry["path"] for entry in manifest["files"]}, bundle.expected_paths())
-        self.assertEqual(len(manifest["files"]), 12)
+        self.assertEqual(len(manifest["files"]), 11)
         self.assertEqual(manifest["toolchain"]["rustc"], "rustc test")
         self.assertTrue((self.staging / bundle.MANIFEST).is_file())
         self.verify()

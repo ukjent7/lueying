@@ -3,7 +3,7 @@
 
 The bundle is the hand-off between the main Windows job and a tag packaging job.
 It has a strict allow-list: four product executables, both TSF DLLs, the E2E
-harness, xtask, the three official Wasm components, and fixture-a.  A manifest
+harness, xtask, the two official Wasm components, and fixture-a.  A manifest
 binds every byte to the full commit SHA, the build contract, and the toolchain.
 """
 
@@ -27,7 +27,7 @@ PRODUCTS = (
     "lueying-ext-host.exe",
     "lueying-user.exe",
 )
-WASM_EXTENSIONS = ("shot-ocr", "clipboard-history", "voice-asr")
+WASM_EXTENSIONS = ("shot-ocr", "clipboard-history")
 X64 = "x86_64-pc-windows-msvc"
 ARM64 = "aarch64-pc-windows-msvc"
 

@@ -23,15 +23,8 @@ pub const OFFICIAL: &[Official] = &[
         version: "0.1.0",
         manifest_json: include_bytes!("../../../../extensions/shot-ocr/manifest.json"),
     },
-    Official {
-        id: "voice-asr",
-        name: "离线语音输入",
-        detail: "按下快捷键录音，识别结果直接上屏。需另备本地语音识别引擎。",
-        shortcut: "Ctrl + Alt + V",
-        command: "voice-asr.dictate",
-        version: "0.1.0",
-        manifest_json: include_bytes!("../../../../extensions/voice-asr/manifest.json"),
-    },
+    // voice-asr 暂时下架:它依赖的原生 sensevoice 引擎还没有发布路径
+    // (仓库里只有清单,没有源码/构建/Release)。补上引擎后再放回来。
     Official {
         id: "clipboard-history",
         name: "剪贴板历史",
