@@ -1,9 +1,13 @@
 name: Set up Cargo
-description: Add the pinned Lueying Cargo fork to the runner PATH
+description: Install the toolchain pinned by rust-toolchain.toml
 runs:
   using: composite
   steps:
-    - run: python "${{ github.action_path }}/../../../tools/cargo_fork.py" --github-actions
+    # 原版 rustup 代理:不下载任何 fork,按 rust-toolchain.toml 装 1.100.1
+    # (含 rustfmt、clippy 与 wasm32-unknown-unknown)。
+    - run: rustup show active-toolchain
       shell: bash
     - run: cargo --version
+      shell: bash
+    - run: rustc --version
       shell: bash

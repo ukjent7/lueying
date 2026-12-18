@@ -20,7 +20,9 @@ CORE_PREFIXES = (
     "crates/bench/",
     "crates/core/",
     "crates/dict/",
+    "crates/memory/",
     "crates/protocol/",
+    "crates/ranking/",
     "crates/rerank/",
     "dicts/",
 )
@@ -77,12 +79,23 @@ WINDOWS_TOOLS = frozenset(
     {
         "tools/build_wasm.py",
         "tools/cargo_artifact.py",
-        "tools/cargo_fork.py",
         "tools/ci_windows_bundle.py",
     }
 )
 KNOWN_CRATES = frozenset(
-    {"bench", "cli", "core", "dict", "ext", "protocol", "render", "rerank", "win-keys"}
+    {
+        "bench",
+        "cli",
+        "core",
+        "dict",
+        "ext",
+        "memory",
+        "protocol",
+        "ranking",
+        "render",
+        "rerank",
+        "win-keys",
+    }
 )
 KNOWN_WINDOWS_PACKAGES = frozenset(
     {"ext-host", "installer", "server", "settings", "tsf", "win-e2e"}

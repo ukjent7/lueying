@@ -7,8 +7,9 @@ on:
     tags: ["ppocr-v*", "shot-ocr-v*", "clipboard-history-v*", "voice-asr-v*", "shuangpin-v*"]
   workflow_dispatch:
 
+# 默认只读;只有真正创建 Release 的两个 job 才要写权限。
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: extensions-${{ github.ref }}
@@ -19,6 +20,8 @@ env:
 
 jobs:
   ppocr:
+    permissions:
+      contents: write
     if: startsWith(github.ref_name, 'ppocr-v') || (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch')
     runs-on: windows-latest
     timeout-minutes: 30
@@ -55,6 +58,8 @@ jobs:
           path: dist/lueying-ppocr.exe
 
   official:
+    permissions:
+      contents: write
     if: github.event_name == 'push' && !startsWith(github.ref_name, 'ppocr-v')
     runs-on: ubuntu-latest
     timeout-minutes: 20

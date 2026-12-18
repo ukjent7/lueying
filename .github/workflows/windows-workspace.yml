@@ -1,8 +1,6 @@
 name: Windows workspace
 
 on:
-  push:
-    branches: [bench/windows-ci]
   pull_request:
     branches: [main]
   workflow_dispatch:

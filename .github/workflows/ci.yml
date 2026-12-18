@@ -106,8 +106,7 @@ jobs:
       # 工具链固定,警告即失败;偶发的新 lint 先修再合。
       - name: Clippy
         run: cargo clippy --workspace --exclude ppocr --all-targets --locked -- -D warnings
-      # nextest 按测试进程并行,多 crate 单测一次跑完;范围与逐 crate 时代相同,
-      # 只换执行器,不新增测试面。
+      # nextest 按测试进程并行,多 crate 单测一次跑完。
       - name: 安装 cargo-nextest
         uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
@@ -122,11 +121,24 @@ jobs:
         uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: wasm-tools
+      # ranking 的集成门禁要读 data/rank-fusion-v1.bin;其余 crate 的测试不需要资产。
+      - name: 缓存排序模型
+        id: rerank-assets
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            data/rerank
+            data/rank-fusion-v1.bin
+          key: rerank-unified-${{ hashFiles('tools/fetch_rerank.sh') }}
+      - name: 下载排序模型
+        if: steps.rerank-assets.outputs.cache-hit != 'true'
+        run: bash tools/fetch_rerank.sh --unified-only data/rerank
       - name: 单元测试
         run: |
           cargo nextest run --locked \
             -p lueying-core -p lueying-protocol -p lueying-render \
-            -p lueying-rerank -p lueying-server -p lueying-settings
+            -p lueying-rerank -p lueying-server -p lueying-settings \
+            -p lueying-dict -p lueying-memory -p lueying-ranking -p lueying-win-keys
       # 定量属性测试默认只跑够覆盖的样本;深跑由 property-deep.yml 的定时作业负责,
       # 别让提速把覆盖一起丢掉。
       # 文档断链、裸 HTML 只有 rustdoc 会报;坏文档不会红编译,只能靠这条门禁
@@ -180,12 +192,6 @@ jobs:
         with:
           cache-targets: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # fork 的共享依赖也只恢复;windows job 在 main 上集中写入。
-      - name: Restore Cargo fork shared dependencies (read-only)
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cargo/targets/shared-deps
-          key: windows-shared-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'tools/cargo_fork.py') }}
       - name: 服务端单元测试(Windows)
         # 测试二进制同样不能被 uiAccess 清单拦住;它只验证库逻辑,不需要真实候选窗资格。
         env:
@@ -220,13 +226,6 @@ jobs:
         with:
           cache-targets: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # PR 的编译检查也恢复 fork 共享依赖,但只读;写入仍集中在 main。
-      - name: Restore Cargo fork shared dependencies (PR read-only)
-        if: github.event_name == 'pull_request'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cargo/targets/shared-deps
-          key: windows-shared-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'tools/cargo_fork.py') }}
       # PR 只验证 Windows 编译面,不产出 release/安装包;链接、体积、导入表与 E2E
       # 由 main/tag 的完整流程负责。Linux engine job 已经编过 wasm guest。
       - name: PR 编译检查 (Windows)

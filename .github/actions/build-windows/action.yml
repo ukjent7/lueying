@@ -10,21 +10,6 @@ inputs:
 runs:
   using: composite
   steps:
-    # The pinned fork keeps compiled dependencies outside target/. main saves one
-    # entry per toolchain/lockfile; PR, tag and windows-test runs only restore it.
-    - name: Restore Cargo fork shared dependencies (read-only)
-      if: github.ref != 'refs/heads/main'
-      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: ~/.cargo/targets/shared-deps
-        key: windows-shared-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'tools/cargo_fork.py') }}
-    - name: Restore and save Cargo fork shared dependencies
-      if: github.ref == 'refs/heads/main'
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: ~/.cargo/targets/shared-deps
-        key: windows-shared-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'tools/cargo_fork.py') }}
-
     # 20261207 的 windows-2025-vs2026 镜像随 Git 2.56.1.windows.2 掉了 unzip,
     # wasm-tools 的 Windows 发布包是 zip(actions/runner-images#15504)。
     - name: Ensure unzip is available
