@@ -991,10 +991,7 @@ pub fn extract_fast_features_into(input: &FastFeatureInput<'_>, features: &mut F
     extract_fast_features_with(input, features);
 }
 
-fn extract_fast_features_with<S: FeatureSink>(
-    input: &FastFeatureInput<'_>,
-    features: &mut S,
-) {
+fn extract_fast_features_with<S: FeatureSink>(input: &FastFeatureInput<'_>, features: &mut S) {
     let candidate = input.candidate;
     let context = input.context;
 
@@ -1240,10 +1237,7 @@ pub fn extract_fusion_features(input: &FusionFeatureInput<'_>) -> FeatureVector 
 }
 
 /// 提取到已有向量,复用其 `values` 缓冲(调用方先 `reset`)。
-pub fn extract_fusion_features_into(
-    input: &FusionFeatureInput<'_>,
-    features: &mut FeatureVector,
-) {
+pub fn extract_fusion_features_into(input: &FusionFeatureInput<'_>, features: &mut FeatureVector) {
     extract_fusion_features_with(input, features, None);
 }
 
@@ -1466,7 +1460,8 @@ fn context_log_length(side: &crate::context::ContextSide, private: bool) -> Opti
     if private {
         return None;
     }
-    side.text().map(|text| (text.chars().count() as f64).ln_1p())
+    side.text()
+        .map(|text| (text.chars().count() as f64).ln_1p())
 }
 
 fn set_language_features<S: FeatureSink>(features: &mut S, language: LanguageEvidence) {
@@ -1663,13 +1658,14 @@ mod tests {
         assert_eq!(ablation.apply(&mut vector), 3);
         // 真实缺失:读取不到值(树走 default_left),底层值就是 NaN。
         assert_eq!(vector.get_by_index(100), None);
-        assert!(vector.value_or_nan(Feature::FusionNeuralProbability).is_nan());
+        assert!(
+            vector
+                .value_or_nan(Feature::FusionNeuralProbability)
+                .is_nan()
+        );
         // 布尔标记写成有效零/一,不是缺失。
         assert_eq!(vector.get(Feature::FusionNeuralScored), Some(0.0));
-        assert_eq!(
-            vector.get(Feature::FusionNeuralEvidenceMissing),
-            Some(1.0)
-        );
+        assert_eq!(vector.get(Feature::FusionNeuralEvidenceMissing), Some(1.0));
         // 空规则不改变任何一列。`FeatureVector` 的底层值是 NaN 填充,
         // 直接比较结构体对 NaN 永远不等,所以逐列比较「有效值与是否置位」。
         let untouched = FeatureAblation::new();

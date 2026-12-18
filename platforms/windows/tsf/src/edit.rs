@@ -26,9 +26,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::TextServices::{
     INSERT_TEXT_AT_SELECTION_FLAGS, ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl,
     ITfContext, ITfContextComposition, ITfContextView, ITfEditSession, ITfEditSession_Impl,
-    ITfInsertAtSelection, ITfRange, TF_AE_END, TF_ANCHOR_END, TF_ANCHOR_START, TF_DEFAULT_SELECTION,
-    TF_E_DISCONNECTED, TF_ES_READ, TF_ES_READWRITE, TF_IAS_QUERYONLY, TF_SELECTION,
-    TF_SELECTIONSTYLE, TF_SS_TRANSITORY,
+    ITfInsertAtSelection, ITfRange, TF_AE_END, TF_ANCHOR_END, TF_ANCHOR_START,
+    TF_DEFAULT_SELECTION, TF_E_DISCONNECTED, TF_ES_READ, TF_ES_READWRITE, TF_IAS_QUERYONLY,
+    TF_SELECTION, TF_SELECTIONSTYLE, TF_SS_TRANSITORY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GUITHREADINFO, GetAncestor, GetClientRect, GetForegroundWindow, GetGUIThreadInfo,
@@ -236,8 +236,7 @@ impl ITfEditSession_Impl for UpdateSession_Impl {
                 // 也是一份全新的组合,必须算 Edit 而不是布局同步。
                 let preedit_changed = !preedit_text.is_empty()
                     && shared_preedit_differs(&state.shared, &preedit_text);
-                let skip_preedit =
-                    !verdict.write_preedit && state.write.commit.is_some();
+                let skip_preedit = !verdict.write_preedit && state.write.commit.is_some();
                 let preedit_result = if skip_preedit {
                     Ok(())
                 } else if preedit_text.is_empty() {
@@ -475,10 +474,7 @@ fn settle_ack(shared: &Shared, write: &Write, execution: Option<WriteExecution>)
         return;
     }
     // 未写正文时绝不发出 Applied 证明:只有内联文本变化的那次执行没有提交片段。
-    if write.commit.is_none()
-        && execution.text_written()
-        && !write.parts.is_empty()
-    {
+    if write.commit.is_none() && execution.text_written() && !write.parts.is_empty() {
         log("拒绝未写先确认:执行没有提交正文却带片段");
         return;
     }

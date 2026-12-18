@@ -2701,65 +2701,41 @@ fn b_page(client: &WireSession) -> Vec<String> {
 }
 
 #[test]
-fn h1_real_entry_defaults_to_predict() {
-    use crate::sync_rerank::{EnhanceMode, TEST_MODE, install_test_worker};
-    assert_eq!(EnhanceMode::parse(None), EnhanceMode::Predict);
-    for raw in [Some("base"), Some(""), Some("STATIC"), Some("unknown")] {
-        assert_eq!(EnhanceMode::parse(raw), EnhanceMode::Base);
-    }
-    for (session, raw, mode) in [
-        (9201, "static", EnhanceMode::Static),
-        (9202, "predict", EnhanceMode::Predict),
-    ] {
-        assert_eq!(EnhanceMode::parse(Some(raw)), mode);
-        let mut state = h0_state();
-        let worker = install_test_worker(Arc::get_mut(&mut state).unwrap());
-        let client = h0_session(&state, session, "h1-entry.exe");
-        let start = Instant::now();
-        let _clock = H0Clock::at(start);
-        let _deadline = H0Deadline::set(start + Duration::from_secs(1));
-        TEST_MODE.set(Some(EnhanceMode::Base));
-        h0_key(&state, &client, KeyMsg::Letter('n'));
-        assert!(
-            !client
-                .handle
-                .lock()
-                .engine
-                .current_page_identity()
-                .unwrap()
-                .enhanced
-        );
-        let worker = std::thread::spawn(worker);
-        TEST_MODE.set(Some(mode));
-        let reply = h0_key(&state, &client, KeyMsg::Letter('i'));
-        TEST_MODE.set(None);
-        let budget = worker.join().unwrap();
-        assert_eq!((budget.max_candidates, budget.max_trie_nodes), (32, 512));
-        assert!(
-            client
-                .handle
-                .lock()
-                .engine
-                .current_page_identity()
-                .unwrap()
-                .enhanced
-        );
-        h0_assert_page(&state, &client, &reply);
-    }
+fn h1_real_entry_uses_predict() {
+    use crate::sync_rerank::install_test_worker;
+    let mut state = h0_state();
+    let worker = install_test_worker(Arc::get_mut(&mut state).unwrap());
+    let client = h0_session(&state, 9202, "h1-entry.exe");
+    let start = Instant::now();
+    let _clock = H0Clock::at(start);
+    let _deadline = H0Deadline::set(start + Duration::from_secs(1));
+    let worker = std::thread::spawn(worker);
+    let reply = h0_key(&state, &client, KeyMsg::Letter('n'));
+    let budget = worker.join().unwrap();
+    assert_eq!((budget.max_candidates, budget.max_trie_nodes), (32, 512));
+    assert!(
+        client
+            .handle
+            .lock()
+            .engine
+            .current_page_identity()
+            .unwrap()
+            .enhanced
+    );
+    h0_assert_page(&state, &client, &reply);
 }
 
 #[test]
 fn fast_tree_seals_once_without_ar_without_a_tier_or_after_timeout() {
-    use crate::sync_rerank::{EnhanceMode, TEST_MODE, install_test_worker};
+    use crate::sync_rerank::install_test_worker;
     use lueying_ranking::{
         DecisionTree, FastRanker, MAX_FEATURES, RankFusion, TreeEnsemble, TreeNode,
     };
-    for (session, worker, us, mode, enhanced) in [
-        (9210, false, 12000, EnhanceMode::Predict, true),
-        (9211, true, 2500, EnhanceMode::Predict, true),
-        (9212, false, 12000, EnhanceMode::Base, false),
-        (9213, false, 0, EnhanceMode::Predict, false),
-        (9214, true, 12000, EnhanceMode::Predict, true),
+    for (session, worker, us, enhanced) in [
+        (9210, false, 12000, true),
+        (9211, true, 2500, true),
+        (9213, false, 0, false),
+        (9214, true, 12000, true),
     ] {
         let mut state = h0_state();
         let init = Arc::get_mut(&mut state).unwrap();
@@ -2777,9 +2753,7 @@ fn fast_tree_seals_once_without_ar_without_a_tier_or_after_timeout() {
         let start = Instant::now();
         let _clock = H0Clock::at(start);
         let _deadline = H0Deadline::set(start + Duration::from_micros(us));
-        TEST_MODE.set(Some(mode));
         let reply = h0_key(&state, &client, KeyMsg::Letter('n'));
-        TEST_MODE.set(None);
         h0_assert_page(&state, &client, &reply);
         assert_eq!(
             state.rerank_sync_metrics.snapshot().timeouts,

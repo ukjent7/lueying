@@ -419,7 +419,8 @@ impl MemorySnapshotSlot {
             return self.revision;
         }
         if visible_generation > current {
-            self.visible_generation.store(visible_generation, Ordering::Release);
+            self.visible_generation
+                .store(visible_generation, Ordering::Release);
             self.withdrawn = false;
         }
         let revision = if requested > self.revision {

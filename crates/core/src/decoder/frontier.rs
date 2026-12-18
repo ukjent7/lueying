@@ -8,12 +8,6 @@ const SLOTS: usize = 4;
 // 条件筛选入围的长尾词补偿 1 nat，先验在总分中只占一半。
 const RESCUE_PRIOR: f64 = 2.0;
 
-// 进程级开关。解码图、末列快照和词典缓存的生命周期内策略必须一致。
-pub(super) fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LUEYING_FRONTIER_DECODE").as_deref() == Ok("on"))
-}
-
 // 只认连续复现的多字词。单字命中太常见，重复出现也只计一次。
 fn repeat(context: &str, word: &str, chars: usize) -> f64 {
     if chars >= 2 && context.contains(word) {

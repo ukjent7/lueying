@@ -454,7 +454,11 @@ impl RankFusion {
             return self.fallback(request, rollout, FusionDecision::FallbackNoBatch);
         };
         if let Err(error) = batch.validate(&request.frame_identity, request.pool) {
-            return self.fallback(request, rollout, FusionDecision::FallbackInvalidBatch(error));
+            return self.fallback(
+                request,
+                rollout,
+                FusionDecision::FallbackInvalidBatch(error),
+            );
         }
         if !batch.is_complete() {
             return self.fallback(
@@ -736,12 +740,7 @@ impl RankFusion {
                 self.feature_input(&request, batch, &stats, index, candidate, rollout);
             // 复用同一份特征缓冲;只提取树真正读取的活跃列。
             scratch.reset();
-            extract_fusion_features_masked_into(
-                &input,
-                mask,
-                &context_lengths,
-                &mut scratch,
-            );
+            extract_fusion_features_masked_into(&input, mask, &context_lengths, &mut scratch);
             // 消融只改写被点名的列,树评分前生效。
             if !self.ablation.is_empty() {
                 self.ablation.apply(&mut scratch);
@@ -1283,8 +1282,7 @@ impl FrameStats {
             }
         }
 
-        let bidirectional = any_bidirectional
-            .then(|| BidirectionalGroupStats::new(pool, &cached));
+        let bidirectional = any_bidirectional.then(|| BidirectionalGroupStats::new(pool, &cached));
         Self {
             leader_probability,
             leader_bidirectional_probability,
@@ -1759,8 +1757,14 @@ mod tests {
                 &fusion.bidirectional_calibrator,
             );
             for (index, candidate) in pool.iter().enumerate() {
-                let (input, _) =
-                    fusion.feature_input(&request, &batch, &stats, index, candidate, fusion.rollout());
+                let (input, _) = fusion.feature_input(
+                    &request,
+                    &batch,
+                    &stats,
+                    index,
+                    candidate,
+                    fusion.rollout(),
+                );
                 let full = extract_fusion_features(&input);
                 let mut masked = FeatureVector::new();
                 extract_fusion_features_masked_into(&input, mask, &lengths, &mut masked);
@@ -1774,7 +1778,12 @@ mod tests {
                 }
                 for feature in crate::features::Feature::ALL {
                     if !mask.contains(feature) {
-                        assert_eq!(masked.get(feature), None, "inactive column {}", feature.name());
+                        assert_eq!(
+                            masked.get(feature),
+                            None,
+                            "inactive column {}",
+                            feature.name()
+                        );
                     }
                 }
             }
@@ -1831,7 +1840,10 @@ mod tests {
             .map(|(id, features)| {
                 let base = finite(pool.get(id).unwrap().legacy_score).unwrap_or(0.0);
                 let tree = f64::from(model.score(&features).unwrap());
-                (id, base + tree.clamp(-RESIDUAL_SCORE_CLAMP, RESIDUAL_SCORE_CLAMP))
+                (
+                    id,
+                    base + tree.clamp(-RESIDUAL_SCORE_CLAMP, RESIDUAL_SCORE_CLAMP),
+                )
             })
             .collect();
         assert_eq!(ranked, rank_by_placement(&pool, scored));
@@ -1871,7 +1883,11 @@ mod tests {
             // 完整路径上 100 是真值;消融后是真缺失(树走 default_left)。
             assert!(full_vector.get_by_index(100).is_some());
             assert_eq!(masked_vector.get_by_index(100), None);
-            assert!(masked_vector.value_or_nan(Feature::FusionNeuralProbability).is_nan());
+            assert!(
+                masked_vector
+                    .value_or_nan(Feature::FusionNeuralProbability)
+                    .is_nan()
+            );
             assert_eq!(masked_vector.get_by_index(102), Some(0.0));
             // 没点名的列逐位不变。
             for index in 0..crate::features::MAX_FEATURES {
@@ -1912,8 +1928,12 @@ mod tests {
             ],
             CompletionStatus::Complete,
         );
-        let keep = RankFusion::with_model(FastRanker::baseline(), model.clone(), Calibrator::identity())
-            .unwrap();
+        let keep = RankFusion::with_model(
+            FastRanker::baseline(),
+            model.clone(),
+            Calibrator::identity(),
+        )
+        .unwrap();
         let drop = RankFusion::with_model(FastRanker::baseline(), model, Calibrator::identity())
             .unwrap()
             .with_neural_residual_gain_disabled(true);
@@ -2557,10 +2577,8 @@ mod tests {
         // 同一份非零长期证据必须在两条路径上都真正生效。
         let complete_request = requests[0].1;
         let off = configured.rank_with_rollout(complete_request, LongTermMemoryRollout::default());
-        let on = configured.rank_with_rollout(
-            complete_request,
-            LongTermMemoryRollout::full_local(),
-        );
+        let on =
+            configured.rank_with_rollout(complete_request, LongTermMemoryRollout::full_local());
         assert_eq!(on.decision, FusionDecision::Applied);
         assert_ne!(on, off, "非零长期证据必须改变完整树路径的结果");
         assert!(
@@ -2592,7 +2610,10 @@ mod tests {
             ] {
                 let reference = enabled_object.clone().with_rollout(explicit).rank(req);
                 let actual = enabled_object.rank_with_rollout(req, explicit);
-                assert_eq!(actual, reference, "enabled object {label} with {explicit:?}");
+                assert_eq!(
+                    actual, reference,
+                    "enabled object {label} with {explicit:?}"
+                );
                 assert_eq!(
                     enabled_object.rollout(),
                     LongTermMemoryRollout::full_local(),

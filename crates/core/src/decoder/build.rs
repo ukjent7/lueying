@@ -486,7 +486,7 @@ pub(crate) fn decode(args: BuildArgs<'_>) -> Built {
             };
             started.done(perf::CAP_NODES);
             stage.done_stage(perf::STAGE_WORD_GRAPH_ENUM);
-            if frontier::enabled() && !variant.complete {
+            if !variant.complete {
                 frontier::reserve(&mut nodes, &columns, edges, &mut lexicon, &input, false);
             }
             let stamp = ColumnStamp::of(end, &nodes, &columns, raw, BEAM);
@@ -540,7 +540,7 @@ pub(crate) fn decode(args: BuildArgs<'_>) -> Built {
         };
         started.done(perf::CAP_NODES);
         stage.done_stage(perf::STAGE_WORD_GRAPH_ENUM);
-        if frontier::enabled() && !variant.complete {
+        if !variant.complete {
             frontier::reserve(&mut last_nodes, &columns, edges, &mut lexicon, &input, true);
         }
         let mut column = build_column_traced(

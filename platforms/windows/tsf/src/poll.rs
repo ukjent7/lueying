@@ -24,9 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 use crate::edit;
 use crate::log;
 use crate::service::{Shared, SharedClient};
-use crate::writeback::{
-    BatchGate, CallbackKind, PageDecision, PageIdentity, WriteExecution,
-};
+use crate::writeback::{BatchGate, CallbackKind, PageDecision, PageIdentity, WriteExecution};
 
 // 候选窗点选和 25M 停顿重排都靠这条轮询写回文档;40ms 内落地,
 // 同时把「组句中每 40ms 一次管道往返」的代价控制在可忽略范围。
@@ -130,9 +128,10 @@ fn poll_once(context: &PollContext) {
         return;
     }
     // 本轮停顿是新的相关回调:建立自己的绝对截止(不复用按键的剩余预算)。
-    let ticket = context
-        .shared
-        .begin_callback(CallbackKind::Sync, crate::writeback::SYNC_CALLBACK_BUDGET_MS);
+    let ticket = context.shared.begin_callback(
+        CallbackKind::Sync,
+        crate::writeback::SYNC_CALLBACK_BUDGET_MS,
+    );
     let remaining = ticket.remaining_ms(crate::client::now_ms()).max(1);
     let deadline = Instant::now() + std::time::Duration::from_millis(remaining);
     let Ok(mut guard) = context.client.try_borrow_mut() else {
@@ -175,7 +174,10 @@ fn poll_once(context: &PollContext) {
             },
             Instant::now() + std::time::Duration::from_millis(resubmit_ms),
         );
-        resubmit_result.push((original, matches!(again, crate::client::Outcome::Reply { .. })));
+        resubmit_result.push((
+            original,
+            matches!(again, crate::client::Outcome::Reply { .. }),
+        ));
     }
     let authorized = client.authorization().permits_outbound();
     drop(guard);
@@ -219,10 +221,7 @@ fn poll_once(context: &PollContext) {
     );
     let candidate_count = reply.candidates.len();
     let decision = context.shared.seal.borrow_mut().observe(identity);
-    let verdict = verdict.with_page(
-        decision,
-        context.shared.seal.borrow().sealed_batch(),
-    );
+    let verdict = verdict.with_page(decision, context.shared.seal.borrow().sealed_batch());
     if matches!(decision, PageDecision::Stale | PageDecision::Reorder) {
         // 迟到/改序的页整页丢弃:不碰候选 UI,不把未见提交写进文档。
         // 同批次的未见提交由账本同步判旧,Server 收到 Stale 后不会学习。

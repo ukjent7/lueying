@@ -185,10 +185,7 @@ impl Shared {
         if !reusable {
             *clock = Some(CallbackClock::begin(kind, now, epoch, revision, budget_ms));
         }
-        let mut ticket = clock
-            .as_mut()
-            .expect("截止刚建立")
-            .ticket(now, budget_ms);
+        let mut ticket = clock.as_mut().expect("截止刚建立").ticket(now, budget_ms);
         ticket.connection = self.connection_epoch.get();
         ticket
     }
@@ -768,13 +765,7 @@ impl TextServiceState {
 
     /// 记下这个键待应用的应答;OnKeyDown 按虚拟键取回后写进文档。
     /// 返回 false 表示验票未过,调用方不得消费这个键。
-    fn remember(
-        &self,
-        context: &ITfContext,
-        reply: Reply,
-        vk: u32,
-        consume_only: bool,
-    ) -> bool {
+    fn remember(&self, context: &ITfContext, reply: Reply, vk: u32, consume_only: bool) -> bool {
         let verdict = self.verify_reply_now(&reply);
         if !verdict.allows_global() {
             return false;
@@ -842,10 +833,7 @@ impl TextServiceState {
         // 编辑会话之外先把上一批写回证明搬进有界异步队列(纯内存,不往返)。
         crate::client::flush_commit_acks(&self.shared, &self.client);
         let (verdict, decision) = self.seal_reply(reply);
-        let verdict = verdict.with_page(
-            decision,
-            self.shared.seal.borrow().sealed_batch(),
-        );
+        let verdict = verdict.with_page(decision, self.shared.seal.borrow().sealed_batch());
         if verdict.allows_global() {
             self.adopt_mode(reply);
         }
@@ -922,10 +910,7 @@ impl TextServiceState {
     fn apply_stale(&self, context: &ITfContext, reply: &Reply) {
         crate::client::flush_commit_acks(&self.shared, &self.client);
         let (verdict, decision) = self.seal_reply(reply);
-        let verdict = verdict.with_page(
-            decision,
-            self.shared.seal.borrow().sealed_batch(),
-        );
+        let verdict = verdict.with_page(decision, self.shared.seal.borrow().sealed_batch());
         if verdict.allows_global() {
             self.adopt_mode(reply);
         }
@@ -946,9 +931,7 @@ impl TextServiceState {
         } else {
             PageDecision::Stale
         };
-        let plan = self
-            .shared
-            .plan_commit(reply, &commit, context, true, page);
+        let plan = self.shared.plan_commit(reply, &commit, context, true, page);
         let _ = self.shared.queue_ack(plan.reject_ack);
         if !plan.write_commit {
             log(&format!("失焦落定按旧证据丢弃 reason={}", plan.reason));
@@ -1013,7 +996,10 @@ fn callback_budget(req: &Request) -> (CallbackKind, u64) {
         Request::Key { .. } | Request::ToggleFullwidth { .. } | Request::ToggleMode { .. } => {
             (CallbackKind::Key, crate::writeback::KEY_CALLBACK_BUDGET_MS)
         }
-        Request::Sync { .. } => (CallbackKind::Sync, crate::writeback::SYNC_CALLBACK_BUDGET_MS),
+        Request::Sync { .. } => (
+            CallbackKind::Sync,
+            crate::writeback::SYNC_CALLBACK_BUDGET_MS,
+        ),
         Request::Context { .. } => (
             CallbackKind::Context,
             crate::writeback::CONTROL_CALLBACK_BUDGET_MS,
@@ -1272,12 +1258,11 @@ impl TextServiceState {
                 // Focus 应答也走统一验票;只有通过才同步全局模式。
                 let action = validate_action_table(&reply);
                 let verdict = match self.shared.take_ticket() {
-                    Some((ticket, seq)) => self
-                        .shared
-                        .verify_reply(&ticket, seq, &self.client, &reply, action),
-                    None => {
-                        ReplyVerdict::Reject(crate::writeback::RejectScope::all("缺少出站票"))
+                    Some((ticket, seq)) => {
+                        self.shared
+                            .verify_reply(&ticket, seq, &self.client, &reply, action)
                     }
+                    None => ReplyVerdict::Reject(crate::writeback::RejectScope::all("缺少出站票")),
                 };
                 if verdict.allows_global() {
                     self.shared.note_instance(&reply);

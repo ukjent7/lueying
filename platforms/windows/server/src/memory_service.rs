@@ -1030,8 +1030,7 @@ impl MemoryService {
     /// 这种无法证明删除边界的情况——它不能被当成空库。
     pub fn load(store: MemoryStore) -> Self {
         let report: LoadReport = store.load();
-        let range_quarantined =
-            report.isolation_marker || Self::range_quarantine_marker(&store);
+        let range_quarantined = report.isolation_marker || Self::range_quarantine_marker(&store);
         let mut service = Self::volatile();
         service.store = Some(store);
         service.runtime = MemoryRuntimeState::Ready;
@@ -1065,11 +1064,7 @@ impl MemoryService {
         service.deletion_epoch = loaded_epoch;
         service.process_deletion_watermark = loaded_epoch;
         let power_loss_verified = report.durability.is_power_loss_verified();
-        service.durable_deletion_watermark = if power_loss_verified {
-            loaded_epoch
-        } else {
-            0
-        };
+        service.durable_deletion_watermark = if power_loss_verified { loaded_epoch } else { 0 };
         service.volume_verified = power_loss_verified;
         service.last_save_durability = report.durability;
         if service.runtime == MemoryRuntimeState::Ready {
@@ -1173,8 +1168,7 @@ impl MemoryService {
                 self.stats.stale_generation_confirmations.saturating_add(1);
             return ConfirmationOutcome::Stale;
         }
-        self.stats.partial_acknowledgements =
-            self.stats.partial_acknowledgements.saturating_add(1);
+        self.stats.partial_acknowledgements = self.stats.partial_acknowledgements.saturating_add(1);
         ConfirmationOutcome::Deferred
     }
 
@@ -1396,8 +1390,7 @@ impl MemoryService {
                     self.recovery_unproven = true;
                     self.stats.isolation_marker_failures =
                         self.stats.isolation_marker_failures.saturating_add(1);
-                    self.stats.recovery_unproven =
-                        self.stats.recovery_unproven.saturating_add(1);
+                    self.stats.recovery_unproven = self.stats.recovery_unproven.saturating_add(1);
                 }
             }
         } else {
@@ -1788,7 +1781,10 @@ impl MemoryService {
         // 调用线程同步推进可见代:撤回后的快照立即成为唯一可读代,不等
         // 后台整理/落盘。旧代快照即使还被在途帧持有,读侧也已核代失效。
         self.revocation_generation = self.revocation_generation.saturating_add(1);
-        let next_generation = self.visible_generation.saturating_add(1).max(generation_floor);
+        let next_generation = self
+            .visible_generation
+            .saturating_add(1)
+            .max(generation_floor);
         self.visible_generation = next_generation;
         self.stats.visible_generation_advances =
             self.stats.visible_generation_advances.saturating_add(1);
@@ -2382,8 +2378,14 @@ impl std::fmt::Debug for PublishedMemory {
             .field("runtime", &self.runtime)
             .field("pending_deletion", &self.pending_deletion)
             .field("deletion_ack", &self.deletion_ack)
-            .field("process_deletion_watermark", &self.process_deletion_watermark)
-            .field("durable_deletion_watermark", &self.durable_deletion_watermark)
+            .field(
+                "process_deletion_watermark",
+                &self.process_deletion_watermark,
+            )
+            .field(
+                "durable_deletion_watermark",
+                &self.durable_deletion_watermark,
+            )
             .field("last_durability", &self.last_durability)
             .field("recovery_unproven", &self.recovery_unproven)
             .field("deletion_durability", &self.deletion_durability)
@@ -2421,9 +2423,7 @@ impl Clone for PublishedMemory {
 impl PublishedMemory {
     fn of(service: &MemoryService, degraded: bool) -> Self {
         let snapshot = service.snapshots();
-        let expose = service.expose_enabled()
-            && !degraded
-            && !service.range_barrier_active();
+        let expose = service.expose_enabled() && !degraded && !service.range_barrier_active();
         Self {
             revision: snapshot.revision(),
             expose,
@@ -2521,10 +2521,7 @@ impl SharedMemoryService {
     /// 禁止在持守卫时取整理锁或做任何磁盘 I/O。
     pub fn published_guard(&self) -> PublishedReadGuard<'_> {
         PublishedReadGuard {
-            published: self
-                .published
-                .read()
-                .unwrap_or_else(|p| p.into_inner()),
+            published: self.published.read().unwrap_or_else(|p| p.into_inner()),
             degraded: self.degraded.load(Ordering::Acquire),
         }
     }
@@ -2723,10 +2720,8 @@ impl SharedMemoryService {
     fn apply_revocations_now(&self, commits: &[CommitId]) -> ServiceControl {
         let generation = self.close_old_projection();
         let mut service = self.service.lock().unwrap_or_else(|p| p.into_inner());
-        service.stats.generation_barrier_closes = service
-            .stats
-            .generation_barrier_closes
-            .saturating_add(1);
+        service.stats.generation_barrier_closes =
+            service.stats.generation_barrier_closes.saturating_add(1);
         let control = service.enqueue_revoke_many_at_generation(commits, generation);
         // 立刻发布:撤回后的快照成为唯一可读代,不等后台落盘。
         publish(&service, &self.published, &self.degraded);
@@ -2878,8 +2873,7 @@ fn worker_loop(
                 }
             }
             if stop_ack.is_some() {
-                service.stats.shutdown_receipts =
-                    service.stats.shutdown_receipts.saturating_add(1);
+                service.stats.shutdown_receipts = service.stats.shutdown_receipts.saturating_add(1);
             }
             publish(&service, &published, &degraded);
             if let Some(ack) = stop_ack {
@@ -4348,10 +4342,7 @@ mod tests {
         assert!(service.range_barrier_active());
         assert_eq!(service.stats().range_barrier_quarantines, 1);
         assert!(
-            dir.path()
-                .join("memory")
-                .join(QUARANTINE_MARKER)
-                .exists(),
+            dir.path().join("memory").join(QUARANTINE_MARKER).exists(),
             "无法安全合并时必须持久标记待恢复"
         );
         assert_eq!(service.persistence_claim(), PersistenceClaim::Blocked);
@@ -4372,10 +4363,7 @@ mod tests {
             ServiceControl::Queued | ServiceControl::FailedSafe
         ));
         assert!(
-            !dir.path()
-                .join("memory")
-                .join(QUARANTINE_MARKER)
-                .exists(),
+            !dir.path().join("memory").join(QUARANTINE_MARKER).exists(),
             "显式重建必须删除待恢复标记"
         );
         assert!(!reopened.range_barrier_active());
@@ -5181,7 +5169,10 @@ mod tests {
         service.set_control_path_available(false);
         let (_, capacity) = service.revocation_queue();
         for counter in 1..=(capacity as u64 + 4) {
-            assert_eq!(service.enqueue_revoke(commit(counter)), ServiceControl::FailedSafe);
+            assert_eq!(
+                service.enqueue_revoke(commit(counter)),
+                ServiceControl::FailedSafe
+            );
         }
         assert_eq!(service.runtime_state(), MemoryRuntimeState::Quarantined);
         assert!(!service.exposed(), "范围失效期间不得暴露");
@@ -5385,8 +5376,7 @@ mod tests {
                 }
                 assert!(service.process_deletion_watermark() <= epoch);
                 assert!(
-                    service.durable_deletion_watermark()
-                        <= service.process_deletion_watermark()
+                    service.durable_deletion_watermark() <= service.process_deletion_watermark()
                 );
             }
             // 快照/声明不一致必须拒绝,绝不跨越缺口。

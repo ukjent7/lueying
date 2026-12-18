@@ -1618,7 +1618,10 @@ mod tests {
         assert_eq!(none.root_logp_q(), None);
         // 有字符模型时才有汉字续接分支;ROOT 分与 `advance(默认历史, 首字)` 逐位相同。
         let (model, bin, lyci) = fixture_model("default");
-        assert_eq!(RightPlan::new(None, Some(&model)).kind(), RightKind::Unknown);
+        assert_eq!(
+            RightPlan::new(None, Some(&model)).kind(),
+            RightKind::Unknown
+        );
         let han = RightPlan::new(Some("计"), Some(&model));
         assert_eq!(han.kind(), RightKind::Han);
         let root = han.root_logp_q().expect("汉字分支带 ROOT 分");
@@ -1798,10 +1801,8 @@ mod tests {
     #[test]
     fn diag_reports_plan_scale_and_dedup() {
         let (model, bin, lyci) = fixture_model("scale");
-        let (base, gram_path) = collocation(
-            &[("一", "一二", 1.5), ("二三", "计算", 2.0)],
-            "scale-left",
-        );
+        let (base, gram_path) =
+            collocation(&[("一", "一二", 1.5), ("二三", "计算", 2.0)], "scale-left");
         let gram = base.with_conditional(model);
         let model = gram.conditional().expect("conditional model");
         let context = "说人";
@@ -1823,10 +1824,7 @@ mod tests {
         assert!(stats.predicted_states >= 1 && stats.predicted_states <= stats.tails);
         assert!(stats.active_states >= stats.predicted_states);
         assert!(stats.suffix_plans <= stats.tails);
-        assert!(
-            stats.left_seeds < stats.tails * 3,
-            "后缀 seed 已按内容去重"
-        );
+        assert!(stats.left_seeds < stats.tails * 3, "后缀 seed 已按内容去重");
         assert!(stats.previous_seeds >= 1 && stats.previous_seeds <= stats.tails + 1);
         assert_eq!(stats.clause_start_tails, 0);
         assert_eq!(plan.stats(), stats, "两次读取同一份表必须相同");

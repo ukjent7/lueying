@@ -615,11 +615,9 @@ pub(crate) mod policy {
                 // 通道」,其 v6 上限是服务进程内部的 SERVER_INTERNAL,其中
                 // 管理位不能原样发给管道对端。这里先只追加个人读写,管理位
                 // 留给下面三项校验通过后单独签发,普通宿主拿不到。
-                let mut caps = CapabilitySet::BASIC_INPUT.union(
-                    ceiling.intersection(
-                        CapabilitySet::PERSONAL_READ.union(CapabilitySet::PERSONAL_WRITE),
-                    ),
-                );
+                let mut caps = CapabilitySet::BASIC_INPUT.union(ceiling.intersection(
+                    CapabilitySet::PERSONAL_READ.union(CapabilitySet::PERSONAL_WRITE),
+                ));
                 if lueying_protocol::version::can_claim_management(wire_version)
                     && ceiling.contains(CapabilitySet::MANAGE)
                     && identity_reason(peer, connection, true, true, manage_names).is_none()

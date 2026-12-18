@@ -357,25 +357,6 @@ pub(crate) fn publish_legacy(
     publish_scored(input, pool, policy, page_size, None)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum PageArm {
-    Off,
-    Fuzzy,
-    Dual,
-    DualMixed,
-}
-
-impl PageArm {
-    fn parse(value: Option<&str>) -> Self {
-        match value {
-            Some("fuzzy") => Self::Fuzzy,
-            Some("dual") => Self::Dual,
-            None | Some("dual_mixed") => Self::DualMixed,
-            _ => Self::Off,
-        }
-    }
-}
-
 // 只检查实际换位的两个端点。中间没有平移，任何保护槽都保持原位。
 fn page_candidate<'a>(
     input: &'a [Candidate],
@@ -453,24 +434,19 @@ fn page_winner(
     pool: &CandidatePool,
     intent: InputIntent,
     page_size: usize,
-    arm: PageArm,
 ) -> Option<usize> {
     use lueying_ranking::ReadingKind;
     let k = 5.min(page_size).min(page.ids.len());
-    let allowed = intent == InputIntent::Chinese
-        || (arm == PageArm::DualMixed && intent == InputIntent::Mixed);
-    if arm == PageArm::Off || !allowed || k < 2 {
+    if !matches!(intent, InputIntent::Chinese | InputIntent::Mixed) || k < 2 {
         return None;
     }
     let at = |i: usize| {
         let c = page_candidate(input, pool, page.ids[i], *page.placements.get(i)?)?;
-        // Language::Chinese 也包含汉字夹数字。新臂要求两个端点逐字为汉字。
-        if arm == PageArm::DualMixed
-            && !c.text.chars().all(|ch| {
-                lueying_ranking::Language::of_text(ch.encode_utf8(&mut [0; 4]))
-                    == lueying_ranking::Language::Chinese
-            })
-        {
+        // Language::Chinese 也包含汉字夹数字。要求两个端点逐字为汉字。
+        if !c.text.chars().all(|ch| {
+            lueying_ranking::Language::of_text(ch.encode_utf8(&mut [0; 4]))
+                == lueying_ranking::Language::Chinese
+        }) {
             return None;
         }
         Some(c)
@@ -499,7 +475,6 @@ fn page_winner(
                 (ranked.reading.kind, c.correction),
                 (ReadingKind::Fuzzy, false) | (ReadingKind::Typo, true)
             )
-            || (c.correction && !matches!(arm, PageArm::Dual | PageArm::DualMixed))
         {
             continue;
         }
@@ -577,9 +552,7 @@ pub(crate) fn publish_scored(
         policy,
     });
     if scores.is_none() {
-        let arm = PageArm::parse(std::env::var("LUEYING_W3_PAGE_ARM").ok().as_deref());
-        if let Some(winner) = page_winner(&publication, input, pool, policy.intent, page_size, arm)
-        {
+        if let Some(winner) = page_winner(&publication, input, pool, policy.intent, page_size) {
             publication.ids.swap(0, winner);
         }
     }
@@ -620,7 +593,6 @@ pub(crate) fn pool_of(
 #[cfg(test)]
 mod page_tests {
     use super::*;
-    use PageArm::*;
     use lueying_ranking::{PlacementReason, Publication};
 
     fn rows() -> Vec<Candidate> {
@@ -665,14 +637,13 @@ mod page_tests {
         }
     }
 
-    fn winner(rows: &[Candidate], arm: PageArm) -> Option<usize> {
+    fn winner(rows: &[Candidate]) -> Option<usize> {
         page_winner(
             &page(rows.len()),
             rows,
             &pool(rows),
             InputIntent::Chinese,
             5,
-            arm,
         )
     }
 
@@ -681,7 +652,6 @@ mod page_tests {
         use crate::input_frame::{SealContextToken, materialize_frame};
         use crate::{Config, Engine, Event, Key, phase0_tests::common};
         use std::time::{Duration, Instant};
-        let enabled = PageArm::parse(std::env::var("LUEYING_W3_PAGE_ARM").ok().as_deref()) != Off;
         for key in [
             Key::Digit(1),
             Key::Space,
@@ -723,7 +693,7 @@ mod page_tests {
             let calls = publication_calls();
             let base = materialize_frame(&frame, None, token, false, None, true);
             assert_eq!(publication_calls(), calls + 1);
-            let head = if enabled { "你号" } else { "你好" };
+            let head = "你号";
             assert_eq!(base.candidates[0].text, head);
             assert!(base.candidates[0].evidence_anchor);
             assert_eq!(base.segment_spans.as_ref(), Some(&base.candidates[0].spans));
@@ -751,10 +721,7 @@ mod page_tests {
                 engine.process(key);
                 assert_eq!(engine.comp.as_ref().unwrap().cursor, 2);
                 engine.process(Key::Punct('\''));
-                assert_eq!(
-                    engine.comp.as_ref().unwrap().raw,
-                    if enabled { "nihao" } else { "ni'hao" }
-                );
+                assert_eq!(engine.comp.as_ref().unwrap().raw, "nihao");
                 continue;
             }
             let commit = if key == Key::PageDown {
@@ -806,8 +773,7 @@ mod page_tests {
                     {
                         expected.swap(0, i);
                     }
-                    if let Some(i) = page_winner(&p, &rows, &pool, InputIntent::Chinese, size, Dual)
-                    {
+                    if let Some(i) = page_winner(&p, &rows, &pool, InputIntent::Chinese, size) {
                         p.ids.swap(0, i);
                     }
                     assert_eq!(p.ids, expected, "n={n} size={size} mask={mask}");
@@ -818,58 +784,43 @@ mod page_tests {
 
     #[test]
     fn strict_thresholds_channel_ties_and_missing_evidence() {
-        assert_eq!(PageArm::parse(None), DualMixed);
-        for s in [Some(""), Some("off"), Some("Dual")] {
-            assert_eq!(PageArm::parse(s), Off);
-        }
         let mut r = rows();
         r[1].correction = true;
-        assert_eq!(winner(&r, Off), None);
-        assert_eq!(winner(&r, Dual), Some(2));
+        assert_eq!(winner(&r), Some(2));
         r[1].score = 5.0;
-        assert_eq!(winner(&r, Dual), Some(1));
-        assert_eq!(winner(&r, Fuzzy), Some(2));
+        assert_eq!(winner(&r), Some(1));
         r.truncate(2);
-        assert_eq!(winner(&r, Fuzzy), None);
         for score in [3.0, f64::NAN, f64::INFINITY] {
             r[1].score = score;
-            assert_eq!(winner(&r, Dual), None);
+            assert_eq!(winner(&r), None);
         }
         r[1].score = 3.000001;
-        assert_eq!(winner(&r, Dual), Some(1));
+        assert_eq!(winner(&r), Some(1));
         for chars in [-2.0, -3.0, 0.0, f64::NAN] {
             r[1].language_evidence.char_score = chars;
-            assert_eq!(winner(&r, Dual), None);
+            assert_eq!(winner(&r), None);
         }
     }
 
     #[test]
-    fn mixed_requires_dual_mixed_and_two_chinese_endpoints() {
-        assert_eq!(PageArm::parse(Some("dual_mixed")), DualMixed);
+    fn mixed_requires_two_chinese_endpoints() {
         let mut r = rows();
         r.truncate(2);
-        let mixed = |rows: &[Candidate], arm| {
-            page_winner(&page(2), rows, &pool(rows), InputIntent::Mixed, 5, arm)
-        };
-        for arm in [Off, Fuzzy, Dual] {
-            assert_eq!(mixed(&r, arm), None);
-        }
+        let mixed =
+            |rows: &[Candidate]| page_winner(&page(2), rows, &pool(rows), InputIntent::Mixed, 5);
         for intent in [InputIntent::English, InputIntent::Unknown] {
-            assert_eq!(
-                page_winner(&page(2), &r, &pool(&r), intent, 5, DualMixed),
-                None
-            );
+            assert_eq!(page_winner(&page(2), &r, &pool(&r), intent, 5), None);
         }
         for correction in [false, true] {
             r[1].correction = correction;
-            assert_eq!(mixed(&r, DualMixed), Some(1));
-            assert_eq!(winner(&r, DualMixed), Some(1));
+            assert_eq!(mixed(&r), Some(1));
+            assert_eq!(winner(&r), Some(1));
         }
         for i in 0..2 {
             for text in ["你A", "你1", "你９", "你。"] {
                 let mut modified = r.clone();
                 modified[i].text = text.into();
-                assert_eq!(mixed(&modified, DualMixed), None);
+                assert_eq!(mixed(&modified), None);
             }
         }
     }
@@ -877,12 +828,8 @@ mod page_tests {
     #[test]
     fn both_endpoints_require_unprotected_whole_readings() {
         let r = &rows()[..2];
-        for intent in [
-            InputIntent::Unknown,
-            InputIntent::Mixed,
-            InputIntent::English,
-        ] {
-            assert_eq!(page_winner(&page(2), r, &pool(r), intent, 5, Dual), None);
+        for intent in [InputIntent::Unknown, InputIntent::English] {
+            assert_eq!(page_winner(&page(2), r, &pool(r), intent, 5), None);
         }
         let changes: &[fn(&mut Candidate)] = &[
             |c| c.pinned = true,
@@ -912,29 +859,16 @@ mod page_tests {
             for change in changes {
                 let mut modified = r.to_vec();
                 change(&mut modified[i]);
-                assert_eq!(winner(&modified, Dual), None);
+                assert_eq!(winner(&modified), None);
                 assert_eq!(
-                    page_winner(
-                        &page(2),
-                        &modified,
-                        &pool(&modified),
-                        InputIntent::Mixed,
-                        5,
-                        DualMixed
-                    ),
+                    page_winner(&page(2), &modified, &pool(&modified), InputIntent::Mixed, 5,),
                     None
                 );
             }
             let mut p = page(2);
             p.placements[i] = PlacementReason::Locked;
-            assert_eq!(
-                page_winner(&p, r, &pool(r), InputIntent::Mixed, 5, DualMixed),
-                None
-            );
-            assert_eq!(
-                page_winner(&p, r, &pool(r), InputIntent::Chinese, 5, Dual),
-                None
-            );
+            assert_eq!(page_winner(&p, r, &pool(r), InputIntent::Mixed, 5), None);
+            assert_eq!(page_winner(&p, r, &pool(r), InputIntent::Chinese, 5), None);
         }
     }
 }

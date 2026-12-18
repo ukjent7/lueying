@@ -1430,7 +1430,11 @@ impl ReplyVerdict {
     }
 
     /// 页代裁决为重复时,只把结论收敛为「核实已登记原批」,不放宽也不拒收。
-    pub(crate) fn with_page(self, decision: PageDecision, original_batch: Option<BatchKey>) -> Self {
+    pub(crate) fn with_page(
+        self,
+        decision: PageDecision,
+        original_batch: Option<BatchKey>,
+    ) -> Self {
         match (self, decision) {
             (Self::Accept, PageDecision::Duplicate) => Self::Duplicate { original_batch },
             (verdict, _) => verdict,
@@ -1466,10 +1470,7 @@ pub(crate) fn verify_reply(
     if local.instance != 0 && view.instance != 0 && view.instance != local.instance {
         return ReplyVerdict::Reject(RejectScope::all("会话实例代不一致"));
     }
-    if local.focus_epoch != 0
-        && view.focus_epoch != 0
-        && view.focus_epoch != local.focus_epoch
-    {
+    if local.focus_epoch != 0 && view.focus_epoch != 0 && view.focus_epoch != local.focus_epoch {
         return ReplyVerdict::Reject(RejectScope::all("焦点代不一致"));
     }
     if local.document.is_some() && !local.document_alive {
@@ -1550,14 +1551,15 @@ pub(crate) fn validate_action_table(reply: &Reply) -> ActionTableVerdict {
         if reply.highlight >= reply.candidates.len() {
             return ActionTableVerdict::Invalid("高亮越界");
         }
-        if reply.candidates.iter().any(|candidate| candidate.is_empty()) {
+        if reply
+            .candidates
+            .iter()
+            .any(|candidate| candidate.is_empty())
+        {
             return ActionTableVerdict::Invalid("空候选");
         }
     }
-    if reply.commits.is_empty()
-        && reply.preedit.is_empty()
-        && reply.candidates.is_empty()
-    {
+    if reply.commits.is_empty() && reply.preedit.is_empty() && reply.candidates.is_empty() {
         ActionTableVerdict::Empty
     } else {
         ActionTableVerdict::Complete
@@ -1729,7 +1731,9 @@ pub(crate) fn verify_edit(
             };
         }
     }
-    if !capture.allow_stale && capture.composition.is_some() && live.composition_text_ok == Some(false)
+    if !capture.allow_stale
+        && capture.composition.is_some()
+        && live.composition_text_ok == Some(false)
     {
         // 组句正文已被宿主改动:不能把旧 preedit 写回去,但已取到的 commit
         // 仍按捕获范围上屏。
@@ -1857,7 +1861,10 @@ impl UncertainBook {
         }
         while self.entries.len() >= MAX_UNCERTAIN_ENTRIES {
             let entry = self.entries.pop_front().expect("长度已检查");
-            if matches!(entry.state, UncertainState::Open | UncertainState::Resubmitted) {
+            if matches!(
+                entry.state,
+                UncertainState::Open | UncertainState::Resubmitted
+            ) {
                 self.unresolved = self.unresolved.saturating_add(1);
             }
             self.dropped = self.dropped.saturating_add(1);
@@ -1906,7 +1913,9 @@ impl UncertainBook {
                 self.resolved = self.resolved.saturating_add(1);
                 Resolution::Confirmed
             }
-            Receipt::NotApplied { document_alive: true } if entry.attempts == 0 => {
+            Receipt::NotApplied {
+                document_alive: true,
+            } if entry.attempts == 0 => {
                 if let Some(entry) = self.entries.iter_mut().find(|entry| entry.seq == seq) {
                     entry.attempts = 1;
                     entry.state = UncertainState::Resubmitted;
@@ -1936,7 +1945,10 @@ impl UncertainBook {
     /// 补交后收到可核实回包:标记已解决,不产生旧代学习。
     pub(crate) fn confirm(&mut self, seq: u64) {
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.seq == seq)
-            && matches!(entry.state, UncertainState::Open | UncertainState::Resubmitted)
+            && matches!(
+                entry.state,
+                UncertainState::Open | UncertainState::Resubmitted
+            )
         {
             entry.state = UncertainState::Resolved;
             self.resolved = self.resolved.saturating_add(1);
@@ -1946,7 +1958,10 @@ impl UncertainBook {
     /// 补交后仍无可核实回包:计入失败分母。
     pub(crate) fn fail(&mut self, seq: u64) {
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.seq == seq)
-            && matches!(entry.state, UncertainState::Open | UncertainState::Resubmitted)
+            && matches!(
+                entry.state,
+                UncertainState::Open | UncertainState::Resubmitted
+            )
         {
             entry.state = UncertainState::Unresolved;
             self.unresolved = self.unresolved.saturating_add(1);
@@ -1956,7 +1971,10 @@ impl UncertainBook {
     /// 补交不可行/失败:把仍未决的条目计入失败分母。
     pub(crate) fn unresolve(&mut self, seq: u64, _reason: &'static str) {
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.seq == seq)
-            && matches!(entry.state, UncertainState::Open | UncertainState::Resubmitted)
+            && matches!(
+                entry.state,
+                UncertainState::Open | UncertainState::Resubmitted
+            )
         {
             entry.state = UncertainState::Unresolved;
             self.unresolved = self.unresolved.saturating_add(1);
@@ -1965,16 +1983,22 @@ impl UncertainBook {
 
     /// 是否必须阻断宿主放行:还有未决/未核实的原请求。
     pub(crate) fn blocking(&self) -> bool {
-        self.entries
-            .iter()
-            .any(|entry| matches!(entry.state, UncertainState::Open | UncertainState::Resubmitted))
+        self.entries.iter().any(|entry| {
+            matches!(
+                entry.state,
+                UncertainState::Open | UncertainState::Resubmitted
+            )
+        })
     }
 
     /// 焦点/文档切换:旧文档的未决请求一律计入失败分母,不再阻断新文档。
     pub(crate) fn abandon(&mut self, _reason: &'static str) -> usize {
         let mut abandoned = 0;
         for entry in &mut self.entries {
-            if matches!(entry.state, UncertainState::Open | UncertainState::Resubmitted) {
+            if matches!(
+                entry.state,
+                UncertainState::Open | UncertainState::Resubmitted
+            ) {
                 entry.state = UncertainState::Unresolved;
                 self.unresolved = self.unresolved.saturating_add(1);
                 abandoned += 1;
@@ -1993,7 +2017,12 @@ impl UncertainBook {
     }
 
     pub(crate) fn counters(&self) -> (u64, u64, u64, u64) {
-        (self.resolved, self.unresolved, self.resubmitted, self.dropped)
+        (
+            self.resolved,
+            self.unresolved,
+            self.resubmitted,
+            self.dropped,
+        )
     }
 }
 
@@ -2600,9 +2629,7 @@ mod tests {
         );
         // 判旧的批次永远不再重试。
         let stale_parts = [part(4, 2, "旧", 0)];
-        let token = observe(&mut ledger, 5, &stale_parts, "旧")
-            .token
-            .unwrap();
+        let token = observe(&mut ledger, 5, &stale_parts, "旧").token.unwrap();
         ledger.complete(token, WriteExecution::Stale);
         assert_eq!(ledger.claim(token), Claim::Rejected);
         assert_eq!(
@@ -3125,7 +3152,14 @@ mod tests {
         let base = reply_view();
         let good = ticket(CallbackKind::Key, 3, 10);
         assert_eq!(
-            verify_reply(&good, 10, 9, &local_view(), &base, ActionTableVerdict::Complete),
+            verify_reply(
+                &good,
+                10,
+                9,
+                &local_view(),
+                &base,
+                ActionTableVerdict::Complete
+            ),
             ReplyVerdict::Accept
         );
         // 连接代不一致。
@@ -3186,7 +3220,9 @@ mod tests {
             &base,
             ActionTableVerdict::Complete,
         );
-        assert!(matches!(verdict, ReplyVerdict::Reject(scope) if scope.ui && scope.preedit && scope.commits));
+        assert!(
+            matches!(verdict, ReplyVerdict::Reject(scope) if scope.ui && scope.preedit && scope.commits)
+        );
         let mut private = local_view();
         private.privacy = lueying_protocol::WirePrivacyState::Private;
         assert!(matches!(
@@ -3387,14 +3423,25 @@ mod tests {
         let mut book = UncertainBook::default();
         assert!(book.note(10, 2, 5, 100, CallbackKind::Sync));
         assert!(book.blocking());
-        assert_eq!(book.settle(10, Receipt::Applied, 2, 5, true), Resolution::Confirmed);
+        assert_eq!(
+            book.settle(10, Receipt::Applied, 2, 5, true),
+            Resolution::Confirmed
+        );
         assert_eq!(book.counters(), (1, 0, 0, 0));
         assert!(!book.blocking());
 
         assert!(book.note(11, 2, 5, 100, CallbackKind::Sync));
         // 确认未应用 + 原文档仍活:允许补交一次。
         assert_eq!(
-            book.settle(11, Receipt::NotApplied { document_alive: true }, 2, 5, true),
+            book.settle(
+                11,
+                Receipt::NotApplied {
+                    document_alive: true
+                },
+                2,
+                5,
+                true
+            ),
             Resolution::Resubmitted
         );
         assert!(book.blocking());
@@ -3407,7 +3454,10 @@ mod tests {
             book.settle(12, Receipt::SubmittedUnknown, 2, 5, true),
             Resolution::Unresolved("无可核实回执")
         );
-        assert_eq!(book.settle(12, Receipt::Applied, 2, 5, true), Resolution::AlreadySettled);
+        assert_eq!(
+            book.settle(12, Receipt::Applied, 2, 5, true),
+            Resolution::AlreadySettled
+        );
         assert_eq!(book.counters(), (2, 1, 1, 0));
 
         // 无证据/旧代/文档失效都留失败分母,绝不报成功。
@@ -3423,14 +3473,30 @@ mod tests {
         );
         assert!(book.note(15, 2, 5, 100, CallbackKind::Sync));
         assert_eq!(
-            book.settle(15, Receipt::NotApplied { document_alive: true }, 2, 5, false),
+            book.settle(
+                15,
+                Receipt::NotApplied {
+                    document_alive: true
+                },
+                2,
+                5,
+                false
+            ),
             Resolution::Unresolved("原文档已失效")
         );
         assert_eq!(book.counters().1, 4);
         // 补交只能一次:第二次 NotApplied 直接失败。
         assert!(book.note(16, 2, 5, 100, CallbackKind::Sync));
         assert_eq!(
-            book.settle(16, Receipt::NotApplied { document_alive: true }, 2, 5, true),
+            book.settle(
+                16,
+                Receipt::NotApplied {
+                    document_alive: true
+                },
+                2,
+                5,
+                true
+            ),
             Resolution::Resubmitted
         );
         assert_eq!(book.abandon("focus"), 1);
@@ -3536,7 +3602,10 @@ mod tests {
         assert_eq!(seal.observe(page(&page_split, 2)), PageDecision::Reorder);
         let observed = ledger_observe(&mut ledger, 3, &whole, "你好");
         let token = observed.token.unwrap();
-        record(ledger.complete(token, WriteExecution::Complete), &mut applied);
+        record(
+            ledger.complete(token, WriteExecution::Complete),
+            &mut applied,
+        );
         applied_batches += 1;
         let observed = ledger_observe(&mut ledger, 4, &split, "你好");
         let token = observed.token.unwrap();
@@ -3579,7 +3648,10 @@ mod tests {
             let observed = ledger_observe(&mut ledger, id, &parts, text);
             assert_eq!(observed.gate, BatchGate::New);
             let token = observed.token.unwrap();
-            record(ledger.complete(token, WriteExecution::Complete), &mut applied);
+            record(
+                ledger.complete(token, WriteExecution::Complete),
+                &mut applied,
+            );
             applied_batches += 1;
         }
 
@@ -3587,7 +3659,11 @@ mod tests {
         let parts_cancel = [part(34, 1, "晚", 0)];
         let observed = ledger_observe(&mut ledger, 8, &parts_cancel, "晚");
         let old_token = observed.token.unwrap();
-        assert!(ledger.complete(old_token, WriteExecution::Cancelled).is_some());
+        assert!(
+            ledger
+                .complete(old_token, WriteExecution::Cancelled)
+                .is_some()
+        );
         assert_eq!(ledger.claim(old_token), Claim::Unknown);
         let retry = ledger_observe(&mut ledger, 8, &parts_cancel, "晚");
         assert_eq!(retry.gate, BatchGate::Retry);
@@ -3598,7 +3674,11 @@ mod tests {
             ledger.complete(new_token, WriteExecution::Complete),
             &mut applied,
         );
-        assert!(ledger.complete(old_token, WriteExecution::Complete).is_none());
+        assert!(
+            ledger
+                .complete(old_token, WriteExecution::Complete)
+                .is_none()
+        );
         applied_batches += 1;
 
         // 6) 编辑拒绝再试:失败(零写)可重试;部分/不明绝不整批重写。
@@ -3609,7 +3689,10 @@ mod tests {
         let retry = ledger_observe(&mut ledger, 9, &parts_retry, "重");
         assert_eq!(retry.gate, BatchGate::Retry);
         let token = retry.token.unwrap();
-        record(ledger.complete(token, WriteExecution::Complete), &mut applied);
+        record(
+            ledger.complete(token, WriteExecution::Complete),
+            &mut applied,
+        );
         applied_batches += 1;
         let parts_half = [part(36, 1, "半", 0), part(36, 2, "截", 1)];
         let observed = ledger_observe(&mut ledger, 10, &parts_half, "半截");
@@ -3676,5 +3759,4 @@ mod tests {
         assert_eq!(ledger_applied, 7);
         assert!(ledger_rejected >= 3);
     }
-
 }

@@ -245,23 +245,16 @@ fn seal_after_rerank(state: &State, session: u64, s: &Session, reranked: bool) -
     Some(incarnation)
 }
 
-/// 锁外两段式封页的唯一入口:`prepare` → 释放会话锁 → `run_prepared`。
-///
-/// 仅显式启用的宿主允许向同一个封页事务提交增强。
+/// 锁外两段式封页的唯一入口:`prepare` → 释放会话锁 → `run_worker`。
 fn seal_prepared_page(state: &State, handle: &Arc<SessionHandle>, instance: u64) {
-    use crate::sync_rerank::{self, EnhanceMode, Stage};
+    use crate::sync_rerank::{self, Stage};
     let freeze = Stage::Freeze.start();
     let result = handle.prepare(state, instance, CapabilitySet::BASIC_INPUT);
     drop(freeze);
     match result {
-        Ok(prepared) => match EnhanceMode::host() {
-            EnhanceMode::Base => {
-                sync_rerank::run_prepared(state, prepared, None);
-            }
-            mode => {
-                sync_rerank::run_worker(state, handle, prepared, mode);
-            }
-        },
+        Ok(prepared) => {
+            sync_rerank::run_worker(state, handle, prepared);
+        }
         Err(rejection) => {
             // 旧页/旧槽/旧代:一个字节都不落地,只记匿名原因。
             println!("封页拒绝({}): 会话实例={instance}", rejection.label());
@@ -866,7 +859,7 @@ fn dispatch_inner(
             });
             let (mut reply, seal) = reply;
             if let Some(instance) = seal {
-                // 会话锁已经释放:prepare → run_prepared → 已封页回包。
+                // 会话锁已经释放:prepare → run_worker → 已封页回包。
                 seal_prepared_page(state, &handle, instance);
                 fill_sealed_reply(state, &handle, instance, &mut reply);
             }

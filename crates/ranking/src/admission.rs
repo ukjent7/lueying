@@ -1395,27 +1395,17 @@ impl AdmissionConfig {
     }
 }
 
-/// W2 固定预算实验。显式传臂可在同一进程配对回放,不改环境或 H 策略。
+/// 生产固定使用 Round2Rank，其他策略仅供离线配对回放和安全回退。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum AdmissionArm {
-    #[default]
     Off,
     LeadThird,
     LeadHalf,
+    #[default]
     Round2Rank,
 }
 
 impl AdmissionArm {
-    /// 读取 `LUEYING_W2_ADMIT_ARM`。未设置启用 Round2Rank。off、非 Unicode 或未知值均走父策略。
-    pub fn from_env() -> Self {
-        match std::env::var("LUEYING_W2_ADMIT_ARM").as_deref() {
-            Ok("lead_third") => Self::LeadThird,
-            Ok("lead_half") => Self::LeadHalf,
-            Ok("round2_rank") | Err(std::env::VarError::NotPresent) => Self::Round2Rank,
-            _ => Self::Off,
-        }
-    }
-
     fn leading(self, config: AdmissionConfig, original: usize) -> usize {
         let share = match self {
             Self::LeadThird => config.max_candidates / 3,
@@ -1937,12 +1927,12 @@ where
         base_scores,
         budget,
         config,
-        AdmissionArm::from_env(),
+        AdmissionArm::Round2Rank,
         cancelled,
     )
 }
 
-/// 显式选择实验臂,忽略环境变量。无取消探针时传入 `|| false`。
+/// 离线回放时显式选择准入策略。无取消探针时传入 `|| false`。
 pub fn admit_with_arm(
     pool: &CandidatePool,
     base_scores: &[(CandidateId, f64)],
@@ -1951,11 +1941,30 @@ pub fn admit_with_arm(
     arm: AdmissionArm,
     cancelled: impl FnMut() -> bool,
 ) -> AdmissionPlan {
-    admit_with_boundary(pool, base_scores, budget, config, arm, [None; 2], cancelled)
+    admit_plan(pool, base_scores, budget, config, arm, [None; 2], cancelled)
 }
 
 /// 已发布基页第 5、4 位的原池 ID。三档共享，不从基础分排名猜测发布位置。
 pub fn admit_with_boundary(
+    pool: &CandidatePool,
+    base_scores: &[(CandidateId, f64)],
+    budget: &ScoreBudget,
+    config: AdmissionConfig,
+    boundary: [Option<CandidateId>; 2],
+    cancelled: impl FnMut() -> bool,
+) -> AdmissionPlan {
+    admit_plan(
+        pool,
+        base_scores,
+        budget,
+        config,
+        AdmissionArm::Round2Rank,
+        boundary,
+        cancelled,
+    )
+}
+
+fn admit_plan(
     pool: &CandidatePool,
     base_scores: &[(CandidateId, f64)],
     budget: &ScoreBudget,
@@ -2020,12 +2029,12 @@ pub fn admit_with_traced(
         base_scores,
         budget,
         config,
-        AdmissionArm::from_env(),
+        AdmissionArm::Round2Rank,
         options,
     )
 }
 
-/// 显式选择实验臂并生成逐候选账目,忽略环境变量。
+/// 离线回放时显式选择准入策略并生成逐候选账目。
 pub fn admit_with_arm_traced(
     pool: &CandidatePool,
     base_scores: &[(CandidateId, f64)],
@@ -6119,16 +6128,10 @@ mod tests {
     }
 
     #[test]
-    fn w2_environment_routes_both_entry_points() {
-        let expected = match std::env::var("LUEYING_W2_ADMIT_ARM").as_deref() {
-            Ok("lead_third") => AdmissionArm::LeadThird,
-            Ok("lead_half") => AdmissionArm::LeadHalf,
-            Ok("round2_rank") | Err(std::env::VarError::NotPresent) => AdmissionArm::Round2Rank,
-            _ => AdmissionArm::Off,
-        };
+    fn both_entry_points_use_round2_rank() {
         let pool = w2_pool(4);
         let budget = narrow_budget(20);
-        let explicit = w2_run(&pool, &budget, expected);
+        let explicit = w2_run(&pool, &budget, AdmissionArm::Round2Rank);
         let scores = scores(&pool);
         assert_eq!(&admit_candidates(&pool, &scores, &budget), explicit.plan());
         assert_eq!(
@@ -6171,7 +6174,6 @@ mod tests {
                     &scores(&pool),
                     &budget,
                     AdmissionConfig::default(),
-                    AdmissionArm::Round2Rank,
                     ids.map(|id| Some(CandidateId(id))),
                     || false,
                 )

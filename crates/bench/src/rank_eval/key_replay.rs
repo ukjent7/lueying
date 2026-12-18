@@ -61,7 +61,12 @@ const BASE_PHASE_NAMES: [&str; 6] = [
 
 /// `perf::Snapshot::gain_phase_ns` 的下标名,与字段注释同序。
 #[cfg(feature = "perf-metrics")]
-const GAIN_PHASE_NAMES: [&str; 4] = ["batch_fill", "prepare_left", "prepare_pairs", "assemble_loop"];
+const GAIN_PHASE_NAMES: [&str; 4] = [
+    "batch_fill",
+    "prepare_left",
+    "prepare_pairs",
+    "assemble_loop",
+];
 
 /// 生产默认绝对截止线:12ms,来源是
 /// `platforms/windows/server/src/sync_rerank.rs` 的
@@ -930,7 +935,11 @@ mod tests {
         assert_numeric_leaves(&value, "base_profile");
 
         for name in STAGE_NAMES {
-            assert_eq!(value["stage_ns"][name], json!(7), "阶段名必须按 STAGE_NAMES");
+            assert_eq!(
+                value["stage_ns"][name],
+                json!(7),
+                "阶段名必须按 STAGE_NAMES"
+            );
         }
         assert_eq!(
             value["stage_ns"].as_object().map(|map| map.len()),

@@ -542,29 +542,14 @@ mod tests {
                     for word_chars in [1usize, 2, 8] {
                         for lexical in [-1.5, 0., 0.75] {
                             let h = history(single_word);
-                            let delta = language.assemble_total_delta(
-                                &h,
-                                word_chars,
-                                lexical,
-                                complete,
-                                sample,
-                            );
+                            let delta = language
+                                .assemble_total_delta(&h, word_chars, lexical, complete, sample);
                             assert!(delta <= 1e-6, "分差超限 {delta}");
                             assert_eq!(delta, 0.0, "标量快路必须与完整组装逐位相同");
-                            let full = language.assemble_evidence(
-                                &h,
-                                word_chars,
-                                lexical,
-                                complete,
-                                sample,
-                            );
-                            let again = language.assemble_evidence(
-                                &h,
-                                word_chars,
-                                lexical,
-                                complete,
-                                sample,
-                            );
+                            let full = language
+                                .assemble_evidence(&h, word_chars, lexical, complete, sample);
+                            let again = language
+                                .assemble_evidence(&h, word_chars, lexical, complete, sample);
                             assert_eq!(full.max_abs_diff(&again), 0.0);
                         }
                     }

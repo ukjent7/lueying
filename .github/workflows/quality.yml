@@ -88,7 +88,11 @@ jobs:
         id: rerank-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: data/rerank
+          path: |
+            data/rerank
+            data/rank-fusion-v1.bin
+            data/rank-calibration-v1.bin
+            data/rank-fast-v1.bin
           key: rerank-${{ hashFiles('tools/fetch_rerank.sh') }}
       - name: 下载神经重排模型
         if: steps.rerank-cache.outputs.cache-hit != 'true'
@@ -172,7 +176,11 @@ jobs:
         id: rerank-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: data/rerank
+          path: |
+            data/rerank
+            data/rank-fusion-v1.bin
+            data/rank-calibration-v1.bin
+            data/rank-fast-v1.bin
           key: rerank-${{ hashFiles('tools/fetch_rerank.sh') }}
       - name: 下载神经重排模型
         if: steps.rerank-cache.outputs.cache-hit != 'true'

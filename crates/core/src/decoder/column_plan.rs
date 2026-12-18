@@ -254,7 +254,11 @@ impl ColumnPlan {
         if self.state_fail[0] != 0 || self.state_backoff_q[0] != 0 {
             return Err("ROOT 的回退必须指向自己且权重为零");
         }
-        if self.state_fail.iter().any(|&fail| usize::from(fail) >= states) {
+        if self
+            .state_fail
+            .iter()
+            .any(|&fail| usize::from(fail) >= states)
+        {
             return Err("fail 下标越界");
         }
         if self.previous_pair_seeds.first() != Some(&PairSeed::EMPTY) {

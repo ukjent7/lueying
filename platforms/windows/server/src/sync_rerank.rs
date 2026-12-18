@@ -5,32 +5,6 @@ use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum EnhanceMode {
-    Base,
-    Static,
-    Predict,
-}
-impl EnhanceMode {
-    pub(crate) fn parse(value: Option<&str>) -> Self {
-        match value {
-            Some("static") => Self::Static,
-            None | Some("predict") => Self::Predict,
-            _ => Self::Base,
-        }
-    }
-    #[cfg(windows)]
-    pub(crate) fn host() -> Self {
-        #[cfg(all(test, debug_assertions))]
-        if let Some(mode) = TEST_MODE.get() {
-            return mode;
-        }
-        static MODE: OnceLock<EnhanceMode> = OnceLock::new();
-        *MODE
-            .get_or_init(|| Self::parse(std::env::var("LUEYING_W3_SERVER_ENHANCE").ok().as_deref()))
-    }
-}
-
 #[cfg(windows)]
 #[derive(Clone, Copy)]
 pub(crate) enum Stage {
@@ -54,8 +28,8 @@ static ELAPSED: [(AtomicU64, AtomicU64); Stage::Reply as usize + 1] =
 pub(crate) struct Timer(Stage, Instant);
 #[cfg(windows)]
 impl Stage {
-    pub(crate) fn start(self) -> Option<Timer> {
-        (EnhanceMode::host() != EnhanceMode::Base).then(|| Timer(self, Instant::now()))
+    pub(crate) fn start(self) -> Timer {
+        Timer(self, Instant::now())
     }
     /// 匿名诊断只读累计次数与总纳秒。
     #[allow(dead_code)]
@@ -77,11 +51,6 @@ impl Drop for Timer {
     fn drop(&mut self) {
         self.0.record(self.1);
     }
-}
-
-#[cfg(all(windows, test, debug_assertions))]
-thread_local! {
-    pub(crate) static TEST_MODE: Cell<Option<EnhanceMode>> = const { Cell::new(None) };
 }
 
 #[cfg(all(windows, test, debug_assertions))]
@@ -1202,7 +1171,6 @@ pub(crate) fn request_start() -> RequestStart {
 impl Drop for RequestStart {
     fn drop(&mut self) {
         if self.0.is_none()
-            && EnhanceMode::host() != EnhanceMode::Base
             && let Some(start) = REQUEST_START.get()
         {
             Stage::Reply.record(start);
@@ -1918,18 +1886,12 @@ fn prepared_score_request(
     ceiling: ScoreBudget,
     score_deadline: Instant,
     cancel: &CancelToken,
-    mode: EnhanceMode,
 ) -> Option<ScoreRequest> {
     use lueying_ranking::policy::{WarmTier, predict_warm_tier};
     let frame = frozen.frame();
     let cfg = CostBudgetConfig::production_ar();
-    use lueying_ranking::admission::{AdmissionArm, AdmissionConfig, admit_with_boundary};
-    let arm = AdmissionArm::from_env();
-    let boundary = if arm == AdmissionArm::Round2Rank {
-        base.map_or([None; 2], |page| frame.base_boundary(page))
-    } else {
-        [None; 2]
-    };
+    use lueying_ranking::admission::{AdmissionConfig, admit_with_boundary};
+    let boundary = base.map_or([None; 2], |page| frame.base_boundary(page));
     let mut plans = [None, None, None];
     let mut costs = [WarmTier {
         trie_nodes: 0,
@@ -1952,7 +1914,6 @@ fn prepared_score_request(
             &frame.base_scores,
             &budget,
             AdmissionConfig::default(),
-            arm,
             boundary,
             || cancel.is_cancelled() || now() >= score_deadline,
         );
@@ -1966,9 +1927,6 @@ fn prepared_score_request(
             };
             plans[i] = Some((budget, plan));
         }
-        if mode != EnhanceMode::Predict {
-            break;
-        }
     }
     let window = remaining_us(score_deadline);
     let cap = budget_for_cost_remaining_us(window + cfg.fusion_reserve_us, &cfg)?;
@@ -1980,11 +1938,7 @@ fn prepared_score_request(
             costs[i].candidates = 0;
         }
     }
-    let index = if mode == EnhanceMode::Predict {
-        predict_warm_tier(&costs, window)?
-    } else {
-        costs.iter().position(|c| c.candidates > 0)?
-    };
+    let index = predict_warm_tier(&costs, window)?;
     let (mut budget, plan) = plans[index].take()?;
     budget.remaining_us = cap.remaining_us;
     let candidates: Vec<ScoreCandidate> = plan
@@ -2131,9 +2085,7 @@ fn finish_prepared(
     };
     let _fallback = (!enhanced_requested).then(|| Stage::Fallback.start());
     let mut finished = prepared.finish(state, selected, Arc::clone(&expected), reply);
-    if EnhanceMode::host() != EnhanceMode::Base
-        && let Some(start) = REQUEST_START.get()
-    {
+    if let Some(start) = REQUEST_START.get() {
         Stage::Seal.record(start);
     }
     let installed = finished.installed;
@@ -2219,7 +2171,6 @@ pub(crate) fn run_worker(
     state: &State,
     handle: &Arc<crate::imp::SessionHandle>,
     prepared: PreparedRequest,
-    mode: EnhanceMode,
 ) -> PreparedRun {
     let token = prepared.token();
     let g = token.generations();
@@ -2248,10 +2199,7 @@ pub(crate) fn run_worker(
     };
     let snapshot = (|| {
         let frozen = prepared.frozen()?.clone();
-        if mode == EnhanceMode::Base
-            || frozen.frame().context.private
-            || REQUEST_START.get().is_none()
-        {
+        if frozen.frame().context.private || REQUEST_START.get().is_none() {
             return None;
         }
         let guard = state
@@ -2378,7 +2326,7 @@ pub(crate) fn run_worker(
         fusion.fast_scores(&frozen.frame(), &state.rank_fusion)
     };
     let scorer = tx.map(|_| &mut adapter as &mut dyn PreparedScorer);
-    run_prepared_mode(state, prepared, scorer, mode, authorized, fast)
+    run_prepared_with_fallback(state, prepared, scorer, authorized, fast)
 }
 
 /// R19S 唯一锁外入口:消费 R15G 的 [`PreparedRequest`],在会话锁外等待与
@@ -2395,22 +2343,14 @@ pub(crate) fn run_prepared(
     prepared: PreparedRequest,
     scorer: Option<&mut dyn PreparedScorer>,
 ) -> PreparedRun {
-    run_prepared_mode(
-        state,
-        prepared,
-        scorer,
-        EnhanceMode::Base,
-        || true,
-        |_, _| None,
-    )
+    run_prepared_with_fallback(state, prepared, scorer, || true, |_, _| None)
 }
 
 #[cfg(windows)]
-fn run_prepared_mode(
+fn run_prepared_with_fallback(
     state: &State,
     prepared: PreparedRequest,
     mut scorer: Option<&mut dyn PreparedScorer>,
-    mode: EnhanceMode,
     authorized: impl FnOnce() -> bool,
     fast: impl FnOnce(bool, &CancelToken) -> Option<Vec<(CandidateId, f64)>>,
 ) -> PreparedRun {
@@ -2466,14 +2406,7 @@ fn run_prepared_mode(
                 if now() > score_deadline {
                     state.ranking_metrics.skipped_budget();
                 } else if let Some(request) = catch_unwind(AssertUnwindSafe(|| {
-                    prepared_score_request(
-                        frozen,
-                        prepared.base(),
-                        budget,
-                        score_deadline,
-                        &cancel,
-                        mode,
-                    )
+                    prepared_score_request(frozen, prepared.base(), budget, score_deadline, &cancel)
                 }))
                 .unwrap_or_else(|_| {
                     PreparedAudit::bump(&PREPARED_AUDIT.panics);
@@ -2485,25 +2418,16 @@ fn run_prepared_mode(
                     let result = catch_unwind(AssertUnwindSafe(|| scorer.score(&request, &cancel)));
                     match result {
                         Ok(Some(scored)) if !scored.is_empty() => {
-                            if mode == EnhanceMode::Base {
-                                state.ranking_metrics.submitted();
-                                state.ranking_metrics.completed();
-                            }
                             // Worker 模式的 recv_deadline 已验证原始回包时刻，融合可以使用预留。
-                            run.score_on_time =
-                                mode != EnhanceMode::Base || now() <= score_deadline;
-                            if run.score_on_time && !cancel.is_cancelled() {
+                            run.score_on_time = true;
+                            if !cancel.is_cancelled() {
                                 scores = Some(scored);
-                            } else if cancel.is_cancelled() {
+                            } else {
                                 PreparedAudit::bump(&PREPARED_AUDIT.cancelled);
                                 fallback = SealFallback::Cancelled;
                             }
                         }
                         Ok(_) => {
-                            if mode == EnhanceMode::Base {
-                                state.ranking_metrics.submitted();
-                                state.ranking_metrics.completed();
-                            }
                             if cancel.is_cancelled() {
                                 PreparedAudit::bump(&PREPARED_AUDIT.cancelled);
                                 fallback = SealFallback::Cancelled;
@@ -2511,7 +2435,6 @@ fn run_prepared_mode(
                         }
                         Err(_) => {
                             // 评分内核 panic:没有写入引擎,仍然只封基础页。
-                            // Worker 模式的 recv_deadline 已验证原始回包时刻，融合可以使用预留。
                             run.score_on_time = false;
                             PreparedAudit::bump(&PREPARED_AUDIT.panics);
                             fallback = SealFallback::DraftPanicked;
@@ -2528,8 +2451,7 @@ fn run_prepared_mode(
     }
 
     // 不延长绝对截止线，最终仍由 finish_prepared 决定是否只能封基页。
-    if mode != EnhanceMode::Base
-        && scores.is_none()
+    if scores.is_none()
         && frozen.is_some()
         && fallback == SealFallback::NoDraft
         && !cancel.is_cancelled()
@@ -3267,27 +3189,25 @@ mod tests {
         let _clock = FrozenClock::at(start);
         let ceiling =
             budget_for_cost_remaining_us(12000, &CostBudgetConfig::production_ar()).unwrap();
-        let plan = |us, mode| {
+        let plan = |us| {
             prepared_score_request(
                 frozen,
                 prepared.base(),
                 ceiling,
                 start + Duration::from_micros(us),
                 prepared.cancel(),
-                mode,
             )
         };
         for (window, cap, nodes) in [(10000, 32, 512), (5999, 20, 256), (2999, 12, 128)] {
-            let req = plan(window, EnhanceMode::Predict).unwrap();
+            let req = plan(window).unwrap();
             assert_eq!(req.budget.max_candidates, cap);
             assert_eq!(req.budget.max_trie_nodes, nodes);
             assert_eq!(req.budget.allow_right_context, cap == 32);
             assert_eq!(req.budget.remaining_us as u64, window);
         }
-        assert!(plan(1499, EnhanceMode::Predict).is_none());
-        assert!(plan(2999, EnhanceMode::Static).is_none());
+        assert!(plan(1499).is_none());
         prepared.cancel().cancel();
-        assert!(plan(10000, EnhanceMode::Predict).is_none());
+        assert!(plan(10000).is_none());
     }
 
     fn favor_nie(request: &ScoreRequest) -> Option<Vec<(CandidateId, f64)>> {

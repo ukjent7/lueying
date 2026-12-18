@@ -309,7 +309,9 @@ impl ColumnStamp {
             if ordered_sources.iter().any(|(at, _)| *at == start) {
                 continue;
             }
-            let generation = columns.get(node.start).map_or(0, |column| column.generation);
+            let generation = columns
+                .get(node.start)
+                .map_or(0, |column| column.generation);
             ordered_sources.push((start, generation));
         }
         let pass_gen = if end > 0 && raw.as_bytes()[end - 1] == b'\'' {
@@ -1034,9 +1036,7 @@ fn enumerate_sliced<'d>(
             continue;
         }
         let (first_end, floor) = match previous_slice {
-            Some(old) if old.cut_at.is_none() && old.floor <= stable_end => {
-                (stable_end, old.floor)
-            }
+            Some(old) if old.cut_at.is_none() && old.floor <= stable_end => (stable_end, old.floor),
             _ => (0, 0),
         };
         if let Some(slice) = previous_slice {
@@ -1051,9 +1051,7 @@ fn enumerate_sliced<'d>(
     }
     // 列从哪个终点起可能变:安全上界之前只有脏根碰得到,截断/全冷时调用方要 0。
     let from = dirty_from.min(rebuild_floor);
-    let mut found: Vec<Vec<Node>> = std::iter::repeat_with(Vec::new)
-        .take(len + 1)
-        .collect();
+    let mut found: Vec<Vec<Node>> = std::iter::repeat_with(Vec::new).take(len + 1).collect();
     let mut walker = Walker {
         lexicon,
         user,
@@ -1107,7 +1105,8 @@ fn enumerate_sliced<'d>(
                     if *end >= from
                         && let Some(slot) = rows.get_mut(*end)
                     {
-                        slot.get_or_insert_with(Vec::new).extend(row.iter().cloned());
+                        slot.get_or_insert_with(Vec::new)
+                            .extend(row.iter().cloned());
                     }
                 }
                 #[cfg(feature = "perf-metrics")]
@@ -1180,7 +1179,8 @@ fn enumerate_sliced<'d>(
                     if *end >= from
                         && let Some(slot) = rows.get_mut(*end)
                     {
-                        slot.get_or_insert_with(Vec::new).extend(row.iter().cloned());
+                        slot.get_or_insert_with(Vec::new)
+                            .extend(row.iter().cloned());
                     }
                     slice_rows.push((*end, Arc::clone(row)));
                 } else {
@@ -1190,7 +1190,8 @@ fn enumerate_sliced<'d>(
         }
         for (end, row) in &slice_rows[..fresh_rows] {
             if let Some(slot) = rows.get_mut(*end) {
-                slot.get_or_insert_with(Vec::new).extend(row.iter().cloned());
+                slot.get_or_insert_with(Vec::new)
+                    .extend(row.iter().cloned());
             }
             if *end >= run_first_end {
                 mark_dirty(&mut dirty_end, *end);
@@ -1211,13 +1212,18 @@ fn enumerate_sliced<'d>(
     }
     roots.next_generation = next_generation;
     // 截断只让被截断的那几根下键重跑:快照与其余切片照样发布。
-    roots.publish(edges, finish, bounds, raw, slices, reused_slices, dirty_roots);
+    roots.publish(
+        edges,
+        finish,
+        bounds,
+        raw,
+        slices,
+        reused_slices,
+        dirty_roots,
+    );
     roots.trim(budget);
     debug_assert!(roots.skipped <= roots.slices.len());
-    let dirty_from = dirty_end
-        .iter()
-        .position(|flag| *flag)
-        .unwrap_or(len + 1);
+    let dirty_from = dirty_end.iter().position(|flag| *flag).unwrap_or(len + 1);
     #[cfg(feature = "perf-metrics")]
     {
         let (root_count, skipped_count) = finish.iter().take(len).enumerate().fold(
@@ -3266,7 +3272,8 @@ mod tests {
         let root = make("花园");
         let mut full = make("花园");
         Arc::get_mut(&mut Arc::get_mut(&mut full).unwrap().reading)
-            .unwrap().fully_spelled = true;
+            .unwrap()
+            .fully_spelled = true;
         let mut local = vec![root.clone(), full, make("花"), make("园花")];
         frontier::apply_repeats(&mut local, "花园，花园");
         assert_eq!(root.lexical, -14.);
@@ -3989,13 +3996,17 @@ mod tests {
 
     /// 整表根级计数:整根跳过、整根重跑、截断重跑的字节。
     fn slice_census(engine: &Engine) -> (u64, u64, u64) {
-        engine.charts.charts.iter().fold((0, 0, 0), |(reused, ran, cut), chart| {
-            (
-                reused + chart.sliced_reused_roots,
-                ran + chart.sliced_ran_roots,
-                cut + chart.sliced_cut_roots,
-            )
-        })
+        engine
+            .charts
+            .charts
+            .iter()
+            .fold((0, 0, 0), |(reused, ran, cut), chart| {
+                (
+                    reused + chart.sliced_reused_roots,
+                    ran + chart.sliced_ran_roots,
+                    cut + chart.sliced_cut_roots,
+                )
+            })
     }
 
     /// 与「同一最终输入 + 同一上文」的冷引擎逐位比对。
@@ -4129,8 +4140,8 @@ mod tests {
         use crate::{ContextSide, SurroundingContext};
         let dict = truncated_chart_dict();
         let (gram, dir) = last_cache_gram();
-        let mut warm = Engine::new(Arc::clone(&dict), crate::Config::default())
-            .with_gram(Arc::clone(&gram));
+        let mut warm =
+            Engine::new(Arc::clone(&dict), crate::Config::default()).with_gram(Arc::clone(&gram));
         warm.set_learning(false);
         warm.set_context("今天");
         for ch in "nihaoshijie".chars() {
@@ -4213,7 +4224,11 @@ mod tests {
             let text = warm.candidates_detailed()[slot].text.clone();
             if warm.candidates_detailed()[slot].full {
                 let events = warm.pick(slot);
-                assert!(events.iter().any(|event| matches!(event, crate::Event::Commit(t) if *t == text)));
+                assert!(
+                    events
+                        .iter()
+                        .any(|event| matches!(event, crate::Event::Commit(t) if *t == text))
+                );
                 picked = true;
                 break;
             }
@@ -4235,8 +4250,8 @@ mod tests {
             return;
         };
         let raw = "zhuangshuangchuang";
-        let mut warm = Engine::new(Arc::clone(&dict), crate::Config::default())
-            .with_gram(Arc::clone(&gram));
+        let mut warm =
+            Engine::new(Arc::clone(&dict), crate::Config::default()).with_gram(Arc::clone(&gram));
         warm.set_learning(false);
         for ch in raw.chars() {
             assert!(warm.process(crate::Key::Letter(ch)).is_empty());
@@ -4533,7 +4548,11 @@ mod tests {
         let last = last_column_snapshot(&engine, "nihaoshi");
         assert_eq!(last.column.stamp.width, FINAL_BEAM_WIDTH);
         let chart = chart_for(&engine, "nihaoshi");
-        assert!(chart.columns[1..].iter().all(|column| column.beam.len() <= 2 * BEAM));
+        assert!(
+            chart.columns[1..]
+                .iter()
+                .all(|column| column.beam.len() <= 2 * BEAM)
+        );
         assert!(last.column.beam.len() <= 2 * FINAL_BEAM_WIDTH);
     }
 
@@ -4585,7 +4604,9 @@ mod tests {
         let width = chart_for(&warm, "nihaoshijie").columns[end].stamp.width;
         assert_eq!(width, BEAM);
         // 模拟「同一前缀换了宽度」:只动 width,其他字段保持。
-        chart_for_mut(&mut warm, "nihaoshijie").columns[end].stamp.width = FINAL_BEAM_WIDTH;
+        chart_for_mut(&mut warm, "nihaoshijie").columns[end]
+            .stamp
+            .width = FINAL_BEAM_WIDTH;
         force_truncated(&mut warm);
         let before = verified_columns(&warm);
         assert!(warm.process(crate::Key::Backspace).is_empty());
@@ -4627,7 +4648,11 @@ mod tests {
             let last = last_column_snapshot(&warm, raw);
             assert_eq!(last.column.stamp.width, FINAL_BEAM_WIDTH);
             let chart = chart_for(&warm, raw);
-            assert!(chart.columns[1..].iter().all(|column| column.beam.len() <= 2 * BEAM));
+            assert!(
+                chart.columns[1..]
+                    .iter()
+                    .all(|column| column.beam.len() <= 2 * BEAM)
+            );
             let cold = cold_with_context(&dict, Some(&gram), "", None, raw);
             assert_eq!(
                 widths,
@@ -4748,7 +4773,9 @@ mod tests {
         for mark in marks {
             match *mark {
                 Mark::Apostrophe => raw.push('\''),
-                Mark::Unit { literal, paired, .. } => {
+                Mark::Unit {
+                    literal, paired, ..
+                } => {
                     placed.push((raw.len(), *mark));
                     raw.push_str(literal);
                     if let Some((tail, _)) = paired {
@@ -4943,7 +4970,10 @@ mod tests {
         assert!(!walk.truncated);
         let end = walk.raw.len();
         assert_eq!(end, 18);
-        assert!(walk.has(end, "装装装装装"), "两处换位只算两处手误、五个单元");
+        assert!(
+            walk.has(end, "装装装装装"),
+            "两处换位只算两处手误、五个单元"
+        );
         // 再加一处普通手误:3 处手误超过五元词的两处上限。
         let marks = [
             Mark::swap("zhu", "zhuang", "ang", "zhuang"),
@@ -5849,7 +5879,10 @@ mod tests {
         assert_eq!(input_end("sh'"), 2);
         assert_eq!(input_end("sh''"), 2);
         assert_eq!(input_end("sh"), 2);
-        assert_eq!(node_limit(0, input_end("sh'"), 2, true, NODE_CAP), NODE_CAP_WHOLE);
+        assert_eq!(
+            node_limit(0, input_end("sh'"), 2, true, NODE_CAP),
+            NODE_CAP_WHOLE
+        );
     }
 
     /// 上限放宽只影响整段末端那一条 lookup,其余节点的原分与顺序不变。
@@ -5861,7 +5894,9 @@ mod tests {
         let nodes = whole_cap_nodes(&engine, "sh");
         assert_eq!(nodes.len(), NODE_CAP_WHOLE);
         assert!(
-            nodes.windows(2).all(|pair| pair[0].score() >= pair[1].score()),
+            nodes
+                .windows(2)
+                .all(|pair| pair[0].score() >= pair[1].score()),
             "节点不是原分降序"
         );
         let mut internal = whole_cap_engine(&dict);
@@ -5872,7 +5907,11 @@ mod tests {
             .map(|node| node.score().to_bits())
             .collect();
         assert_eq!(
-            nodes.iter().take(head.len()).map(|node| node.score().to_bits()).collect::<Vec<_>>(),
+            nodes
+                .iter()
+                .take(head.len())
+                .map(|node| node.score().to_bits())
+                .collect::<Vec<_>>(),
             head,
             "整段末端的前 80 条与内部列不是同一份原分"
         );

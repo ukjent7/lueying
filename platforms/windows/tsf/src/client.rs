@@ -28,22 +28,22 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lueying_protocol::{CommitAckBatch, Privilege, Reply, Request};
-use windows::core::{HRESULT, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Security::{
-    GetLengthSid, GetTokenInformation, TokenIntegrityLevel, TokenIsAppContainer, TokenIsRestricted,
-    TokenLogonSid, TokenStatistics, TokenUser, PSID, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS,
-    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_STATISTICS, TOKEN_USER,
+    GetLengthSid, GetTokenInformation, PSID, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_STATISTICS, TOKEN_USER, TokenIntegrityLevel,
+    TokenIsAppContainer, TokenIsRestricted, TokenLogonSid, TokenStatistics, TokenUser,
 };
 use windows::Win32::Storage::FileSystem::{
-    ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
-};
-use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
-use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
-    WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    FILE_FLAG_OVERLAPPED, ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, WaitForSingleObject,
+};
+use windows::core::{HRESULT, PWSTR};
 // PKG11_CLIENT_PURE_BEGIN
 /// 平台无关的对端校验与重连状态机。只依赖 `std`,Linux 上可原样抽出
 /// 跑完整“未验证对端绝不放行 + 热路径零阻塞”矩阵。
@@ -380,7 +380,7 @@ mod transport {
     #![allow(dead_code)]
 
     use std::collections::VecDeque;
-    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
     use lueying_protocol::{CommitAckBatch, ContextPayload, ContextText, Reply, Request};
 
@@ -1702,7 +1702,9 @@ mod transport {
             assert!(book.take(10).is_some());
             assert!(book.sealed().is_empty(), "取走信封即接手调查");
             assert!(book.last_reply_meta().is_none());
-            println!("transport envelope: take_once=true sealed_cleared_on_take=true text_in_metadata=false");
+            println!(
+                "transport envelope: take_once=true sealed_cleared_on_take=true text_in_metadata=false"
+            );
         }
 
         #[test]
@@ -3293,10 +3295,10 @@ mod tests {
     use windows::Win32::System::IO::OVERLAPPED;
 
     use super::policy::{
-        fallback, normalize_windows_path, same_path, sid_last_subauthority, sid_to_string, verdict,
-        ConnectGate, Fallback, HostKind, PeerVerdict, ServerFacts, MEDIUM_INTEGRITY_RID,
+        ConnectGate, Fallback, HostKind, MEDIUM_INTEGRITY_RID, PeerVerdict, ServerFacts, fallback,
+        normalize_windows_path, same_path, sid_last_subauthority, sid_to_string, verdict,
     };
-    use super::{remaining_ms, transport, Client, OwnedPendingOp};
+    use super::{Client, OwnedPendingOp, remaining_ms, transport};
 
     const ITERATIONS: usize = 128;
     const SERVER: &str = r"C:\Program Files\Lueying\lueying-server.exe";
@@ -3678,7 +3680,7 @@ mod tests {
     /// 已消费待核实与未消费的边界:只有整帧写出才算已消费。
     #[test]
     fn consumption_fate_matches_the_written_prefix() {
-        use crate::writeback::{classify_request_fate, RequestFate};
+        use crate::writeback::{RequestFate, classify_request_fate};
         assert_eq!(
             classify_request_fate(Some(64), 64, false),
             RequestFate::ConsumedUnverified

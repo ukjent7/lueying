@@ -812,7 +812,9 @@ impl CompiledEnsemble {
     pub fn gather(&self, features: &FeatureVector, slots: &mut [f32]) {
         debug_assert!(slots.len() >= self.active.len());
         for (slot, feature) in self.active.iter().enumerate() {
-            slots[slot] = features.get_index(usize::from(*feature)).unwrap_or(f32::NAN);
+            slots[slot] = features
+                .get_index(usize::from(*feature))
+                .unwrap_or(f32::NAN);
         }
     }
 

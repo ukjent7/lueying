@@ -27,9 +27,9 @@ use lueying_ranking::{LearnPolicy, Source};
 
 use crate::Candidate;
 use crate::UserDict;
-use crate::perf;
 use crate::features::english::{self, EnglishHit};
 use crate::lexicon::{CHAR_BONUS, WORD_PENALTY, user_gain};
+use crate::perf;
 
 /// 初版允许的最大中英文切换次数。
 pub const MAX_MIXED_SWITCHES: usize = 3;

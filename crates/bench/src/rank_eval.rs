@@ -4177,7 +4177,13 @@ mod tests {
     fn options_parse_rejects_flag_as_cases_path() {
         for items in [
             &["lueying-bench", "rank-eval", "--cases", "--limit", "5"][..],
-            &["lueying-bench", "rank-eval", "--cases", "--json", "out.json"][..],
+            &[
+                "lueying-bench",
+                "rank-eval",
+                "--cases",
+                "--json",
+                "out.json",
+            ][..],
         ] {
             let err = Options::parse(&options_args(items))
                 .err()

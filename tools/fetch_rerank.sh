@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 下载一体化重排模型和署名。默认也下载基准对照所需的 8M/25M 权重。
+# 下载 Wave 5 四件套、重排头和署名。默认也下载基准对照所需的 8M/25M 权重。
 # 用法:tools/fetch_rerank.sh [--unified-only] [输出目录]
 set -euo pipefail
 unified_only=false
@@ -13,11 +13,13 @@ mkdir -p "$OUT"
 TAG="${RERANK_TAG:-rerank-v2}"
 BASE_URL="https://github.com/ukjent7/chinese-ime-lm/releases/download/${TAG}"
 # 一体化决策模型随安装包捆绑。不走 v* 标签,避免触发输入法发版流水线。
-UNIFIED_URL="https://github.com/ukjent7/lueying/releases/download/rerank-unified-v1"
+RELEASES="https://github.com/ukjent7/lueying/releases/download"
+UNIFIED_URL="${RELEASES}/rerank-unified-v2"
+DATA_DIR="$(dirname "$OUT")"
 
 fetch_from() {
   local base="$1" sha="$2" name="$3"
-  local target="${OUT}/${name}"
+  local target="${4:-$OUT}/${name}"
   if [ -f "$target" ] && echo "${sha}  ${target}" | sha256sum -c --quiet 2>/dev/null; then
     return
   fi
@@ -43,5 +45,8 @@ if ! "$unified_only"; then
 fi
 fetch e120d424d4d7d8cc006c7adcd02a748e83a07cdae8f35f31fefd431e56168d1e NOTICE
 
-fetch_from "$UNIFIED_URL" 9da991a9019e09423e78323c844791ec90893935fe5ae7492378fb30069eee6c rerank-unified.safetensors
-fetch_from "$UNIFIED_URL" 0f307ac919fdc137a1a40c9b25e775ed7cd6d91756f4566a4d4bcda0d1950033 rerank-head.safetensors
+fetch_from "$UNIFIED_URL" 21312f374cd8786e224386ccb8b47ff99866f1c69bda1f7a811415bb07b44c3e rerank-unified.safetensors
+fetch_from "$UNIFIED_URL" 89d96a40568e4bfbaf5b9a8edf315cafb6cf0e9a09b41d9e722561b8404d7995 rank-fusion-v1.bin "$DATA_DIR"
+fetch_from "$UNIFIED_URL" 5770e1945bdc44d5acb6a4170ec71af745b3af2aa52f1d42ed10a9df27c540b9 rank-calibration-v1.bin "$DATA_DIR"
+fetch_from "$UNIFIED_URL" 877dda89f6a2d35877b258a306463fee9f2f6b983c58182f71857390c56f1e6c rank-fast-v1.bin "$DATA_DIR"
+fetch_from "${RELEASES}/rerank-unified-v1" 0f307ac919fdc137a1a40c9b25e775ed7cd6d91756f4566a4d4bcda0d1950033 rerank-head.safetensors

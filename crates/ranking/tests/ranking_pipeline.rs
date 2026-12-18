@@ -131,7 +131,10 @@ fn existing_schema_v2_asset_still_decodes_and_scores() {
     let bytes = std::fs::read(path).expect("data/rank-fusion-v1.bin 必须可读");
     let ensemble = TreeEnsemble::decode(&bytes).expect("data/rank-fusion-v1.bin 必须可解码");
     let schema = ensemble.feature_schema_version();
-    assert!(schema == 2 || schema == 3, "unexpected schema version {schema}");
+    assert!(
+        schema == 2 || schema == 3,
+        "unexpected schema version {schema}"
+    );
     assert!(ensemble.feature_count() <= 148);
     assert_eq!(ensemble.score_mode(), lueying_ranking::ScoreMode::Residual);
     // 新运行时提取的是 Schema v3 向量;旧模型在 0..132 上必须继续可评分。
