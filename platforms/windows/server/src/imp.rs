@@ -1323,7 +1323,7 @@ pub(crate) fn visual_state() -> Arc<State> {
     let app_config = AppConfig::default();
     let prediction = Arc::new(Prediction::with_enabled(app_config.predict));
     let script = Arc::new(ScriptModule::new(app_config.script()));
-    let scheme = lueying_core::schemes::scheme(app_config.scheme, app_config.aux);
+    let scheme = lueying_server::shuangpin::scheme(&app_config);
     let memory_service = Arc::new(Mutex::new(MemoryService::new()));
     let shared_memory =
         SharedMemoryService::spawn(Arc::clone(&memory_service), MEMORY_WORK_CAPACITY);
@@ -1932,7 +1932,7 @@ pub(super) fn real_main() {
         }
         Arc::new(CustomPhrases::load(path))
     });
-    let scheme = lueying_core::schemes::scheme(app_config.scheme, app_config.aux);
+    let scheme = lueying_server::shuangpin::scheme(&app_config);
     let prediction = Arc::new(Prediction::with_enabled(app_config.predict));
     let script = Arc::new(ScriptModule::new(app_config.script()));
     let (uia_tx, uia_rx) = mpsc::sync_channel::<crate::uia::Work>(4);
@@ -1943,7 +1943,7 @@ pub(super) fn real_main() {
         Arc::new(crate::context::ContextProvider::new(uia_tx.clone())),
     ));
     ext.set_config(
-        app_config.extensions.clone(),
+        lueying_server::shuangpin::runtime_extensions(&app_config),
         app_config.bindings.clone(),
         app_config.ocr_backend == config::OcrBackend::Ppocr,
         private_recipients(&app_config.extensions),
@@ -2195,18 +2195,23 @@ pub(crate) fn apply_config(state: &State, mut cfg: AppConfig) -> TypingApplyRepo
         }
     };
     state.ext.set_config(
-        cfg.extensions.clone(),
+        lueying_server::shuangpin::runtime_extensions(&cfg),
         cfg.bindings.clone(),
         cfg.ocr_backend == config::OcrBackend::Ppocr,
         private_recipients(&cfg.extensions),
     );
-    let scheme = (old.scheme != cfg.scheme || old.aux != cfg.aux)
-        .then(|| lueying_core::schemes::scheme(cfg.scheme, cfg.aux));
+    // 配置文本不变时，布局包也可能已安装或移除。按实际方案切换会话，
+    // 避免无关的配置重载重置当前输入和神经记忆。
+    let next = lueying_server::shuangpin::scheme(&cfg);
+    let scheme = {
+        let mut current = state.scheme.write().unwrap_or_else(|p| p.into_inner());
+        (current.manifest().id != next.manifest().id).then(|| {
+            *current = Arc::clone(&next);
+            next
+        })
+    };
     let predict = cfg.predict;
     let script = cfg.script();
-    if let Some(scheme) = &scheme {
-        *state.scheme.write().unwrap_or_else(|p| p.into_inner()) = Arc::clone(scheme);
-    }
     *state.config.write().unwrap_or_else(|p| p.into_inner()) = cfg;
     if let Some(phrases) = &state.phrases {
         phrases.reload();

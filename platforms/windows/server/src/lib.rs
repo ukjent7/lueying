@@ -22,6 +22,7 @@ pub mod capsule;
 
 pub mod config;
 pub mod ext_link;
+pub mod shuangpin;
 pub mod typing_store;
 
 mod config_file;

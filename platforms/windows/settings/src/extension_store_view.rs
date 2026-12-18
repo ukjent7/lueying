@@ -118,7 +118,14 @@ fn playing_card(
         );
 
     let footer_hint = official
-        .map(|item| item.shortcut.to_string())
+        .map(|item| {
+            if item.shortcut.is_empty() {
+                "输入方案"
+            } else {
+                item.shortcut
+            }
+            .to_string()
+        })
         .unwrap_or_else(|| "本地".to_string());
     let id = button.id.clone();
     let action_btn = KitButton::new(button.text.clone())
@@ -192,6 +199,31 @@ fn playing_card(
 fn emblem_shape(id: &str, tint: Color) -> Shape {
     let soft = tint.alpha(0.45);
     match id {
+        "shuangpin" => Shape::new()
+            .stroke(
+                [
+                    [3.0, 8.0],
+                    [12.0, 8.0],
+                    [12.0, 19.0],
+                    [3.0, 19.0],
+                    [3.0, 8.0],
+                ],
+                1.6,
+                tint,
+            )
+            .stroke(
+                [
+                    [16.0, 8.0],
+                    [25.0, 8.0],
+                    [25.0, 19.0],
+                    [16.0, 19.0],
+                    [16.0, 8.0],
+                ],
+                1.6,
+                tint,
+            )
+            .stroke([[6.0, 15.5], [9.0, 15.5]], 1.6, soft)
+            .stroke([[19.0, 15.5], [22.0, 15.5]], 1.6, soft),
         "shot-ocr" => Shape::new()
             .stroke([[4.0, 9.5], [4.0, 4.0], [9.5, 4.0]], 1.8, tint)
             .stroke([[18.5, 4.0], [24.0, 4.0], [24.0, 9.5]], 1.8, tint)
@@ -256,9 +288,10 @@ pub(super) fn detail(
     };
     let mut content = col().key("extension-content").w_full().gap(8.0);
     if let Some(item) = official {
-        content = content
-            .child(line(item.detail.into()))
-            .child(line(format!("建议快捷键：{}", item.shortcut)));
+        content = content.child(line(item.detail.into()));
+        if !item.shortcut.is_empty() {
+            content = content.child(line(format!("建议快捷键：{}", item.shortcut)));
+        }
     }
     let close = KitButton::new("关闭")
         .variant(ButtonVariant::Outline)
@@ -305,6 +338,7 @@ pub(super) fn detail(
         if enabled
             && approved
             && let Some(item) = official
+            && !item.shortcut.is_empty()
         {
             let binding = settings
                 .cfg
@@ -328,7 +362,8 @@ pub(super) fn detail(
             .flat_map(|group| group.rows)
             .chain(settings.extension_ocr_rows(id, prefs));
         for (index, setting) in rows.enumerate() {
-            content = content.child(setting_row(&setting, kit, colors).key(format!("prefs-{index}")));
+            content =
+                content.child(setting_row(&setting, kit, colors).key(format!("prefs-{index}")));
         }
     } else if let Some(item) = official {
         let downloading = s.downloading_extension == Some(item.id);
@@ -343,7 +378,7 @@ pub(super) fn detail(
         content = content.child(line(if downloading {
             "正在下载安装包…".into()
         } else {
-            format!("官方可选下载 · v{} · 安装后再确认权限", item.version)
+            format!("官方可选下载 · v{} · 安装后可启用", item.version)
         }));
         buttons = buttons.child(
             KitButton::new(if downloading {
@@ -443,7 +478,7 @@ fn download(s: &mut State, item: Official) {
                 Ok(()) => s
                     .core
                     .settings
-                    .say(Notice::Success, "已安装；同意权限并保存后可用"),
+                    .say(Notice::Success, "已安装，启用并保存后可用"),
                 Err(error) => s.core.settings.say(Notice::Error, error),
             }
         });
@@ -501,11 +536,17 @@ pub(super) fn selftest() -> Result<(), String> {
             ));
         }
     }
-    for pair in cards.windows(2) {
-        if (pair[0].rect[1] - pair[1].rect[1]).abs() > 2.0 || pair[1].rect[0] <= pair[0].rect[0] {
+    for (index, card) in cards.iter().enumerate().skip(1) {
+        let prev = &cards[index - 1];
+        let aligned = if index % DECK_COLUMNS == 0 {
+            (card.rect[0] - cards[0].rect[0]).abs() <= 2.0 && card.rect[1] > prev.rect[1]
+        } else {
+            (card.rect[1] - prev.rect[1]).abs() <= 2.0 && card.rect[0] > prev.rect[0]
+        };
+        if !aligned {
             return Err(format!(
-                "官方扩展卡片应横向并排,实际 {:?} 与 {:?}",
-                pair[0].rect, pair[1].rect
+                "官方扩展卡片排列错位，实际 {:?} 与 {:?}",
+                prev.rect, card.rect
             ));
         }
     }

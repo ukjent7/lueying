@@ -16,13 +16,14 @@ fn each_card_previews_its_checked_in_manifest() {
         include_bytes!("../../../../extensions/shot-ocr/manifest.json").as_slice(),
         include_bytes!("../../../../extensions/voice-asr/manifest.json").as_slice(),
         include_bytes!("../../../../extensions/clipboard-history/manifest.json").as_slice(),
+        include_bytes!("../../../../extensions/shuangpin/manifest.json").as_slice(),
     ];
     assert_eq!(OFFICIAL.len(), manifests.len());
     for raw in manifests {
         let manifest = Manifest::parse(raw).unwrap();
         let item = find(&manifest.id).unwrap();
         let items = item.permission_preview().unwrap();
-        assert!(!items.is_empty());
+        assert_eq!(items.is_empty(), item.id == "shuangpin");
         assert_eq!(items, consent::consent_items(&manifest));
         assert_eq!(item.version, manifest.version);
         let suffix = format!("/{0}-v{1}/{0}.luext", item.id, item.version);
@@ -79,4 +80,20 @@ fn rejects_permission_changes_even_if_the_consent_text_is_identical() {
         assert_eq!(consent::consent_items(&manifest), preview);
         assert!(item.verify(&package(&raw)).is_err(), "{field}");
     }
+}
+
+#[test]
+fn shuangpin_store_package_installs_without_permissions() {
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../extensions/shuangpin");
+    let card = find("shuangpin").unwrap();
+    assert!(card.permission_preview().unwrap().is_empty());
+    let raw = container::encode(&container::read_pack_dir(&dir).unwrap()).unwrap();
+    let files = card.verify(&raw).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let (_, installed) = crate::ext_install::install_new_files(&files, root.path()).unwrap();
+    assert!(
+        lueying_server::shuangpin::load(&installed, lueying_core::schemes::SchemeId::Xiaohe)
+            .is_some()
+    );
 }

@@ -139,11 +139,9 @@ pub fn pack(args: &PackArgs) -> Result<PathBuf, String> {
         ));
     }
     let packed_files = lueying_ext::manifest::container::read_pack_dir(dir)?;
-    let wasm = manifest.wasm_main().to_string();
-    if !wasm.is_empty() && !packed_files.iter().any(|(name, _)| *name == wasm) {
-        return Err(format!(
-            "清单声明了 {wasm} 但目录里没有;先构建 guest 再打包"
-        ));
+    let payload = manifest.payload_file();
+    if !packed_files.iter().any(|(name, _)| name == payload) {
+        return Err(format!("清单声明了 {payload} 但目录里没有"));
     }
     let out = lueying_ext::manifest::container::encode(&packed_files)?;
     let target = args.out.clone().unwrap_or_else(|| {

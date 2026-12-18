@@ -1,6 +1,6 @@
 //! 双拼输入方案:两键一音节,展开成规范全拼后交给核心词图。
 //!
-//! 布局数据取自公开方案表,内置小鹤、自然码、微软、搜狗四套。展开时同时
+//! 布局数据取自公开方案表,扩展提供小鹤、自然码、微软、搜狗四套。展开时同时
 //! 记录查询串与原始击键的双向位置映射,核心候选的 `spans` 因此仍能按用户
 //! 实际敲的键回删与逐段上屏。
 
@@ -11,183 +11,37 @@ use lueying_dict::syllables;
 
 use super::SchemeId;
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Layout {
-    id: &'static str,
-    name: &'static str,
-    initials: &'static [(char, &'static str)],
-    finals: &'static [(char, &'static [&'static str])],
-    zero: &'static [(char, &'static [&'static str])],
-    zero_pairs: &'static [(&'static str, &'static str)],
-    extra: &'static [char],
+    initials: HashMap<char, String>,
+    finals: HashMap<char, Vec<String>>,
+    zero: HashMap<char, Vec<String>>,
 }
 
-static XIAOHE: Layout = Layout {
-    id: "xiaohe",
-    name: "小鹤双拼",
-    initials: &[('v', "zh"), ('i', "ch"), ('u', "sh")],
-    finals: &[
-        ('a', &["a"]),
-        ('o', &["uo", "o"]),
-        ('e', &["e"]),
-        ('i', &["i"]),
-        ('u', &["u"]),
-        ('v', &["ui", "v"]),
-        ('b', &["in"]),
-        ('c', &["ao"]),
-        ('d', &["ai"]),
-        ('f', &["en"]),
-        ('g', &["eng"]),
-        ('h', &["ang"]),
-        ('j', &["an"]),
-        ('k', &["uai", "ing"]),
-        ('l', &["iang", "uang"]),
-        ('m', &["ian"]),
-        ('n', &["iao"]),
-        ('p', &["ie"]),
-        ('q', &["iu"]),
-        ('r', &["uan", "er"]),
-        ('s', &["ong", "iong"]),
-        ('t', &["ue", "ve"]),
-        ('w', &["ei"]),
-        ('x', &["ia", "ua"]),
-        ('y', &["un"]),
-        ('z', &["ou"]),
-    ],
-    zero: &[
-        ('a', &["a", "ai", "an", "ang", "ao"]),
-        ('o', &["o", "ou"]),
-        ('e', &["e", "ei", "en", "eng", "er"]),
-    ],
-    zero_pairs: &[],
-    extra: &[],
-};
-
-static ZIRANMA: Layout = Layout {
-    id: "ziranma",
-    name: "自然码",
-    initials: &[('v', "zh"), ('i', "ch"), ('u', "sh")],
-    finals: &[
-        ('a', &["a"]),
-        ('o', &["uo", "o"]),
-        ('e', &["e"]),
-        ('i', &["i"]),
-        ('u', &["u"]),
-        ('v', &["ui", "v"]),
-        ('b', &["ou"]),
-        ('c', &["iao"]),
-        ('d', &["uang", "iang"]),
-        ('f', &["en"]),
-        ('g', &["eng"]),
-        ('h', &["ang"]),
-        ('j', &["an"]),
-        ('k', &["ao"]),
-        ('l', &["ai"]),
-        ('m', &["ian"]),
-        ('n', &["in"]),
-        ('p', &["un"]),
-        ('q', &["iu"]),
-        ('r', &["uan", "er"]),
-        ('s', &["ong", "iong"]),
-        ('t', &["ue", "ve"]),
-        ('w', &["ia", "ua"]),
-        ('x', &["ie"]),
-        ('y', &["uai", "ing"]),
-        ('z', &["ei"]),
-    ],
-    zero: &[
-        ('a', &["a", "ai", "an", "ang", "ao"]),
-        ('o', &["o", "ou"]),
-        ('e', &["e", "ei", "en", "eng", "er"]),
-    ],
-    zero_pairs: &[],
-    extra: &[],
-};
-
-static MSPY: Layout = Layout {
-    id: "mspy",
-    name: "微软双拼",
-    initials: &[('v', "zh"), ('i', "ch"), ('u', "sh")],
-    finals: &[
-        ('a', &["a"]),
-        ('o', &["uo", "o"]),
-        ('e', &["e"]),
-        ('i', &["i"]),
-        ('u', &["u"]),
-        ('v', &["ui"]),
-        ('b', &["ou"]),
-        ('c', &["iao"]),
-        ('d', &["uang", "iang"]),
-        ('f', &["en"]),
-        ('g', &["eng"]),
-        ('h', &["ang"]),
-        ('j', &["an"]),
-        ('k', &["ao"]),
-        ('l', &["ai"]),
-        ('m', &["ian"]),
-        ('n', &["in"]),
-        ('p', &["un"]),
-        ('q', &["iu"]),
-        ('r', &["uan", "er"]),
-        ('s', &["ong", "iong"]),
-        ('t', &["ue", "ve"]),
-        ('w', &["ia", "ua"]),
-        ('x', &["ie"]),
-        ('y', &["uai", "v"]),
-        ('z', &["ei"]),
-        (';', &["ing"]),
-    ],
-    zero: &[(
-        'o',
-        &[
-            "a", "ai", "an", "ang", "ao", "e", "ei", "en", "eng", "er", "o", "ou",
-        ],
-    )],
-    zero_pairs: &[],
-    extra: &[';'],
-};
-
-static SOGOU: Layout = Layout {
-    id: "sogou",
-    name: "搜狗双拼",
-    initials: &[('v', "zh"), ('i', "ch"), ('u', "sh")],
-    finals: &[
-        ('a', &["a"]),
-        ('o', &["uo", "o"]),
-        ('e', &["e"]),
-        ('i', &["i"]),
-        ('u', &["u"]),
-        ('v', &["ui"]),
-        ('b', &["ou"]),
-        ('c', &["iao"]),
-        ('d', &["uang", "iang"]),
-        ('f', &["en"]),
-        ('g', &["eng"]),
-        ('h', &["ang"]),
-        ('j', &["an"]),
-        ('k', &["ao"]),
-        ('l', &["ai"]),
-        ('m', &["ian"]),
-        ('n', &["in"]),
-        ('p', &["un"]),
-        ('q', &["iu"]),
-        ('r', &["uan", "er"]),
-        ('s', &["ong", "iong"]),
-        ('t', &["ue", "ve"]),
-        ('w', &["ia", "ua"]),
-        ('x', &["ie"]),
-        ('y', &["uai", "v"]),
-        ('z', &["ei"]),
-        (';', &["ing"]),
-    ],
-    zero: &[(
-        'o',
-        &[
-            "a", "ai", "an", "ang", "ao", "e", "ei", "en", "eng", "er", "o", "ou",
-        ],
-    )],
-    zero_pairs: &[],
-    extra: &[';'],
-};
+impl Layout {
+    fn valid(&self) -> bool {
+        let valid_part =
+            |s: &String| (1..=6).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase());
+        self.initials.len() == 3
+            && ['v', 'i', 'u']
+                .iter()
+                .all(|k| self.initials.contains_key(k))
+            && self.initials.values().all(valid_part)
+            && ('a'..='z').all(|k| self.finals.contains_key(&k))
+            && !self.zero.is_empty()
+            && self.zero.keys().all(|k| matches!(k, 'a' | 'o' | 'e'))
+            && self
+                .finals
+                .keys()
+                .all(|k| k.is_ascii_lowercase() || *k == ';')
+            && self
+                .finals
+                .values()
+                .chain(self.zero.values())
+                .all(|parts| (1..=16).contains(&parts.len()) && parts.iter().all(valid_part))
+    }
+}
 
 const LETTERS: [&str; 26] = [
     "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s",
@@ -196,52 +50,41 @@ const LETTERS: [&str; 26] = [
 
 /// 一套可用的双拼方案。
 pub struct Shuangpin {
-    layout: &'static Layout,
-    initials: HashMap<char, &'static str>,
-    finals: HashMap<char, &'static [&'static str]>,
-    zero: HashMap<char, &'static [&'static str]>,
-    zero_pairs: HashMap<[u8; 2], &'static str>,
+    id: SchemeId,
+    layout: Layout,
 }
 
 impl Shuangpin {
-    /// 按方案 id 构造;未知 id 返回 `None`。
+    /// 生产环境只从扩展包读取布局。测试与回放直接使用同一份源文件。
+    #[cfg(any(test, feature = "bench-api"))]
     pub fn by_id(id: &str) -> Option<Self> {
-        let layout = match id {
-            "xiaohe" => &XIAOHE,
-            "ziranma" => &ZIRANMA,
-            "mspy" => &MSPY,
-            "sogou" => &SOGOU,
-            _ => return None,
-        };
-        let mut initials = HashMap::new();
-        for &(key, value) in layout.initials {
-            initials.insert(key, value);
+        Self::from_package(
+            SchemeId::parse(id),
+            include_bytes!("../../../../extensions/shuangpin/layouts.json"),
+        )
+    }
+
+    pub fn from_package(id: SchemeId, bytes: &[u8]) -> Option<Self> {
+        if id == SchemeId::Full {
+            return None;
         }
-        let mut finals = HashMap::new();
-        for &(key, value) in layout.finals {
-            finals.insert(key, value);
-        }
-        let mut zero = HashMap::new();
-        for &(key, value) in layout.zero {
-            zero.insert(key, value);
-        }
-        let mut zero_pairs = HashMap::new();
-        for &(key, value) in layout.zero_pairs {
-            let bytes = key.as_bytes();
-            zero_pairs.insert([bytes[0], bytes[1]], value);
+        let mut layouts: HashMap<String, Layout> = serde_json::from_slice(bytes).ok()?;
+        if layouts.len() != SchemeId::ALL.len() - 1
+            || !SchemeId::ALL[1..]
+                .iter()
+                .all(|scheme| layouts.get(scheme.as_str()).is_some_and(Layout::valid))
+        {
+            return None;
         }
         Some(Self {
-            layout,
-            initials,
-            finals,
-            zero,
-            zero_pairs,
+            id,
+            layout: layouts.remove(id.as_str())?,
         })
     }
 
-    fn initial(&self, key: char) -> Option<&'static str> {
-        if let Some(value) = self.initials.get(&key) {
-            return Some(*value);
+    fn initial(&self, key: char) -> Option<&str> {
+        if let Some(value) = self.layout.initials.get(&key) {
+            return Some(value);
         }
         if key.is_ascii_lowercase() {
             return Some(LETTERS[(key as u8 - b'a') as usize]);
@@ -249,38 +92,41 @@ impl Shuangpin {
         None
     }
 
-    fn finals_of(&self, key: char) -> &'static [&'static str] {
-        self.finals.get(&key).copied().unwrap_or(&[])
+    fn finals_of(&self, key: char) -> &[String] {
+        self.layout
+            .finals
+            .get(&key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
-    fn zero_of(&self, key: char) -> &'static [&'static str] {
-        self.zero.get(&key).copied().unwrap_or(&[])
+    fn zero_of(&self, key: char) -> &[String] {
+        self.layout.zero.get(&key).map(Vec::as_slice).unwrap_or(&[])
     }
 
     fn pair(&self, first: char, second: char) -> Option<String> {
-        if let Some(syllable) = self.zero_pairs.get(&[first as u8, second as u8]) {
-            return Some((*syllable).to_string());
-        }
         let zero = self.zero_of(first);
         if !zero.is_empty() {
             let literal = format!("{first}{second}");
-            if zero.contains(&literal.as_str()) && syllables::is_syllable(&literal) {
+            if zero.contains(&literal) && syllables::is_syllable(&literal) {
                 return Some(literal);
             }
             let finals = self.finals_of(second);
             for final_part in finals {
                 if zero.contains(final_part) && syllables::is_syllable(final_part) {
-                    return Some((*final_part).to_string());
+                    return Some(final_part.clone());
                 }
             }
             for syllable in zero {
-                if finals.contains(&final_of(syllable)) && syllables::is_syllable(syllable) {
-                    return Some((*syllable).to_string());
+                if finals.iter().any(|part| part == final_of(syllable))
+                    && syllables::is_syllable(syllable)
+                {
+                    return Some(syllable.clone());
                 }
             }
             if first == second {
                 let single = first.to_string();
-                if zero.contains(&single.as_str()) && syllables::is_syllable(&single) {
+                if zero.contains(&single) && syllables::is_syllable(&single) {
                     return Some(single);
                 }
             }
@@ -299,8 +145,8 @@ impl Shuangpin {
 impl Scheme for Shuangpin {
     fn manifest(&self) -> SchemeManifest {
         SchemeManifest {
-            id: self.layout.id,
-            name: self.layout.name,
+            id: self.id.as_str(),
+            name: self.id.name(),
             version: env!("CARGO_PKG_VERSION"),
         }
     }
@@ -368,7 +214,7 @@ impl Scheme for Shuangpin {
     }
 
     fn accepts_char(&self, c: char) -> bool {
-        self.layout.extra.contains(&c)
+        c == ';' && self.layout.finals.contains_key(&c)
     }
 
     fn key_for_spans(&self, raw: &str, spans: &[(usize, usize)]) -> String {
@@ -447,7 +293,48 @@ fn normalize(syllable: &str) -> String {
     }
 }
 
-/// 按枚举构造方案。
+#[cfg(any(test, feature = "bench-api"))]
 pub fn build(id: SchemeId) -> Option<Shuangpin> {
     Shuangpin::by_id(id.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn official_layouts_expand_keys_and_preserve_semicolon_support() {
+        for (id, keys) in [
+            ("xiaohe", "nihc"),
+            ("ziranma", "nihk"),
+            ("mspy", "nihk"),
+            ("sogou", "nihk"),
+        ] {
+            let layout = Shuangpin::by_id(id).unwrap();
+            assert_eq!(layout.expand(keys).query, "ni'hao");
+            let semicolon = matches!(id, "mspy" | "sogou");
+            assert_eq!(layout.accepts_char(';'), semicolon);
+            if semicolon {
+                assert_eq!(layout.expand("y;").query, "ying");
+            }
+        }
+    }
+
+    #[test]
+    fn reject_partial_or_invalid_layouts_as_a_whole() {
+        let mut data: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../../extensions/shuangpin/layouts.json"
+        ))
+        .unwrap();
+        data["sogou"]["finals"]["a"] = serde_json::json!(["不合法"]);
+        assert!(
+            Shuangpin::from_package(SchemeId::Xiaohe, &serde_json::to_vec(&data).unwrap())
+                .is_none()
+        );
+        data.as_object_mut().unwrap().remove("sogou");
+        assert!(
+            Shuangpin::from_package(SchemeId::Xiaohe, &serde_json::to_vec(&data).unwrap())
+                .is_none()
+        );
+    }
 }

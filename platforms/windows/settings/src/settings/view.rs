@@ -303,6 +303,16 @@ impl Default for Settings {
 mod pages;
 
 impl Settings {
+    fn full_only(&self, base: &str) -> bool {
+        let id = lueying_server::shuangpin::ID;
+        base == ids::SCHEME
+            && !(self.cfg.extensions.iter().any(|entry| entry == id)
+                && self
+                    .scripts
+                    .iter()
+                    .any(|script| script.id == id && script.consent == ConsentState::Approved))
+    }
+
     /// 换掉配置。
     pub fn with_config(cfg: AppConfig) -> Self {
         Self {
@@ -407,7 +417,7 @@ impl Settings {
                     set(&mut self.cfg, next);
                 }
                 ControlDef::Segment { choices, set, .. } => {
-                    if id.index < choices.len() {
+                    if id.index < choices.len() && (id.index == 0 || !self.full_only(&id.base)) {
                         let previous = self.cfg.update_channel;
                         set(&mut self.cfg, id.index);
                         channel_changed =
@@ -507,7 +517,7 @@ impl Settings {
             let ControlDef::Segment { choices, .. } = &ui.control else {
                 return false;
             };
-            if choices.is_empty() {
+            if choices.is_empty() || self.full_only(&id.base) {
                 return false;
             }
             let current = self.selected(&id.base);
@@ -569,6 +579,9 @@ impl Settings {
 
     /// 分段组当前选中的是第几格。
     pub fn selected(&self, base: &str) -> usize {
+        if self.full_only(base) {
+            return 0;
+        }
         if let Some(ui) = crate::settings::schema::find(base).and_then(|def| def.ui.as_ref()) {
             match &ui.control {
                 ControlDef::Toggle { get, .. } => return usize::from(get(&self.cfg)),

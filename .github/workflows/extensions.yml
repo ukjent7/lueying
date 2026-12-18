@@ -4,7 +4,7 @@ name: extensions
 
 on:
   push:
-    tags: ["ppocr-v*", "shot-ocr-v*", "clipboard-history-v*", "voice-asr-v*"]
+    tags: ["ppocr-v*", "shot-ocr-v*", "clipboard-history-v*", "voice-asr-v*", "shuangpin-v*"]
   workflow_dispatch:
 
 permissions:
@@ -65,6 +65,7 @@ jobs:
         with:
           cache-targets: false
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        if: "!startsWith(github.ref_name, 'shuangpin-v')"
         with:
           tool: wasm-tools
       - name: Build optional store package
@@ -73,13 +74,16 @@ jobs:
           case "$GITHUB_REF_NAME" in
             shot-ocr-v*) id=shot-ocr ;;
             clipboard-history-v*) id=clipboard-history ;;
+            shuangpin-v*) id=shuangpin ;;
             voice-asr-v*) id=voice-asr ;;
             *) exit 1 ;;
           esac
           test "$(jq -r .id "extensions/$id/manifest.json")" = "$id"
           test "$GITHUB_REF_NAME" = "$id-v$(jq -r .version "extensions/$id/manifest.json")"
-          rustup target add wasm32-unknown-unknown
-          python tools/build_wasm.py "$id"
+          if [ "$id" != shuangpin ]; then
+            rustup target add wasm32-unknown-unknown
+            python tools/build_wasm.py "$id"
+          fi
           cargo run -p lueying-cli --release --locked -- ext pack "extensions/$id" --out "$id.luext"
           echo "PACKAGE=$id.luext" >> "$GITHUB_ENV"
       - name: Publish separate extension release

@@ -1,12 +1,10 @@
-//! 扩展包清单:一个包就是一份清单加一个 Wasm 模块。
+//! 扩展包清单:一个包就是一份清单加一份载荷。
 //!
 //! 清单是扩展与输入法之间唯一的静态契约。加载期把能拒绝的都拒绝:
 //! 未知字段、越界的模块路径、未知权限、过高的 API 版本。运行期不再
 //! 为坏清单兜底,也不猜作者意图。
 //!
-//! API 4 起扩展只有一种形态:Wasm 组件(`wasm-tools component new`
-//! 打包出的 `.wasm`),由宿主用 wasmtime 在进程内执行。外观、命令与设置
-//! 都从同一份清单声明;不再有 JS 入口、组件式外观或独立能力进程。
+//! API 4 支持 Wasm 组件、原生服务和无代码的双拼布局包。
 
 use serde::Deserialize;
 
@@ -48,6 +46,8 @@ pub enum Kind {
     Wasm,
     /// 原生可执行文件。
     Native,
+    /// 无代码、无权限的双拼布局包。
+    Shuangpin,
 }
 
 /// 扩展清单,对应包内的 `manifest.json`。
@@ -557,7 +557,26 @@ impl Manifest {
         if self.api != EXT_API {
             return Err(format!("清单 API {} 不支持,当前支持 {EXT_API}", self.api));
         }
+        if self.id == "shuangpin" && self.kind != Kind::Shuangpin {
+            return Err("shuangpin 仅用于双拼布局包".into());
+        }
         match self.kind {
+            Kind::Shuangpin => {
+                if self.id != "shuangpin"
+                    || !self.wasm.is_empty()
+                    || !self.exe.is_empty()
+                    || self.engine
+                    || self.appearance
+                    || self.activate.is_some()
+                    || !self.needs.is_empty()
+                    || !self.capabilities.is_empty()
+                    || self.network.is_some()
+                    || !self.settings.is_empty()
+                    || self.category.is_some()
+                {
+                    return Err("双拼布局包仅允许静态布局数据".into());
+                }
+            }
             Kind::Wasm => {
                 if !self.exe.is_empty() {
                     return Err("kind=wasm 清单不能声明 exe".into());
@@ -600,11 +619,12 @@ impl Manifest {
         &self.wasm
     }
 
-    /// 主内容文件名:Wasm 模块或原生可执行文件。同意指纹对它算哈希。
+    /// 主内容文件名:Wasm 模块、原生可执行文件或布局数据。同意指纹对它算哈希。
     pub fn payload_file(&self) -> &str {
         match self.kind {
             Kind::Wasm => &self.wasm,
             Kind::Native => &self.exe,
+            Kind::Shuangpin => "layouts.json",
         }
     }
 

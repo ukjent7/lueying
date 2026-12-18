@@ -517,7 +517,7 @@ fn store_is_opt_in_and_only_opens_the_selected_extension() {
         rows.iter()
             .filter(|row| row.detail.contains("可选下载"))
             .count(),
-        3
+        crate::ext_store::OFFICIAL.len()
     );
     assert!(
         !rows
@@ -547,4 +547,37 @@ fn store_is_opt_in_and_only_opens_the_selected_extension() {
         settings.activate(&Id::new(ids::EXT_INSTALLED, 1)),
         Some(Action::OpenExtension("local".into()))
     );
+}
+
+#[test]
+fn shuangpin_requires_both_installation_and_enablement() {
+    use lueying_core::schemes::SchemeId;
+    let mut settings = Settings::default();
+    settings.cfg.scheme = SchemeId::Mspy;
+    let choices = |s: &Settings| {
+        let page = s.page_view(PageId::Input, &PageColors::default());
+        page.groups
+            .iter()
+            .flat_map(|group| &group.rows)
+            .find_map(|row| match &row.control {
+                Control::Segment {
+                    id,
+                    options,
+                    selected,
+                    ..
+                } if id.base == ids::SCHEME => Some((options.len(), *selected)),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(choices(&settings), (1, 0));
+    settings.cfg.extensions.push("shuangpin".into());
+    assert_eq!(choices(&settings), (1, 0));
+    settings.scripts.push(entry("shuangpin", "双拼"));
+    assert_eq!(choices(&settings), (5, 3));
+    settings.set_extension_enabled("shuangpin", false);
+    assert_eq!(choices(&settings), (1, 0));
+    assert!(!settings.shift(&Id::new(ids::SCHEME, 0), 1));
+    settings.activate(&Id::new(ids::SCHEME, 1));
+    assert_eq!(settings.cfg.scheme, SchemeId::Mspy);
 }

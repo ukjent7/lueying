@@ -2271,6 +2271,8 @@ dependencies = [
  "lueying-protocol",
  "lueying-ranking",
  "lueying-rerank",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

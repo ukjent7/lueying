@@ -521,3 +521,23 @@ fn service_metadata_table_matches_enum() {
         assert!(!meta.methods.is_empty(), "{} 没有开放方法", meta.key);
     }
 }
+
+#[test]
+fn shuangpin_is_a_permissionless_data_package() {
+    let raw = include_bytes!("../../../../extensions/shuangpin/manifest.json");
+    let manifest = Manifest::parse(raw).unwrap();
+    assert_eq!(manifest.kind, Kind::Shuangpin);
+    assert_eq!(manifest.payload_file(), "layouts.json");
+    assert!(consent::consent_items(&manifest).is_empty());
+    for (key, value) in [
+        ("wasm", json!("extension.wasm")),
+        ("exe", json!("guest.exe")),
+        ("needs", json!(["output"])),
+        ("capabilities", json!(["clipboard"])),
+        ("id", json!("other")),
+    ] {
+        let mut changed: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        changed[key] = value;
+        assert!(Manifest::parse(&serde_json::to_vec(&changed).unwrap()).is_err());
+    }
+}

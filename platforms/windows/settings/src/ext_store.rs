@@ -41,6 +41,15 @@ pub const OFFICIAL: &[Official] = &[
         version: "0.1.0",
         manifest_json: include_bytes!("../../../../extensions/clipboard-history/manifest.json"),
     },
+    Official {
+        id: "shuangpin",
+        name: "双拼",
+        detail: "可选双拼方案（实验性）。启用后在「输入」选择小鹤、自然码、微软或搜狗。",
+        shortcut: "",
+        command: "",
+        version: "0.1.0",
+        manifest_json: include_bytes!("../../../../extensions/shuangpin/manifest.json"),
+    },
 ];
 
 pub fn find(id: &str) -> Option<Official> {
@@ -82,7 +91,8 @@ impl Official {
         let manifest = self.parse_manifest(raw)?;
         let expected = self.parse_manifest(self.manifest_json)?;
         // 同意文案会合并重叠的能力与服务，核对清单声明本身，而不是文案。
-        if manifest.capabilities != expected.capabilities
+        if manifest.kind != expected.kind
+            || manifest.capabilities != expected.capabilities
             || manifest.needs != expected.needs
             || manifest.network != expected.network
         {

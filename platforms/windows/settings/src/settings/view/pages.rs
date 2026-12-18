@@ -230,6 +230,7 @@ impl Settings {
     /// 把一条 schema 描述变成一行控件。
     fn setting_row(&self, def: &SettingDef, colors: &PageColors) -> Row {
         let ui = def.ui.as_ref().expect("setting_row 只接受有界面的设置");
+        let full_only = self.full_only(def.key);
         let control = match &ui.control {
             ControlDef::Toggle { id, get, .. } => Control::Toggle {
                 id: Id::new(*id, 0),
@@ -250,6 +251,7 @@ impl Settings {
                 id: Id::new(*id, 0),
                 options: choices
                     .iter()
+                    .take(if full_only { 1 } else { choices.len() })
                     .enumerate()
                     .map(|(index, choice)| {
                         if *tinted {
@@ -260,13 +262,14 @@ impl Settings {
                         }
                     })
                     .collect(),
-                selected: get(&self.cfg),
+                selected: if full_only { 0 } else { get(&self.cfg) },
                 cell_width: None,
             },
         };
         Row {
             label: def.title.to_string(),
             detail: match def.key {
+                "scheme" if full_only => "可在扩展商店安装并启用「双拼」".into(),
                 "ocr_engine" => self.ocr_detail(),
                 _ => def.detail.to_string(),
             },

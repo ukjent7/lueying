@@ -14,6 +14,9 @@ pub const MAX_PACKAGE_BYTES: u64 = 128 * 1024 * 1024;
 /// 把 `.luext` 字节落盘到扩展目录;返回给人看的一行说明。
 pub fn install_luext_bytes(bytes: &[u8], root: &Path) -> Result<String, String> {
     let (manifest, _) = install_files(&container::decode(bytes)?, root)?;
+    if manifest.kind == lueying_ext::manifest::Kind::Shuangpin {
+        return Ok("双拼已导入，在扩展商店启用并保存后即可选择方案".into());
+    }
     let kind = if manifest.is_native() {
         "原生扩展"
     } else {
@@ -46,6 +49,16 @@ fn install(files: &Files, root: &Path, replace: bool) -> Result<(Manifest, PathB
     let payload = manifest.payload_file().to_string();
     if !payload.is_empty() && !files.iter().any(|(name, _)| *name == payload) {
         return Err(format!("包里缺少 {payload}"));
+    }
+    if manifest.kind == lueying_ext::manifest::Kind::Shuangpin {
+        use lueying_core::schemes::{SchemeId, Shuangpin};
+        if !files.iter().any(|(name, bytes)| {
+            name == &payload
+                && bytes.len() <= lueying_server::shuangpin::MAX_LAYOUT_BYTES
+                && Shuangpin::from_package(SchemeId::Xiaohe, bytes).is_some()
+        }) {
+            return Err("双拼布局数据无效".into());
+        }
     }
     let target = root.join(&manifest.id);
     if !replace && target.exists() {

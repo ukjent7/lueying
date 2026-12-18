@@ -275,6 +275,12 @@ pub fn installed_scripts() -> Vec<ScriptEntry> {
         if entry.file_name().to_str() != Some(manifest.id.as_str()) {
             continue;
         }
+        if manifest.kind == lueying_ext::manifest::Kind::Shuangpin
+            && lueying_server::shuangpin::load(&path, lueying_core::schemes::SchemeId::Xiaohe)
+                .is_none()
+        {
+            continue;
+        }
         let (consent, items) = match book.check(&path, &manifest) {
             Ok(check) => {
                 let state = if check.approved {

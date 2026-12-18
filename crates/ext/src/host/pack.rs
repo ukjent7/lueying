@@ -466,8 +466,8 @@ pub(crate) fn read_manifest(dir: &Path) -> Result<Manifest, String> {
 
 /// 目录名必须等于扩展 id。
 pub(crate) fn check_dir(dir: &Path, manifest: &Manifest) -> Result<(), String> {
-    if manifest.is_native() {
-        return Err("原生扩展不经 Wasm 运行时加载".into());
+    if manifest.kind != crate::manifest::Kind::Wasm {
+        return Err("非 Wasm 扩展不经 Wasm 运行时加载".into());
     }
     let name = dir
         .file_name()
