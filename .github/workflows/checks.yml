@@ -1,0 +1,114 @@
+# 三个小门禁,和 ci.yml/quality.yml 的主链路解耦:每次 PR 并行跑,互不阻塞。
+#   hygiene  工作流语法(actionlint)、Actions 安全(zizmor)、未使用依赖(cargo-machete)
+#   features lueying-core 的每个特性单独编译(cargo-hack),挡住"关掉某个特性就编不过"
+#   mutants  PR 改动行上的变异测试(cargo-mutants --in-diff);先只报告,不阻塞
+name: checks
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+  pull_request:
+    paths-ignore:
+      - "**.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  hygiene:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # actionlint 没有官方 action:按版本 + sha256 取二进制,不引第三方 action。
+      - name: 工作流语法 (actionlint)
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=1.7.12
+          archive="actionlint_${version}_linux_amd64.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 5 -o "/tmp/${archive}" \
+            "https://github.com/rhysd/actionlint/releases/download/v${version}/${archive}"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  /tmp/${archive}" \
+            | sha256sum -c --quiet
+          tar xzf "/tmp/${archive}" -C /tmp actionlint
+          /tmp/actionlint
+      # 先只报告:现有 7 条 high(缓存投毒、GITHUB_ENV、过宽权限)要逐条判断,
+      # 不是改一行就能过。清完后删掉 continue-on-error,这一步就变成阻塞门禁。
+      - name: Actions 安全 (zizmor)
+        continue-on-error: true
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          version: "1.33.1"
+          min-severity: high
+          online-audits: false
+          advanced-security: false
+          annotations: true
+      - name: 安装 cargo-machete
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: cargo-machete
+      - name: 未使用依赖 (cargo-machete)
+        run: cargo machete
+
+  features:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-cargo
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-targets: false
+      - name: 安装 cargo-hack
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: cargo-hack
+      - name: 每个特性单独编译 (cargo hack)
+        run: cargo hack check -p lueying-core --each-feature
+
+  mutants:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    # 变异测试天生慢,先只作为信号;跑一周确认噪音可接受后再改成阻塞。
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-cargo
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-targets: false
+      - name: 安装 cargo-mutants
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: cargo-mutants
+      - name: 只看 PR 改动行的变异测试
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "$BASE_REF"
+          git diff --no-color "origin/$BASE_REF...HEAD" > /tmp/pr.diff
+          if [ ! -s /tmp/pr.diff ]; then
+            echo "改动差异为空,跳过变异测试"
+            exit 0
+          fi
+          cargo mutants --in-diff /tmp/pr.diff --jobs 2 --timeout 180

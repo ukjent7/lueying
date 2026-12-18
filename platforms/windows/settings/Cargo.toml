@@ -56,3 +56,8 @@ windows = { workspace = true, features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[package.metadata.cargo-machete]
+# toml 在 settings 侧没有直接引用（配置解析在 server 里），但版本要和 server 对齐；
+# 删不删单独评估，CI 的 machete 门禁先显式忽略。
+ignored = ["toml"]

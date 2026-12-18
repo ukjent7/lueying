@@ -25,3 +25,7 @@ wit-bindgen = "0.64.0"
 [profile.release]
 lto = true
 codegen-units = 1
+
+[package.metadata.cargo-machete]
+# wit-bindgen 由 lueying_ext 的 guest 宏展开引用，cargo-machete 看不到宏里的路径。
+ignored = ["wit-bindgen"]
