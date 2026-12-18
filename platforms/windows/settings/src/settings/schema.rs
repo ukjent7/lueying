@@ -9,10 +9,12 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::settings::view::ids;
+use crate::settings::{model::SliderSpec, view::ids};
 use lueying_core::schemes::SchemeId;
+use lueying_render::panel::{PANEL_WIDTH_MAX, PANEL_WIDTH_MIN, STRIP_W};
 use lueying_server::config::{
-    AppConfig, Channel, OcrBackend, Region, UiFont, UiLayout, UiMaterial,
+    AppConfig, CANDIDATE_SCALE_MAX, CANDIDATE_SCALE_MIN, Channel, OcrBackend, PAGE_SIZE_MAX,
+    PAGE_SIZE_MIN, Region, UiLayout, UiMaterial,
 };
 
 /// 设置窗左栏的页面。
@@ -116,8 +118,9 @@ pub enum ControlDef {
         get: fn(&AppConfig) -> usize,
         set: fn(&mut AppConfig, usize),
     },
-    /// 连续滑杆:取值 0..=1,macOS 系统设置的 Liquid Glass 那种。
+    /// 连续滑杆;取值和刻度文字由控件规格提供。
     Slider {
+        spec: SliderSpec,
         id: &'static str,
         get: fn(&AppConfig) -> f32,
         set: fn(&mut AppConfig, f32),
@@ -335,17 +338,40 @@ fn toolbar_scale_set(cfg: &mut AppConfig, index: usize) {
     }
 }
 
-fn page_size_get(cfg: &AppConfig) -> usize {
-    PAGE_SIZE_VALUES
-        .iter()
-        .position(|size| *size == cfg.page_size)
-        .unwrap_or(1)
+fn page_size_get(cfg: &AppConfig) -> f32 {
+    cfg.page_size as f32
 }
 
-fn page_size_set(cfg: &mut AppConfig, index: usize) {
-    if let Some(size) = PAGE_SIZE_VALUES.get(index) {
-        cfg.page_size = *size;
-    }
+fn page_size_set(cfg: &mut AppConfig, size: f32) {
+    cfg.page_size = (size.round() as usize).clamp(PAGE_SIZE_MIN, PAGE_SIZE_MAX);
+}
+
+fn candidate_width_get(cfg: &AppConfig) -> f32 {
+    cfg.ui_candidate_width
+}
+
+fn candidate_width_set(cfg: &mut AppConfig, width: f32) {
+    cfg.ui_candidate_width = width.clamp(PANEL_WIDTH_MIN, PANEL_WIDTH_MAX);
+}
+
+fn candidate_scale_get(cfg: &AppConfig) -> f32 {
+    cfg.candidate_scale()
+}
+
+fn candidate_scale_set(cfg: &mut AppConfig, scale: f32) {
+    cfg.ui_candidate_scale = Some(scale.clamp(CANDIDATE_SCALE_MIN, CANDIDATE_SCALE_MAX));
+}
+
+fn horizontal(cfg: &AppConfig) -> bool {
+    cfg.ui_layout == UiLayout::Horizontal
+}
+
+fn vertical(cfg: &AppConfig) -> bool {
+    cfg.ui_layout == UiLayout::Vertical
+}
+
+fn percent(value: f32) -> String {
+    format!("{:.0}%", value * 100.0)
 }
 
 fn layout_get(cfg: &AppConfig) -> usize {
@@ -354,17 +380,6 @@ fn layout_get(cfg: &AppConfig) -> usize {
 
 fn layout_set(cfg: &mut AppConfig, index: usize) {
     cfg.ui_layout = UiLayout::from_index(index);
-}
-
-fn font_get(cfg: &AppConfig) -> usize {
-    FONT_VALUES
-        .iter()
-        .position(|font| *font == cfg.ui_font)
-        .unwrap_or(1)
-}
-
-fn font_set(cfg: &mut AppConfig, index: usize) {
-    cfg.ui_font = UiFont::from_index(index);
 }
 
 fn material_get(cfg: &AppConfig) -> usize {
@@ -392,8 +407,9 @@ const fn slider(
     id: &'static str,
     get: fn(&AppConfig) -> f32,
     set: fn(&mut AppConfig, f32),
+    spec: SliderSpec,
 ) -> ControlDef {
-    ControlDef::Slider { id, get, set }
+    ControlDef::Slider { id, get, set, spec }
 }
 
 fn accent_get(cfg: &AppConfig) -> usize {
@@ -440,12 +456,8 @@ const SCHEME_CHOICES: &[Choice] = choices!([
     ["sogou", "搜狗"],
 ]);
 const REGION_CHOICES: &[Choice] = choices!([["general", "通用"], ["tw", "台湾"], ["hk", "香港"],]);
-const PAGE_SIZE_VALUES: [usize; 3] = [3, 5, 9];
-const PAGE_SIZE_CHOICES: &[Choice] = choices!([["3", "3"], ["5", "5"], ["9", "9"]]);
 const LAYOUT_CHOICES: &[Choice] = choices!([["horizontal", "横排"], ["vertical", "竖排"]]);
 const MATERIAL_CHOICES: &[Choice] = choices!([["glass", "液态玻璃"], ["ceramic", "黑瓷"]]);
-const FONT_VALUES: [UiFont; 3] = [UiFont::Small, UiFont::Standard, UiFont::Large];
-const FONT_CHOICES: &[Choice] = choices!([["small", "小"], ["standard", "标准"], ["large", "大"],]);
 const ACCENT_CHOICES: &[Choice] = choices!([
     ["0", "蓝"],
     ["1", "青"],
@@ -577,23 +589,53 @@ pub static SETTINGS: &[SettingDef] = &[
     SettingDef {
         key: "page_size",
         title: "每页候选数",
-        detail: "按屏幕宽度选择",
+        detail: "拖动调整竖排一页显示的行数",
         value: ValueType::Int {
-            min: Some(3),
-            max: Some(9),
+            min: Some(PAGE_SIZE_MIN as i64),
+            max: Some(PAGE_SIZE_MAX as i64),
         },
         default: DefaultValue::Int(5),
         ui: Some(UiDef {
             page: PageId::Candidate,
-            keywords: "候选 数量 每页",
-            control: segment(
+            keywords: "候选 数量 每页 长度",
+            control: slider(
                 ids::PAGE_SIZE,
-                PAGE_SIZE_CHOICES,
-                false,
                 page_size_get,
                 page_size_set,
+                SliderSpec {
+                    min: PAGE_SIZE_MIN as f32,
+                    max: PAGE_SIZE_MAX as f32,
+                    step: 1.0,
+                    value_text: |value| format!("{value:.0} 条"),
+                },
             ),
-            visible: always,
+            visible: vertical,
+        }),
+    },
+    SettingDef {
+        key: "ui_candidate_width",
+        title: "候选条长度",
+        detail: "向右拉长，可以在一页放下更多候选",
+        value: ValueType::Number {
+            min: Some(PANEL_WIDTH_MIN),
+            max: Some(PANEL_WIDTH_MAX),
+        },
+        default: DefaultValue::Number(STRIP_W),
+        ui: Some(UiDef {
+            page: PageId::Candidate,
+            keywords: "候选 宽度 长度 数量 每页",
+            control: slider(
+                ids::CANDIDATE_WIDTH,
+                candidate_width_get,
+                candidate_width_set,
+                SliderSpec {
+                    min: PANEL_WIDTH_MIN,
+                    max: PANEL_WIDTH_MAX,
+                    step: 0.0,
+                    value_text: |width| percent(width / STRIP_W),
+                },
+            ),
+            visible: horizontal,
         }),
     },
     SettingDef {
@@ -659,20 +701,51 @@ pub static SETTINGS: &[SettingDef] = &[
         ui: Some(UiDef {
             page: PageId::Candidate,
             keywords: "玻璃 通透 磨砂 高透 模糊 质感 滑杆",
-            control: slider(ids::FROST, frost_get, frost_set),
+            control: slider(
+                ids::FROST,
+                frost_get,
+                frost_set,
+                SliderSpec {
+                    min: 0.0,
+                    max: 1.0,
+                    step: 0.05,
+                    value_text: percent,
+                },
+            ),
             visible: glass_only,
         }),
     },
     SettingDef {
         key: "ui_font",
         title: "候选字号",
-        detail: "调整候选文字和行高",
+        detail: "旧版字号档位",
         value: ValueType::Enum(&["small", "standard", "large"]),
         default: DefaultValue::Text("standard"),
+        ui: None,
+    },
+    SettingDef {
+        key: "ui_candidate_scale",
+        title: "整体大小",
+        detail: "等比调整文字、间距和候选窗",
+        value: ValueType::Number {
+            min: Some(CANDIDATE_SCALE_MIN),
+            max: Some(CANDIDATE_SCALE_MAX),
+        },
+        default: DefaultValue::Number(1.0),
         ui: Some(UiDef {
             page: PageId::Candidate,
-            keywords: "候选 字体 字号 大小",
-            control: segment(ids::FONT, FONT_CHOICES, false, font_get, font_set),
+            keywords: "候选 字体 字号 大小 缩放",
+            control: slider(
+                ids::CANDIDATE_SCALE,
+                candidate_scale_get,
+                candidate_scale_set,
+                SliderSpec {
+                    min: CANDIDATE_SCALE_MIN,
+                    max: CANDIDATE_SCALE_MAX,
+                    step: 0.0,
+                    value_text: percent,
+                },
+            ),
             visible: always,
         }),
     },

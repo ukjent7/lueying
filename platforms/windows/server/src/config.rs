@@ -169,7 +169,7 @@ impl UiFont {
     pub const NAMES: [&'static str; 3] = ["小", "标准", "大"];
 
     /// 候选文字的缩放倍数;行高与估宽随之变化。
-    pub fn factor(self) -> f32 {
+    pub const fn factor(self) -> f32 {
         match self {
             Self::Small => 0.88,
             Self::Standard => 1.0,
@@ -203,6 +203,13 @@ impl UiFont {
         }
     }
 }
+
+/// 沿用候选原有的最小、最大字号倍率。
+pub const CANDIDATE_SCALE_MIN: f32 = UiFont::Small.factor();
+pub const CANDIDATE_SCALE_MAX: f32 = UiFont::Large.factor();
+/// 每页候选数的可调范围;滑杆步进 1。
+pub const PAGE_SIZE_MIN: usize = 3;
+pub const PAGE_SIZE_MAX: usize = 9;
 
 /// 更新渠道。稳定只认正式 Release;测试跟进预发布。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -380,8 +387,12 @@ pub struct AppConfig {
     pub ui_material: UiMaterial,
     /// 玻璃的磨砂程度 0..=1:0 是高透,1 是磨砂;陶瓷材质忽略它。
     pub ui_glass_frost: f32,
-    /// 候选字号档位。
+    /// 旧版候选字号档位;只有没写过 ui_candidate_scale 的配置才沿用它。
     pub ui_font: UiFont,
+    /// 候选窗整体缩放;旧配置只有字号档位时沿用该档的倍率。
+    pub ui_candidate_scale: Option<f32>,
+    /// 横排候选条在 100% 下的宽度(逻辑像素)。
+    pub ui_candidate_width: f32,
     /// 主题色预设下标(`theme::ACCENTS`);高对比度主题忽略它。
     pub ui_accent: usize,
     /// 是否启用候选窗弹性动效;关掉就直接呈现终态。
@@ -433,6 +444,8 @@ impl Default for AppConfig {
             ui_material: UiMaterial::Glass,
             ui_glass_frost: 0.0,
             ui_font: UiFont::Standard,
+            ui_candidate_scale: None,
+            ui_candidate_width: lueying_render::panel::STRIP_W,
             ui_accent: 0,
             effects: true,
             extensions: Vec::new(),
@@ -451,6 +464,12 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// 候选窗整体倍率;旧配置没写过就沿用字号档位的倍率。
+    pub fn candidate_scale(&self) -> f32 {
+        self.ui_candidate_scale
+            .unwrap_or_else(|| self.ui_font.factor())
+    }
+
     /// 目标输出字形;`traditional` 关闭时保持简体。
     pub fn script(&self) -> Script {
         if !self.traditional {

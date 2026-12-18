@@ -217,6 +217,32 @@ fn candidate_preview_follows_unsaved_material_draft() {
 }
 
 #[test]
+fn candidate_layout_controls_update_the_unsaved_preview() {
+    let mut settings = Settings::default();
+    let width = lueying_render::panel::PANEL_WIDTH_MAX;
+    let scale = config::CANDIDATE_SCALE_MAX;
+    assert!(settings.set_slider(ids::CANDIDATE_WIDTH, width));
+    assert!(settings.set_slider(ids::CANDIDATE_SCALE, scale));
+    let style = crate::settings::model::CandidatePreview::from_config(&settings.cfg);
+    assert_eq!(style.width, width);
+    assert_eq!(style.scale, scale);
+    assert!(!style.vertical);
+
+    settings.activate(&Id::new(ids::LAYOUT, 1));
+    assert!(settings.set_slider(ids::PAGE_SIZE, config::PAGE_SIZE_MAX as f32));
+    let style = crate::settings::model::CandidatePreview::from_config(&settings.cfg);
+    assert!(style.vertical);
+    assert_eq!(style.page_size, config::PAGE_SIZE_MAX);
+    assert_eq!(style.scale, scale);
+    let page = settings.page_view(PageId::Candidate, &PageColors::default());
+    assert_eq!(page.groups[1].title, "排版");
+    assert!(page.groups[1].rows.iter().any(|row| matches!(
+        &row.control,
+        Control::Slider { id, .. } if id.base == ids::PAGE_SIZE
+    )));
+}
+
+#[test]
 fn visible_schema_rows_have_matching_controls() {
     for page in [PageId::Input, PageId::Candidate] {
         for material in [config::UiMaterial::Glass, config::UiMaterial::Ceramic] {

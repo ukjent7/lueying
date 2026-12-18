@@ -730,20 +730,8 @@ mod tests {
         };
         col()
             .gap(8.0)
-            .child(control_el(
-                &toggle,
-                &kit,
-                &colors,
-                "候选窗动画",
-                theme::Appearance::Dark,
-            ))
-            .child(control_el(
-                &segment,
-                &kit,
-                &colors,
-                "候选窗排列",
-                theme::Appearance::Dark,
-            ))
+            .child(control_el(&toggle, &kit, &colors, "候选窗动画"))
+            .child(control_el(&segment, &kit, &colors, "候选窗排列"))
     }
 
     #[test]

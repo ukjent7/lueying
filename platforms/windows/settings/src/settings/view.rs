@@ -33,7 +33,8 @@ pub mod ids {
     pub const LAYOUT: &str = "layout";
     pub const MATERIAL: &str = "material";
     pub const FROST: &str = "glass-frost";
-    pub const FONT: &str = "font";
+    pub const CANDIDATE_WIDTH: &str = "candidate-width";
+    pub const CANDIDATE_SCALE: &str = "candidate-scale";
     pub const ACCENT: &str = "accent";
     pub const SCRIPTS: &str = "scripts";
     pub const SCRIPTS_DIR: &str = "scripts-dir";

@@ -108,12 +108,22 @@ impl Settings {
                     rows: vec![self.candidate_preview_row(colors)],
                 },
                 self.settings_group(
+                    "排版",
+                    page,
+                    &[
+                        "ui_layout",
+                        "ui_candidate_width",
+                        "page_size",
+                        "ui_candidate_scale",
+                    ],
+                    colors,
+                ),
+                self.settings_group(
                     "材质与配色",
                     page,
                     &["ui_material", "ui_glass_frost", "ui_accent"],
                     colors,
                 ),
-                self.settings_group("排版", page, &["page_size", "ui_layout", "ui_font"], colors),
             ],
             PageId::Extensions => {
                 let mut groups = self.extension_cards();
@@ -225,9 +235,10 @@ impl Settings {
                 id: Id::new(*id, 0),
                 on: get(&self.cfg),
             },
-            ControlDef::Slider { id, get, .. } => Control::Slider {
+            ControlDef::Slider { id, get, spec, .. } => Control::Slider {
                 id: Id::new(*id, 0),
                 value: get(&self.cfg),
+                spec: *spec,
             },
             ControlDef::Segment {
                 id,

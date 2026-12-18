@@ -26,7 +26,7 @@ use crate::settings::view::Settings;
 use crate::settings::view::{Action, ConsentState, Notice, PageColors, PageId};
 use crate::update;
 use lueying_server::accents::ACCENTS;
-use lueying_server::candidate_panel::preview::{PreviewStyle, stage_art};
+use lueying_server::candidate_panel::preview::{PreviewStyle, STAGE_HEIGHT};
 use lueying_server::candidate_panel::preview_fx::{PREVIEW_SLOT, PreviewFx};
 use lueying_server::config::{self, AppConfig};
 use lueying_server::theme::{self, Colors};
@@ -488,7 +488,7 @@ fn page_scene(page: &model::Page, kit: &Kit, colors: &Colors, appearance: theme:
             continue;
         }
         let show_title = previous_title != Some(group.title.as_str());
-        cards = cards.child(group_card(group, kit, colors, appearance, show_title));
+        cards = cards.child(group_card(group, kit, colors, show_title));
         previous_title = Some(group.title.as_str());
         i += 1;
     }
@@ -527,13 +527,7 @@ pub(super) fn extension_card_button(group: &model::Group) -> Option<&model::Butt
     }
 }
 
-fn group_card(
-    group: &model::Group,
-    kit: &Kit,
-    colors: &Colors,
-    appearance: theme::Appearance,
-    show_title: bool,
-) -> El {
+fn group_card(group: &model::Group, kit: &Kit, colors: &Colors, show_title: bool) -> El {
     let key = group.title.clone();
     // 表面色和描边给卡片分组,与窗底拉开层次。
     let mut card = col()
@@ -544,7 +538,7 @@ fn group_card(
         .border(1.0, color(colors.border));
     let mut inner = col().w_full().padding(10.0);
     for (i, row_data) in group.rows.iter().enumerate() {
-        inner = inner.child(setting_row(row_data, kit, colors, appearance).key(format!("row-{i}")));
+        inner = inner.child(setting_row(row_data, kit, colors).key(format!("row-{i}")));
         if i + 1 < group.rows.len() {
             inner = inner.child(
                 el().h(1.0)
@@ -567,12 +561,7 @@ fn group_card(
     section.child(card)
 }
 
-fn setting_row(
-    row_data: &model::Row,
-    kit: &Kit,
-    colors: &Colors,
-    appearance: theme::Appearance,
-) -> El {
+fn setting_row(row_data: &model::Row, kit: &Kit, colors: &Colors) -> El {
     let info = || {
         col()
             .key("info")
@@ -600,7 +589,7 @@ fn setting_row(
             .px(10.0)
             .py(8.0)
             .child(info())
-            .child(candidate_preview(style, colors, appearance)),
+            .child(candidate_preview(style, colors)),
         _ => row()
             .key("setting-row")
             .w_full()
@@ -610,57 +599,36 @@ fn setting_row(
             .gap(12.0)
             .center_y()
             .child(info())
-            .child(control_el(
-                &row_data.control,
-                kit,
-                colors,
-                &row_data.label,
-                appearance,
-            )),
+            .child(control_el(&row_data.control, kit, colors, &row_data.label)),
     }
 }
 
 /// 候选窗预览:真实候选面板由 PreviewFx 在 GPU 子场景绘制;这里只铺
 /// 同一归一化坐标系的示例背景并放一个 painter 顺序正确的 effect slot。
-fn candidate_preview(
-    style: &model::CandidatePreview,
-    colors: &Colors,
-    appearance: theme::Appearance,
-) -> El {
-    let high_contrast = matches!(appearance, theme::Appearance::HighContrast);
+fn candidate_preview(style: &model::CandidatePreview, colors: &Colors) -> El {
+    // 竖排舞台随页长与倍率长高;横排是固定细条,高度只需容下一条。
     let height = if style.vertical {
-        (40.0 + 34.0 * style.page_size as f32 * style.font_scale).clamp(130.0, 300.0)
+        (40.0 + 34.0 * style.page_size as f32 * style.scale).clamp(130.0, STAGE_HEIGHT)
     } else {
         104.0
     };
-    let mut stage = el()
-        .key("candidate-preview-stage")
+    // 背景与材质都由子场景自己画;这里只留槽位与槽底色。
+    el().key("candidate-preview-stage")
         .w_full()
         .h(height)
         .radius(12.0)
         .clip_rounded(12.0)
+        .fill(color(colors.surface))
         .role("img")
-        .label("候选窗预览（只读）");
-    if !high_contrast {
-        stage = stage.child(
-            el().absolute(0.0, 0.0)
+        .label("候选窗预览")
+        .child(
+            rune::effect(PREVIEW_SLOT)
+                .key("candidate-preview")
+                .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
-                .pixels_fit(&stage_art(), rune::SurfaceFit::Fill)
-                .key("candidate-preview-art")
                 .a11y_hidden(),
-        );
-    } else {
-        stage = stage.fill(color(colors.surface));
-    }
-    stage.child(
-        rune::effect(PREVIEW_SLOT)
-            .key("candidate-preview")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .a11y_hidden(),
-    )
+        )
 }
 
 /// 从设置草稿取候选预览样式;不读磁盘、不构造 Page。槽位是否存在由
@@ -670,7 +638,8 @@ fn preview_fetch(s: &State) -> Option<PreviewStyle> {
     let high_contrast = s.appearance == Some(theme::Appearance::HighContrast);
     Some(PreviewStyle {
         accent: style.accent,
-        font_scale: style.font_scale,
+        scale: style.scale,
+        width: style.width,
         vertical: style.vertical,
         page_size: style.page_size,
         candidates: style.candidates,
@@ -679,16 +648,13 @@ fn preview_fetch(s: &State) -> Option<PreviewStyle> {
         effects: style.effects,
         transparency: s.transparency.unwrap_or(true),
         high_contrast,
+        reduced_motion: s
+            .reduced_motion
+            .unwrap_or_else(|| !theme::client_area_animation()),
     })
 }
 
-fn control_el(
-    control: &Control,
-    kit: &Kit,
-    colors: &Colors,
-    label: &str,
-    appearance: theme::Appearance,
-) -> El {
+fn control_el(control: &Control, kit: &Kit, colors: &Colors, label: &str) -> El {
     match control {
         Control::Toggle { id, on } => {
             let base = id.base.clone();
@@ -719,19 +685,33 @@ fn control_el(
                 })
                 .build(kit)
         }
-        Control::Slider { id, value } => {
+        Control::Slider { id, value, spec } => {
             let base = id.base.clone();
-            Slider::new(format!("slider-{}", id.base), *value)
-                .range(0.0..=1.0)
-                .step(0.05)
-                .label(label)
-                .hide_label()
-                .width(180.0)
-                .value_text(format!("{:.0}%", value * 100.0))
-                .on_change(move |s: &mut State, v, _done| {
-                    s.core.settings.set_slider(&base, v);
-                })
-                .build(kit)
+            let value_text = (spec.value_text)(*value);
+            row()
+                .key(format!("slider-row-{base}"))
+                .center_y()
+                .gap(8.0)
+                .child(
+                    Slider::new(format!("slider-{base}"), *value)
+                        .range(spec.min..=spec.max)
+                        .step(spec.step)
+                        .label(label)
+                        .hide_label()
+                        .width(180.0)
+                        .value_text(value_text.clone())
+                        .on_change(move |s: &mut State, v, _done| {
+                            s.core.settings.set_slider(&base, v);
+                        })
+                        .build(kit),
+                )
+                .child(
+                    text(value_text)
+                        .w(44.0)
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(color(colors.text_secondary))
+                        .a11y_hidden(),
+                )
         }
         Control::Buttons { items } => buttons_el(items, kit),
         Control::ButtonsToggle {
@@ -753,8 +733,7 @@ fn control_el(
                         .build(kit),
                 )
         }
-        Control::Preview { style, .. } => candidate_preview(style, colors, appearance),
-        Control::None => el(),
+        Control::Preview { .. } | Control::None => el(),
     }
 }
 

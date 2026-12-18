@@ -37,6 +37,69 @@ fn strip_caps_long_items_to_two_per_page() {
 }
 
 #[test]
+fn a_wider_strip_fits_more_candidates_and_later_pages_keep_their_slots() {
+    let metrics = Metrics::standard();
+    let width = Estimate.width("候选", metrics.text);
+    let fit = |window_width| {
+        strip_capacity_for_width(std::iter::repeat_n(width, 9), &metrics, window_width)
+    };
+    assert!(fit(PANEL_WIDTH_MAX) > fit(PANEL_WIDTH_MIN));
+    let count = fit(PANEL_WIDTH_MIN);
+    let spec = PanelSpec {
+        width: PANEL_WIDTH_MIN,
+        max_text_width: 0.0,
+        expand: false,
+        items: (0..count)
+            .map(|_| Item {
+                text: "这一页上的候选比第一页更长".into(),
+                hint: String::new(),
+                selected: false,
+            })
+            .collect(),
+        grid: Vec::new(),
+        scroll: None,
+        layout: Layout::Wrap,
+    };
+    assert_eq!(panel_width(&spec, &metrics, &Estimate), PANEL_WIDTH_MIN);
+    let cells = item_rects(&spec, &metrics, &Estimate);
+    assert_eq!(cells.len(), count);
+    let chevron = chevron_rect(&spec, &metrics, &Estimate).unwrap();
+    assert!(cells.last().unwrap().right <= chevron.left);
+}
+
+#[test]
+fn a_fractionally_scaled_strip_keeps_short_words_whole() {
+    let metrics = Metrics::scaled(0.73);
+    let spec = PanelSpec {
+        width: STRIP_W * metrics.scale(),
+        max_text_width: 0.0,
+        expand: false,
+        items: ["掠影", "略影", "掠映", "月影", "略映"]
+            .into_iter()
+            .map(|text| Item {
+                text: text.into(),
+                hint: String::new(),
+                selected: false,
+            })
+            .collect(),
+        grid: Vec::new(),
+        scroll: None,
+        layout: Layout::Wrap,
+    };
+    for (item, rect) in spec
+        .items
+        .iter()
+        .zip(item_rects(&spec, &metrics, &Estimate))
+    {
+        let budget = item_text_budget(&spec, item, rect, &metrics, &Estimate);
+        assert_eq!(
+            ellipsize(&item.text, budget, metrics.text, &Estimate),
+            item.text
+        );
+    }
+}
+
+#[test]
 fn scaled_rows_keep_last_cell_inside_panel() {
     for factor in [0.88_f32, 1.15, 1.5] {
         for (layout, count) in [(Layout::Column, 9), (Layout::Wrap, 24)] {

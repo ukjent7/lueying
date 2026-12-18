@@ -84,7 +84,7 @@ fn shot_state(
         session.candidates[7] =
             "即使这句候选跨满了整行也可能放不下全部内容此时保留首尾更容易辨认".into();
     }
-    let geom = geom_of(&mut s, &session);
+    let geom = geom_of(&mut s, &session, f32::INFINITY);
     // 生产里 sel_rect 由 place 在发布回合算出;冻结快照要胶囊在场,
     // 按同一条函数补上。
     s.fx.sel_rect = sel_rect_of(&s, &geom);
@@ -217,7 +217,7 @@ fn shot_morph(s: &mut Candidate, now: f64, tx: &mut Tx, moving: bool, expanded: 
     }
     let mut published = (**published).clone();
     published.view.expanded = expanded;
-    let geom = geom_of(s, &published.view);
+    let geom = geom_of(s, &published.view, f32::INFINITY);
     s.fx.sel_rect = sel_rect_of(s, &geom);
     let (x, wy, ww, wh) = s.fx.placement.window;
     let h = geom.height as i32;
@@ -257,7 +257,7 @@ pub(crate) enum MotionKind {
 
 #[cfg(debug_assertions)]
 fn sync_shot_selection(s: &mut Candidate, view: &SessionView, tx: &mut Tx) {
-    let geom = geom_of(s, view);
+    let geom = geom_of(s, view, f32::INFINITY);
     let next = sel_rect_of(s, &geom);
     sync_selection(s, view, next, false, s.fx.reduce, tx);
     s.geom = Some(geom);
@@ -498,7 +498,7 @@ pub(crate) fn snap_motion(
         ]) {
             *slot = text.into();
         }
-        let geom = geom_of(&mut s, &published.view);
+        let geom = geom_of(&mut s, &published.view, f32::INFINITY);
         s.fx.sel_rect = sel_rect_of(&s, &geom);
         s.fx.placement.panel.2 = geom.width as i32;
         s.fx.placement.panel.3 = geom.height as i32;
@@ -615,7 +615,7 @@ fn scrollable_grid_expands_long_labels_and_ellipsizes_overflow() {
         .chain(std::iter::repeat_n(long, panel::GRID_MAX))
         .map(String::from)
         .collect();
-    let geom = geom_of(&mut state, &view);
+    let geom = geom_of(&mut state, &view, f32::INFINITY);
     let scroll = geom.spec.scroll.unwrap();
     assert!(scroll.len > scroll.cap);
     assert!(geom.spec.grid.len() < panel::GRID_MAX);
@@ -647,7 +647,7 @@ fn grid_page_scroll_keeps_the_capsule_at_the_same_position() {
         .resize(2 * panel::GRID_MAX, "短词".into());
     // 下一屏的第二行有长词,首行同一个短词格仍与上一屏对齐。
     published.view.candidates[panel::GRID_MAX + panel::GRID_COLS] = "曾在夜色中捕捉一瞬微光".into();
-    let geom = geom_of(&mut state, &published.view);
+    let geom = geom_of(&mut state, &published.view, f32::INFINITY);
     state.fx.sel_rect = sel_rect_of(&state, &geom);
     let size = (geom.width, geom.height);
     state.geom = Some(geom);
@@ -678,7 +678,7 @@ fn rapid_grid_scroll_keeps_candidate_text_full_size() {
     published.view.candidates = (0..3 * panel::GRID_MAX)
         .map(|index| format!("候选{index:02}"))
         .collect();
-    let geom = geom_of(&mut state, &published.view);
+    let geom = geom_of(&mut state, &published.view, f32::INFINITY);
     state.fx.sel_rect = sel_rect_of(&state, &geom);
     let size = (geom.width, geom.height);
     state.geom = Some(geom);

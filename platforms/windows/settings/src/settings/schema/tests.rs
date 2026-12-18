@@ -31,6 +31,9 @@ fn defaults_match_runtime_config() {
                 let selected = choices.get(get(&cfg)).map(|choice| choice.value);
                 assert_eq!(selected, Some(expected), "{} 默认值不一致", def.key);
             }
+            (ControlDef::Slider { get, .. }, DefaultValue::Int(expected)) => {
+                assert_eq!(get(&cfg), expected as f32, "{} 默认值不一致", def.key);
+            }
             (ControlDef::Slider { get, .. }, DefaultValue::Number(expected)) => {
                 assert_eq!(get(&cfg), expected, "{} 默认值不一致", def.key);
             }
@@ -71,9 +74,6 @@ fn choices_match_runtime_enums() {
     assert_eq!(SCHEME_CHOICES.len(), SchemeId::ALL.len());
 
     for (choice, name) in REGION_CHOICES.iter().zip(Region::NAMES) {
-        assert_eq!(choice.label, name);
-    }
-    for (choice, name) in FONT_CHOICES.iter().zip(UiFont::NAMES) {
         assert_eq!(choice.label, name);
     }
     for (choice, name) in LAYOUT_CHOICES.iter().zip(UiLayout::NAMES) {

@@ -240,7 +240,12 @@ pub(super) fn place(s: &mut Candidate, tx: &mut Tx, instant_motion: bool) {
     if let Some((l, _, r, b)) = effective_caret {
         s.scale = place::scale_at(l.min(r), b);
     }
-    let geom = geom_of(s, view);
+    // 条宽夹进光标所在屏的工作区:容量与最终窗口宽度必须按同一份算。
+    let available = effective_caret.map_or(f32::INFINITY, |(l, _, r, b)| {
+        let work = place::work_area_at(l.min(r), b);
+        (work.right - work.left).max(1) as f32
+    });
+    let geom = geom_of(s, view, available);
     // 展开/收起是形态变化;先记下来,选中同步需要据此决定是否飞胶囊。
     let toggled = !fresh
         && s.fx
@@ -509,14 +514,22 @@ fn rect_for_caret(
 }
 
 /// 当前视图的绘制几何;摆位、命中测试与控件树共用同一份。
-pub(super) fn geom_of(s: &mut Candidate, view: &SessionView) -> Geom {
-    let (layout, ui_font, _) = place::ui_options(&s.state);
-    let scale = s.scale;
-    let metrics = Metrics::scaled(ui_font.factor() * scale);
+pub(super) fn geom_of(s: &mut Candidate, view: &SessionView, available_width: f32) -> Geom {
+    let (layout, scale, width) = {
+        let cfg = s.state.config.read().unwrap_or_else(|p| p.into_inner());
+        (
+            cfg.ui_layout,
+            cfg.candidate_scale() * s.scale,
+            cfg.ui_candidate_width,
+        )
+    };
+    let metrics = Metrics::scaled(scale);
     let grid_layout = (view.expanded && matches!(layout, UiLayout::Horizontal))
         .then(|| panel::GridLayout::new(view.candidates.iter().map(String::as_str)));
-    let (mut spec, fit) = place::spec_of(view, layout, &metrics, s, grid_layout.as_ref());
-    spec.max_text_width = MAX_TEXT_WIDTH * ui_font.factor() * scale;
+    // 设置页拉长的条宽只是 100% 下的值,等比缩放与工作区宽度都在这里兑现。
+    let width = (width * scale).min(available_width);
+    let (mut spec, fit) = place::spec_of(view, layout, &metrics, width, s, grid_layout.as_ref());
+    spec.max_text_width = MAX_TEXT_WIDTH * scale;
     // 竖排宽度按全量候选估,翻页时保持同一宽;横排/棋盘宽度固定,
     // 交给 panel_width。终值回写 spec,后续行矩形与命中共用。
     if matches!(spec.layout, panel::Layout::Column) {

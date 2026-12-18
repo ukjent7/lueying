@@ -41,6 +41,9 @@ const COL_PAD_X: f32 = PAD_X;
 
 /// 固定条的窗口宽度(逻辑像素);打字期间恒定,内容超宽截断。
 pub const STRIP_W: f32 = 480.0;
+/// 候选条可拉长到的宽度范围(逻辑像素,100% 倍率下)。
+pub const PANEL_WIDTH_MIN: f32 = 360.0;
+pub const PANEL_WIDTH_MAX: f32 = 680.0;
 /// 条尾展开按钮(⌄)的方格边长。
 const CHEVRON: f32 = 22.0;
 /// 条尾与控制轨共用的水平内缩:展开/收起期间圆心对齐,按钮不重新定位。
@@ -88,7 +91,7 @@ pub struct Scroll {
 /// 一帧面板的全部输入。
 #[derive(Clone, Debug)]
 pub struct PanelSpec {
-    /// 展开态的估宽下限(已含缩放);固定条忽略它。
+    /// 已缩放的条宽/估宽下限;横排为 0 时用默认条宽,竖排作为估宽下限。
     pub width: f32,
     /// 候选文字的最大宽度(截断用)。
     pub max_text_width: f32,
@@ -215,9 +218,9 @@ impl Metrics {
         }
     }
 
-    /// 渲染行高;比窗口行高少 4px,补上列表的行间距合成整行。
+    /// 渲染行高，扣掉同倍率缩放的行间距。
     pub fn visual_row(&self) -> f32 {
-        self.row - 4.0
+        self.row - GAP * self.scale()
     }
 
     /// 绘制常量的缩放系数(候选字号档 × 显示器 DPI);菜单锚点等
@@ -664,8 +667,18 @@ fn strip_text_max(metrics: &Metrics) -> f32 {
 /// 固定条能放下几条候选:按截断后的显示宽度从左往右排,放不下为止。
 /// 数字键最多选到 9,条数也就到 9;单字输入时窄候选多,自然能排上七八条。
 pub fn strip_capacity(widths: impl Iterator<Item = f32>, metrics: &Metrics) -> usize {
+    strip_capacity_for_width(widths, metrics, STRIP_W * metrics.scale())
+}
+
+/// 按给定条宽算本页能放下几条;窗口宽度可被设置页拉长，
+/// 容量与槽矩形必须跟着换。
+pub fn strip_capacity_for_width(
+    widths: impl Iterator<Item = f32>,
+    metrics: &Metrics,
+    width: f32,
+) -> usize {
     let s = scale_of(metrics);
-    let usable = STRIP_W * s - PAD_X * s - chevron_zone(s);
+    let usable = width - PAD_X * s - chevron_zone(s);
     // 单条候选的固定开销:左右留白、序号与间距。
     let chrome = (TEXT_X + ITEM_PAD) * s;
     let text_max = strip_text_max(metrics);
@@ -691,7 +704,8 @@ fn row_top(row: usize, metrics: &Metrics) -> f32 {
     PAD_Y * metrics.scale() + row as f32 * metrics.row
 }
 
-/// 固定条的槽矩形:自然宽度单行从左排,放不下的候选属于下一页。
+/// 固定条的槽矩形。条宽固定时按比例分配剩余的文字空间，
+/// 页大小已定的后续页不会因为长候选少画一条。
 fn strip_rects(
     spec: &PanelSpec,
     metrics: &Metrics,
@@ -702,10 +716,29 @@ fn strip_rects(
     let right = width - chevron_zone(s);
     let mut x = PAD_X * s;
     let mut rects = Vec::with_capacity(spec.items.len());
-    let item_max = strip_text_max(metrics) + (TEXT_X + ITEM_PAD) * s;
-    for item in &spec.items {
-        let item_w = item_width(item, metrics, measure).min(item_max);
-        if !rects.is_empty() && x + item_w > right {
+    let chrome = (TEXT_X + ITEM_PAD) * s;
+    let item_max = strip_text_max(metrics) + chrome;
+    let widths: Vec<_> = spec
+        .items
+        .iter()
+        .map(|item| (chrome + measure.width(&item.text, metrics.text)).min(item_max))
+        .collect();
+    let gaps = GAP * s * widths.len().saturating_sub(1) as f32;
+    let available = (right - x - gaps).max(0.0);
+    let natural = widths.iter().sum::<f32>();
+    let fixed = chrome * widths.len() as f32;
+    let ratio = if spec.width > 0.0 && natural > available && natural > fixed {
+        ((available - fixed) / (natural - fixed)).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    for natural in widths {
+        let item_w = if ratio < 1.0 {
+            chrome + (natural - chrome) * ratio
+        } else {
+            natural
+        };
+        if spec.width <= 0.0 && !rects.is_empty() && x + item_w > right {
             break;
         }
         rects.push(Rect::from_xywh(
@@ -885,11 +918,12 @@ pub fn chevron_points_turn(rect: Rect, turn: f32, s: f32) -> [Point; 3] {
 /// 竖排按最宽内容估,翻页时不来回跳。
 pub fn panel_width(spec: &PanelSpec, metrics: &Metrics, measure: &dyn Measure) -> f32 {
     let s = scale_of(metrics);
-    if spec.is_strip() {
-        return STRIP_W * s;
-    }
     // 展开态是棋盘:宽度固定,候选超宽按格截断,窗口不会随内容伸缩。
+    // 设置页拉长条宽时 spec.width 已是缩放后的目标宽度。
     if !matches!(spec.layout, Layout::Column) {
+        if spec.width > 0.0 {
+            return spec.width;
+        }
         return STRIP_W * s;
     }
     let widest = widest_row(
@@ -915,14 +949,18 @@ fn widest_row<'a>(
 
 /// 竖排宽度的上下限:再窄序号与文字挤不开,再宽会横跨半个屏。
 fn clamp_column_width(width: f32, s: f32) -> f32 {
-    width.clamp(360.0 * s, 680.0 * s)
+    width.clamp(PANEL_WIDTH_MIN * s, PANEL_WIDTH_MAX * s)
 }
 
 /// 窗口高度;公式:`PAD_Y + 行距 ×(行数−1) + 行高 + PAD_Y`。
 /// 末行后面没有行间距,所以行区按「行距 ×(行数−1) + 行高」算。
 pub fn panel_height(spec: &PanelSpec, metrics: &Metrics, measure: &dyn Measure) -> f32 {
+    rows_height(layout_rows(spec, metrics, measure), metrics)
+}
+
+/// 给定行数的面板高度;设置页按最大排版预估舞台大小也用它。
+pub fn rows_height(rows: usize, metrics: &Metrics) -> f32 {
     let s = scale_of(metrics);
-    let rows = layout_rows(spec, metrics, measure);
     if rows == 0 {
         return PAD_Y * 2.0 * s;
     }

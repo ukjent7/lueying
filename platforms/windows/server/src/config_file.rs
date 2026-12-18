@@ -7,12 +7,14 @@
 use std::collections::BTreeMap;
 
 use lueying_core::schemes::SchemeId;
+use lueying_render::panel::{PANEL_WIDTH_MAX, PANEL_WIDTH_MIN};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::{
-    AppConfig, AppOverride, Channel, ConfigIssue, LongTermMemoryConfig, OcrBackend, Region, UiFont,
-    UiLayout, UiMaterial, accent_by_name, valid_script_id,
+    AppConfig, AppOverride, CANDIDATE_SCALE_MAX, CANDIDATE_SCALE_MIN, Channel, ConfigIssue,
+    LongTermMemoryConfig, OcrBackend, PAGE_SIZE_MAX, PAGE_SIZE_MIN, Region, UiFont, UiLayout,
+    UiMaterial, accent_by_name, valid_script_id,
 };
 
 /// 用户配置文件 schema。字段都是可选层,合并时只覆盖写了的项。
@@ -35,6 +37,8 @@ pub struct FileConfig {
     pub ui_material: Option<String>,
     pub ui_glass_frost: Option<f32>,
     pub ui_font: Option<String>,
+    pub ui_candidate_scale: Option<f32>,
+    pub ui_candidate_width: Option<f32>,
     pub ui_accent: Option<AccentValue>,
     pub effects: Option<bool>,
     pub extensions: Option<Vec<String>>,
@@ -90,7 +94,7 @@ pub fn apply(
         note(format!("未知配置键 {key}"));
     }
     if let Some(size) = file.page_size {
-        if (3..=9).contains(&size) {
+        if (PAGE_SIZE_MIN..=PAGE_SIZE_MAX).contains(&size) {
             cfg.page_size = size;
         } else {
             note(format!("page_size={size} 超出 3–9,已忽略"));
@@ -151,6 +155,20 @@ pub fn apply(
         match UiFont::parse(&value) {
             Some(font) => cfg.ui_font = font,
             None => note(format!("ui_font={value} 不合法")),
+        }
+    }
+    if let Some(scale) = file.ui_candidate_scale {
+        if (CANDIDATE_SCALE_MIN..=CANDIDATE_SCALE_MAX).contains(&scale) {
+            cfg.ui_candidate_scale = Some(scale);
+        } else {
+            note(format!("ui_candidate_scale={scale} 超出候选大小范围"));
+        }
+    }
+    if let Some(width) = file.ui_candidate_width {
+        if (PANEL_WIDTH_MIN..=PANEL_WIDTH_MAX).contains(&width) {
+            cfg.ui_candidate_width = width;
+        } else {
+            note(format!("ui_candidate_width={width} 超出候选条长度范围"));
         }
     }
     if let Some(value) = file.ui_accent {
@@ -330,6 +348,8 @@ pub fn table(cfg: &AppConfig) -> Result<toml::Table, String> {
         ui_material: cfg.ui_material.as_str(),
         ui_glass_frost: cfg.ui_glass_frost.clamp(0.0, 1.0),
         ui_font: cfg.ui_font.as_str(),
+        ui_candidate_scale: cfg.ui_candidate_scale,
+        ui_candidate_width: cfg.ui_candidate_width,
         ui_accent: cfg.ui_accent,
         effects: cfg.effects,
         extensions: &cfg.extensions,
@@ -363,6 +383,9 @@ struct SaveFile<'a> {
     ui_material: &'static str,
     ui_glass_frost: f32,
     ui_font: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ui_candidate_scale: Option<f32>,
+    ui_candidate_width: f32,
     ui_accent: usize,
     effects: bool,
     extensions: &'a [String],

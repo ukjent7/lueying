@@ -116,7 +116,7 @@ impl Cache {
             wgpu::TextureFormat::Rgba8UnormSrgb
         };
         let (texture, view) = make_target(device, child_format, logical, dpi);
-        let scene = PanelPreview::new(style.clone(), logical, dpi);
+        let scene = PanelPreview::new(style, logical, dpi);
         let text = TextSystem::new(&[], ("Noto Sans SC", "Noto Sans SC"));
         let mut rt = Runtime::with_text(
             scene,
@@ -363,7 +363,7 @@ impl<S: 'static> PreviewFx<S> {
 
 impl<S: 'static> Compositor<S> for PreviewFx<S> {
     fn animating(&self) -> bool {
-        false
+        self.cache.as_ref().is_some_and(|cache| cache.rt.animating)
     }
 
     fn draws_own(&self) -> bool {
@@ -410,18 +410,20 @@ impl<S: 'static> Compositor<S> for PreviewFx<S> {
         } else if let Some(cache) = &mut self.cache {
             let resized = cache.logical != logical || cache.dpi != dpi;
             if cache.style != style || resized {
+                let animate = !resized && style.animates() && style.geometry_changed(&cache.style);
                 cache.rt.update(|state, tx| {
                     state.reconfigure(style, logical, dpi);
-                    tx.instant();
+                    if animate {
+                        tx.animated();
+                    } else {
+                        tx.instant();
+                    }
                 });
-                cache.rt.set_viewport(logical, dpi);
-                cache.rt.frame(0.0);
-                cache.rt.settle_all();
-                cache.rt.frame(0.0);
                 cache.style = style;
                 cache.logical = logical;
                 cache.dpi = dpi;
                 if resized {
+                    cache.rt.set_viewport(logical, dpi);
                     let (texture, view) = make_target(f.device, cache.format, logical, dpi);
                     cache.texture = texture;
                     cache.view = view;
@@ -440,6 +442,9 @@ impl<S: 'static> Compositor<S> for PreviewFx<S> {
         let Some(cache) = &mut self.cache else {
             return;
         };
+        if dirty || cache.rt.animating {
+            dirty |= cache.rt.frame(f.dt);
+        }
         if dirty {
             cache
                 .renderer

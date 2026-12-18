@@ -254,6 +254,7 @@ pub(super) fn spec_of(
     view: &SessionView,
     layout: UiLayout,
     metrics: &Metrics,
+    strip_width: f32,
     measure: &dyn Measure,
     grid_layout: Option<&GridLayout>,
 ) -> (PanelSpec, usize) {
@@ -263,11 +264,12 @@ pub(super) fn spec_of(
     // 只有横排固定条按自然宽计算本页容量;竖排直接跟引擎页大小,
     // 不必为一次用不上的容量遍历逐条测宽。
     let page_size = if horizontal {
-        panel::strip_capacity(
+        panel::strip_capacity_for_width(
             view.candidates
                 .iter()
                 .map(|text| measure.width(text, metrics.text)),
             metrics,
+            strip_width,
         )
     } else {
         view.page_size
@@ -305,8 +307,8 @@ pub(super) fn spec_of(
         (items, Vec::new(), None)
     };
     let spec = PanelSpec {
-        width: 0.0,
-        // 摆位时按字号档 × DPI 补上;这里先置零。
+        width: if horizontal { strip_width } else { 0.0 },
+        // 摆位时按候选倍率 × DPI 补上;这里先置零。
         max_text_width: 0.0,
         expand,
         items,

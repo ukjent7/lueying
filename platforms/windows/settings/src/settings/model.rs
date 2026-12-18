@@ -54,10 +54,10 @@ pub const PREVIEW_WORDS: &[&str] = &[
     "掠映",
     "月影",
     "略映",
-    "曾在夜色中捕捉一瞬微光并把这段很长的候选放进列表检查截断效果",
     "掠鹰",
     "略应",
     "掠缨",
+    "曾在夜色中捕捉一瞬微光并把这段很长的候选放进列表检查截断效果",
 ];
 
 /// 候选窗预览的样式与样例候选。设置页改字号、排列或主题色时,
@@ -66,8 +66,10 @@ pub const PREVIEW_WORDS: &[&str] = &[
 pub struct CandidatePreview {
     /// 强调色预设下标。
     pub accent: usize,
-    /// 候选文字缩放倍数。
-    pub font_scale: f32,
+    /// 候选窗整体倍率。
+    pub scale: f32,
+    /// 横排在 100% 下的宽度。
+    pub width: f32,
     /// true 为竖排,false 为横排。
     pub vertical: bool,
     /// 每页候选数。
@@ -87,7 +89,8 @@ impl CandidatePreview {
     pub fn from_config(cfg: &lueying_server::config::AppConfig) -> Self {
         Self {
             accent: cfg.ui_accent,
-            font_scale: cfg.ui_font.factor(),
+            scale: cfg.candidate_scale(),
+            width: cfg.ui_candidate_width,
             vertical: cfg.ui_layout == lueying_server::config::UiLayout::Vertical,
             page_size: cfg.page_size,
             candidates: PREVIEW_WORDS,
@@ -136,12 +139,25 @@ pub enum Control {
         toggle: Id,
         toggle_on: bool,
     },
-    /// 连续滑杆;取值 0..=1,拖动时走 set_slider。
-    Slider { id: Id, value: f32 },
+    /// 连续滑杆;取值、步进与刻度文字由 spec 给出,拖动时走 set_slider。
+    Slider {
+        id: Id,
+        value: f32,
+        spec: SliderSpec,
+    },
     /// 候选窗预览;只画不点,占用比普通行更高的区域。
     Preview { id: Id, style: CandidatePreview },
     /// 右侧没有控件。
     None,
+}
+
+/// 滑杆的取值范围、步进与刻度文字;0 步进表示连续无级。
+#[derive(Clone, Copy, Debug)]
+pub struct SliderSpec {
+    pub min: f32,
+    pub max: f32,
+    pub step: f32,
+    pub value_text: fn(f32) -> String,
 }
 
 /// 一行设置:左边标题与说明,右边一个控件。

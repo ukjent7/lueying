@@ -268,6 +268,27 @@ fn toml_schema_reports_unknown_keys_without_ignoring_current_settings() {
 }
 
 #[test]
+fn candidate_width_and_scale_survive_save_and_preserve_the_legacy_font() {
+    let path = temp("candidate-layout.toml");
+    std::fs::write(&path, "ui_font = 'large'\n").unwrap();
+    let before = load(&path);
+    assert_eq!(before.candidate_scale(), UiFont::Large.factor());
+    assert_eq!(before.ui_candidate_width, lueying_render::panel::STRIP_W);
+
+    let after = AppConfig {
+        ui_candidate_width: lueying_render::panel::PANEL_WIDTH_MAX,
+        ui_candidate_scale: Some(CANDIDATE_SCALE_MIN),
+        ..before.clone()
+    };
+    save(&path, &before, &after).unwrap();
+    let loaded = load(&path);
+    assert_eq!(loaded.ui_font, UiFont::Large);
+    assert_eq!(loaded.candidate_scale(), CANDIDATE_SCALE_MIN);
+    assert_eq!(loaded.ui_candidate_width, after.ui_candidate_width);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn apps_toml_lowercases_hosts_and_skips_nodes() {
     let text = r#"
 ["NotePad.exe"]
