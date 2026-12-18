@@ -52,6 +52,68 @@ impl Placement {
     }
 }
 
+/// 发布追踪里的精确拒因/折叠原因。
+///
+/// 这是**诊断词汇**,不参与发布决策:发布器照旧按预算与去重规则决定谁上屏,
+/// 本枚举只负责给每条被隐藏或折叠的候选一个明确、稳定、可对齐的原因。每个
+/// 原因都映射到 [`crate::trace::LossReason`],折叠原因复用 `LowerUtility`,
+/// 因为它们仍在发布名单里,只是让出了精选首段。
+///
+/// 与 [`crate::publish::PublishTraceRecord`] 一一对应:隐藏记录带
+/// [`Self::loss_reason`],折叠记录带 [`Self::is_fold`] 为真的原因。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum PublishRefusal {
+    /// 竞争性组合整句超出 `max_compositions`。
+    CompositionBudget,
+    /// 同一近似家族超出 `max_family`。
+    FamilyBudget,
+    /// 同一文字的更低优先级变体(不同切分)不重复占位。
+    DuplicateText,
+    /// 英文静态补全超出 `max_english_static` 或首屏预算。
+    EnglishStaticBudget,
+    /// 装饰(表情)的基座没有进入发布名单。
+    DecorationBaseMissing,
+    /// 超出 `max_published` 的名单截断。
+    MaxPublishedTruncated,
+    /// 组合整句带质量缺陷,被折叠到阶梯尾段(仍可选中)。
+    FoldedBelowStaircase,
+}
+
+impl PublishRefusal {
+    /// 稳定的诊断标签,不含任何用户文本。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CompositionBudget => "composition_budget",
+            Self::FamilyBudget => "family_budget",
+            Self::DuplicateText => "duplicate_text",
+            Self::EnglishStaticBudget => "english_static_budget",
+            Self::DecorationBaseMissing => "decoration_base_missing",
+            Self::MaxPublishedTruncated => "max_published_truncated",
+            Self::FoldedBelowStaircase => "folded_below_staircase",
+        }
+    }
+
+    /// 写进 `Publication::hidden_reasons` 的丢因。折叠原因仍按 `LowerUtility` 归档,
+    /// 与隐藏名单之外的既有语义保持一致。
+    pub fn loss_reason(self) -> crate::trace::LossReason {
+        use crate::trace::LossReason;
+        match self {
+            Self::CompositionBudget => LossReason::CompositionBudget,
+            Self::FamilyBudget => LossReason::FamilyBudget,
+            Self::EnglishStaticBudget => LossReason::EnglishPrefixBudget,
+            Self::DuplicateText
+            | Self::DecorationBaseMissing
+            | Self::MaxPublishedTruncated
+            | Self::FoldedBelowStaircase => LossReason::LowerUtility,
+        }
+    }
+
+    /// 是否只是折叠(仍在发布名单里),而不是被隐藏。
+    pub fn is_fold(self) -> bool {
+        matches!(self, Self::FoldedBelowStaircase)
+    }
+}
+
 /// 用户意图相关的保护位。只影响首位提升,不影响候选是否存在。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Protection {
@@ -103,5 +165,62 @@ impl Learning {
     /// 是否禁止学习。`no_learn` 只影响学习,不影响展示与排序。
     pub fn suppresses_learning(&self) -> bool {
         !self.policy.learns()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trace::LossReason;
+
+    /// 每个拒因都有唯一标签;标签是报告与消融对齐的唯一键。
+    #[test]
+    fn refusal_labels_are_unique_and_stable() {
+        let all = [
+            PublishRefusal::CompositionBudget,
+            PublishRefusal::FamilyBudget,
+            PublishRefusal::DuplicateText,
+            PublishRefusal::EnglishStaticBudget,
+            PublishRefusal::DecorationBaseMissing,
+            PublishRefusal::MaxPublishedTruncated,
+            PublishRefusal::FoldedBelowStaircase,
+        ];
+        let mut labels: Vec<&'static str> = all.iter().map(|refusal| refusal.as_str()).collect();
+        labels.sort_unstable();
+        let unique = labels.len();
+        labels.dedup();
+        assert_eq!(labels.len(), unique, "拒因标签必须唯一: {labels:?}");
+        assert_eq!(
+            PublishRefusal::CompositionBudget.as_str(),
+            "composition_budget"
+        );
+        assert_eq!(PublishRefusal::FamilyBudget.as_str(), "family_budget");
+    }
+
+    /// 隐藏原因与既有丢因一一对齐;折叠原因不冒充新的丢因。
+    #[test]
+    fn refusals_map_onto_existing_loss_reasons() {
+        assert_eq!(
+            PublishRefusal::CompositionBudget.loss_reason(),
+            LossReason::CompositionBudget
+        );
+        assert_eq!(
+            PublishRefusal::FamilyBudget.loss_reason(),
+            LossReason::FamilyBudget
+        );
+        assert_eq!(
+            PublishRefusal::EnglishStaticBudget.loss_reason(),
+            LossReason::EnglishPrefixBudget
+        );
+        for refusal in [
+            PublishRefusal::DuplicateText,
+            PublishRefusal::DecorationBaseMissing,
+            PublishRefusal::MaxPublishedTruncated,
+            PublishRefusal::FoldedBelowStaircase,
+        ] {
+            assert_eq!(refusal.loss_reason(), LossReason::LowerUtility);
+        }
+        assert!(!PublishRefusal::CompositionBudget.is_fold());
+        assert!(PublishRefusal::FoldedBelowStaircase.is_fold());
     }
 }

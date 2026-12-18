@@ -49,6 +49,32 @@ pub const STAGE_NAMES: [&str; STAGE_COUNT] = [
     "final_publish",
 ];
 
+/// 只读首损事件的计数快照(PKG-20)。
+///
+/// 默认构建不产生任何原子操作、侧表或额外分配:只有诊断显式构造
+/// [`crate::trace::EventBuffer`] 时才有事件计数。这里只做只读搬运,不参与
+/// 解码、排序或发布决定。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EventCounts {
+    /// 保留的事件条数。
+    pub recorded: u64,
+    /// 因硬上限被丢弃的事件条数。
+    pub dropped: u64,
+    /// 是否发生过溢出;为真时首损必须回落 `Unknown`。
+    pub overflow: bool,
+}
+
+impl EventCounts {
+    /// 读取一个有界事件缓冲的计数,不改变缓冲。
+    pub fn of(buffer: &crate::trace::EventBuffer) -> Self {
+        Self {
+            recorded: buffer.len() as u64,
+            dropped: buffer.dropped(),
+            overflow: buffer.overflowed(),
+        }
+    }
+}
+
 /// 候选构造与混输内部的粗粒度子项(非互斥细节,只用于定位,不参与总账)。
 pub const DETAIL_CAND_LITERAL_SINGLE: usize = 0;
 pub const DETAIL_CAND_FULL_BUILD: usize = 1;

@@ -16,6 +16,7 @@
 //! T13/T17,避免在本任务里改变任何既有名次或分数。
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use lueying_memory::event::MemoryRevision;
 use lueying_memory::index::{
@@ -40,6 +41,13 @@ pub struct MemoryView {
     memory_revision: MemoryRevision,
     revocation_generation: u64,
     expose_new_memory: bool,
+    /// 已发布的可见代。删/撤/清空后单调推进;旧代视图不再算新。
+    visible_generation: u64,
+    /// 与索引槽共享的可见代令牌。持有旧视图的在途帧即使没换快照,
+    /// 也能在下一次查询前看到撤回已经推进了代次。
+    visible_generation_token: Arc<AtomicU64>,
+    /// 该代已经整体撤回:即使快照仍被在途帧持有,查询也必须立即为空。
+    withdrawn: bool,
 }
 
 impl MemoryView {
@@ -88,14 +96,38 @@ impl MemoryView {
         self.revocation_generation
     }
 
+    /// 已发布的可见代。撤回/删除/清空请求在调用线程同步推进它。
+    pub fn visible_generation(&self) -> u64 {
+        self.visible_generation
+    }
+
+    /// 这一代是否已经整体撤回。撤回后 0 ns 不可见:不读快照、不查新索引。
+    ///
+    /// 视图创建后如果索引槽推进了可见代,旧视图也一律视为已撤回:
+    /// 不能因为调用方手里还持有旧 `Arc` 就继续暴露旧代。
+    pub fn withdrawn(&self) -> bool {
+        self.withdrawn || !self.generation_is_current()
+    }
+
+    /// 视图代次是否仍是索引槽的当前代。热路径只做一次 Acquire 原子读。
+    pub fn generation_is_current(&self) -> bool {
+        self.visible_generation >= self.visible_generation_token.load(Ordering::Acquire)
+    }
+
     /// 新记忆索引是否被允许暴露。默认 `false`。
     pub fn expose_new_memory(&self) -> bool {
         self.expose_new_memory
     }
 
     /// 两道门都打开时才会真正查询新索引。
+    ///
+    /// 已经整体撤回的可见代不再算新:这是撤回即时生效的最后一道闸门,
+    /// 不依赖后台落盘、也不依赖调用方及时换快照。
     pub fn new_memory_enabled(&self) -> bool {
-        self.access.can_expose && self.expose_new_memory
+        self.access.can_expose
+            && self.expose_new_memory
+            && !self.withdrawn
+            && self.generation_is_current()
     }
 
     /// 学习键下的融合词条;最多 [`MAX_WORDS_PER_KEY`] 条。
@@ -348,6 +380,13 @@ pub(crate) struct MemorySnapshotSlot {
     global: Option<Arc<MemoryIndex>>,
     domain: Option<Arc<MemoryIndex>>,
     revision: MemoryRevision,
+    /// 已安装的可见代。撤回/删除/清空后单调推进。
+    ///
+    /// 用共享原子令牌而不是裸 `u64`:已经发布出去的 [`MemoryView`] 也持有
+    /// 同一个令牌,撤回在写侧推进后,旧视图的下一次查询立即失效。
+    visible_generation: Arc<AtomicU64>,
+    /// 当前代已整体撤回:读侧立即不可见。
+    withdrawn: bool,
 }
 
 impl MemorySnapshotSlot {
@@ -361,6 +400,28 @@ impl MemorySnapshotSlot {
         domain: Option<Arc<MemoryIndex>>,
         requested: MemoryRevision,
     ) -> MemoryRevision {
+        let generation = self.visible_generation();
+        self.replace_at(global, domain, requested, generation)
+    }
+
+    /// 带可见代的安装。旧代次安装不倒退;新代次安装解除撤回状态。
+    pub(crate) fn replace_at(
+        &mut self,
+        global: Option<Arc<MemoryIndex>>,
+        domain: Option<Arc<MemoryIndex>>,
+        requested: MemoryRevision,
+        visible_generation: u64,
+    ) -> MemoryRevision {
+        let current = self.visible_generation();
+        // 旧代次安装绝不覆盖当前投影:否则当前代会读到一份属于旧代的
+        // 快照,形成「已撤回代复活」的窗口。修订号也不倒退。
+        if visible_generation < current {
+            return self.revision;
+        }
+        if visible_generation > current {
+            self.visible_generation.store(visible_generation, Ordering::Release);
+            self.withdrawn = false;
+        }
         let revision = if requested > self.revision {
             requested
         } else {
@@ -370,6 +431,26 @@ impl MemorySnapshotSlot {
         self.domain = domain;
         self.revision = revision;
         revision
+    }
+
+    /// 同步撤回当前可见代:立即清掉快照并标成撤回。
+    ///
+    /// 返回实际生效的可见代(保证严格大于旧代)。它不等待任何后台落盘,
+    /// 也不依赖调用方重装快照。
+    pub(crate) fn withdraw(&mut self, requested_generation: u64) -> u64 {
+        let current = self.visible_generation();
+        let generation = requested_generation.max(current.saturating_add(1));
+        self.visible_generation.store(generation, Ordering::Release);
+        self.withdrawn = true;
+        self.global = None;
+        self.domain = None;
+        self.revision = self.revision.next();
+        generation
+    }
+
+    /// 当前已安装的可见代。
+    pub(crate) fn visible_generation(&self) -> u64 {
+        self.visible_generation.load(Ordering::Acquire)
     }
 }
 
@@ -398,7 +479,31 @@ impl Engine {
             memory_revision: self.memory_snapshots.revision,
             revocation_generation: self.access.privacy_generation,
             expose_new_memory: self.expose_new_memory,
+            visible_generation: self.memory_snapshots.visible_generation(),
+            visible_generation_token: Arc::clone(&self.memory_snapshots.visible_generation),
+            withdrawn: self.memory_snapshots.withdrawn,
         }
+    }
+
+    /// 已安装个人记忆快照的可见代。
+    pub fn memory_visible_generation(&self) -> u64 {
+        self.memory_snapshots.visible_generation()
+    }
+
+    /// 当前已安装的个人记忆快照是否已被整体撤回。
+    pub fn memory_visible_withdrawn(&self) -> bool {
+        self.memory_snapshots.withdrawn
+    }
+
+    /// 只读读屏障:当前索引槽的可见代与修订号。
+    ///
+    /// 供接入层在每次重算前一次性读取;不分配、不查询索引,也不拿写锁。
+    pub fn memory_read_stamp(&self) -> (u64, MemoryRevision, bool) {
+        (
+            self.memory_snapshots.visible_generation(),
+            self.memory_snapshots.revision,
+            self.memory_snapshots.withdrawn,
+        )
     }
 
     /// 原子替换全局/分域只读索引快照,返回实际生效的修订号。
@@ -411,6 +516,29 @@ impl Engine {
         revision: MemoryRevision,
     ) -> MemoryRevision {
         self.memory_snapshots.replace(global, domain, revision)
+    }
+
+    /// 带可见代的原子替换。
+    ///
+    /// 后台整理只在新代次上发布;旧代次安装不会倒退可见代,也不会把已撤回
+    /// 的代次重新变成可见。
+    pub fn set_memory_snapshots_at_generation(
+        &mut self,
+        global: Option<Arc<MemoryIndex>>,
+        domain: Option<Arc<MemoryIndex>>,
+        revision: MemoryRevision,
+        visible_generation: u64,
+    ) -> MemoryRevision {
+        self.memory_snapshots
+            .replace_at(global, domain, revision, visible_generation)
+    }
+
+    /// 在调用线程同步撤回当前可见代:立即 0 可见,不等后台落盘。
+    ///
+    /// 返回实际生效的可见代。已经发布出去的在途帧即使仍持有旧 `Arc`,
+    /// 下一次 `memory_view()` 也已经读到撤回后的代。
+    pub fn withdraw_memory_visible(&mut self, visible_generation: u64) -> u64 {
+        self.memory_snapshots.withdraw(visible_generation)
     }
 
     /// 打开或关闭新记忆索引的读取。默认关闭。
@@ -450,7 +578,7 @@ mod tests {
 好\t100000\thao
 ";
 
-    fn engine() -> Engine {
+    pub(super) fn engine() -> Engine {
         let (dict, bad) = Dictionary::from_text(WORDS);
         assert_eq!(bad, 0);
         set_sim_now(NOW);
@@ -476,7 +604,7 @@ mod tests {
             .collect()
     }
 
-    fn global_index() -> Arc<lueying_memory::index::MemoryIndex> {
+    pub(super) fn global_index() -> Arc<lueying_memory::index::MemoryIndex> {
         let mut builder = MemoryIndexBuilder::new(MemoryRevision(11), MemoryScope::Global);
         builder
             .push_word(
@@ -490,7 +618,7 @@ mod tests {
         Arc::new(builder.build())
     }
 
-    fn domain_index() -> Arc<lueying_memory::index::MemoryIndex> {
+    pub(super) fn domain_index() -> Arc<lueying_memory::index::MemoryIndex> {
         let mut builder =
             MemoryIndexBuilder::new(MemoryRevision(12), MemoryScope::Domain(ScopeId(7)));
         builder
@@ -719,5 +847,120 @@ mod tests {
         assert!(engine.expose_new_memory());
         engine.set_expose_new_memory(false);
         assert!(!engine.expose_new_memory());
+    }
+}
+
+#[cfg(test)]
+mod pkg17_visible_generation_tests {
+    use super::tests::{domain_index, engine, global_index};
+    use super::*;
+
+    #[test]
+    fn withdrawing_the_visible_generation_makes_queries_immediately_empty() {
+        let mut engine = engine();
+        engine.set_memory_snapshots(
+            Some(global_index()),
+            Some(domain_index()),
+            MemoryRevision(9),
+        );
+        engine.set_expose_new_memory(true);
+        let held_view = engine.memory_view();
+        assert!(
+            !engine
+                .memory_view()
+                .query_words("ni", 1_800_000_000, 42.0)
+                .is_empty()
+        );
+
+        let generation = engine.withdraw_memory_visible(3);
+        assert_eq!(generation, 3);
+        let view = engine.memory_view();
+        assert!(view.withdrawn());
+        assert!(!view.new_memory_enabled());
+        assert_eq!(view.visible_generation(), 3);
+        assert!(view.query_words("ni", 1_800_000_000, 42.0).is_empty());
+        assert!(view.query_raw("ni", 1_800_000_000).is_empty());
+        assert!(view.query_next("你", 1_800_000_000).is_empty());
+        assert!(view.query_whole("ni'hao").is_empty());
+
+        // 旧代视图即使在撤回前已经发布出去,也必须立即失效:
+        // 不能因为调用方还持有旧 `Arc` 就继续看到旧代。
+        assert!(held_view.withdrawn());
+        assert!(!held_view.new_memory_enabled());
+        assert!(held_view.query_words("ni", 1_800_000_000, 42.0).is_empty());
+        assert!(held_view.query_raw("ni", 1_800_000_000).is_empty());
+        assert!(held_view.query_next("你", 1_800_000_000).is_empty());
+        assert!(held_view.query_whole("ni'hao").is_empty());
+
+        // 旧代次的安装不得复活已撤回的代。
+        engine.set_memory_snapshots_at_generation(
+            Some(global_index()),
+            None,
+            MemoryRevision(10),
+            0,
+        );
+        assert_eq!(engine.memory_visible_generation(), 3);
+        assert!(
+            engine
+                .memory_view()
+                .query_words("ni", 1_800_000_000, 42.0)
+                .is_empty()
+        );
+
+        // 新代次安装才会解除撤回。
+        engine.set_memory_snapshots_at_generation(
+            Some(global_index()),
+            None,
+            MemoryRevision(11),
+            4,
+        );
+        assert_eq!(engine.memory_visible_generation(), 4);
+        assert!(!engine.memory_view().withdrawn());
+        assert!(
+            !engine
+                .memory_view()
+                .query_words("ni", 1_800_000_000, 42.0)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_stale_generation_install_never_replaces_the_current_projection() {
+        let mut engine = engine();
+        engine.set_memory_snapshots_at_generation(
+            Some(global_index()),
+            Some(domain_index()),
+            MemoryRevision(31),
+            5,
+        );
+        engine.set_expose_new_memory(true);
+        assert!(
+            !engine
+                .memory_view()
+                .query_words("ni", 1_800_000_000, 42.0)
+                .is_empty()
+        );
+
+        // 旧代安装必须整份忽略:快照、修订号、可见代都不能倒退。
+        let revision = engine.set_memory_snapshots_at_generation(None, None, MemoryRevision(99), 4);
+        assert_eq!(revision, MemoryRevision(31), "旧代安装不得推进修订号");
+        assert_eq!(engine.memory_visible_generation(), 5);
+        assert!(
+            !engine
+                .memory_view()
+                .query_words("ni", 1_800_000_000, 42.0)
+                .is_empty(),
+            "当前代投影绝不能被旧代空快照覆盖"
+        );
+
+        // 同代次重建可以替换投影,但不能倒退可见代。
+        engine.set_memory_snapshots_at_generation(None, None, MemoryRevision(32), 5);
+        assert_eq!(engine.memory_visible_generation(), 5);
+        assert!(
+            engine
+                .memory_view()
+                .query_words("ni", 1_800_000_000, 42.0)
+                .is_empty()
+        );
     }
 }

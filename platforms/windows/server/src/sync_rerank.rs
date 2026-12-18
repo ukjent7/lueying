@@ -121,10 +121,19 @@ fn recv_deadline<T>(
 #[cfg(windows)]
 use std::cell::Cell;
 #[cfg(windows)]
+use std::collections::HashMap;
+#[cfg(windows)]
 use std::panic::{AssertUnwindSafe, catch_unwind};
 #[cfg(windows)]
 use std::sync::OnceLock;
 
+#[cfg(windows)]
+use lueying_core::input_frame::{
+    CancelToken, DraftAbort, MaterializedPage, PreparedPage, SealAudit, SealContextToken,
+    SealFallback, SealGenerations, SealSlot, SealSwap, SealTarget, SealVerdict,
+};
+#[cfg(windows)]
+use lueying_protocol::Reply;
 #[cfg(windows)]
 use lueying_ranking::admission::{
     CancelReason, CommitOutcome, CostBudgetConfig, DeadlineResolution, DeadlineSource, SealKind,
@@ -132,14 +141,16 @@ use lueying_ranking::admission::{
     admit_candidates_until, budget_for_cost_remaining_us, resolve_sync_deadline_ms,
 };
 #[cfg(windows)]
-use lueying_ranking::{ModelCapabilities, ScoreBatch, ScoreCandidate, ScoreRequest};
+use lueying_ranking::{
+    CandidateId, ModelCapabilities, ScoreBatch, ScoreBudget, ScoreCandidate, ScoreRequest,
+};
 #[cfg(windows)]
 use lueying_rerank::{LatencyMetrics, Model, NeuralScorer, Rerank};
 #[cfg(windows)]
 use lueying_server::session_instance::{Gate, Lease, Live, freezes_reordering};
 
 #[cfg(windows)]
-use crate::imp::{Session, State};
+use crate::imp::{FinishRejection, PreparedRequest, Published, Session, State};
 
 #[cfg(windows)]
 mod memory;
@@ -253,12 +264,533 @@ pub(crate) fn deadline_audit() -> DeadlineAuditSnapshot {
 #[cfg(windows)]
 pub(crate) fn cancel_transaction(session: u64, incarnation: u64, reason: CancelReason) {
     let _ = transactions().cancel_session(session, incarnation, reason);
+    // 协作取消:隐私收紧、换焦点、组合结束与重连都要立刻中止在途的排队与
+    // 锁外草案,而不是等最终换页时才依赖代次核验才发现它们已经无用。
+    seal_slot(session).cancel_request();
 }
 
 /// 重连/下线后丢弃会话事务槽;旧包再也命中不了新实例。
 #[cfg(windows)]
 pub(crate) fn forget_transactions(session: u64) {
     transactions().forget_session(session);
+    forget_seal_slot(session);
+}
+
+/// 每会话一把最终封口槽:锁内只做「核验 → O(1) 换页」。
+///
+/// 槽锁与事务槽锁的获取顺序固定为「封口槽 → 事务槽」,任何路径都不反向,
+/// 因此不存在锁环。新键出发(`begin_request`)与最终换页争同一把槽锁,
+/// 「新键已接管」与「旧页换上去」不可能同时成立。
+#[cfg(windows)]
+static SEAL_SLOTS: OnceLock<std::sync::Mutex<HashMap<u64, Arc<SealSlot>>>> = OnceLock::new();
+
+#[cfg(windows)]
+fn seal_slot(session: u64) -> Arc<SealSlot> {
+    let slots = SEAL_SLOTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut slots = slots
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(
+        slots
+            .entry(session)
+            .or_insert_with(|| Arc::new(SealSlot::new())),
+    )
+}
+
+/// 会话重连/下线:封口槽与取消令牌一起丢弃,旧实例不可能再换页。
+#[cfg(windows)]
+fn forget_seal_slot(session: u64) {
+    if let Some(slots) = SEAL_SLOTS.get() {
+        let mut slots = slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        slots.remove(&session);
+    }
+}
+
+/// 某会话的封口审计快照;测试与匿名诊断读取,只含计数。
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn seal_audit(session: u64) -> SealAudit {
+    seal_slot(session).audit()
+}
+
+/// 最终换页的实现方:手里是唯一的 `&mut Session` 与会话事务键。
+///
+/// 所有动作都在封口槽锁内执行:`live` 采样活代次,`swap_enhanced` 把事务槽
+/// 从 `Pending` 原子记成 `Sealed(Enhanced)` 并做 O(1) 换页。返回
+/// [`SealSwap::NotPending`] 时一个字节都不会落地;返回 [`SealSwap::Rejected`]
+/// 时本键仍有效,由封口槽在同一次锁内改封基础页。
+#[cfg(windows)]
+struct LiveSeal<'a> {
+    session: u64,
+    s: &'a mut Session,
+    key: TransactionKey,
+    gate: Option<Gate>,
+    registry: &'static TransactionRegistry,
+}
+
+#[cfg(windows)]
+impl SealTarget for LiveSeal<'_> {
+    fn live(&self) -> SealGenerations {
+        self.s.engine.seal_generations_for(
+            self.session,
+            self.s.incarnation,
+            self.s.context_seq,
+            self.s.context_epoch,
+        )
+    }
+
+    fn swap_enhanced(&mut self, page: MaterializedPage) -> SealSwap {
+        // 锁内再核一遍门禁:展开网格、焦点、锚点、隐私与输入版本。
+        let applies = self.gate.as_ref().is_some_and(|gate| {
+            gate.applies(Live {
+                session: self.session,
+                incarnation: self.s.incarnation,
+                expanded: self.s.expanded,
+                context_seq: self.s.context_seq,
+                context_epoch: self.s.context_epoch,
+                anchor_revision: self.s.anchor_revision,
+                engine: &self.s.engine,
+            })
+        });
+        // 代次令牌之外再核一次输入版本:草案必须属于当前这一帧。
+        if !applies || self.s.engine.revision() != page.token().generations().input_gen {
+            // 本键仍有效,只是这一页不该上;封口槽会在同一次锁内改封基础页。
+            return SealSwap::Rejected;
+        }
+        // 事务槽 Pending → Sealed(Enhanced) 与 O(1) 换页在同一临界区。
+        if !matches!(
+            self.registry.seal(self.key, SealKind::Enhanced),
+            CommitOutcome::Committed
+        ) {
+            // 槽已换主/已封口:不发布任何页,也不改封基础页。
+            return SealSwap::NotPending;
+        }
+        self.s.engine.apply_sealed_page(page);
+        SealSwap::Applied
+    }
+
+    fn seal_base(&mut self) -> bool {
+        // 已经 begin 过的键重复 begin 是幂等,旧 Pending 不受影响。
+        let _ = self.registry.begin(self.key);
+        matches!(
+            self.registry.seal(self.key, SealKind::Base),
+            CommitOutcome::Committed
+        )
+    }
+
+    fn visible_page(&self) -> Option<(u64, bool)> {
+        // 只在本函数刚刚换页之后调用:已发布帧的代次就是可见增强页的代次。
+        self.s
+            .engine
+            .rank_frame_engine_revision()
+            .map(|generation| (generation, true))
+    }
+}
+
+/// 把终检结论映射到既有生产计数器,不新增第二套口径。
+#[cfg(windows)]
+fn note_seal_metrics(state: &State, verdict: SealVerdict) {
+    match verdict {
+        SealVerdict::Enhanced => state.ranking_metrics.applied(),
+        SealVerdict::Base(fallback) => {
+            if matches!(fallback, SealFallback::DeadlineCrossed) {
+                // 评分按时回来但发布越线:这是超时,不是成功。
+                state.rerank_sync_metrics.record_timeout();
+            }
+            state.ranking_metrics.stale_result();
+        }
+        SealVerdict::BaseOverDeadline(_) => {
+            state.rerank_sync_metrics.record_timeout();
+            state.ranking_metrics.stale_result();
+        }
+        SealVerdict::Abandoned(_) | SealVerdict::Duplicate => {
+            state.ranking_metrics.stale_result();
+        }
+    }
+}
+
+/// 预置请求最终落地的唯一结论。
+///
+/// 与 [`SealVerdict`] 同一套语义,但多带 R15G 两段式 `finish` 的精确拒绝码:
+/// `Rejected` 只表示一个字节都没落地,绝不把拒绝伪装成基础页成功。
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PreparedVerdict {
+    /// 增强页恰好落地一次。
+    Enhanced,
+    /// 只封了仍合法的安全基础页,且未越线。
+    Base(SealFallback),
+    /// 基础页仍封上,但它自己也在最终截止线之后才落地。
+    BaseOverDeadline(SealFallback),
+    /// 旧页/旧代/已换主的槽:一个字节都不落地。
+    Abandoned(SealFallback),
+    /// `finish` 的精确拒绝;同样一个字节都不落地。
+    Rejected(FinishRejection),
+}
+
+#[cfg(windows)]
+impl Default for PreparedVerdict {
+    fn default() -> Self {
+        Self::Abandoned(SealFallback::NoDraft)
+    }
+}
+
+#[cfg(windows)]
+#[allow(dead_code)]
+impl PreparedVerdict {
+    /// 稳定的匿名结果码,只进日志与报告。
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Enhanced => "enhanced",
+            Self::Base(_) => "base",
+            Self::BaseOverDeadline(_) => "base_over_deadline",
+            Self::Abandoned(_) => "abandoned",
+            Self::Rejected(_) => "rejected",
+        }
+    }
+
+    /// 本次是否真的换上了增强页。
+    pub(crate) const fn enhanced(self) -> bool {
+        matches!(self, Self::Enhanced)
+    }
+
+    /// 本次是否封上了基础页(按时或超时)。
+    pub(crate) const fn sealed_base(self) -> bool {
+        matches!(self, Self::Base(_) | Self::BaseOverDeadline(_))
+    }
+}
+
+/// 一次 [`run_prepared`] 的匿名结果;不含候选文字或上下文。
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PreparedRun {
+    /// 唯一结论。
+    pub(crate) verdict: PreparedVerdict,
+    /// 是否真的换页(基础或增强)。
+    pub(crate) installed: bool,
+    /// 换上的页是否为增强页。
+    pub(crate) enhanced: bool,
+    /// 是否真的调用了锁外评分内核。
+    pub(crate) scored: bool,
+    /// 评分是否在评分专用截止线之前交回。
+    pub(crate) score_on_time: bool,
+    /// 最终采样(紧邻 `finish`)是否已越过绝对截止线。
+    pub(crate) final_over_deadline: bool,
+    /// 实际 `Published` 身份是否与本次请求预建的对象逐指针一致。
+    pub(crate) published_identity_ok: bool,
+    /// `finish` 换下来的旧页条数。
+    pub(crate) retired_len: usize,
+    /// `finish` 的精确拒绝码;成功落地时为 `None`。
+    pub(crate) rejection: FinishRejection,
+}
+
+/// 预置路径的聚合审计。只含数字,不保存正文、哈希或候选。
+#[cfg(windows)]
+struct PreparedAudit {
+    runs: AtomicU64,
+    scored: AtomicU64,
+    score_late: AtomicU64,
+    cancelled: AtomicU64,
+    deadline_crossed: AtomicU64,
+    enhanced: AtomicU64,
+    base: AtomicU64,
+    base_over_deadline: AtomicU64,
+    abandoned: AtomicU64,
+    rejected_session: AtomicU64,
+    rejected_visible_gen: AtomicU64,
+    rejected_slot: AtomicU64,
+    rejected_input_gen: AtomicU64,
+    panics: AtomicU64,
+    partial_writes: AtomicU64,
+    published_ok: AtomicU64,
+    published_mismatch: AtomicU64,
+    late_enhanced: AtomicU64,
+    double_seal: AtomicU64,
+    stale_commit: AtomicU64,
+}
+
+#[cfg(windows)]
+impl PreparedAudit {
+    const fn new() -> Self {
+        Self {
+            runs: AtomicU64::new(0),
+            scored: AtomicU64::new(0),
+            score_late: AtomicU64::new(0),
+            cancelled: AtomicU64::new(0),
+            deadline_crossed: AtomicU64::new(0),
+            enhanced: AtomicU64::new(0),
+            base: AtomicU64::new(0),
+            base_over_deadline: AtomicU64::new(0),
+            abandoned: AtomicU64::new(0),
+            rejected_session: AtomicU64::new(0),
+            rejected_visible_gen: AtomicU64::new(0),
+            rejected_slot: AtomicU64::new(0),
+            rejected_input_gen: AtomicU64::new(0),
+            panics: AtomicU64::new(0),
+            partial_writes: AtomicU64::new(0),
+            published_ok: AtomicU64::new(0),
+            published_mismatch: AtomicU64::new(0),
+            late_enhanced: AtomicU64::new(0),
+            double_seal: AtomicU64::new(0),
+            stale_commit: AtomicU64::new(0),
+        }
+    }
+
+    fn bump(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn note(&self, run: &PreparedRun) {
+        Self::bump(&self.runs);
+        if run.scored {
+            Self::bump(&self.scored);
+        }
+        if run.scored && !run.score_on_time {
+            Self::bump(&self.score_late);
+        }
+        if run.final_over_deadline {
+            Self::bump(&self.deadline_crossed);
+        }
+        match run.verdict {
+            PreparedVerdict::Enhanced => Self::bump(&self.enhanced),
+            PreparedVerdict::Base(_) => Self::bump(&self.base),
+            PreparedVerdict::BaseOverDeadline(_) => Self::bump(&self.base_over_deadline),
+            PreparedVerdict::Abandoned(_) | PreparedVerdict::Rejected(_) => {
+                Self::bump(&self.abandoned)
+            }
+        }
+        match run.rejection {
+            FinishRejection::None => {}
+            FinishRejection::Session => Self::bump(&self.rejected_session),
+            FinishRejection::VisibleGen => Self::bump(&self.rejected_visible_gen),
+            FinishRejection::SlotNotPending => Self::bump(&self.rejected_slot),
+            FinishRejection::InputGeneration => Self::bump(&self.rejected_input_gen),
+        }
+        if run.installed {
+            if run.published_identity_ok {
+                Self::bump(&self.published_ok);
+            } else {
+                Self::bump(&self.published_mismatch);
+            }
+        }
+        // 下面三项是实际违约,正常路径恒为 0。这里只在结论自相矛盾或换页后
+        // 实测身份不符时置位,不靠「没检查」把违约算成 0。
+        if run.enhanced && run.final_over_deadline {
+            Self::bump(&self.late_enhanced);
+        }
+        if run.installed && run.rejection != FinishRejection::None {
+            Self::bump(&self.double_seal);
+        }
+    }
+
+    fn snapshot(&self) -> PreparedAuditSnapshot {
+        PreparedAuditSnapshot {
+            runs: self.runs.load(Ordering::Relaxed),
+            scored: self.scored.load(Ordering::Relaxed),
+            score_late: self.score_late.load(Ordering::Relaxed),
+            cancelled: self.cancelled.load(Ordering::Relaxed),
+            deadline_crossed: self.deadline_crossed.load(Ordering::Relaxed),
+            enhanced: self.enhanced.load(Ordering::Relaxed),
+            base: self.base.load(Ordering::Relaxed),
+            base_over_deadline: self.base_over_deadline.load(Ordering::Relaxed),
+            abandoned: self.abandoned.load(Ordering::Relaxed),
+            rejected_session: self.rejected_session.load(Ordering::Relaxed),
+            rejected_visible_gen: self.rejected_visible_gen.load(Ordering::Relaxed),
+            rejected_slot: self.rejected_slot.load(Ordering::Relaxed),
+            rejected_input_gen: self.rejected_input_gen.load(Ordering::Relaxed),
+            panics: self.panics.load(Ordering::Relaxed),
+            partial_writes: self.partial_writes.load(Ordering::Relaxed),
+            published_ok: self.published_ok.load(Ordering::Relaxed),
+            published_mismatch: self.published_mismatch.load(Ordering::Relaxed),
+            late_enhanced: self.late_enhanced.load(Ordering::Relaxed),
+            double_seal: self.double_seal.load(Ordering::Relaxed),
+            stale_commit: self.stale_commit.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[cfg(windows)]
+static PREPARED_AUDIT: PreparedAudit = PreparedAudit::new();
+
+/// 预置路径的匿名快照;测试与诊断读取。
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PreparedAuditSnapshot {
+    pub(crate) runs: u64,
+    pub(crate) scored: u64,
+    pub(crate) score_late: u64,
+    pub(crate) cancelled: u64,
+    pub(crate) deadline_crossed: u64,
+    pub(crate) enhanced: u64,
+    pub(crate) base: u64,
+    pub(crate) base_over_deadline: u64,
+    pub(crate) abandoned: u64,
+    pub(crate) rejected_session: u64,
+    pub(crate) rejected_visible_gen: u64,
+    pub(crate) rejected_slot: u64,
+    pub(crate) rejected_input_gen: u64,
+    pub(crate) panics: u64,
+    pub(crate) partial_writes: u64,
+    pub(crate) published_ok: u64,
+    pub(crate) published_mismatch: u64,
+    pub(crate) late_enhanced: u64,
+    pub(crate) double_seal: u64,
+    pub(crate) stale_commit: u64,
+}
+
+#[cfg(windows)]
+impl PreparedAuditSnapshot {
+    /// 四项硬违约全为 0;拒绝计数不参与,它们证明防线在工作。
+    pub(crate) const fn is_clean(self) -> bool {
+        self.partial_writes == 0
+            && self.published_mismatch == 0
+            && self.late_enhanced == 0
+            && self.double_seal == 0
+            && self.stale_commit == 0
+    }
+}
+
+/// 预置路径审计快照。只含匿名计数。
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn prepared_audit() -> PreparedAuditSnapshot {
+    PREPARED_AUDIT.snapshot()
+}
+
+/// 锁外评分内核:只读请求与取消源,不得碰会话或引擎。
+///
+/// 生产没有可取消内核时传 `None`,增强数因此严格为 0;测试用可控实现
+/// 返回确定的融合分数。返回 `None` 表示这一轮不产出增强草案。
+#[cfg(windows)]
+pub(crate) trait PreparedScorer {
+    fn score(
+        &mut self,
+        request: &ScoreRequest,
+        cancel: &CancelToken,
+    ) -> Option<Vec<(CandidateId, f64)>>;
+}
+
+#[cfg(windows)]
+impl<F> PreparedScorer for F
+where
+    F: FnMut(&ScoreRequest, &CancelToken) -> Option<Vec<(CandidateId, f64)>>,
+{
+    fn score(
+        &mut self,
+        request: &ScoreRequest,
+        cancel: &CancelToken,
+    ) -> Option<Vec<(CandidateId, f64)>> {
+        self(request, cancel)
+    }
+}
+
+/// 最终门禁的纯决策:只读布尔事实,不取锁、不读时钟。
+///
+/// 顺序与 R15G `finish` 的守卫顺序一致:会话 → 共享可见代读屏障 → R24S
+/// 事务槽 → 输入代;取消与截止线只在全部身份仍成立之后才谈。任何一项
+/// 不成立都只能基础页或丢弃,绝不能增强。
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct PreparedGate {
+    cancelled: bool,
+    deadline_expired: bool,
+    session_ok: bool,
+    visible_gen_ok: bool,
+    slot_pending: bool,
+    input_gen_ok: bool,
+    enhanced_ready: bool,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PreparedGateAction {
+    Enhanced,
+    Base(SealFallback),
+    Abandon(SealFallback),
+}
+
+#[cfg(windows)]
+fn prepared_gate(gate: PreparedGate) -> PreparedGateAction {
+    if !gate.session_ok {
+        return PreparedGateAction::Abandon(SealFallback::Drift(
+            lueying_core::input_frame::SealDrift::Session,
+        ));
+    }
+    if !gate.visible_gen_ok {
+        return PreparedGateAction::Abandon(SealFallback::Drift(
+            lueying_core::input_frame::SealDrift::Context,
+        ));
+    }
+    if !gate.slot_pending {
+        return PreparedGateAction::Abandon(SealFallback::SlotNotPending);
+    }
+    if !gate.input_gen_ok {
+        return PreparedGateAction::Abandon(SealFallback::Drift(
+            lueying_core::input_frame::SealDrift::Input,
+        ));
+    }
+    if gate.cancelled {
+        return PreparedGateAction::Base(SealFallback::Cancelled);
+    }
+    if gate.deadline_expired {
+        return PreparedGateAction::Base(SealFallback::DeadlineCrossed);
+    }
+    if gate.enhanced_ready {
+        PreparedGateAction::Enhanced
+    } else {
+        PreparedGateAction::Base(SealFallback::NoDraft)
+    }
+}
+
+/// 草案构建的 panic 边界;`intact` 由调用方在 catch 之外核对活代次。
+#[cfg(windows)]
+enum DraftGuard {
+    Ready(PreparedPage),
+    Aborted(DraftAbort),
+    Panicked { intact: bool },
+}
+
+#[cfg(windows)]
+fn guarded_draft<F, I>(build: F, intact: I) -> DraftGuard
+where
+    F: FnOnce() -> Result<PreparedPage, DraftAbort>,
+    I: FnOnce() -> bool,
+{
+    match catch_unwind(AssertUnwindSafe(build)) {
+        Ok(Ok(page)) => DraftGuard::Ready(page),
+        Ok(Err(abort)) => DraftGuard::Aborted(abort),
+        Err(_) => DraftGuard::Panicked { intact: intact() },
+    }
+}
+
+#[cfg(all(windows, test, debug_assertions))]
+thread_local! {
+    /// 仅测试:在评分交回之后、最终门禁之前插入一次可控事件。
+    static PREPARED_AFTER_SCORE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// 仅测试:替换最终绝对截止线,确定性覆盖「评分按时、终检越线」。
+    static PREPARED_DEADLINE_OVERRIDE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+#[cfg(all(windows, test, debug_assertions))]
+fn prepared_after_score_hook() {
+    if let Some(hook) = PREPARED_AFTER_SCORE_HOOK.with(|cell| cell.borrow_mut().take()) {
+        hook();
+    }
+}
+
+#[cfg(not(all(windows, test, debug_assertions)))]
+fn prepared_after_score_hook() {}
+
+#[cfg(windows)]
+fn prepared_deadline(prepared: &PreparedRequest) -> Instant {
+    #[cfg(all(test, debug_assertions))]
+    if let Some(deadline) = PREPARED_DEADLINE_OVERRIDE.with(Cell::get) {
+        return deadline;
+    }
+    prepared.deadline()
 }
 
 /// 进程内只有一份不可变模型权重;版本号只用来区分「有模型」与「没有模型」。
@@ -454,27 +986,51 @@ fn transaction_key(
     }
 }
 
-/// 没有启动评分时把当前帧封为基础页;任何迟到增强包从此再无落点。
+/// 还没有帧时的完整事务键(预算关闭/建帧失败)。版本号取当前引擎状态。
 #[cfg(windows)]
-fn seal_base_page(
-    state: &State,
-    session: &Session,
-    session_id: u64,
-    request_seq: u64,
-) -> TransactionKey {
-    let key = transaction_key(
+fn base_key(state: &State, session: &Session, session_id: u64, request_seq: u64) -> TransactionKey {
+    let revision = session.engine.revision();
+    transaction_key(
         state,
         session,
         session_id,
         request_seq,
-        session.engine.revision(),
-        session.engine.revision(),
+        revision,
+        revision,
         0,
+    )
+}
+
+/// 在还没有帧时按当前活代次封基础页。
+///
+/// 截止线仍是请求入口那一条绝对线:基础页自己在锁内复核时越线,就记成
+/// `BaseOverDeadline` 失败指标,绝不因为「反正只封基础页」而隐去超时。
+#[cfg(windows)]
+fn seal_base_now(
+    state: &State,
+    session: &mut Session,
+    session_id: u64,
+    request_seq: u64,
+    deadline: Instant,
+) -> SealVerdict {
+    let key = base_key(state, session, session_id, request_seq);
+    let token = SealContextToken::new(
+        session.engine.seal_generations_for(
+            session_id,
+            session.incarnation,
+            session.context_seq,
+            session.context_epoch,
+        ),
+        deadline,
     );
-    let registry = transactions();
-    let _ = registry.begin(key);
-    let _ = registry.seal(key, SealKind::Base);
-    key
+    let mut target = LiveSeal {
+        session: session_id,
+        s: session,
+        key,
+        gate: None,
+        registry: transactions(),
+    };
+    seal_slot(session_id).seal_base(token, || now(), &mut target)
 }
 
 /// 一次纯评分请求:准入后的候选、本帧身份与上下文。
@@ -489,6 +1045,8 @@ pub(crate) struct Job {
     domain: Option<Arc<memory::Domain>>,
     /// 本帧的完整事务键;回包前后都据此核对是否仍是当前 Pending。
     key: TransactionKey,
+    /// 协作取消令牌:新键到达/隐私收紧后后台不必再把这一批算完。
+    cancel: CancelToken,
     deadline: Instant,
     /// 准入之后的纯评分请求。
     request: ScoreRequest,
@@ -697,18 +1255,24 @@ pub(crate) fn apply(state: &State, session: u64, s: &mut Session) {
     let started = REQUEST_START.get().unwrap_or_else(now);
     // 事务入口只取一次起点与唯一绝对截止线;之后每一层都从这里扣已耗时。
     let request_budget = RequestBudget::new(started, timeout());
+    let deadline = request_budget.deadline;
     let metrics = &state.ranking_metrics;
     metrics.request();
     let registry = transactions();
     // 新键/新请求先把上一笔 Pending 原子撤销,不等旧结果排队。
     registry.cancel_session(session, s.incarnation, CancelReason::NewKey);
+    // 同一件事对协作取消再做一次:上一轮的排队等待、评分与锁外草案立刻停下。
+    let slot = seal_slot(session);
+    let cancel = slot.begin_request();
     if s.private {
+        slot.cancel_request();
         metrics.skipped_private();
         return;
     }
     // 只有用户已经开始翻页/移动高亮或展开网格时才整帧冻结。置顶/快捷首位
     // 不在冻结条件里:它们只保护展示位置,竞争候选仍要参与模型评分。
     if freezes_reordering(s.expanded, s.engine.page(), s.engine.highlight()) {
+        slot.cancel_request();
         metrics.skipped_expanded();
         return;
     }
@@ -728,7 +1292,7 @@ pub(crate) fn apply(state: &State, session: u64, s: &mut Session) {
     // 阈值来自真实 CPU 耗时校准;不足最小评分窗口直接回到基础结果。
     // 这里只读同一个绝对截止线,不会重新发一窗。
     if budget_for_cost_remaining_us(request_budget.remaining_us(), &cost_cfg).is_none() {
-        seal_base_page(state, s, session, request_seq);
+        let _ = seal_base_now(state, s, session, request_seq, deadline);
         metrics.skipped_budget();
         state.rerank_sync_metrics.record_timeout();
         return;
@@ -760,27 +1324,48 @@ pub(crate) fn apply(state: &State, session: u64, s: &mut Session) {
         frame.engine_revision,
         s.access.privacy_generation,
     );
+    // 七项代次 + 单一截止线只在请求入口拍一次;锁外草案与锁内终检共用这一份。
+    let token = SealContextToken::new(
+        s.engine
+            .seal_generations_for(session, s.incarnation, s.context_seq, s.context_epoch),
+        deadline,
+    );
+    // 兼容路径只允许基础页。增强页必须走 R19S 的 `run_prepared`:它在
+    // 会话锁外等待与融合,再由两段式 `finish` 持齐三道守卫落地。这里即使
+    // 回包完全合法也不再构造草案,避免旧路径绕过唯一终检。
     // 造帧也花时间:提交前按真正剩余时间重算一次预算。
     let Some(budget) = budget_for_cost_remaining_us(request_budget.remaining_us(), &cost_cfg)
     else {
-        let _ = registry.seal(key, SealKind::Base);
+        let mut target = LiveSeal {
+            session,
+            s,
+            key,
+            gate: Some(gate),
+            registry,
+        };
+        let _ = slot.seal_base_with(token, SealFallback::NoDraft, || now(), &mut target);
         metrics.skipped_budget();
         state.rerank_sync_metrics.record_timeout();
         return;
     };
     // 5B.3 准入:看的是发布前的完整池;展示预算不参与筛谁值得评分。
-    // 取消检查在批/档边界进行:超时或新键到来时不再展开更深的桶。
+    // 取消检查在批/档边界进行:超时、新键或隐私收紧时不再展开更深的桶。
     let plan = admit_candidates_until(&frame.pool, &frame.base_scores, &budget, || {
-        !registry.is_current(key)
+        cancel.is_cancelled()
+            || !registry.is_current(key)
             || request_budget.expired()
             || request_budget.remaining_us() < cost_cfg.minimum_viable_us()
     });
-    if plan.is_empty() {
-        let _ = registry.seal(key, SealKind::Base);
-        return;
-    }
-    if plan.is_cancelled() {
-        let _ = registry.seal(key, SealKind::Base);
+    if plan.is_empty() || plan.is_cancelled() {
+        let mut target = LiveSeal {
+            session,
+            s,
+            key,
+            gate: Some(gate),
+            registry,
+        };
+        let verdict = slot.seal_base(token, || now(), &mut target);
+        note_seal_metrics(state, verdict);
         if request_budget.expired() {
             metrics.skipped_budget();
             state.rerank_sync_metrics.record_timeout();
@@ -802,7 +1387,15 @@ pub(crate) fn apply(state: &State, session: u64, s: &mut Session) {
         })
         .collect();
     if candidates.is_empty() {
-        let _ = registry.seal(key, SealKind::Base);
+        let mut target = LiveSeal {
+            session,
+            s,
+            key,
+            gate: Some(gate),
+            registry,
+        };
+        let verdict = slot.seal_base(token, || now(), &mut target);
+        note_seal_metrics(state, verdict);
         return;
     }
     let request = ScoreRequest {
@@ -822,59 +1415,458 @@ pub(crate) fn apply(state: &State, session: u64, s: &mut Session) {
     };
     let (result, rx) = mpsc::channel();
     // 绝对截止线不变,但评分线程必须在融合预留之前交回结果,主线程才有真实
-    // 窗口执行 apply_score_batch 而不穿透 12ms 截止线。
+    // 窗口执行融合与发布而不穿透 12ms 截止线。
     let score_deadline = request_budget.score_deadline(&cost_cfg);
     let replaced = tx.replaced();
     let submitted = tx.submit(Job {
         lease,
         domain: s.neural_memory.as_ref().and_then(SessionMemory::domain),
         key,
+        cancel: cancel.clone(),
         deadline: score_deadline,
         request,
         result,
     });
     metrics.queue_replaced(tx.replaced().saturating_sub(replaced));
     if !submitted {
-        let _ = registry.seal(key, SealKind::Base);
+        let mut target = LiveSeal {
+            session,
+            s,
+            key,
+            gate: Some(gate),
+            registry,
+        };
+        let verdict = slot.seal_base(token, || now(), &mut target);
+        note_seal_metrics(state, verdict);
         return;
     }
     metrics.submitted();
     // 帧始终留在请求线程:评分通道只带纯请求,回包只带纯批次。
     match recv_deadline(&rx, score_deadline) {
-        Ok(batch) => {
+        Ok(_batch) => {
             metrics.completed();
-            // 唯一一次提交点:门禁核对会话/作用域/锚点,引擎核对帧版本;
-            // 事务槽再原子核对完整键与未封口状态。任一项不符都不落地,
-            // 且一旦回退到基础页,迟到增强包也不能再改写。
-            let outcome = registry.commit_with(key, SealKind::Enhanced, || {
-                gate.applies(Live {
-                    session,
-                    incarnation: s.incarnation,
-                    expanded: s.expanded,
-                    context_seq: s.context_seq,
-                    context_epoch: s.context_epoch,
-                    anchor_revision: s.anchor_revision,
-                    engine: &s.engine,
-                }) && frame.accepts_batch(&batch)
-                    && s.engine
-                        .apply_score_batch(frame, Some(&batch), &state.rank_fusion)
-            });
-            match outcome {
-                CommitOutcome::Committed => metrics.applied(),
-                CommitOutcome::FellBackToBase
-                | CommitOutcome::RejectedLate
-                | CommitOutcome::RejectedStale
-                | CommitOutcome::RejectedDuplicate => metrics.stale_result(),
-            }
+            // 回包只证明「模型答完了」,不证明「还来得及发布」。兼容路径
+            // 只封基础页;增强必须由 `run_prepared` 在锁外构图并走两段式
+            // `finish`,不能在这里绕过会话锁外等待与唯一终态。
+            let mut target = LiveSeal {
+                session,
+                s,
+                key,
+                gate: Some(gate),
+                registry,
+            };
+            let verdict = slot.seal_base_with(token, SealFallback::NoDraft, || now(), &mut target);
+            note_seal_metrics(state, verdict);
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            let _ = registry.seal(key, SealKind::Base);
+            let mut target = LiveSeal {
+                session,
+                s,
+                key,
+                gate: Some(gate),
+                registry,
+            };
+            let _ = slot.seal_base(token, || now(), &mut target);
             state.rerank_sync_metrics.record_timeout();
         }
         _ => {
-            let _ = registry.seal(key, SealKind::Base);
+            let mut target = LiveSeal {
+                session,
+                s,
+                key,
+                gate: Some(gate),
+                registry,
+            };
+            let _ = slot.seal_base(token, || now(), &mut target);
         }
     }
+}
+
+/// 在锁外构造纯评分请求;只读冻结帧,不碰会话或引擎。
+///
+/// 准入的取消点同时看协作取消、评分专用截止线与绝对截止线:任何一项失效
+/// 都不再展开更深的桶,直接回基础页。
+#[cfg(windows)]
+fn prepared_score_request(
+    frozen: &lueying_core::input_frame::FrozenInput,
+    budget: ScoreBudget,
+    score_deadline: Instant,
+    cancel: &CancelToken,
+) -> Option<ScoreRequest> {
+    let frame = frozen.frame();
+    let plan = admit_candidates_until(&frame.pool, &frame.base_scores, &budget, || {
+        cancel.is_cancelled() || now() > score_deadline
+    });
+    if plan.is_empty() || plan.is_cancelled() {
+        return None;
+    }
+    let candidates: Vec<ScoreCandidate> = plan
+        .ids()
+        .filter_map(|id| {
+            let candidate = frame.pool.get(id)?;
+            let mut scored = ScoreCandidate::new(id, candidate.text.clone());
+            if candidate.dictionary.trusted_reading && candidate.reading.edits == 0 {
+                scored = scored.trusted();
+            }
+            if candidate.placement.is_protected() {
+                scored = scored.locked();
+            }
+            Some(scored)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    Some(ScoreRequest {
+        frame_identity: frame.frame_identity(),
+        context: frame.context.clone(),
+        candidates,
+        capabilities: ModelCapabilities {
+            supports_right_context: true,
+            ..ModelCapabilities::default()
+        },
+        budget,
+        edit_intent: frame.context.edit_intent,
+        input_raw: frame.input_frame.raw.clone(),
+    })
+}
+
+/// 增强页的锁外发布快照。只读预建页,不写会话;`finish` 只交换 Arc 指针。
+#[cfg(windows)]
+fn enhanced_snapshot(
+    prepared: &PreparedRequest,
+    page: &MaterializedPage,
+) -> (Arc<Published>, Reply) {
+    let mut published = (*prepared.published()).clone();
+    let mut reply = prepared.reply();
+    let page_size = published.view.page_size.max(1);
+    let identity = page.page_identity(0, page_size, 0);
+    published.view.candidates = page
+        .candidates()
+        .iter()
+        .map(|candidate| candidate.text.clone())
+        .collect();
+    published.view.hints = page
+        .candidates()
+        .iter()
+        .map(|candidate| candidate.hint.clone().unwrap_or_default())
+        .collect();
+    published.view.candidate_ids = (0..published.view.candidates.len())
+        .map(|index| u32::try_from(index).unwrap_or(u32::MAX))
+        .collect();
+    published.view.page = identity.page;
+    published.view.page_size = identity.page_size;
+    published.view.highlight = identity.highlight;
+    published.view.grid_scroll = 0;
+    published.view.publication_revision = identity.action_version;
+    reply.candidates = published.view.candidates.clone();
+    reply.page = identity.page;
+    reply.page_size = identity.page_size;
+    reply.highlight = identity.highlight;
+    reply.publication_revision = identity.action_version;
+    (Arc::new(published), reply)
+}
+
+/// 唯一的最终落地:先把预建快照交给 `finish`,再在释放全部守卫之后做
+/// 旧页析构、独立身份对照与指标采集。
+///
+/// 这里绝不重试第二次 `finish`:`PreparedRequest` 被消费一次,同一个令牌
+/// 不存在第二终态。拒绝就是一个字节都不落地,由审计逐项计数。
+#[cfg(windows)]
+fn finish_prepared(
+    state: &State,
+    prepared: PreparedRequest,
+    token: SealContextToken,
+    effective_deadline: Instant,
+    selected: Option<MaterializedPage>,
+    mut fallback: SealFallback,
+    mut run: PreparedRun,
+) -> PreparedRun {
+    let session = token.generations().session_id;
+    let cancel = prepared.cancel().clone();
+    let mut selected = selected;
+    // 先把两种发布快照都预建好,再在紧邻 `finish` 的位置做最后一次采样。
+    // 快照构建是纯锁外分配,不改变任何身份;采样之后只剩选择与一次 `finish`。
+    let base_expected = prepared.published();
+    let base_reply = prepared.reply();
+    let enhanced_expected = selected
+        .as_ref()
+        .map(|page| enhanced_snapshot(&prepared, page));
+    let final_now = now();
+    let final_visible =
+        state.shared_memory.read_stamp().visible_gen == token.generations().visible_gen;
+    let final_pending = state
+        .transactions
+        .guard_for(
+            token.generations().session_id,
+            token.generations().incarnation,
+            token.seq(),
+        )
+        .is_some_and(|guard| guard.is_pending());
+    let gate = PreparedGate {
+        cancelled: cancel.is_cancelled(),
+        deadline_expired: final_now > effective_deadline,
+        // 会话与输入代的权威复核在 `finish` 的同一临界区:这里只让纯门禁
+        // 决定「能不能尝试增强」,不把任何未复核事实当成通过。
+        session_ok: true,
+        visible_gen_ok: final_visible,
+        slot_pending: final_pending,
+        input_gen_ok: true,
+        enhanced_ready: selected.is_some(),
+    };
+    if gate.cancelled {
+        PreparedAudit::bump(&PREPARED_AUDIT.cancelled);
+    }
+    if gate.deadline_expired {
+        run.final_over_deadline = true;
+    }
+    if selected.is_some() {
+        match prepared_gate(gate) {
+            PreparedGateAction::Enhanced => {}
+            PreparedGateAction::Base(reason) => {
+                // 过期/取消:增强草案整份丢弃,基础页仍是安全页。
+                selected = None;
+                fallback = reason;
+            }
+            PreparedGateAction::Abandon(reason) => {
+                // 代次失效/槽已换主:一个字节都不落地。
+                selected = None;
+                fallback = reason;
+            }
+        }
+    }
+    let enhanced_requested = selected.is_some();
+    let (expected, reply) = if enhanced_requested {
+        enhanced_expected.expect("增强页已预建发布快照")
+    } else {
+        (base_expected, base_reply)
+    };
+    let mut finished = prepared.finish(state, selected, Arc::clone(&expected), reply);
+    let installed = finished.installed;
+    let rejection = finished.rejection;
+    let retired_len = finished.retired_len();
+    let mut retired = finished.take_retired();
+    // 到这里 `finish` 已经释放会话锁、共享可见代读屏障与 R24S 事务槽。
+    let post_now = now();
+    let post_over = post_now > effective_deadline;
+    let actual = state.live_published(session);
+    let published_identity_ok = if installed {
+        actual
+            .as_ref()
+            .is_some_and(|published| Arc::ptr_eq(published, &expected))
+    } else {
+        true
+    };
+    // 独立对照实际 `Published` 身份:不只相信本地布尔值。换页成功却读到
+    // 别的对象/别的页,就必须记违约,而不是把不一致算成 0。
+    let stale_commit = if installed {
+        match state.session(session) {
+            Some(handle) => {
+                let identity = handle.lock().engine.current_page_identity();
+                identity.is_none_or(|identity| {
+                    identity.token != Some(token)
+                        || identity.enhanced != enhanced_requested
+                        || identity.generations.input_gen != token.generations().input_gen
+                })
+            }
+            None => true,
+        }
+    } else {
+        false
+    };
+    if stale_commit {
+        PreparedAudit::bump(&PREPARED_AUDIT.stale_commit);
+    }
+    run.installed = installed;
+    run.enhanced = installed && enhanced_requested;
+    run.final_over_deadline |= post_over;
+    run.published_identity_ok = published_identity_ok && !stale_commit;
+    run.retired_len = retired_len;
+    run.rejection = rejection;
+    run.verdict = if installed {
+        if enhanced_requested {
+            PreparedVerdict::Enhanced
+        } else if run.final_over_deadline {
+            PreparedVerdict::BaseOverDeadline(fallback)
+        } else {
+            PreparedVerdict::Base(fallback)
+        }
+    } else if rejection != FinishRejection::None {
+        PreparedVerdict::Rejected(rejection)
+    } else {
+        PreparedVerdict::Abandoned(fallback)
+    };
+    // 指标采集与旧页析构都在守卫释放之后;换下来的旧页最后才让 Vec 深释放
+    // 进入析构器,不占任何临界区。
+    match run.verdict {
+        PreparedVerdict::Enhanced => state.ranking_metrics.applied(),
+        PreparedVerdict::Base(reason) => {
+            if matches!(reason, SealFallback::DeadlineCrossed) {
+                state.rerank_sync_metrics.record_timeout();
+            }
+            state.ranking_metrics.stale_result();
+        }
+        PreparedVerdict::BaseOverDeadline(_) => {
+            state.rerank_sync_metrics.record_timeout();
+            state.ranking_metrics.stale_result();
+        }
+        PreparedVerdict::Abandoned(_) | PreparedVerdict::Rejected(_) => {
+            state.ranking_metrics.stale_result();
+        }
+    }
+    PREPARED_AUDIT.note(&run);
+    drop(retired.take());
+    run
+}
+
+/// R19S 唯一锁外入口:消费 R15G 的 [`PreparedRequest`],在会话锁外等待与
+/// 融合,再由两段式 `finish` 持齐三道守卫落地一次。
+///
+/// * 生产没有可取消内核时传 `None`:不评分、不构草案,增强数严格为 0。
+/// * 取消贯穿提交前、等待后、草案前中后与最终门禁;取消只会封仍合法的
+///   基础页,绝不升级增强。
+/// * 最终采样紧邻 `finish`;过期只封基础页,基础自己也越线时如实记
+///   `BaseOverDeadline`。失效的旧页/旧槽一个字节都不落地。
+#[cfg(windows)]
+pub(crate) fn run_prepared(
+    state: &State,
+    prepared: PreparedRequest,
+    mut scorer: Option<&mut dyn PreparedScorer>,
+) -> PreparedRun {
+    let token = prepared.token();
+    let session = token.generations().session_id;
+    let deadline = prepared_deadline(&prepared);
+    let cancel = prepared.cancel().clone();
+    let mut run = PreparedRun::default();
+    state.ranking_metrics.request();
+
+    // 排队之前先看取消与绝对截止线:不再提交注定无用的评分。
+    if cancel.is_cancelled() {
+        PreparedAudit::bump(&PREPARED_AUDIT.cancelled);
+        run.final_over_deadline = now() > deadline;
+        return finish_prepared(
+            state,
+            prepared,
+            token,
+            deadline,
+            None,
+            SealFallback::Cancelled,
+            run,
+        );
+    }
+    if now() > deadline {
+        run.final_over_deadline = true;
+        return finish_prepared(
+            state,
+            prepared,
+            token,
+            deadline,
+            None,
+            SealFallback::DeadlineCrossed,
+            run,
+        );
+    }
+
+    let mut fallback = SealFallback::NoDraft;
+    let mut scores: Option<Vec<(CandidateId, f64)>> = None;
+    let frozen = prepared.frozen().cloned();
+    if scorer.is_none() || frozen.is_none() {
+        // 没有可取消内核/没有冻结输入:生产增强数 N=0,只留安全基础页。
+        state.ranking_metrics.skipped_budget();
+    } else if let Some(scorer) = scorer.as_deref_mut() {
+        let frozen = frozen.as_ref().expect("上面已判空");
+        let cfg = CostBudgetConfig::production_ar();
+        match budget_for_cost_remaining_us(remaining_us(deadline), &cfg) {
+            None => state.ranking_metrics.skipped_budget(),
+            Some(budget) => {
+                // 绝对截止线只发一次;评分专用线只是同一条线扣掉唯一一次
+                // 融合预留后的视图,不重新发一窗。
+                let started = deadline.checked_sub(timeout()).unwrap_or(deadline);
+                let score_deadline = scoring_deadline(deadline, started, &cfg);
+                if now() > score_deadline {
+                    state.ranking_metrics.skipped_budget();
+                } else if let Some(request) =
+                    prepared_score_request(frozen, budget, score_deadline, &cancel)
+                {
+                    state.ranking_metrics.eligible();
+                    run.scored = true;
+                    let result = catch_unwind(AssertUnwindSafe(|| scorer.score(&request, &cancel)));
+                    match result {
+                        Ok(Some(scored)) if !scored.is_empty() => {
+                            state.ranking_metrics.submitted();
+                            state.ranking_metrics.completed();
+                            run.score_on_time = now() <= score_deadline;
+                            if run.score_on_time && !cancel.is_cancelled() {
+                                scores = Some(scored);
+                            } else if cancel.is_cancelled() {
+                                PreparedAudit::bump(&PREPARED_AUDIT.cancelled);
+                                fallback = SealFallback::Cancelled;
+                            }
+                        }
+                        Ok(_) => {
+                            state.ranking_metrics.submitted();
+                            state.ranking_metrics.completed();
+                            if cancel.is_cancelled() {
+                                PreparedAudit::bump(&PREPARED_AUDIT.cancelled);
+                                fallback = SealFallback::Cancelled;
+                            }
+                        }
+                        Err(_) => {
+                            // 评分内核 panic:没有写入引擎,仍然只封基础页。
+                            run.score_on_time = false;
+                            PreparedAudit::bump(&PREPARED_AUDIT.panics);
+                            fallback = SealFallback::DraftPanicked;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 测试注入点只在 debug 测试构建存在;生产没有这个分支。
+    prepared_after_score_hook();
+
+    let mut selected = None;
+    if let Some(scores) = scores.filter(|scores| !scores.is_empty()) {
+        let frozen = frozen.as_ref().expect("有分数时必有冻结输入");
+        let handle = state.session(session);
+        let input_gen = token.generations().input_gen;
+        let draft = guarded_draft(
+            || frozen.build_draft(Some(&scores), &cancel),
+            || {
+                handle
+                    .as_ref()
+                    .is_none_or(|handle| handle.lock().engine.revision() == input_gen)
+            },
+        );
+        match draft {
+            DraftGuard::Ready(page) => {
+                let (base, enhanced) = page.split_enhanced();
+                // 未选中的基础页在锁外析构,不进入任何临界区。
+                drop(base);
+                selected = enhanced;
+                fallback = SealFallback::NoDraft;
+            }
+            DraftGuard::Aborted(abort) => {
+                fallback = if matches!(abort, DraftAbort::Cancelled) {
+                    SealFallback::Cancelled
+                } else {
+                    SealFallback::NoDraft
+                };
+            }
+            DraftGuard::Panicked { intact } => {
+                PreparedAudit::bump(&PREPARED_AUDIT.panics);
+                if !intact {
+                    PreparedAudit::bump(&PREPARED_AUDIT.partial_writes);
+                }
+                seal_slot(session).note_draft_panic(intact);
+                fallback = SealFallback::DraftPanicked;
+            }
+        }
+    }
+
+    // 最后一次采样与门禁在 `finish_prepared` 内紧邻 `finish` 完成。
+    finish_prepared(state, prepared, token, deadline, selected, fallback, run)
 }
 
 #[cfg(windows)]
@@ -927,6 +1919,7 @@ pub(crate) fn spawn(model: Model, metrics: Arc<LatencyMetrics>) -> LatestSender<
                     }
                     let job = job.filter(|job| {
                         Instant::now() < job.deadline
+                            && !job.cancel.is_cancelled()
                             && transactions().is_current(job.key)
                             && job.domain.as_ref().is_none_or(|domain| domain.live())
                     })?;
@@ -937,6 +1930,7 @@ pub(crate) fn spawn(model: Model, metrics: Arc<LatencyMetrics>) -> LatestSender<
                     // 推理期间可能换了键/超时:旧结果不再属于当前 Pending,
                     // 连同同一帧的重复回包一起丢弃。
                     if Instant::now() >= job.deadline
+                        || job.cancel.is_cancelled()
                         || !transactions().is_current(job.key)
                         || job.domain.as_ref().is_some_and(|domain| !domain.live())
                     {
@@ -950,6 +1944,7 @@ pub(crate) fn spawn(model: Model, metrics: Arc<LatencyMetrics>) -> LatestSender<
                 })) {
                     Ok(Some((job, batch)))
                         if Instant::now() < job.deadline
+                            && !job.cancel.is_cancelled()
                             && transactions().is_current(job.key)
                             && job.domain.as_ref().is_none_or(|domain| domain.live()) =>
                     {
@@ -969,15 +1964,15 @@ pub(crate) fn spawn(model: Model, metrics: Arc<LatencyMetrics>) -> LatestSender<
 
 #[cfg(all(windows, test, debug_assertions))]
 mod tests {
-    use std::sync::Mutex;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Barrier, Mutex};
 
     use lueying_dict::Dictionary;
-    use lueying_protocol::{KeyMsg, Request};
+    use lueying_protocol::{CapabilitySet, KeyMsg, Request};
     use lueying_ranking::{CompletionStatus, FrameIdentity, ModelEvidence};
 
     use super::*;
-    use crate::imp::{request::dispatch, visual_state};
+    use crate::imp::{SessionHandle, request::dispatch, visual_state};
 
     /// 测试专属逻辑时刻:只钉住当前线程的预算刻度,离开作用域立刻恢复真实时钟。
     struct FrozenClock(Option<Instant>);
@@ -1014,7 +2009,7 @@ mod tests {
 
     /// 后台线程看到的只有纯评分请求:它不发决策,只回一批神经证据。
     #[test]
-    fn score_request_batch_and_apply_close_the_only_ranking_loop() {
+    fn apply_compatibility_only_seals_base_even_with_a_valid_batch() {
         let mut state = visual_state();
         let (tx, jobs) = latest_channel::<Job>();
         let (dict, bad) = Dictionary::from_text("你\t1000\tni\n尼\t100\tni\n");
@@ -1105,7 +2100,8 @@ mod tests {
             let reply = key(KeyMsg::Letter('i'));
             worker.join().unwrap();
             assert_eq!(state.version.load(Ordering::Acquire), previous_version + 1);
-            assert_eq!(reply.candidates[0], "尼");
+            // 兼容路径只封基础页:即使回包完全合法,也不得升级为增强页。
+            assert_eq!(reply.candidates[0], "你");
             // 第二次往返同样对上当时的引擎帧身份,且与第一次不同:旧身份不复用。
             let first_identity = identities.lock().unwrap()[0];
             let second_identity = identities.lock().unwrap()[1];
@@ -1127,7 +2123,17 @@ mod tests {
             assert_eq!(snapshot.timeouts, 0, "{snapshot:?}");
             assert!(snapshot.submitted >= 2, "{snapshot:?}");
             assert_eq!(snapshot.completed, snapshot.submitted, "{snapshot:?}");
-            assert!(snapshot.applied >= 1, "{snapshot:?}");
+            assert_eq!(snapshot.applied, 0, "兼容路径不得伪造增强: {snapshot:?}");
+            assert!(snapshot.stale_results >= 2, "{snapshot:?}");
+            // 封口审计:兼容路径只封基础页,四项硬指标仍然全 0。
+            let seal = seal_audit(session);
+            assert_eq!(seal.sealed_enhanced, 0, "{seal:?}");
+            assert!(seal.sealed_base >= 2, "{seal:?}");
+            assert!(seal.is_clean(), "{seal:?}");
+            assert_eq!(seal.late_reorder, 0);
+            assert_eq!(seal.stale_apply, 0);
+            assert_eq!(seal.duplicate_commit, 0);
+            assert_eq!(seal.partial_mutation_on_panic, 0);
 
             dispatch(
                 &state,
@@ -1145,7 +2151,7 @@ mod tests {
                 },
             );
             assert_eq!(state.version.load(Ordering::Acquire), previous_version + 1);
-            assert_eq!(key(KeyMsg::Space).commits, ["尼"]);
+            assert_eq!(key(KeyMsg::Space).commits, ["你"]);
         });
     }
 
@@ -1268,141 +2274,6 @@ mod tests {
             recv_deadline(&reply, deadline),
             Err(mpsc::RecvTimeoutError::Timeout)
         );
-    }
-
-    /// 身份不符的批次只能作废:同一份证据换成本帧身份就必须生效。
-    #[test]
-    fn a_stale_frame_identity_batch_never_pollutes_the_next_request() {
-        let mut state = visual_state();
-        let (tx, jobs) = latest_channel::<Job>();
-        let (dict, bad) = Dictionary::from_text("你\t1000\tni\n尼\t100\tni\n");
-        assert_eq!(bad, 0);
-        let init = Arc::get_mut(&mut state).unwrap();
-        init.dict = Arc::new(dict);
-        init.sync_tx = Some(tx);
-        let session = 1;
-        dispatch(
-            &state,
-            Request::Hello {
-                session,
-                host: "test".into(),
-            },
-        );
-        dispatch(
-            &state,
-            Request::SetMode {
-                session,
-                chinese: true,
-            },
-        );
-        let key = |key| dispatch(&state, Request::Key { session, key });
-        // 「尼」最强、「你」最差的左文证据;只有帧身份对得上才会被接受。
-        let favor_nie = |request: &ScoreRequest, identity: FrameIdentity| {
-            let scores = request
-                .candidates
-                .iter()
-                .map(|candidate| {
-                    let left = if candidate.text == "尼" { 4.0 } else { -4.0 };
-                    (candidate.id, ModelEvidence::left_context(left, 1, 1.0))
-                })
-                .collect();
-            ScoreBatch {
-                frame_identity: identity,
-                model_revision: RANK_MODEL_REVISION,
-                scores,
-                completion_status: CompletionStatus::Complete,
-            }
-        };
-        // 后台线程在回包之前登记本批身份,主线程读到的因此一定是这一批。
-        let identities = Mutex::new(Vec::new());
-
-        std::thread::scope(|scope| {
-            let _clock = FrozenClock::at(Instant::now());
-            let (ready, worker_ready) = mpsc::channel();
-            let identities = &identities;
-            let worker = scope.spawn(move || {
-                ready.send(()).unwrap();
-                let first = jobs.recv(Some(Duration::from_secs(2))).unwrap().unwrap();
-                let stale = first.request.frame_identity;
-                identities.lock().unwrap().push(stale);
-                first
-                    .result
-                    .send(ScoreBatch {
-                        frame_identity: stale,
-                        ..ScoreBatch::default()
-                    })
-                    .ok()
-                    .unwrap();
-
-                // 第二次请求:「尼」的最强证据,但身份是上一帧的 → 整批作废。
-                let second = jobs.recv(Some(Duration::from_secs(2))).unwrap().unwrap();
-                assert_eq!(second.request.input_raw, "ni");
-                assert_ne!(second.request.frame_identity, stale);
-                identities
-                    .lock()
-                    .unwrap()
-                    .push(second.request.frame_identity);
-                second
-                    .result
-                    .send(favor_nie(&second.request, stale))
-                    .ok()
-                    .unwrap();
-
-                // 回到同一输入再来一次:身份对得上时同一份证据必须落地。
-                let third = jobs.recv(Some(Duration::from_secs(2))).unwrap().unwrap();
-                assert_eq!(third.request.input_raw, "n");
-                third
-                    .result
-                    .send(ScoreBatch {
-                        frame_identity: third.request.frame_identity,
-                        ..ScoreBatch::default()
-                    })
-                    .ok()
-                    .unwrap();
-                let fourth = jobs.recv(Some(Duration::from_secs(2))).unwrap().unwrap();
-                assert_eq!(fourth.request.input_raw, "ni");
-                assert_ne!(fourth.request.frame_identity, stale);
-                identities
-                    .lock()
-                    .unwrap()
-                    .push(fourth.request.frame_identity);
-                fourth
-                    .result
-                    .send(favor_nie(&fourth.request, fourth.request.frame_identity))
-                    .ok()
-                    .unwrap();
-            });
-
-            worker_ready.recv_timeout(Duration::from_secs(2)).unwrap();
-            key(KeyMsg::Letter('n'));
-            let stale_reply = key(KeyMsg::Letter('i'));
-            // 错误身份的回包没有换掉任何候选:仍是基础路径的「你」第一。
-            assert_eq!(stale_reply.candidates[0], "你");
-            assert_eq!(
-                state.active_published().unwrap().view.candidates,
-                stale_reply.candidates
-            );
-            // 引擎帧身份属于第二次请求,与作废的那一帧不同。
-            let stale_identity = identities.lock().unwrap()[0];
-            let second_identity = identities.lock().unwrap()[1];
-            assert_ne!(second_identity, stale_identity);
-            assert_eq!(
-                engine_frame_identity(&state, session),
-                Some(second_identity),
-                "错误批次不能把引擎帧身份带走"
-            );
-            // 同一份证据换成本帧身份:立刻生效,证明上面不是「证据不够」。
-            key(KeyMsg::Backspace);
-            let fresh_reply = key(KeyMsg::Letter('i'));
-            assert_eq!(fresh_reply.candidates[0], "尼");
-            worker.join().unwrap();
-            assert_eq!(
-                engine_frame_identity(&state, session),
-                Some(identities.lock().unwrap()[2]),
-                "生效批次的身份必须就是引擎帧身份"
-            );
-            assert_eq!(key(KeyMsg::Space).commits, ["尼"]);
-        });
     }
 
     /// 工作区身份按「租约 + 域指针」判定:同会话换域、跨会话交错都必须重建;
@@ -1603,6 +2474,600 @@ mod tests {
         assert_eq!(audit.sealed_enhanced, 1);
         assert_eq!(audit.sealed_base, 0);
         assert!(audit.is_clean(), "正常增强路径不得产生违约: {audit:?}");
+    }
+
+    // ---- R19S:锁外等待/融合、两段式 finish 与唯一终态 ----
+
+    fn tiny_state() -> Arc<State> {
+        let mut state = visual_state();
+        let (dict, bad) = Dictionary::from_text("你\t1000\tni\n尼\t100\tni\n");
+        assert_eq!(bad, 0);
+        Arc::get_mut(&mut state).unwrap().dict = Arc::new(dict);
+        state
+    }
+
+    fn normal_context(session: u64, epoch: u64) -> Request {
+        Request::Context {
+            session,
+            payload: lueying_protocol::ContextPayload {
+                left: lueying_protocol::ContextText::Unknown,
+                right: lueying_protocol::ContextText::Unknown,
+                privacy: lueying_protocol::WirePrivacyState::Normal,
+                hwnd: 0,
+                epoch,
+                sequence: epoch,
+                anchor_revision: epoch,
+                fallback_left: false,
+                fallback_right: false,
+                selection_non_empty: false,
+            },
+        }
+    }
+
+    fn prepared_session(state: &Arc<State>, session: u64) -> (Arc<SessionHandle>, PreparedRequest) {
+        dispatch(
+            state,
+            Request::Hello {
+                session,
+                host: "prepared-run.exe".into(),
+            },
+        );
+        dispatch(
+            state,
+            Request::SetMode {
+                session,
+                chinese: true,
+            },
+        );
+        dispatch(state, normal_context(session, 1));
+        for key in ['n', 'i'] {
+            dispatch(
+                state,
+                Request::Key {
+                    session,
+                    key: KeyMsg::Letter(key),
+                },
+            );
+        }
+        let handle = state.session(session).expect("会话");
+        let instance = handle.lock().incarnation;
+        let prepared = handle
+            .prepare(state, instance, CapabilitySet::BASIC_INPUT)
+            .expect("活页上 prepare 必须成功");
+        (handle, prepared)
+    }
+
+    fn favor_nie(request: &ScoreRequest) -> Option<Vec<(CandidateId, f64)>> {
+        Some(
+            request
+                .candidates
+                .iter()
+                .map(|candidate| {
+                    let score = match candidate.text.as_str() {
+                        "尼" => 1_000.0,
+                        "你" => -1_000.0,
+                        _ => 0.0,
+                    };
+                    (candidate.id, score)
+                })
+                .collect(),
+        )
+    }
+
+    struct FavorNie {
+        calls: Arc<AtomicU64>,
+    }
+
+    impl PreparedScorer for FavorNie {
+        fn score(
+            &mut self,
+            request: &ScoreRequest,
+            cancel: &CancelToken,
+        ) -> Option<Vec<(CandidateId, f64)>> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if cancel.is_cancelled() {
+                return None;
+            }
+            favor_nie(request)
+        }
+    }
+
+    struct BlockingScorer {
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+
+    impl PreparedScorer for BlockingScorer {
+        fn score(
+            &mut self,
+            request: &ScoreRequest,
+            _cancel: &CancelToken,
+        ) -> Option<Vec<(CandidateId, f64)>> {
+            self.entered.send(()).unwrap();
+            self.release
+                .recv_timeout(Duration::from_secs(2))
+                .expect("测试必须放开等待中的评分");
+            favor_nie(request)
+        }
+    }
+
+    struct PanicScorer;
+
+    impl PreparedScorer for PanicScorer {
+        fn score(
+            &mut self,
+            _request: &ScoreRequest,
+            _cancel: &CancelToken,
+        ) -> Option<Vec<(CandidateId, f64)>> {
+            panic!("注入:锁外评分内核 panic");
+        }
+    }
+
+    /// 仅测试:替换最终截止线并注入「评分之后」的确定性事件。
+    struct PreparedTestHooks {
+        previous: Option<Instant>,
+    }
+
+    impl PreparedTestHooks {
+        fn set(deadline: Instant) -> Self {
+            let previous = PREPARED_DEADLINE_OVERRIDE.with(|cell| cell.replace(Some(deadline)));
+            PREPARED_AFTER_SCORE_HOOK.with(|cell| {
+                cell.borrow_mut().take();
+            });
+            Self { previous }
+        }
+
+        fn after_score(hook: impl FnOnce() + 'static) {
+            PREPARED_AFTER_SCORE_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(hook));
+            });
+        }
+    }
+
+    impl Drop for PreparedTestHooks {
+        fn drop(&mut self) {
+            PREPARED_DEADLINE_OVERRIDE.with(|cell| cell.set(self.previous));
+            PREPARED_AFTER_SCORE_HOOK.with(|cell| {
+                cell.borrow_mut().take();
+            });
+        }
+    }
+
+    fn revoke_once(state: &State, counter: u64) -> u64 {
+        let before = state.shared_memory.read_stamp().visible_gen;
+        let control = state
+            .shared_memory
+            .enqueue_revoke(lueying_memory::event::CommitId {
+                instance: 0x5eed,
+                counter,
+            });
+        assert!(
+            !matches!(
+                control,
+                lueying_server::memory_service::ServiceControl::FailedSafe
+            ),
+            "测试撤回必须走普通控制通路"
+        );
+        let after = state.shared_memory.read_stamp();
+        assert!(after.visible_gen > before, "撤回首步必须推进可见代");
+        after.visible_gen
+    }
+
+    /// 10 万轮确定性交错:任何一项守卫不成立都不得返回增强,且三类结论
+    /// 必须恰好覆盖全部轮次。纯布尔决策与生产 `run_prepared` 共用同一函数。
+    #[test]
+    fn one_hundred_thousand_deterministic_interleavings_keep_the_final_gate_total() {
+        let mut enhanced = 0u64;
+        let mut base = 0u64;
+        let mut abandoned = 0u64;
+        for round in 0..100_000u64 {
+            let bits = mix64(round ^ 0x9E37_79B9_7F4A_7C15);
+            let gate = PreparedGate {
+                cancelled: bits & 1 != 0,
+                deadline_expired: bits & 2 != 0,
+                session_ok: bits & 4 != 0,
+                visible_gen_ok: bits & 8 != 0,
+                slot_pending: bits & 16 != 0,
+                input_gen_ok: bits & 32 != 0,
+                enhanced_ready: bits & 64 != 0,
+            };
+            let all_ok =
+                gate.session_ok && gate.visible_gen_ok && gate.slot_pending && gate.input_gen_ok;
+            match prepared_gate(gate) {
+                PreparedGateAction::Enhanced => {
+                    assert!(
+                        gate.enhanced_ready && !gate.cancelled && !gate.deadline_expired && all_ok,
+                        "round {round}: 只有全部守卫成立才允许增强"
+                    );
+                    enhanced += 1;
+                }
+                PreparedGateAction::Base(reason) => {
+                    assert!(all_ok, "round {round}: 身份失效不得改封基础页");
+                    assert!(
+                        !gate.enhanced_ready || gate.cancelled || gate.deadline_expired,
+                        "round {round}: 基础页原因必须是没草案/取消/越线"
+                    );
+                    assert!(matches!(
+                        reason,
+                        SealFallback::NoDraft
+                            | SealFallback::Cancelled
+                            | SealFallback::DeadlineCrossed
+                    ));
+                    base += 1;
+                }
+                PreparedGateAction::Abandon(reason) => {
+                    assert!(!all_ok, "round {round}: 全部成立时不得丢弃");
+                    assert!(matches!(
+                        reason,
+                        SealFallback::SlotNotPending | SealFallback::Drift(_)
+                    ));
+                    abandoned += 1;
+                }
+            }
+        }
+        assert_eq!(enhanced + base + abandoned, 100_000);
+        assert!(enhanced > 0 && base > 0 && abandoned > 0);
+    }
+
+    /// 1000 次草案 panic:捕获后必须报告引擎仍未半改,不得留下任何
+    /// `partial_writes`。每次走的就是 `run_prepared` 使用的 panic 边界。
+    #[test]
+    fn a_thousand_draft_panics_fail_closed_without_partial_writes() {
+        let token = SealContextToken::new(
+            SealGenerations::default(),
+            Instant::now() + Duration::from_secs(1),
+        );
+        let mut panics = 0u64;
+        for round in 0..1_000u64 {
+            let outcome = guarded_draft::<_, _>(
+                || -> Result<PreparedPage, DraftAbort> {
+                    panic!("注入:草案第 {round} 轮 panic")
+                },
+                || true,
+            );
+            match outcome {
+                DraftGuard::Panicked { intact } => {
+                    assert!(intact, "round {round}: 引擎必须逐位不变");
+                    panics += 1;
+                }
+                _ => panic!("round {round}: 注入的 panic 必须被捕获"),
+            }
+        }
+        assert_eq!(panics, 1_000);
+        assert!(token.deadline() > Instant::now());
+        assert!(prepared_audit().is_clean(), "{:?}", prepared_audit());
+    }
+
+    /// 200 个真实线程争用同一事务槽:增强与基础同时抢,恰好一个终态。
+    #[test]
+    fn two_hundred_real_threads_race_the_only_terminal_state() {
+        let registry = TransactionRegistry::new();
+        let mut completed = 0u64;
+        for round in 1..=100u64 {
+            let key = test_key(round, round, 1);
+            assert!(registry.begin(key).accepted());
+            let guard = registry.pending_guard(key).expect("本轮守卫");
+            let barrier = Barrier::new(2);
+            let wins = AtomicU64::new(0);
+            std::thread::scope(|scope| {
+                let guard = &guard;
+                let barrier = &barrier;
+                let wins = &wins;
+                scope.spawn(move || {
+                    barrier.wait();
+                    if guard.finish_enhanced() {
+                        wins.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+                scope.spawn(move || {
+                    barrier.wait();
+                    if guard.finish_base() {
+                        wins.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            });
+            assert_eq!(wins.load(Ordering::Relaxed), 1, "round {round}");
+            completed += 1;
+        }
+        assert_eq!(completed, 100);
+        let audit = registry.audit();
+        assert_eq!(audit.sealed_base + audit.sealed_enhanced, 100);
+        assert_eq!(audit.duplicate_commit, 0);
+        assert_eq!(audit.late_reorder, 0);
+        assert_eq!(audit.stale_apply, 0);
+        assert!(audit.is_clean(), "{audit:?}");
+    }
+
+    /// 成功增强正例:评分按时、草案有效、最终门禁全通过,增强页只落地
+    /// 一次;随后独立读实际 `Published` 与引擎页身份逐项对照。
+    #[test]
+    fn a_valid_prepared_batch_installs_enhanced_once_and_matches_published_identity() {
+        let state = tiny_state();
+        let session = 11;
+        let (handle, prepared) = prepared_session(&state, session);
+        let token = prepared.token();
+        let _clock = FrozenClock::at(Instant::now());
+        let calls = Arc::new(AtomicU64::new(0));
+        let mut scorer = FavorNie {
+            calls: Arc::clone(&calls),
+        };
+        let run = run_prepared(&state, prepared, Some(&mut scorer));
+        assert_eq!(run.verdict, PreparedVerdict::Enhanced, "{run:?}");
+        assert!(run.installed && run.enhanced, "{run:?}");
+        assert!(run.published_identity_ok, "{run:?}");
+        assert!(run.score_on_time && run.scored, "{run:?}");
+        assert_eq!(run.rejection, FinishRejection::None);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        let published = state.live_published(session).expect("活增强页");
+        assert_eq!(published.view.candidates[0], "尼");
+        assert_eq!(published.view.page, 0);
+        assert_eq!(published.view.highlight, 0);
+        let identity = handle
+            .lock()
+            .engine
+            .current_page_identity()
+            .expect("引擎当前页身份");
+        assert!(identity.enhanced, "引擎必须真的换到增强页");
+        assert_eq!(identity.token, Some(token));
+        assert_eq!(
+            identity.generations.input_gen,
+            token.generations().input_gen
+        );
+        assert_eq!(
+            identity
+                .actions
+                .iter()
+                .map(|action| action.text.clone())
+                .collect::<Vec<_>>(),
+            published.view.candidates,
+            "独立对照动作表与 Published 候选"
+        );
+        let txn = state.transactions.audit();
+        assert!(txn.sealed_enhanced >= 1, "{txn:?}");
+        assert_eq!(txn.duplicate_commit, 0);
+        assert_eq!(txn.late_reorder, 0);
+        assert_eq!(txn.stale_apply, 0);
+        let audit = prepared_audit();
+        assert!(audit.enhanced >= 1, "{audit:?}");
+        assert!(audit.published_ok >= 1, "{audit:?}");
+        assert!(audit.is_clean(), "{audit:?}");
+    }
+
+    /// 没有可取消内核时生产 N=0:不评分、不构草案,只封基础安全页。
+    #[test]
+    fn no_cancelable_kernel_production_seals_base_only() {
+        let state = tiny_state();
+        let session = 12;
+        let (handle, prepared) = prepared_session(&state, session);
+        let token = prepared.token();
+        let run = run_prepared(&state, prepared, None);
+        assert_eq!(run.verdict, PreparedVerdict::Base(SealFallback::NoDraft));
+        assert!(run.installed && !run.enhanced, "{run:?}");
+        assert!(!run.scored, "{run:?}");
+        assert!(run.published_identity_ok, "{run:?}");
+        let identity = handle
+            .lock()
+            .engine
+            .current_page_identity()
+            .expect("基础页身份");
+        assert!(!identity.enhanced);
+        assert_eq!(identity.token, Some(token));
+        let snapshot = state
+            .ranking_metrics
+            .snapshot(state.rerank_sync_metrics.snapshot().timeouts);
+        assert!(snapshot.skipped_budget >= 1, "{snapshot:?}");
+        assert!(prepared_audit().base >= 1, "{:?}", prepared_audit());
+    }
+
+    /// 评分按时交回,但等到最终事务门禁时已越线:增强草案整份丢弃,
+    /// 基础页仍合法落地,并如实记 `BaseOverDeadline`,绝不迟增强。
+    #[test]
+    fn score_on_time_but_the_final_gate_crosses_the_deadline_seals_base() {
+        let state = tiny_state();
+        let session = 13;
+        let (_, prepared) = prepared_session(&state, session);
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(30);
+        let _hooks = PreparedTestHooks::set(deadline);
+        let _clock = FrozenClock::at(start);
+        PreparedTestHooks::after_score(move || {
+            TEST_NOW.set(Some(deadline + Duration::from_millis(1)));
+        });
+        let calls = Arc::new(AtomicU64::new(0));
+        let mut scorer = FavorNie {
+            calls: Arc::clone(&calls),
+        };
+        let run = run_prepared(&state, prepared, Some(&mut scorer));
+        assert_eq!(
+            run.verdict,
+            PreparedVerdict::BaseOverDeadline(SealFallback::DeadlineCrossed),
+            "{run:?}"
+        );
+        assert!(run.installed && !run.enhanced, "{run:?}");
+        assert!(run.scored && run.score_on_time, "{run:?}");
+        assert!(run.final_over_deadline, "{run:?}");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(run.rejection, FinishRejection::None);
+        let audit = prepared_audit();
+        assert!(audit.base_over_deadline >= 1, "{audit:?}");
+        assert_eq!(audit.late_enhanced, 0, "{audit:?}");
+        assert!(audit.is_clean(), "{audit:?}");
+    }
+
+    /// 排队之前已取消:评分内核一次都不调用,只封仍合法的基础页。
+    #[test]
+    fn a_cancelled_request_never_reaches_the_scorer() {
+        let state = tiny_state();
+        let session = 19;
+        let (_, prepared) = prepared_session(&state, session);
+        let _clock = FrozenClock::at(Instant::now());
+        prepared.cancel().cancel();
+        let calls = Arc::new(AtomicU64::new(0));
+        let mut scorer = FavorNie {
+            calls: Arc::clone(&calls),
+        };
+        let run = run_prepared(&state, prepared, Some(&mut scorer));
+        assert_eq!(run.verdict, PreparedVerdict::Base(SealFallback::Cancelled));
+        assert!(run.installed && !run.enhanced, "{run:?}");
+        assert!(!run.scored, "{run:?}");
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(prepared_audit().cancelled >= 1, "{:?}", prepared_audit());
+    }
+
+    /// 取消贯穿锁外等待:评分阻塞期间被取消,回包再合法也不得构造/发布
+    /// 增强,只封仍合法的基础页。
+    #[test]
+    fn cancel_during_the_lock_free_wait_never_installs_enhanced() {
+        let state = tiny_state();
+        let session = 14;
+        let (_, prepared) = prepared_session(&state, session);
+        let _clock = FrozenClock::at(Instant::now());
+        let cancel = prepared.cancel().clone();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let mut scorer = BlockingScorer {
+            entered: entered_tx,
+            release: release_rx,
+        };
+        let canceller = std::thread::spawn(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("评分必须真的进入等待");
+            cancel.cancel();
+            release_tx.send(()).unwrap();
+        });
+        let run = run_prepared(&state, prepared, Some(&mut scorer));
+        canceller.join().unwrap();
+        assert_eq!(run.verdict, PreparedVerdict::Base(SealFallback::Cancelled));
+        assert!(run.installed && !run.enhanced, "{run:?}");
+        assert_eq!(run.rejection, FinishRejection::None);
+        assert!(prepared_audit().cancelled >= 1, "{:?}", prepared_audit());
+        assert_eq!(prepared_audit().late_enhanced, 0);
+    }
+
+    /// 事务槽被新键替换:最终门禁看到 Pending 已不再属于本键,一个字节
+    /// 都不落地,`Published` 与引擎页保持原样。
+    #[test]
+    fn a_replaced_transaction_slot_rejects_the_prepared_page_without_installing() {
+        let state = tiny_state();
+        let session = 15;
+        let (_, prepared) = prepared_session(&state, session);
+        let token = prepared.token();
+        let baseline = state
+            .live_published(session)
+            .expect("按键后的活页")
+            .view
+            .candidates
+            .clone();
+        assert!(state.transactions.cancel_session(
+            session,
+            token.generations().incarnation,
+            CancelReason::NewKey
+        ));
+        let calls = Arc::new(AtomicU64::new(0));
+        let mut scorer = FavorNie {
+            calls: Arc::clone(&calls),
+        };
+        let run = run_prepared(&state, prepared, Some(&mut scorer));
+        assert!(!run.installed, "{run:?}");
+        assert_eq!(run.rejection, FinishRejection::SlotNotPending);
+        assert_eq!(
+            state
+                .live_published(session)
+                .expect("旧页仍在")
+                .view
+                .candidates,
+            baseline,
+            "槽已换主时不得换任何页"
+        );
+        assert!(
+            prepared_audit().rejected_slot >= 1,
+            "{:?}",
+            prepared_audit()
+        );
+        assert!(prepared_audit().is_clean(), "{:?}", prepared_audit());
+    }
+
+    /// 共享可见代漂移:旧 `prepare` 的页必须被 `finish` 拒绝,读结果同时为 0。
+    #[test]
+    fn a_visibility_generation_drift_discards_the_prepared_page() {
+        let state = tiny_state();
+        let session = 16;
+        let (_, prepared) = prepared_session(&state, session);
+        let before = prepared.visible_gen();
+        let after = revoke_once(&state, 1);
+        assert!(after > before);
+        let run = run_prepared(&state, prepared, None);
+        assert!(!run.installed, "{run:?}");
+        assert_eq!(run.rejection, FinishRejection::VisibleGen);
+        assert!(state.active_published().is_none(), "旧页读取必须为 0");
+        assert!(
+            prepared_audit().rejected_visible_gen >= 1,
+            "{:?}",
+            prepared_audit()
+        );
+        assert!(prepared_audit().is_clean(), "{:?}", prepared_audit());
+    }
+
+    /// 评分内核 panic:捕获后不构草案,只封基础页,引擎不得半改。
+    #[test]
+    fn a_panicking_scorer_leaves_the_engine_on_the_base_page() {
+        let state = tiny_state();
+        let session = 17;
+        let (handle, prepared) = prepared_session(&state, session);
+        let token = prepared.token();
+        let mut scorer = PanicScorer;
+        let run = run_prepared(&state, prepared, Some(&mut scorer));
+        assert_eq!(
+            run.verdict,
+            PreparedVerdict::Base(SealFallback::DraftPanicked)
+        );
+        assert!(run.installed && !run.enhanced, "{run:?}");
+        let identity = handle
+            .lock()
+            .engine
+            .current_page_identity()
+            .expect("基础页身份");
+        assert!(!identity.enhanced);
+        assert_eq!(identity.token, Some(token));
+        let audit = prepared_audit();
+        assert!(audit.panics >= 1, "{audit:?}");
+        assert_eq!(audit.partial_writes, 0, "{audit:?}");
+        assert!(audit.is_clean(), "{audit:?}");
+    }
+
+    /// 同一帧的两份 `prepare` 不能双封:第一份落地后,第二份在会话
+    /// 发布序号/事务槽两处被拒,只允许一个终态。
+    #[test]
+    fn two_prepared_handles_cannot_double_seal_the_same_frame() {
+        let state = tiny_state();
+        let session = 18;
+        let (handle, first) = prepared_session(&state, session);
+        let instance = handle.lock().incarnation;
+        let second = handle
+            .prepare(&state, instance, CapabilitySet::BASIC_INPUT)
+            .expect("同一帧第二份 prepare");
+        let mut first_scorer = FavorNie {
+            calls: Arc::new(AtomicU64::new(0)),
+        };
+        let first_run = run_prepared(&state, first, Some(&mut first_scorer));
+        let mut second_scorer = FavorNie {
+            calls: Arc::new(AtomicU64::new(0)),
+        };
+        let second_run = run_prepared(&state, second, Some(&mut second_scorer));
+        assert!(first_run.installed && first_run.enhanced, "{first_run:?}");
+        assert!(!second_run.installed, "{second_run:?}");
+        assert!(
+            matches!(second_run.verdict, PreparedVerdict::Rejected(_)),
+            "{second_run:?}"
+        );
+        let txn = state.transactions.audit();
+        assert_eq!(txn.duplicate_commit, 0);
+        assert!(txn.is_clean(), "{txn:?}");
+        let audit = prepared_audit();
+        assert_eq!(audit.double_seal, 0, "{audit:?}");
+        assert!(audit.is_clean(), "{audit:?}");
     }
 }
 

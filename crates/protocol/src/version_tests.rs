@@ -127,3 +127,144 @@ fn prerelease_ordering_still_holds_with_build_metadata() {
         );
     }
 }
+
+#[test]
+fn legacy_wire_versions_negotiate_basic_input_only() {
+    use crate::CapabilitySet;
+
+    for version in [0, 1, 2, 3, 4] {
+        let caps = negotiated_capabilities(version);
+        assert!(
+            caps.contains(CapabilitySet::BASIC_INPUT),
+            "v{version} 必须能打字"
+        );
+        assert!(
+            !caps.contains(CapabilitySet::PERSONAL_READ),
+            "v{version} 不得读个人证据"
+        );
+        assert!(
+            !caps.contains(CapabilitySet::PERSONAL_WRITE),
+            "v{version} 不得写个人证据或学习"
+        );
+        assert!(!caps.contains(CapabilitySet::MANAGE), "v{version} 不得管理");
+        assert!(is_legacy_wire(version));
+        assert!(!supports_personal_channels(version));
+        assert!(!supports_management(version));
+        assert_eq!(capability_ceiling(version), CapabilitySet::BASIC_INPUT);
+    }
+
+    // 当前版本拿到基础输入与个人读写;管理仍必须单独授权。
+    let current = negotiated_capabilities(crate::PROTOCOL_VERSION);
+    assert!(current.contains(CapabilitySet::BASIC_INPUT));
+    assert!(current.contains(CapabilitySet::PERSONAL_READ));
+    assert!(current.contains(CapabilitySet::PERSONAL_WRITE));
+    assert!(!current.contains(CapabilitySet::MANAGE));
+    assert!(!is_legacy_wire(crate::PROTOCOL_VERSION));
+    assert!(supports_personal_channels(crate::PROTOCOL_VERSION));
+    assert!(supports_management(crate::PROTOCOL_VERSION));
+    let ceiling = capability_ceiling(crate::PROTOCOL_VERSION);
+    assert!(ceiling.contains(CapabilitySet::MANAGE));
+    assert!(ceiling.contains(CapabilitySet::PERSONAL_WRITE));
+}
+
+#[test]
+fn every_defined_capability_bit_is_independent() {
+    use crate::CapabilitySet;
+
+    let all = [
+        CapabilitySet::BASIC_INPUT,
+        CapabilitySet::PERSONAL_READ,
+        CapabilitySet::PERSONAL_WRITE,
+        CapabilitySet::MANAGE,
+    ];
+    for (index, left) in all.iter().enumerate() {
+        for (other, right) in all.iter().enumerate() {
+            if index == other {
+                assert!(left.contains(*right));
+                continue;
+            }
+            assert!(
+                !left.contains(*right),
+                "能力位 {} 不能蕴含 {} 位",
+                left.bits(),
+                right.bits(),
+            );
+        }
+    }
+    assert_eq!(
+        CapabilitySet::SERVER_INTERNAL,
+        all.into_iter()
+            .fold(CapabilitySet::NONE, CapabilitySet::union)
+    );
+    assert!(
+        CapabilitySet::from_bits(0b1_0000).is_none(),
+        "未定义位必须拒绝"
+    );
+}
+
+#[test]
+fn v6_wire_whitelist_is_explicit_and_unknown_versions_are_rejected() {
+    use crate::V6_PROTOCOL_VERSION;
+
+    assert_eq!(
+        WIRE_VERSION_WHITELIST,
+        [3, 4, 5, V6_PROTOCOL_VERSION],
+        "白名单只承认 v3/v4/v5/v6"
+    );
+    for version in [3, 4, 5] {
+        assert!(is_known_wire_version(version));
+        assert!(!is_v6_wire_version(version));
+        assert!(!can_claim_personal_channels(version));
+        assert!(!can_claim_management(version));
+        assert_eq!(negotiate_v6(version), Ok(CapabilitySet::BASIC_INPUT));
+        assert_eq!(
+            v6_capability_ceiling(version),
+            Ok(CapabilitySet::BASIC_INPUT)
+        );
+    }
+    for version in [0, 1, 2, 7, 8, u32::MAX] {
+        assert!(
+            !is_known_wire_version(version),
+            "v{version} 不在显式白名单里"
+        );
+        assert_eq!(
+            negotiate_v6(version),
+            Err(UnknownWireVersion(version)),
+            "未知版本必须拒绝,不能按未来版本放行"
+        );
+    }
+    assert!(is_known_wire_version(V6_PROTOCOL_VERSION));
+    assert!(is_v6_wire_version(V6_PROTOCOL_VERSION));
+    assert!(can_claim_personal_channels(V6_PROTOCOL_VERSION));
+    assert!(can_claim_management(V6_PROTOCOL_VERSION));
+    let v6 = negotiate_v6(V6_PROTOCOL_VERSION).expect("v6");
+    assert!(v6.contains(CapabilitySet::BASIC_INPUT));
+    assert!(v6.contains(CapabilitySet::PERSONAL_READ));
+    assert!(v6.contains(CapabilitySet::PERSONAL_WRITE));
+    assert!(v6.contains(CapabilitySet::MANAGE));
+    assert_eq!(v6, CapabilitySet::SERVER_INTERNAL);
+}
+
+#[test]
+fn v6_negotiation_and_production_ticket_entry_agree() {
+    use crate::V6Ticket;
+
+    let all = CapabilitySet::SERVER_INTERNAL;
+    let v6 = negotiate_v6(crate::V6_PROTOCOL_VERSION).expect("v6 ceiling");
+    let ticket =
+        V6Ticket::issued_for_wire(crate::V6_PROTOCOL_VERSION, 9, 10, 11, all).expect("v6 可签发");
+    assert_eq!(ticket.capability_mask, v6);
+    assert!(ticket.allows(CapabilitySet::PERSONAL_READ));
+    assert!(ticket.allows(CapabilitySet::PERSONAL_WRITE));
+    assert!(ticket.allows(CapabilitySet::MANAGE));
+
+    // v5 只能拿到基础输入:即使调用方声称全部能力也不能提权。
+    let v5 = V6Ticket::issued_for_wire(5, 9, 10, 11, all).expect("v5 仍可打基础字");
+    assert_eq!(v5.capability_mask, CapabilitySet::BASIC_INPUT);
+    assert!(!v5.allows(CapabilitySet::PERSONAL_WRITE));
+    assert!(!v5.allows(CapabilitySet::MANAGE));
+
+    // 未知版本连服务端票都不签发。
+    assert!(V6Ticket::issued_for_wire(7, 9, 10, 11, all).is_none());
+    assert!(V6Ticket::issued_for_wire(0, 9, 10, 11, all).is_none());
+}

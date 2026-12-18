@@ -87,17 +87,33 @@ impl ITfEditSession_Impl for ContextProbe_Impl {
             if state.shared.context_epoch.get() != state.epoch {
                 return Ok(());
             }
+            // v6 授权与本地焦点隐私必须在读正文之前核实:未授权的连接、
+            // 已切换的焦点/文档一律按 Unknown 只发状态,绝不读左右文。
+            let authorized = match state.client.try_borrow() {
+                Ok(guard) => guard
+                    .as_ref()
+                    .is_some_and(|client| client.authorization().permits_outbound()),
+                Err(_) => false,
+            };
+            // 焦点代已在上面的 epoch 检查里;这里只要求当前上下文仍有
+            // 活的焦点窗口(活跃视图/线程焦点/前台窗口三者之一)。
+            let focus_alive = state.focus_target().is_some();
             // 探测失败、返回异常或 panic 一律按 Unknown(fail-closed):
             // 不读宿主正文,也不把它当成普通范围放行。
-            let privacy = match catch_unwind(AssertUnwindSafe(|| state.privacy(ec))) {
-                Ok(privacy) => privacy,
-                Err(_) => {
-                    log("输入范围读取 panic(已兜住)");
-                    ProbePrivacy::Unknown
+            let privacy = if authorized && focus_alive {
+                match catch_unwind(AssertUnwindSafe(|| state.privacy(ec))) {
+                    Ok(privacy) => privacy,
+                    Err(_) => {
+                        log("输入范围读取 panic(已兜住)");
+                        ProbePrivacy::Unknown
+                    }
                 }
+            } else {
+                ProbePrivacy::Unknown
             };
+            state.shared.privacy.set(privacy);
             // 私密/未知范围不读两侧正文,也不让它们进入重排上下文。
-            let reads_host = privacy.reads_host();
+            let reads_host = authorized && focus_alive && privacy.reads_host();
             let (left, right) = if reads_host {
                 let left = match catch_unwind(AssertUnwindSafe(|| state.read_side(ec, false))) {
                     Ok(side) => side,
@@ -250,24 +266,25 @@ impl ContextProbeState {
 
     /// 焦点窗口句柄。活跃视图拿不到时退回线程焦点,再退回前台窗口;
     /// Server 端还会按会话进程号与焦点代次过滤,避免读到别的应用。
-    fn focus_hwnd(&self) -> u64 {
+    fn focus_target(&self) -> Option<u64> {
         let hwnd = unsafe { self.context.GetActiveView() }
             .and_then(|view| unsafe { view.GetWnd() })
             .ok()
             .filter(|hwnd| !hwnd.is_invalid())
-            .unwrap_or_else(|| {
+            .or_else(|| {
                 let focus = unsafe { GetFocus() };
                 if focus.is_invalid() {
-                    unsafe { GetForegroundWindow() }
+                    let foreground = unsafe { GetForegroundWindow() };
+                    (!foreground.is_invalid()).then_some(foreground)
                 } else {
-                    focus
+                    Some(focus)
                 }
-            });
-        if hwnd.is_invalid() {
-            0
-        } else {
-            hwnd.0 as usize as u64
-        }
+            })?;
+        Some(hwnd.0 as usize as u64)
+    }
+
+    fn focus_hwnd(&self) -> u64 {
+        self.focus_target().unwrap_or(0)
     }
 }
 

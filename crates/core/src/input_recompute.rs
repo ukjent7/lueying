@@ -5,7 +5,10 @@
 
 use super::*;
 use crate::decoder::dedup_equivalent;
-use crate::input_frame::InputFrame;
+use crate::input_frame::{
+    CancelToken, DraftAbort, EnhancedPageDraft, ImmutableBasePage, InputFrame, MaterializedPage,
+    PageTrace, SealContextToken,
+};
 use crate::perf;
 use crate::publication::{FramePipeline, PendingRankingFrame, PendingRankingFrameData};
 use lueying_ranking::{
@@ -71,6 +74,31 @@ fn base_top1(frame: &PendingRankingFrame) -> Option<String> {
                 .then_with(|| right.id.cmp(&left.id))
         })
         .map(|candidate| candidate.text.clone())
+}
+
+/// 融合与排序阶段的纯读产物。
+///
+/// 只装已经算好的分数、决策与诊断原因,不含任何引擎引用:因此可以安全地
+/// 跨过锁边界交给落位阶段,而锁内不需要再跑模型或重新排序。
+struct FusionPlan {
+    /// 没有可用增强:走基础页(无模型)物化。
+    base_page: bool,
+    /// 融合器给出的决策;没走融合器时为 `None`。
+    decision: Option<FusionDecision>,
+    /// 按 `CandidateId` 覆盖的最终分数(已排好序)。
+    scores: Vec<(CandidateId, f64)>,
+    /// 发布器之前的第一名。
+    pre_publish_top1: Option<String>,
+    /// 批次是否通过帧门禁。
+    batch_accepted: bool,
+    /// 批次自报的完成度。
+    completion_status: Option<CompletionStatus>,
+    /// 融合树是否真的参与排序。
+    tree_applied: bool,
+    /// 没有应用融合时的明确原因。
+    fallback_reason: Option<String>,
+    /// 追踪记录;关闭追踪时为 `None`。
+    trace: Option<PageTrace>,
 }
 
 impl Engine {
@@ -145,7 +173,7 @@ impl Engine {
             if let Some(comp) = self.comp.as_mut() {
                 comp.seg_spans = vec![(0, raw.len())];
             }
-            let frame = crate::input_frame::InputFrame::opaque(
+            let mut frame = crate::input_frame::InputFrame::opaque(
                 &raw,
                 self.scheme.manifest().id,
                 &surrounding,
@@ -154,6 +182,7 @@ impl Engine {
             let started = perf::Phase::start();
             let pool = crate::candidate_pool::adapt_pool(&built.cands, &frame.view());
             started.done_stage(perf::STAGE_POOL_ADAPT);
+            frame.inherit_policy_epoch(self.frame.as_ref());
             let pending = self.pending_frame(
                 frame,
                 pool,
@@ -303,6 +332,7 @@ impl Engine {
         };
         let policy = crate::publication::publish_policy(&context, &frame, &pool);
         let segment_fallback = expansion.segments.clone();
+        frame.inherit_policy_epoch(self.frame.as_ref());
         let pending = self.pending_frame(
             frame,
             pool,
@@ -326,6 +356,11 @@ impl Engine {
     ///
     /// 帧过期、隐私代次变化、用户已翻页/移动高亮或组合已经换掉时返回
     /// `false`,当前候选表与隐藏名单一条都不动。返回 `true` 表示已经发布一次。
+    ///
+    /// 本入口是**同步直连**路径(没有异步评分边界):物化与落位在同一次调用
+    /// 里先后完成,顺序仍然是「先物化、后 O(1) 落位」。异步路径必须用
+    /// [`Self::build_enhanced_draft`] + [`Self::apply_sealed_page`] 把物化挪到
+    /// 锁外。
     pub(crate) fn finalize_recompute(
         &mut self,
         frame: PendingRankingFrame,
@@ -334,74 +369,306 @@ impl Engine {
         if !self.accepts_frame(&frame) {
             return false;
         }
-        let pool = &frame.pool;
-        let raw_candidates = &frame.raw_candidates;
-        let base_scores = &frame.base_scores;
-        let policy = &frame.policy;
-        let page_size = frame.page_size;
-        // 无模型路径才应用分级长期收益;模型批次自带自己的长期证据,
-        // 同一份收益不能在这两处各加一次。默认全关时 `staged` 恒为 `None`。
+        let page = self.materialize_page(&frame, model_scores);
+        self.apply_sealed_page(page);
+        true
+    }
+
+    /// 锁外物化:融合后的分数已经就绪,在这里完成唯一发布器的预算、剪枝、
+    /// 排序与候选克隆。
+    ///
+    /// 只读引擎(`&self`),不改任何引擎字段:即使中途 panic 或任务被取消,
+    /// 引擎内已冻结的基础页与内部状态一条都不变。返回的
+    /// [`MaterializedPage`] 交给 [`Self::apply_sealed_page`] 做 O(1) 落位。
+    ///
+    /// `model_scores` 为 `None` 就是基础页(无模型)物化:分级长期收益只在
+    /// 这一支叠加,模型批次自带自己的长期证据,同一份收益不会加两次。
+    pub fn materialize_page(
+        &self,
+        frame: &PendingRankingFrame,
+        model_scores: Option<&[(CandidateId, f64)]>,
+    ) -> MaterializedPage {
         let staged = model_scores
             .is_none()
-            .then(|| crate::personalization::long_term_scores(self, pool, base_scores))
+            .then(|| {
+                crate::personalization::long_term_scores(self, &frame.pool, &frame.base_scores)
+            })
             .flatten();
         let effective_scores = model_scores.or(staged.as_deref());
-        let mut trace = self.trace.take();
-        match frame.pipeline {
-            // 码表候选不进展示预算:整表原样发布,与拆分前一致。
-            FramePipeline::Opaque => {
-                self.cands = raw_candidates.to_vec();
-                self.hidden.clear();
-                self.hidden_reasons.clear();
-                if let Some(t) = trace.as_mut() {
+        crate::input_frame::materialize_frame(
+            frame,
+            effective_scores,
+            self.page_token(frame),
+            model_scores.is_some(),
+            None,
+            false,
+        )
+    }
+
+    /// 不可变基础页的锁外物化(无模型路径)。
+    ///
+    /// 与 `finalize_recompute(frame, None)` 逐位相同,只是不碰引擎:基础页
+    /// 因此可以在任意时刻、任意线程上物化,失败或 panic 都不会污染引擎。
+    pub fn materialize_base_page(&self, base: &ImmutableBasePage) -> MaterializedPage {
+        let mut page = self.materialize_page(&base.frame(), None);
+        page.token = base.token();
+        if let Some(frame) = page.installed_frame.take() {
+            page.installed_frame = Some(frame.with_seal(crate::input_frame::PageSealStamp {
+                token: base.token(),
+                enhanced: false,
+            }));
+        }
+        page
+    }
+
+    /// 固定数 `mem::swap` 落位:把锁外物化好的页换到可见位置,返回旧页。
+    ///
+    /// 本函数不做分配、不克隆候选、不重新排序、不取任何锁,也不析构旧候选:
+    /// 旧名单、旧帧与旧音节切分全部装进 [`RetiredPage`] 返回。调用方应在
+    /// **释放页锁之后**再让返回值析构,这样旧页的深释放不会进入临界区。
+    ///
+    /// 输入证据副本、索引与只读视图都已在物化阶段预建好,这里只移动。
+    pub fn install_prepared<P>(&mut self, prepared: P) -> crate::input_frame::RetiredPage
+    where
+        P: crate::input_frame::IntoPreparedPage,
+    {
+        let (page, unused) = prepared.into_prepared_parts();
+        debug_assert_eq!(
+            page.frame.engine_revision, self.rev,
+            "落位页必须属于当前输入代次"
+        );
+        let token = page.token;
+        let enhanced = page.enhanced;
+        let MaterializedPage {
+            candidates,
+            hidden,
+            hidden_reasons,
+            frame,
+            segment_spans,
+            installed_frame,
+            ..
+        } = page;
+        let installed_frame = installed_frame.unwrap_or_else(|| {
+            // 旧测试/旧适配页可能没有预建副本;只在这一条兼容路径上复制。
+            frame
+                .input_frame
+                .clone()
+                .with_seal(crate::input_frame::PageSealStamp { token, enhanced })
+        });
+        let mut retired = crate::input_frame::RetiredPage::default();
+        retired.unused = unused;
+        // 固定数交换:候选、隐藏、理由、输入证据、已发布帧。
+        std::mem::swap(&mut self.cands, &mut retired.candidates);
+        std::mem::swap(&mut self.hidden, &mut retired.hidden);
+        std::mem::swap(&mut self.hidden_reasons, &mut retired.hidden_reasons);
+        std::mem::swap(&mut self.frame, &mut retired.input_frame);
+        std::mem::swap(&mut self.rank_frame, &mut retired.rank_frame);
+        self.cands = candidates;
+        self.hidden = hidden;
+        self.hidden_reasons = hidden_reasons;
+        self.frame = Some(installed_frame);
+        self.rank_frame = Some(frame);
+        if let Some(mut spans) = segment_spans {
+            if let Some(comp) = self.comp.as_mut() {
+                std::mem::swap(&mut comp.seg_spans, &mut spans);
+                retired.segment_spans = Some(spans);
+            } else {
+                retired.segment_spans = Some(spans);
+            }
+        }
+        // 候选换了一批:页号与高亮回到第一条。
+        self.hl = 0;
+        self.page = 0;
+        retired
+    }
+
+    /// 旧同步入口:固定数落位后把追踪写进当前诊断器。
+    ///
+    /// 追踪写入不是落位语义的一部分;新异步路径应直接调用
+    /// [`Self::install_prepared`],并把返回的 [`crate::input_frame::RetiredPage`]
+    /// 放到锁外析构。
+    pub fn apply_sealed_page(&mut self, page: MaterializedPage) -> bool {
+        let pipeline = page.pipeline;
+        let mut page = page;
+        let trace = page.trace.take();
+        let retired = self.install_prepared(page);
+        self.apply_page_trace(trace, pipeline);
+        drop(retired);
+        true
+    }
+
+    /// 把预建的追踪记录写进诊断器。只在追踪开启时执行,关闭时零分配。
+    fn apply_page_trace(&mut self, trace: Option<PageTrace>, pipeline: FramePipeline) {
+        let mut tracer = self.trace.take();
+        if let Some(t) = tracer.as_mut() {
+            if let Some((texts, compared, order)) = trace.and_then(|record| record.model_decision) {
+                t.model_decision(&texts, &compared, &order, &[]);
+            }
+            match pipeline {
+                FramePipeline::Opaque => {
                     t.stage(crate::trace::TraceStage::Publication, &self.cands);
                 }
-            }
-            FramePipeline::Publisher => {
-                let published = crate::publication::publish_scored(
-                    raw_candidates,
-                    pool,
-                    policy,
-                    page_size,
-                    effective_scores,
-                );
-                self.hidden = published.hidden;
-                self.hidden_reasons = published.hidden_reasons;
-                self.cands = published.candidates;
-                // 首位资格只落在实际发布的首条上;模型准入看到同一事实。
-                if let Some(head) = self.cands.first_mut() {
-                    head.evidence_anchor = head.full
-                        && head.lexical_evidence
-                        && (head.words.len() > 1 || head.edits > 0)
-                        && !head.no_learn
-                        && !head.quick
-                        && !head.pinned
-                        && !head.rejected
-                        && !head.weaker_reading
-                        && !head.needs_clause_prefix;
-                }
-                if let Some(comp) = self.comp.as_mut() {
-                    comp.seg_spans = self
-                        .cands
-                        .first()
-                        .map(|c| c.spans.clone())
-                        .unwrap_or_else(|| frame.segment_fallback.clone());
-                }
-                if let Some(t) = trace.as_mut() {
+                FramePipeline::Publisher => {
                     t.published(&self.cands);
                     t.publication_hidden(&self.cands, &self.hidden, &self.hidden_reasons);
                 }
             }
         }
-        self.frame = Some(frame.input_frame.clone());
-        // 候选换了一批:页号与高亮回到第一条。翻到第二页再继续打字时
-        // 旧页号可能已经越界,候选窗会空着并显示 3/1 这样的页码。
-        self.hl = 0;
-        self.page = 0;
-        self.trace = trace;
-        // 已经发布过的那一帧留给模型路径直接复制,不重新解码。
-        self.rank_frame = Some(frame);
-        true
+        self.trace = tracer;
+    }
+
+    /// 读当前页动作的全身份;R15S 据此构造 v6 动作表。
+    ///
+    /// 已落位页优先读 [`crate::input_frame::PageSealStamp`],因此实例号、
+    /// 请求序号与可见代都是封口时的精确值。旧同步基础页没有显式令牌时退回
+    /// 引擎活代次(实例/序号/可见代为 0),页内容与动作仍然完整。
+    pub fn current_page_identity(&self) -> Option<crate::input_frame::CurrentPageIdentity> {
+        let frame = self.frame.as_ref()?;
+        let stamp = frame.seal_stamp().or_else(|| {
+            self.rank_frame
+                .as_ref()
+                .and_then(|frame| frame.input_frame.seal_stamp())
+        });
+        let generations = stamp
+            .map(|stamp| stamp.token.generations())
+            .unwrap_or_else(|| self.seal_generations());
+        let actions = crate::input_frame::page_entries(&self.cands);
+        Some(crate::input_frame::CurrentPageIdentity {
+            token: stamp.map(|stamp| stamp.token),
+            generations,
+            page_id: if generations.visible_gen != 0 {
+                generations.visible_gen
+            } else {
+                generations.input_gen
+            },
+            action_version: generations.input_gen,
+            page: self.page,
+            page_size: self.cfg.page_size,
+            highlight: self.hl,
+            candidate_count: actions.len(),
+            hidden_count: self.hidden.len(),
+            enhanced: stamp.is_some_and(|stamp| stamp.enhanced),
+            sealed: stamp.is_some(),
+            actions,
+        })
+    }
+
+    /// [`Self::current_page_identity`] 的别名。
+    pub fn page_action_identity(&self) -> Option<crate::input_frame::CurrentPageIdentity> {
+        self.current_page_identity()
+    }
+
+    /// [`Self::current_page_identity`] 的只读入口别名。
+    pub fn read_current_page_identity(&self) -> Option<crate::input_frame::CurrentPageIdentity> {
+        self.current_page_identity()
+    }
+
+    /// 当前页的精确动作表。
+    pub fn current_page_actions(&self) -> Vec<crate::input_frame::PageEntry> {
+        crate::input_frame::page_entries(&self.cands)
+    }
+
+    /// 当前落位页的令牌;旧同步基础页没有显式令牌时为 `None`。
+    pub fn install_page_token(&self) -> Option<SealContextToken> {
+        self.frame
+            .as_ref()
+            .and_then(|frame| frame.seal_stamp())
+            .or_else(|| {
+                self.rank_frame
+                    .as_ref()
+                    .and_then(|frame| frame.input_frame.seal_stamp())
+            })
+            .map(|stamp| stamp.token)
+    }
+
+    /// 锁外增强草案:融合、排序与发布页物化全部在这里完成,只读引擎。
+    ///
+    /// 这是异步评分路径的唯一构建入口。返回 `Ok(draft)` 时草案已经物化完毕,
+    /// 等最后一次锁内终检;返回 `Err(reason)` 时调用方按基础页封口。
+    ///
+    /// `cancel` 在构建前、融合前后与物化之后都检查:新键到达后旧键的无用功
+    /// 立刻停下,不会把整池候选再融合一遍。
+    pub fn build_enhanced_draft(
+        &self,
+        base: &ImmutableBasePage,
+        batch: Option<&ScoreBatch>,
+        fusion: &RankFusion,
+        cancel: &CancelToken,
+    ) -> Result<EnhancedPageDraft, DraftAbort> {
+        let frame = base.frame();
+        if !self.accepts_frame(&frame) {
+            return Err(DraftAbort::StaleFrame);
+        }
+        cancel.check().map_err(|_| DraftAbort::Cancelled)?;
+        let mut timings = ApplyStageTimings::default();
+        let Some(plan) = self.plan_score_batch::<false>(&frame, batch, fusion, &mut timings) else {
+            return Err(DraftAbort::StaleFrame);
+        };
+        if plan.base_page {
+            return Err(if batch.is_some() {
+                DraftAbort::BatchRejected
+            } else {
+                DraftAbort::NoUsableBatch
+            });
+        }
+        if plan.scores.is_empty() {
+            return Err(DraftAbort::EmptyPage);
+        }
+        cancel.check().map_err(|_| DraftAbort::Cancelled)?;
+        let mut page = self.materialize_page(&frame, Some(&plan.scores));
+        cancel.check().map_err(|_| DraftAbort::Cancelled)?;
+        // 草案页带着基础页那一份令牌:七项代次与截止线都来自同一帧。
+        page.token = base.token();
+        if let Some(installed) = page.installed_frame.take() {
+            page.installed_frame = Some(installed.with_seal(crate::input_frame::PageSealStamp {
+                token: base.token(),
+                enhanced: true,
+            }));
+        }
+        page.trace = plan.trace;
+        Ok(EnhancedPageDraft::new(page))
+    }
+
+    /// 冻结一次请求的输入,供完全脱离引擎的锁外草案使用。
+    ///
+    /// 基础页分级长期收益在这里一次算好;追踪开关只拍一个布尔值。返回的
+    /// [`crate::input_frame::FrozenInput`] 持有自己的帧句柄与令牌,不借用
+    /// `self`。
+    pub fn freeze_for_seal(
+        &self,
+        frame: &PendingRankingFrame,
+        token: SealContextToken,
+    ) -> crate::input_frame::FrozenInput {
+        let staged =
+            crate::personalization::long_term_scores(self, &frame.pool, &frame.base_scores);
+        crate::input_frame::FrozenInput::freeze(frame.clone(), token)
+            .with_base_scores(staged)
+            .with_trace(self.trace.is_some())
+    }
+
+    /// 冻结当前已发布帧;没有当前帧或版本已经推进时返回 `None`。
+    pub fn freeze_current_for_seal(
+        &self,
+        token: SealContextToken,
+    ) -> Option<crate::input_frame::FrozenInput> {
+        let frame = self.rank_frame.as_ref()?;
+        if frame.engine_revision != self.rev {
+            return None;
+        }
+        Some(self.freeze_for_seal(frame, token))
+    }
+
+    /// 不借活引擎的草案入口:与 [`crate::input_frame::FrozenInput::build_draft`]
+    /// 同一实现。
+    pub fn build_draft<F>(
+        frozen: F,
+        scores: Option<&[(CandidateId, f64)]>,
+        cancel: &CancelToken,
+    ) -> Result<crate::input_frame::PreparedPage, DraftAbort>
+    where
+        F: std::borrow::Borrow<crate::input_frame::FrozenInput>,
+    {
+        frozen.borrow().build_draft(scores, cancel)
     }
 
     /// 生产入口:准备发布前的原始候选池帧(唯一排序发布链的第一段)。
@@ -468,7 +735,12 @@ impl Engine {
         batch: Option<&ScoreBatch>,
         fusion: &RankFusion,
     ) -> ScoreBatchApplyReport {
-        self.apply_score_batch_impl::<false>(frame, batch, fusion, &mut ApplyStageTimings::default())
+        self.apply_score_batch_impl::<false>(
+            frame,
+            batch,
+            fusion,
+            &mut ApplyStageTimings::default(),
+        )
     }
 
     /// 与 [`Self::apply_score_batch_with_report`] 逐位相同,并额外返回分项耗时。
@@ -484,8 +756,7 @@ impl Engine {
         fusion: &RankFusion,
     ) -> (ScoreBatchApplyReport, ApplyStageTimings) {
         let mut timings = ApplyStageTimings::default();
-        let report =
-            self.apply_score_batch_impl::<true>(frame, batch, fusion, &mut timings);
+        let report = self.apply_score_batch_impl::<true>(frame, batch, fusion, &mut timings);
         (report, timings)
     }
 
@@ -496,7 +767,8 @@ impl Engine {
         fusion: &RankFusion,
         timings: &mut ApplyStageTimings,
     ) -> ScoreBatchApplyReport {
-        if !self.accepts_frame(&frame) {
+        let Some(mut plan) = self.plan_score_batch::<PROFILE>(&frame, batch, fusion, timings)
+        else {
             return ScoreBatchApplyReport {
                 applied: false,
                 batch_accepted: false,
@@ -507,19 +779,62 @@ impl Engine {
                 pre_publish_top1: None,
                 published_top1: None,
             };
+        };
+        let publish_start = PROFILE.then(std::time::Instant::now);
+        let started = perf::Phase::start();
+        // 先物化、后 O(1) 落位:与异步路径同一段代码,只是没有锁外等待。
+        // 与拆分前逐位一致:没有可用增强、或融合没有产出名单,都走无模型
+        // 基础页物化(分级长期收益只在这一支叠加一次)。
+        let mut page = if plan.base_page || plan.scores.is_empty() {
+            self.materialize_page(&frame, None)
+        } else {
+            self.materialize_page(&frame, Some(&plan.scores))
+        };
+        page.trace = plan.trace.take();
+        self.apply_sealed_page(page);
+        started.done_stage(perf::STAGE_FINAL_PUBLISH);
+        if PROFILE {
+            timings.placement_publish_ms = publish_start
+                .map(|start| start.elapsed().as_secs_f64() * 1000.0)
+                .unwrap_or(0.0);
+        }
+        ScoreBatchApplyReport {
+            applied: true,
+            batch_accepted: plan.batch_accepted,
+            completion_status: plan.completion_status,
+            tree_applied: plan.tree_applied,
+            fallback_reason: plan.fallback_reason.clone(),
+            fusion_decision: plan.decision,
+            pre_publish_top1: plan.pre_publish_top1,
+            published_top1: self.published_top1(),
+        }
+    }
+
+    /// 融合与排序的纯读阶段:只看帧与批次,不改任何引擎字段。
+    ///
+    /// 返回 `None` 表示帧已经过期(调用方必须一条都不动);返回的计划里
+    /// `base_page` 为真表示没有可用增强(没有批次也没有快速模型),两条路
+    /// 都在这里定下报告要用的原因码,落位阶段不再重新判断。
+    fn plan_score_batch<const PROFILE: bool>(
+        &self,
+        frame: &PendingRankingFrame,
+        batch: Option<&ScoreBatch>,
+        fusion: &RankFusion,
+        timings: &mut ApplyStageTimings,
+    ) -> Option<FusionPlan> {
+        if !self.accepts_frame(frame) {
+            return None;
         }
         let valid_batch = batch.filter(|batch| frame.accepts_batch(batch));
         // 没有可用批次、也没有第一级快速模型:回无模型路径,与拆分前逐位一致。
         if valid_batch.is_none() && !fusion.fast_ranker().has_model() {
-            let pre_publish_top1 = base_top1(&frame);
-            let started = perf::Phase::start();
-            let applied = self.finalize_recompute(frame, None);
-            started.done_stage(perf::STAGE_FINAL_PUBLISH);
-            return ScoreBatchApplyReport {
-                applied,
+            return Some(FusionPlan {
+                base_page: true,
+                decision: None,
+                scores: Vec::new(),
+                pre_publish_top1: base_top1(frame),
                 batch_accepted: false,
                 completion_status: None,
-                fusion_decision: None,
                 tree_applied: false,
                 fallback_reason: Some(
                     if batch.is_some() {
@@ -529,9 +844,8 @@ impl Engine {
                     }
                     .to_owned(),
                 ),
-                pre_publish_top1,
-                published_top1: self.published_top1(),
-            };
+                trace: None,
+            });
         }
         // 长期记忆分级是引擎配置,融合器只读它。按帧显式传入,绝不为了
         // 替换一个四字节开关而深拷贝整棵融合器(模型与预编译计划可能很大)。
@@ -566,52 +880,50 @@ impl Engine {
             (ranked, None)
         };
         // 模型看过的窗口与融合后的顺序记进同一套追踪阶段;开关没开时不执行。
-        if self.trace.is_some() {
+        // 追踪器本身是引擎状态,这里只暂存记录,落位时才写进追踪器。
+        let trace = self.trace.is_some().then(|| {
             let texts: Vec<String> = frame.pool.iter().map(|c| c.text.clone()).collect();
             let compared: Vec<usize> = valid_batch
                 .map(|batch| batch.scores.iter().map(|(id, _)| id.index()).collect())
                 .unwrap_or_default();
             let order: Vec<usize> = ranked.iter().map(|ranked| ranked.id.index()).collect();
-            if let Some(trace) = self.trace.as_mut() {
-                trace.model_decision(&texts, &compared, &order, &[]);
-            }
-        }
+            (texts, compared, order)
+        });
         let pre_publish_top1 = ranked
             .first()
             .and_then(|ranked| frame.pool.get(ranked.id))
             .map(|candidate| candidate.text.clone())
-            .or_else(|| base_top1(&frame));
-        let scored: Vec<(CandidateId, f64)> = ranked
+            .or_else(|| base_top1(frame));
+        let scores: Vec<(CandidateId, f64)> = ranked
             .into_iter()
             .map(|ranked| (ranked.id, ranked.score))
             .collect();
-        let publish_start = PROFILE.then(std::time::Instant::now);
-        let started = perf::Phase::start();
-        let applied = if scored.is_empty() {
-            self.finalize_recompute(frame, None)
-        } else {
-            self.finalize_recompute(frame, Some(&scored))
-        };
-        started.done_stage(perf::STAGE_FINAL_PUBLISH);
-        if PROFILE {
-            timings.placement_publish_ms = publish_start
-                .map(|start| start.elapsed().as_secs_f64() * 1000.0)
-                .unwrap_or(0.0);
-        }
-        ScoreBatchApplyReport {
-            applied,
-            batch_accepted: valid_batch.is_some(),
-            completion_status: valid_batch.map(|batch| batch.completion_status),
+        Some(FusionPlan {
+            base_page: false,
             tree_applied: decision.as_ref().is_some_and(FusionDecision::is_applied),
             fallback_reason: match decision.as_ref() {
                 Some(decision) => decision.fallback_reason(),
                 // 有合法批次、没有融合模型:走确定性纯评分融合,树从未参与。
                 None => Some("deterministic_no_fusion_model".to_owned()),
             },
-            fusion_decision: decision,
+            decision,
+            scores,
             pre_publish_top1,
-            published_top1: self.published_top1(),
-        }
+            batch_accepted: valid_batch.is_some(),
+            completion_status: valid_batch.map(|batch| batch.completion_status),
+            trace: trace.map(|model_decision| PageTrace {
+                model_decision: Some(model_decision),
+            }),
+        })
+    }
+
+    /// 一帧的引擎本地封口令牌(同步发布路径用;截止线远到不会触发)。
+    fn page_token(&self, frame: &PendingRankingFrame) -> SealContextToken {
+        let mut generations = self.seal_generations();
+        // 帧可能属于更早的代次(直接发布路径允许同一帧重复落位);令牌必须
+        // 描述帧自己那一代,才与 `apply_sealed_page` 的断言一致。
+        generations.input_gen = frame.engine_revision;
+        SealContextToken::engine_local(generations, std::time::Instant::now())
     }
 
     /// 发布之后屏幕上的第一名;诊断报告用。
@@ -1026,8 +1338,8 @@ mod tests {
             scores,
             completion_status: CompletionStatus::Complete,
         };
-        let request = FusionRequest::new(&pool, &context, identity, Some(&batch))
-            .with_memory_available(true);
+        let request =
+            FusionRequest::new(&pool, &context, identity, Some(&batch)).with_memory_available(true);
 
         let authored = RankFusion::baseline();
         let explicit = LongTermMemoryRollout::word_only();
@@ -1040,11 +1352,8 @@ mod tests {
         assert_eq!(actual, reference);
         assert_eq!(authored.rollout(), LongTermMemoryRollout::default());
 
-        let off = deterministic_neural_scores(
-            &request,
-            &authored,
-            LongTermMemoryRollout::default(),
-        );
+        let off =
+            deterministic_neural_scores(&request, &authored, LongTermMemoryRollout::default());
         assert_ne!(actual, off, "非零长期证据必须改变确定性分数");
         assert!(actual.iter().any(|ranked| {
             off.iter()
@@ -1064,11 +1373,8 @@ mod tests {
     fn apply_score_batch_uses_engine_rollout_not_the_fusion_field() {
         fn frame_with_evidence(engine: &mut Engine) -> PendingRankingFrame {
             let mut raw = Vec::new();
-            for (text, score, word_gain) in [
-                ("甲", 1.0, 0.1),
-                ("乙", 1.1, 0.1),
-                ("丙", 0.9, 5.0),
-            ] {
+            for (text, score, word_gain) in [("甲", 1.0, 0.1), ("乙", 1.1, 0.1), ("丙", 0.9, 5.0)]
+            {
                 let mut candidate = Candidate::whole(text.len(), text, score);
                 candidate.words = vec![text.to_owned()];
                 candidate.personal_evidence = Some(lueying_ranking::PersonalEvidence {
@@ -1102,10 +1408,7 @@ mod tests {
             )
         }
 
-        fn publish_with(
-            engine: &mut Engine,
-            fusion: &RankFusion,
-        ) -> (Vec<String>, Vec<String>) {
+        fn publish_with(engine: &mut Engine, fusion: &RankFusion) -> (Vec<String>, Vec<String>) {
             let frame = frame_with_evidence(engine);
             let batch = uniform_batch(&frame);
             assert!(engine.apply_score_batch(frame, Some(&batch), fusion));
@@ -1122,8 +1425,7 @@ mod tests {
         assert_eq!(engine.long_term_rollout(), LongTermMemoryRollout::default());
         // 合成证据直接挂在候选上;记忆读取开关需要打开,长期收益才允许生效。
         engine.set_expose_new_memory(true);
-        let fusion_on =
-            RankFusion::baseline().with_rollout(LongTermMemoryRollout::word_only());
+        let fusion_on = RankFusion::baseline().with_rollout(LongTermMemoryRollout::word_only());
         // 引擎关闭 + 融合器字段打开:旧 clone 参考会把字段覆盖回关闭,
         // 新路径显式传引擎开关,必须与参考同为「不加收益」。
         let (cold, _) = publish_with(&mut engine, &fusion_on);

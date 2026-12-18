@@ -19,6 +19,59 @@ use std::path::Path;
 use crate::Engine;
 use crate::types::{Event, Key};
 
+/// 本地打字记录的显式授权。
+///
+/// 它与学习开关、隐私开关都是**独立**的:打字记录是评测语料的来源,
+/// 默认完全关闭;打开必须是用户在设置里显式选择。
+///
+/// 结构上不允许“允许私密”:密码框、`Private`/`Unknown` 范围永远不授权,
+/// 没有任何构造函数能把它变成真。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TypingLogGrant {
+    enabled: bool,
+    /// 密码/私密范围豁免。恒为 `false`;字段只为让结构体自述边界。
+    private_exempt: bool,
+}
+
+impl TypingLogGrant {
+    /// 未授权(默认)。
+    pub const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            private_exempt: false,
+        }
+    }
+
+    /// 用户在设置里显式打开。
+    pub const fn explicit_opt_in() -> Self {
+        Self {
+            enabled: true,
+            private_exempt: false,
+        }
+    }
+
+    /// 当前是否收句。
+    pub const fn is_enabled(self) -> bool {
+        self.enabled
+    }
+
+    /// 私密/密码范围是否例外。永远为 `false`。
+    pub const fn allows_private(self) -> bool {
+        self.private_exempt
+    }
+}
+
+/// 一次授权切换的结果。只含聚合数字,不含任何正文。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TypingLogTransition {
+    /// 切换后的授权状态。
+    pub enabled: bool,
+    /// 关闭时立即丢弃的待写句子数。
+    pub dropped_pending: usize,
+    /// 每次关闭自增;写盘侧据此等写屏障。
+    pub epoch: u64,
+}
+
 /// 句子长度上限(击键串字节数):超过就丢弃,免得没有标点的长段一直积累。
 const MAX_TRAIL: usize = 200;
 /// 上屏文本长度上限(字符数):超出的一律视为不可评测样本并丢弃。
@@ -44,6 +97,10 @@ pub struct Sentence {
 /// 单个会话的句子缓冲,只在 [`Engine`] 里用。
 #[derive(Debug)]
 pub(crate) struct Recorder {
+    /// 显式授权。`on` 与它同义,保留旧字段名以兼容旧测试。
+    grant: TypingLogGrant,
+    /// 授权代次:每次关闭自增。
+    epoch: u64,
     on: bool,
     /// 当前句的击键流(含编辑键)。
     trail: String,
@@ -57,6 +114,8 @@ pub(crate) struct Recorder {
 impl Default for Recorder {
     fn default() -> Self {
         Self {
+            grant: TypingLogGrant::disabled(),
+            epoch: 0,
             on: false,
             trail: String::new(),
             text: String::new(),
@@ -177,12 +236,51 @@ fn letters(trail: &str) -> String {
 }
 
 impl Engine {
-    /// 打开或关闭本地打字记录(设置里的开关)。关闭时丢掉未落定的句子。
+    /// 打开或关闭本地打字记录(旧接口,设置里的开关)。
+    ///
+    /// 等价于显式授权/撤销授权;关闭时丢掉未落定的句子并推进授权代次,
+    /// 让写盘侧知道必须等写屏障。
     pub fn set_typing_log(&mut self, on: bool) {
-        if !on {
+        let _ = self.authorize_typing_log(if on {
+            TypingLogGrant::explicit_opt_in()
+        } else {
+            TypingLogGrant::disabled()
+        });
+    }
+
+    /// 按显式授权开关本地打字记录。
+    ///
+    /// 关闭是**立即生效**的:停收、丢弃全部待写句子与当前未落定的句流。
+    /// 写盘侧必须在这之后等写屏障,保证不再出现一个明文字节。
+    pub fn authorize_typing_log(&mut self, grant: TypingLogGrant) -> TypingLogTransition {
+        let enabled = grant.is_enabled();
+        let mut dropped = 0usize;
+        if !enabled {
+            dropped = self.typing.done.len();
+            self.typing.epoch = self.typing.epoch.saturating_add(1);
+        }
+        self.typing.grant = grant;
+        self.typing.on = enabled;
+        if !enabled {
+            // 撤销即丢弃待写队列:已收齐但还没交给落盘线程的句子立即作废。
+            self.typing.done.clear();
             self.typing.discard();
         }
-        self.typing.on = on;
+        TypingLogTransition {
+            enabled,
+            dropped_pending: dropped,
+            epoch: self.typing.epoch,
+        }
+    }
+
+    /// 当前显式授权。
+    pub fn typing_log_grant(&self) -> TypingLogGrant {
+        self.typing.grant
+    }
+
+    /// 授权代次;每次撤销自增。写盘侧据此等写屏障。
+    pub fn typing_log_epoch(&self) -> u64 {
+        self.typing.epoch
     }
 
     /// 取走已收齐的句子,由调用方落盘。
@@ -195,7 +293,13 @@ impl Engine {
         if !self.typing.on {
             return;
         }
-        if !self.learning {
+        // 三重独立闸门:显式授权、学习开关、隐私/密码范围。任一关闭都
+        // 立即停收并丢弃未落定的句子;密码/私密标志永不进入记录器。
+        if !self.typing.grant.is_enabled()
+            || !self.learning
+            || self.privacy.is_restricted()
+            || !self.access.can_capture
+        {
             self.typing.discard();
             return;
         }
@@ -316,5 +420,123 @@ mod pkg10_tests {
         recorder.note(None, false, false, &[]);
         assert_eq!(recorder.done.len(), 1, "普通句子照常记录");
         assert!(recorder.done[0].clean);
+    }
+}
+
+#[cfg(test)]
+mod pkg17_grant_tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{Config, Engine, PrivacyState};
+
+    fn engine() -> Engine {
+        let (dict, bad) = lueying_dict::Dictionary::from_text("你\t1000\tni\n");
+        assert_eq!(bad, 0);
+        Engine::new(Arc::new(dict), Config::default())
+    }
+
+    fn sentence() -> Sentence {
+        Sentence {
+            clean: true,
+            line: "user-live\tuser\tni\t你\t".into(),
+        }
+    }
+
+    #[test]
+    fn the_grant_is_separate_explicit_and_never_allows_private() {
+        let mut engine = engine();
+        assert!(!engine.typing_log_grant().is_enabled(), "默认必须完全关闭");
+        assert!(!engine.typing_log_grant().allows_private());
+        assert!(!TypingLogGrant::explicit_opt_in().allows_private());
+        assert!(!TypingLogGrant::disabled().allows_private());
+
+        let first = engine.authorize_typing_log(TypingLogGrant::explicit_opt_in());
+        assert!(first.enabled);
+        assert_eq!(first.epoch, 0, "打开不推进撤销代");
+        assert_eq!(engine.typing_log_epoch(), 0);
+
+        // 队列里有未落盘的句子:撤销必须立即丢弃并推进代次。
+        engine.typing.done.push(sentence());
+        let revoked = engine.authorize_typing_log(TypingLogGrant::disabled());
+        assert!(!revoked.enabled);
+        assert_eq!(revoked.dropped_pending, 1, "撤销即丢弃待写队列");
+        assert_eq!(revoked.epoch, 1);
+        assert_eq!(engine.typing_log_epoch(), 1);
+        assert!(engine.take_typing_log().is_empty());
+    }
+
+    #[test]
+    fn revoking_drops_partial_and_completed_sentences_and_advances_the_epoch() {
+        let mut engine = engine();
+        engine.learning = true;
+        engine.privacy = PrivacyState::Normal;
+        engine.access.can_capture = true;
+        engine.authorize_typing_log(TypingLogGrant::explicit_opt_in());
+
+        // 已完成句:按 n 组合上屏「你」,再失焦落定。
+        engine.note_typing(Some(Key::Letter('n')), false, &[Event::Commit("你".into())]);
+        engine.note_typing(None, false, &[]);
+        assert_eq!(engine.typing.done.len(), 1, "先积累一句已完成句");
+
+        // 部分句:只打键、不落定。
+        engine.note_typing(Some(Key::Letter('n')), false, &[Event::Commit("你".into())]);
+        engine.note_typing(Some(Key::Letter('i')), true, &[]);
+        assert!(!engine.typing.trail.is_empty(), "先积累一句部分句");
+
+        let revoked = engine.authorize_typing_log(TypingLogGrant::disabled());
+        assert_eq!(revoked.dropped_pending, 1, "已完成句立即作废");
+        assert_eq!(revoked.epoch, 1, "撤权必须推进授权代");
+        assert!(!revoked.enabled);
+        assert!(engine.take_typing_log().is_empty());
+        assert!(engine.typing.done.is_empty());
+        assert!(
+            engine.typing.trail.is_empty() && engine.typing.text.is_empty(),
+            "部分句也必须同时清空"
+        );
+
+        // 立即重开:旧代的部分句不会复活,新句照常收。
+        let reopened = engine.authorize_typing_log(TypingLogGrant::explicit_opt_in());
+        assert!(reopened.enabled);
+        assert_eq!(reopened.epoch, 1, "打开不推进代次");
+        assert!(engine.take_typing_log().is_empty());
+        engine.note_typing(Some(Key::Letter('n')), false, &[Event::Commit("你".into())]);
+        engine.note_typing(None, false, &[]);
+        assert_eq!(engine.take_typing_log().len(), 1);
+    }
+
+    #[test]
+    fn learning_privacy_and_grant_are_three_independent_gates() {
+        let mut engine = engine();
+        engine.learning = true;
+        engine.privacy = PrivacyState::Normal;
+        engine.access.can_capture = true;
+        engine.authorize_typing_log(TypingLogGrant::explicit_opt_in());
+        engine.note_typing(Some(Key::Letter('n')), false, &[Event::Commit("你".into())]);
+        assert_eq!(engine.typing.text, "你", "授权打开且普通范围才收");
+        assert_eq!(engine.typing.trail, "n");
+
+        // 学习关闭:立即停收并丢弃未落定的句子。
+        engine
+            .typing
+            .note(Some(Key::Letter('n')), false, false, &[]);
+        engine.learning = false;
+        engine.note_typing(Some(Key::Letter('i')), true, &[]);
+        assert!(engine.typing.text.is_empty() && engine.typing.trail.is_empty());
+
+        // 学习恢复,但隐私受限:同样零收集。
+        engine.learning = true;
+        engine.privacy = PrivacyState::Private;
+        engine.access.can_capture = false;
+        engine.note_typing(None, false, &[Event::Commit("你".into())]);
+        assert!(engine.typing.text.is_empty(), "私密范围永不进入记录器");
+        assert!(!engine.typing.grant.allows_private());
+
+        // 密码样式句子:即使授权、普通范围,也被明文闸门挡掉。
+        engine.privacy = PrivacyState::Normal;
+        engine.access.can_capture = true;
+        engine.note_typing(None, false, &[Event::Commit("密码是123456".into())]);
+        engine.note_typing(None, false, &[]);
+        assert!(engine.take_typing_log().is_empty(), "密码永不进明文记录");
     }
 }

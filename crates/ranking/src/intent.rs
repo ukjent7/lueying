@@ -61,29 +61,121 @@ impl IntentEvidence {
     }
 }
 
-/// 按 11.3 的确定性表判定输入意图。
-pub fn resolve(evidence: &IntentEvidence) -> InputIntent {
-    if evidence.latin_clause && evidence.english() {
-        return InputIntent::English;
+/// 触发判定的那条规则。只做诊断归类,不改变判定本身。
+///
+/// 首损归因与混输消融需要知道「为什么会判成这个意图」,而不是只看结果:
+/// 同一条 `Mixed` 可能来自真正的中英混合跨度,也可能来自「完整拼音 + 英文召回」
+/// 的降级路径,消融时两者的含义完全不同。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum IntentRule {
+    /// 光标左侧是连续英文分句且有英文召回。
+    LatinClause,
+    /// 存在可信中文整词。
+    TrustedChineseWhole,
+    /// 存在可信的中文手误纠正读法。
+    ChineseCorrection,
+    /// 召回真正的中英混合跨度(且没有可信中文整词/纠错)。
+    MixedSpan,
+    /// 有中文读法且整串能按完整拼音读完。
+    ChineseHitCompletePinyin,
+    /// 完整拼音成立并召回英文,但缺少可信中文整词。
+    EnglishWithCompletePinyin,
+    /// 词典资产降级且完整拼音成立。
+    DegradedDictionary,
+    /// 没有可信证据:英文正常竞争。
+    Unknown,
+}
+
+impl IntentRule {
+    /// 该规则判定的意图。与 [`resolve`] 的映射逐一对应。
+    pub fn intent(self) -> InputIntent {
+        match self {
+            Self::LatinClause => InputIntent::English,
+            Self::TrustedChineseWhole
+            | Self::ChineseCorrection
+            | Self::ChineseHitCompletePinyin => InputIntent::Chinese,
+            Self::MixedSpan | Self::EnglishWithCompletePinyin | Self::DegradedDictionary => {
+                InputIntent::Mixed
+            }
+            Self::Unknown => InputIntent::Unknown,
+        }
     }
-    if evidence.trusted_chinese_whole || evidence.chinese_correction {
-        return InputIntent::Chinese;
+
+    /// 稳定的诊断标签,不含任何用户文本。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LatinClause => "latin_clause",
+            Self::TrustedChineseWhole => "trusted_chinese_whole",
+            Self::ChineseCorrection => "chinese_correction",
+            Self::MixedSpan => "mixed_span",
+            Self::ChineseHitCompletePinyin => "chinese_hit_complete_pinyin",
+            Self::EnglishWithCompletePinyin => "english_with_complete_pinyin",
+            Self::DegradedDictionary => "degraded_dictionary",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// 一条意图判定结果:意图 + 触发它的规则。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IntentDecision {
+    /// 判定出的意图,与 [`resolve`] 逐位一致。
+    pub intent: InputIntent,
+    /// 触发这条判定的规则。
+    pub rule: IntentRule,
+}
+
+impl IntentDecision {
+    /// 是否由混合证据触发(真正混合跨度或完整拼音降级)。
+    pub fn is_mixed_path(&self) -> bool {
+        self.rule == IntentRule::MixedSpan
+            || self.rule == IntentRule::EnglishWithCompletePinyin
+            || self.rule == IntentRule::DegradedDictionary
+    }
+}
+
+/// 按 11.3 的确定性表判定意图,并给出触发的规则。
+///
+/// 只读诊断:规则顺序与 [`resolve`] 完全一致,不会改变任何判定。
+pub fn resolve_traced(evidence: &IntentEvidence) -> IntentDecision {
+    let rule = rule_of(evidence);
+    IntentDecision {
+        intent: rule.intent(),
+        rule,
+    }
+}
+
+/// 命中的规则。分支顺序就是 11.3 的优先级顺序。
+pub fn rule_of(evidence: &IntentEvidence) -> IntentRule {
+    if evidence.latin_clause && evidence.english() {
+        return IntentRule::LatinClause;
+    }
+    if evidence.trusted_chinese_whole {
+        return IntentRule::TrustedChineseWhole;
+    }
+    if evidence.chinese_correction {
+        return IntentRule::ChineseCorrection;
     }
     // 真正的混合跨度是强证据:中文可靠整词/纠错仍优先,但没有可信中文
-    // 整词时,混合路径应当正常竞争,而不是被“完整拼音”一概判成中文。
+    // 整词时,混合路径应当正常竞争,而不是被「完整拼音」一概判成中文。
     if evidence.mixed_span {
-        return InputIntent::Mixed;
+        return IntentRule::MixedSpan;
     }
     if evidence.chinese_hit && evidence.complete_pinyin {
-        return InputIntent::Chinese;
+        return IntentRule::ChineseHitCompletePinyin;
     }
     if evidence.english() && evidence.complete_pinyin {
-        return InputIntent::Mixed;
+        return IntentRule::EnglishWithCompletePinyin;
     }
     if evidence.dictionary_degraded && evidence.complete_pinyin {
-        return InputIntent::Mixed;
+        return IntentRule::DegradedDictionary;
     }
-    InputIntent::Unknown
+    IntentRule::Unknown
+}
+
+/// 按 11.3 的确定性表判定输入意图。
+pub fn resolve(evidence: &IntentEvidence) -> InputIntent {
+    rule_of(evidence).intent()
 }
 
 /// 光标左侧当前分句是否是连续英文。
@@ -166,6 +258,113 @@ mod tests {
         assert_eq!(resolve(&e), InputIntent::English);
     }
 
+    /// 原始 11.3 判定阶梯的独立副本,用于逐例核对重构后的判定。
+    fn reference_resolve(evidence: &IntentEvidence) -> InputIntent {
+        if evidence.latin_clause && evidence.english() {
+            return InputIntent::English;
+        }
+        if evidence.trusted_chinese_whole || evidence.chinese_correction {
+            return InputIntent::Chinese;
+        }
+        if evidence.mixed_span {
+            return InputIntent::Mixed;
+        }
+        if evidence.chinese_hit && evidence.complete_pinyin {
+            return InputIntent::Chinese;
+        }
+        if evidence.english() && evidence.complete_pinyin {
+            return InputIntent::Mixed;
+        }
+        if evidence.dictionary_degraded && evidence.complete_pinyin {
+            return InputIntent::Mixed;
+        }
+        InputIntent::Unknown
+    }
+
+    /// 九个证据位全部组合:重构后的判定必须与原始阶梯逐例一致。
+    #[test]
+    fn resolve_matches_the_original_ladder_on_every_evidence_combination() {
+        for mask in 0u32..(1 << 9) {
+            let evidence = IntentEvidence {
+                complete_pinyin: mask & 1 != 0,
+                trusted_chinese_whole: mask & 2 != 0,
+                chinese_correction: mask & 4 != 0,
+                chinese_hit: mask & 8 != 0,
+                english_exact: mask & 16 != 0,
+                english_prefix: mask & 32 != 0,
+                mixed_span: mask & 64 != 0,
+                latin_clause: mask & 128 != 0,
+                dictionary_degraded: mask & 256 != 0,
+            };
+            let expected = reference_resolve(&evidence);
+            assert_eq!(resolve(&evidence), expected, "mask={mask:#011b}");
+            let decision = resolve_traced(&evidence);
+            assert_eq!(decision.intent, expected, "mask={mask:#011b}");
+            assert_eq!(
+                decision.rule.intent(),
+                decision.intent,
+                "规则与意图必须一致 mask={mask:#011b}"
+            );
+        }
+    }
+
+    /// 同一条意图可以来自不同规则:混输消融必须能区分真正混合与完整拼音降级。
+    #[test]
+    fn mixed_intent_reports_which_rule_fired() {
+        let mut span = evidence();
+        span.mixed_span = true;
+        span.english_exact = true;
+        let decision = resolve_traced(&span);
+        assert_eq!(decision.intent, InputIntent::Mixed);
+        assert_eq!(decision.rule, IntentRule::MixedSpan);
+        assert!(decision.is_mixed_path());
+
+        let mut pinyin = evidence();
+        pinyin.complete_pinyin = true;
+        pinyin.english_prefix = true;
+        let decision = resolve_traced(&pinyin);
+        assert_eq!(decision.intent, InputIntent::Mixed);
+        assert_eq!(decision.rule, IntentRule::EnglishWithCompletePinyin);
+        assert!(decision.is_mixed_path());
+
+        let mut degraded = evidence();
+        degraded.complete_pinyin = true;
+        degraded.dictionary_degraded = true;
+        assert_eq!(
+            resolve_traced(&degraded).rule,
+            IntentRule::DegradedDictionary
+        );
+
+        // 可信中文整词与纠错读法各自有独立规则,但都判中文。
+        let mut whole = evidence();
+        whole.trusted_chinese_whole = true;
+        let decision = resolve_traced(&whole);
+        assert_eq!(decision.rule, IntentRule::TrustedChineseWhole);
+        assert!(!decision.is_mixed_path());
+        let mut correction = evidence();
+        correction.chinese_correction = true;
+        assert_eq!(
+            resolve_traced(&correction).rule,
+            IntentRule::ChineseCorrection
+        );
+
+        // 规则标签唯一且稳定,报告直接引用。
+        let rules = [
+            IntentRule::LatinClause,
+            IntentRule::TrustedChineseWhole,
+            IntentRule::ChineseCorrection,
+            IntentRule::MixedSpan,
+            IntentRule::ChineseHitCompletePinyin,
+            IntentRule::EnglishWithCompletePinyin,
+            IntentRule::DegradedDictionary,
+            IntentRule::Unknown,
+        ];
+        let mut labels: Vec<&'static str> = rules.iter().map(|rule| rule.as_str()).collect();
+        labels.sort_unstable();
+        let unique = labels.len();
+        labels.dedup();
+        assert_eq!(labels.len(), unique);
+    }
     #[test]
     fn latin_clause_detection_stops_at_chinese_or_punctuation() {
         assert!(continues_latin_clause("I use "));

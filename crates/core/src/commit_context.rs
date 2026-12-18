@@ -11,7 +11,9 @@ use lueying_memory::provenance::{
 
 use crate::Candidate;
 use crate::Engine;
-use crate::commit_intent::{CommitIntent, LearningAction, apply_learning_delta};
+use crate::commit_intent::{
+    CommitExecutionMode, CommitIntent, LearningAction, apply_learning_delta_with_source,
+};
 
 pub(crate) struct CommitAnchor {
     word: String,
@@ -126,6 +128,27 @@ impl Engine {
     /// 内存记录,不会改变任何分数或排序。
     pub(crate) fn apply_intent_learning(&mut self, intent: &CommitIntent) {
         let now = crate::user::now();
+        // 生产模式(`DeferredAckExplicitOnly`)只推进确认账、锚点与一条
+        // confirmed intent,**不向共享词库应用任何输入衍生增量**:显式点选
+        // 只提高事件证据等级,自动首选同样不进共享词频。共享 manual 只能
+        // 由显式管理维护(导入/清空/置顶)写入。
+        //
+        // 兼容回放模式(Immediate/DeferredAck)仍逐条等价旧行为,二者严格
+        // 按 `commit_mode` 隔离。
+        if self.commit_mode == CommitExecutionMode::DeferredAckExplicitOnly {
+            self.register_commit_anchor(intent);
+            // 贡献账本登记空集:之后撤回只回收身份,不产生任何逆操作。
+            self.provenance.record(
+                intent.commit_id,
+                self.continuity.generation(),
+                intent.privacy_generation,
+                now,
+                Vec::new(),
+            );
+            self.last_applied_commit = Some(intent.commit_id);
+            return;
+        }
+        let source = intent.learning_source(self.commit_mode);
         // 负反馈的逆操作要知道执行前该词是否真的有可减的使用/纠正证据,
         // 否则撤回一次「本来就没学过的词」会凭空加分。快照与执行放在
         // 同一把写锁内,避免与其他会话的写入交错。
@@ -175,7 +198,7 @@ impl Engine {
                     _ => {}
                 }
             }
-            apply_learning_delta(&mut user, &intent.learning_delta);
+            apply_learning_delta_with_source(&mut user, &intent.learning_delta, source);
             contributions
         };
         // 立即模式在派发时已登记锚点;延迟模式确认时也要补上。
@@ -210,7 +233,10 @@ impl Engine {
         let report =
             self.provenance
                 .withdraw(commit_id, cause, now, self.continuity.generation(), scope);
-        if !report.contributions.is_empty() {
+        // 生产模式绝不向共享词库执行逆操作;兼容回放模式保持旧行为。
+        if !report.contributions.is_empty()
+            && self.commit_mode != CommitExecutionMode::DeferredAckExplicitOnly
+        {
             let mut user = self.user.write().unwrap_or_else(|p| p.into_inner());
             user.withdraw_contributions(&report.contributions);
         }

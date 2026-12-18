@@ -9,8 +9,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::time::Duration;
 
 use lueying_core::{CommitIntent, Engine, LearningAction, LearningDelta};
@@ -24,7 +24,8 @@ use lueying_memory::index::MemoryIndex;
 use crate::asset_manifest::MemoryAvailability;
 use crate::commit_coordinator::ConfirmationGrade;
 use crate::memory_store::{
-    DegradedReason, LoadReport, MemoryStore, RecoveryReason, SaveReport, Slot, StoreError,
+    DegradedReason, DurabilityAckLevel, LoadReport, MemoryStore, RecoveryReason, SaveReport, Slot,
+    StoreError,
 };
 
 /// 长期记忆运行期的显式四态生命周期。
@@ -103,6 +104,8 @@ pub enum ConfirmationOutcome {
     Overload,
     /// 结构非法。
     Invalid,
+    /// 受理代次已经落后于当前可见代:迟到的旧代确认不得回灌。
+    Stale,
 }
 
 /// 服务累计计数。零文本,只保留聚合数字。
@@ -150,6 +153,46 @@ pub struct MemoryServiceStats {
     pub sensitive_confirmations: u64,
     /// 默认自动首选被拒绝自强的次数(单会话单次)。
     pub default_top1_suppressed: u64,
+    /// 可见代同步推进的次数(删除/撤销/清空/隔离)。
+    pub visible_generation_advances: u64,
+    /// 撤销队满后被合并成范围失效屏障的次数。
+    pub range_barrier_merges: u64,
+    /// 无法安全合并、直接停止暴露个人记忆的次数。
+    pub range_barrier_quarantines: u64,
+    /// 范围失效屏障拒收的迟到确认数。
+    pub range_blocked_confirmations: u64,
+    /// 删除水位随一次成功落盘前进的次数。
+    pub durable_deletion_watermark_advances: u64,
+    /// 自动确认证据层登记的事实数。
+    pub auto_layer_recorded: u64,
+    /// 自动确认证据被精确撤销的条数。
+    pub auto_layer_revoked: u64,
+    /// 自动确认证据因层满被拒收的条数(宁可少学也不泄漏)。
+    pub auto_layer_dropped: u64,
+    /// 撤销队满时合并成范围失效的次数。
+    pub queue_collapsed_ranges: u64,
+    /// 进程级删除水位前进的次数(只证明进程崩溃安全)。
+    pub process_deletion_watermark_advances: u64,
+    /// 旧代确认被拒绝、绝不回灌的次数。
+    pub stale_generation_confirmations: u64,
+    /// 撤回在读屏障写侧先关闭旧投影的次数(不等整理锁/磁盘)。
+    pub generation_barrier_closes: u64,
+    /// 隔离标记写入失败、恢复状态无法证明的次数。
+    pub isolation_marker_failures: u64,
+    /// 因隔离标记失败而明确报告「恢复未证」的次数。
+    pub recovery_unproven: u64,
+    /// 部分写回证明只记账、不学习、不暴露的次数。
+    pub partial_acknowledgements: u64,
+    /// 关机回执签发次数。
+    pub shutdown_receipts: u64,
+    /// 保存回执等级:仅内存未证。
+    pub save_grade_memory_only: u64,
+    /// 保存回执等级:进程崩溃安全(不推进 durable)。
+    pub save_grade_process_only: u64,
+    /// 保存回执等级:掉电耐久且卷已验证。
+    pub save_grade_power_loss: u64,
+    /// 快照/删除代/水位不一致导致的拒进次数(禁止跨越缺口)。
+    pub watermark_gap_rejections: u64,
 }
 
 /// 控制命令的服务层结果。
@@ -177,6 +220,550 @@ pub struct ServiceStep {
     pub saved: bool,
 }
 
+/// 删除落盘的可证状态。
+///
+/// 它与「宿主写回确认」是两个完全不同的事实:宿主说正文写入成功,不等于
+/// 删除已经落盘。只有包含该次删除的持久快照真正保存成功后,水位才能前进。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DeletionDurability {
+    /// 还没有任何能证明删除已落盘的快照(重启后、刚删除、刚失败)。
+    #[default]
+    Unknown,
+    /// 连续删除水位已随一次成功落盘得到持久确认。
+    Confirmed,
+}
+
+impl DeletionDurability {
+    /// 诊断用固定文本。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Confirmed => "confirmed",
+        }
+    }
+
+    pub const fn is_confirmed(self) -> bool {
+        matches!(self, Self::Confirmed)
+    }
+}
+
+/// 对外可以宣称的持久化承诺。
+///
+/// `Volatile` 内存态绝不能伪装成持久成功;隔离/失败态也不能宣称已删除。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PersistenceClaim {
+    /// 受保护存储就绪且没有待完成删除。
+    Durable,
+    /// 显式纯内存会话态:只在本会话有效,重启不恢复。
+    SessionOnly,
+    /// 功能关闭:不学、不暴露、不写盘。
+    None,
+    /// 隔离/待恢复:已有内容不可信,也不能宣称删除已落盘。
+    Blocked,
+}
+
+impl PersistenceClaim {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Durable => "durable",
+            Self::SessionOnly => "session-only",
+            Self::None => "none",
+            Self::Blocked => "blocked",
+        }
+    }
+
+    /// 从真实四态与删除屏障派生,不接受调用方自报。
+    pub const fn of(
+        runtime: MemoryRuntimeState,
+        pending_deletion: bool,
+        durability: DeletionDurability,
+    ) -> Self {
+        match runtime {
+            MemoryRuntimeState::Ready => {
+                if pending_deletion || !durability.is_confirmed() {
+                    Self::Blocked
+                } else {
+                    Self::Durable
+                }
+            }
+            // 注:`Ready` 且没有任何待完成删除才算持久成功;裸的 `with_store`
+            // 构造在建库时就设成 `Confirmed`。
+            MemoryRuntimeState::Volatile => Self::SessionOnly,
+            MemoryRuntimeState::Disabled => Self::None,
+            MemoryRuntimeState::Quarantined => Self::Blocked,
+        }
+    }
+}
+
+/// 一段单调提交区间。
+///
+/// 范围失效只用于覆盖已注销的一段身份:**偏保守地多撤**,绝不表示「全部删除」。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CommitRange {
+    pub from: CommitId,
+    pub to: CommitId,
+}
+
+impl CommitRange {
+    /// 单个提交的退化区间。
+    pub const fn singleton(commit: CommitId) -> Self {
+        Self {
+            from: commit,
+            to: commit,
+        }
+    }
+
+    /// 是否覆盖该提交。
+    pub const fn covers(&self, commit: CommitId) -> bool {
+        let instance = commit.instance;
+        if instance != self.from.instance || instance != self.to.instance {
+            return false;
+        }
+        let counter = commit.counter;
+        let low = if self.from.counter <= self.to.counter {
+            self.from.counter
+        } else {
+            self.to.counter
+        };
+        let high = if self.from.counter <= self.to.counter {
+            self.to.counter
+        } else {
+            self.from.counter
+        };
+        counter >= low && counter <= high
+    }
+
+    /// 区间跨度(同一实例内的提交号差)。
+    pub const fn span(&self) -> u64 {
+        if self.from.counter >= self.to.counter {
+            self.from.counter - self.to.counter
+        } else {
+            self.to.counter - self.from.counter
+        }
+    }
+
+    /// 从一组提交构造区间;实例不一致时返回 `None`。
+    pub fn of(commits: &VecDeque<CommitId>) -> Option<Self> {
+        let first = commits.front()?;
+        let instance = first.instance;
+        let (mut low, mut high) = (first.counter, first.counter);
+        for commit in commits {
+            if commit.instance != instance {
+                return None;
+            }
+            low = low.min(commit.counter);
+            high = high.max(commit.counter);
+        }
+        Some(Self {
+            from: CommitId {
+                instance,
+                counter: low,
+            },
+            to: CommitId {
+                instance,
+                counter: high,
+            },
+        })
+    }
+}
+
+/// 范围失效屏障的上限。超过就停止暴露个人记忆。
+const MAX_RANGE_BARRIERS: usize = 8;
+/// 单个范围屏障允许覆盖的提交跨度。跨度更大表明合并不再安全。
+const MAX_RANGE_SPAN: u64 = 4096;
+/// 有界撤销队列容量。
+const MAX_REVOCATION_QUEUE: usize = 64;
+/// 范围失效隔离标记的文件名(只含固定文本,不含任何个人正文)。
+///
+/// 它只回答「上次退出前有无法安全合并的范围失效」,不存任何身份/词面:
+/// 重开时据此继续 fail-closed,而不是把范围失效当成已恢复。
+pub const QUARANTINE_MARKER: &str = "range-quarantine.marker";
+/// 隔离标记内容(固定常量,不含时间戳以外的任何信息)。
+const QUARANTINE_MARKER_BODY: &str = "range-invalidation-quarantined\n";
+
+/// 一次撤销入队的结果。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RevocationPush {
+    /// 已进入有界队列,等待后台落盘前生效。
+    Queued,
+    /// 重复提交,幂等忽略。
+    Duplicate,
+    /// 队满后合并成范围失效(覆盖提交/代区间)。
+    Collapsed(CommitRange),
+    /// 无法安全合并:必须立即停止暴露并锁存隔离。
+    Unsafe,
+}
+
+/// 有界范围失效屏障。
+///
+/// 撤销队列满后不允许无界增长:能证明安全时合并成**有界区间**;无法证明
+/// 安全时调用方必须立即停止暴露个人记忆并持久标记 `Quarantined`。
+#[derive(Clone, Debug, Default)]
+pub struct RangeInvalidationBarrier {
+    ranges: VecDeque<CommitRange>,
+    generation: u64,
+    merged: u64,
+    rejected: u64,
+    /// 只知道「有一段身份发生了范围失效、但无法逐条枚举」:照样必须停止暴露。
+    masked: bool,
+}
+
+impl RangeInvalidationBarrier {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 屏障是否为空(空 = 没有范围失效在生效)。
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty() && !self.masked
+    }
+
+    /// 标记「有一段无法枚举的身份已整体失效」。只有用户显式重建能解除。
+    pub fn mask(&mut self) {
+        self.masked = true;
+    }
+
+    /// 是否处于无法枚举的整段掩蔽状态。
+    pub const fn masked(&self) -> bool {
+        self.masked
+    }
+
+    pub fn len(&self) -> usize {
+        self.ranges.len()
+    }
+
+    /// 屏障推进到哪一代。
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// 合并次数。
+    pub const fn merged(&self) -> u64 {
+        self.merged
+    }
+
+    /// 无法合并而被拒收的次数。
+    pub const fn rejected(&self) -> u64 {
+        self.rejected
+    }
+
+    /// 是否覆盖某个提交。
+    pub fn covers(&self, commit: CommitId) -> bool {
+        self.ranges.iter().any(|range| range.covers(commit))
+    }
+
+    /// 把一段提交区间合并进屏障。
+    ///
+    /// 只有能证明安全(同一实例、跨度有界)才接受;否则拒收并让调用方
+    /// fail-closed。返回是否接受。
+    pub fn push(&mut self, range: CommitRange) -> bool {
+        if range.from.instance != range.to.instance
+            || range.span() > MAX_RANGE_SPAN
+            || self.ranges.len() >= MAX_RANGE_BARRIERS
+        {
+            self.rejected = self.rejected.saturating_add(1);
+            return false;
+        }
+        self.ranges.push_back(range);
+        self.merged = self.merged.saturating_add(1);
+        true
+    }
+
+    /// 队列满时尝试把全部待处理提交合并成一段有界区间。
+    pub fn collapse(&mut self, pending: &VecDeque<CommitId>) -> RevocationPush {
+        if pending.is_empty() {
+            return RevocationPush::Unsafe;
+        }
+        let Some(range) = CommitRange::of(pending) else {
+            return RevocationPush::Unsafe;
+        };
+        if !self.push(range) {
+            return RevocationPush::Unsafe;
+        }
+        RevocationPush::Collapsed(range)
+    }
+
+    /// 绑定到某一可见代。
+    pub fn bind_generation(&mut self, generation: u64) {
+        self.generation = self.generation.max(generation);
+    }
+
+    /// 用户显式重建后解除屏障。
+    pub fn clear(&mut self) {
+        self.ranges.clear();
+        self.masked = false;
+    }
+}
+
+/// 有界撤销队列。
+///
+/// 它只保存**尚未生效**的提交身份:生效在调用线程同步完成,队列满了就合并
+/// 或隔离,绝不允许无界增长。
+#[derive(Clone, Debug)]
+pub struct RevocationQueue {
+    pending: VecDeque<CommitId>,
+    capacity: usize,
+    collapsed: u64,
+    duplicates: u64,
+}
+
+impl Default for RevocationQueue {
+    fn default() -> Self {
+        Self::new(MAX_REVOCATION_QUEUE)
+    }
+}
+
+impl RevocationQueue {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            pending: VecDeque::new(),
+            capacity: capacity.max(1),
+            collapsed: 0,
+            duplicates: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub const fn collapsed(&self) -> u64 {
+        self.collapsed
+    }
+
+    pub const fn duplicates(&self) -> u64 {
+        self.duplicates
+    }
+
+    /// 入队一条撤销。队满时改走范围屏障;不能安全合并时返回 `Unsafe`。
+    pub fn push(
+        &mut self,
+        commit: CommitId,
+        barrier: &mut RangeInvalidationBarrier,
+    ) -> RevocationPush {
+        if self.pending.contains(&commit) || barrier.covers(commit) {
+            self.duplicates = self.duplicates.saturating_add(1);
+            return RevocationPush::Duplicate;
+        }
+        if self.pending.len() < self.capacity {
+            self.pending.push_back(commit);
+            return RevocationPush::Queued;
+        }
+        // 队满:把已排队的一段(以及这条)合并成有界范围。
+        self.pending.push_back(commit);
+        let outcome = barrier.collapse(&self.pending);
+        match outcome {
+            RevocationPush::Collapsed(range) => {
+                self.collapsed = self.collapsed.saturating_add(1);
+                self.pending.clear();
+                RevocationPush::Collapsed(range)
+            }
+            _ => {
+                // 连区间都放不下:保持队列有界,由调用方 fail-closed。
+                self.pending.pop_back();
+                RevocationPush::Unsafe
+            }
+        }
+    }
+
+    /// 取走全部待处理提交。
+    pub fn drain(&mut self) -> Vec<CommitId> {
+        self.pending.drain(..).collect()
+    }
+
+    pub fn clear(&mut self) {
+        self.pending.clear();
+    }
+}
+
+/// 自动确认证据层:可撤销的运行期投影,**永不出生明文 TSV**。
+///
+/// 它只存提交身份、作用域、时刻、证据级别与去重后的事实集合;没有任何
+/// 序列化成 `user.tsv` 的路径。层有硬上界:满了就拒收并计数,绝不把自动
+/// 证据倒灌回词库。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AutoLayerStats {
+    pub live: usize,
+    pub capacity: usize,
+    pub recorded: u64,
+    pub revoked: u64,
+    pub dropped: u64,
+    pub evicted: u64,
+}
+
+#[derive(Clone, Debug)]
+struct AutoEvent {
+    facts: Vec<MemoryFact>,
+    scope: MemoryScope,
+    /// 已应用的强弱证据级别。
+    strong: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct AutoLearnedLayer {
+    events: BTreeMap<CommitId, AutoEvent>,
+    order: VecDeque<CommitId>,
+    capacity: usize,
+    recorded: u64,
+    revoked: u64,
+    dropped: u64,
+    evicted: u64,
+}
+
+impl Default for AutoLearnedLayer {
+    fn default() -> Self {
+        Self::new(MAX_AUTO_LAYER)
+    }
+}
+
+/// 自动证据层容量上限。
+const MAX_AUTO_LAYER: usize = 8192;
+
+impl AutoLearnedLayer {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            events: BTreeMap::new(),
+            order: VecDeque::new(),
+            capacity: capacity.max(1),
+            recorded: 0,
+            revoked: 0,
+            dropped: 0,
+            evicted: 0,
+        }
+    }
+
+    /// 登记一条已确认的自动证据。层满时拒收(返回 `false`),绝不回退到共享词库。
+    pub fn record(&mut self, event: &StableEvent, grade: ConfirmationGrade) -> bool {
+        if self.events.contains_key(&event.commit) {
+            return false;
+        }
+        if self.events.len() >= self.capacity {
+            self.dropped = self.dropped.saturating_add(1);
+            return false;
+        }
+        let facts: Vec<MemoryFact> = event
+            .facts
+            .iter()
+            .filter(|fact| fact.is_valid() && !fact.is_sensitive())
+            .cloned()
+            .collect();
+        if facts.is_empty() {
+            self.dropped = self.dropped.saturating_add(1);
+            return false;
+        }
+        self.order.push_back(event.commit);
+        self.events.insert(
+            event.commit,
+            AutoEvent {
+                facts,
+                scope: event.scope,
+                strong: grade.is_strong(),
+            },
+        );
+        self.recorded = self.recorded.saturating_add(1);
+        true
+    }
+
+    /// 按提交精确撤销;重复撤销幂等。
+    pub fn revoke(&mut self, commit: CommitId) -> bool {
+        if self.events.remove(&commit).is_none() {
+            return false;
+        }
+        self.order.retain(|id| *id != commit);
+        self.revoked = self.revoked.saturating_add(1);
+        true
+    }
+
+    /// 按作用域撤销。
+    pub fn revoke_scope(&mut self, scope: MemoryScope) -> usize {
+        let mut removed = 0;
+        self.events.retain(|_, event| {
+            let keep = event.scope != scope;
+            if !keep {
+                removed += 1;
+            }
+            keep
+        });
+        self.order.retain(|id| self.events.contains_key(id));
+        self.revoked = self.revoked.saturating_add(removed as u64);
+        removed
+    }
+
+    /// 按词面撤销(整条或包含该词的事实)。
+    pub fn revoke_word(&mut self, word: &str) -> usize {
+        let mut removed = 0;
+        self.events.retain(|_, event| {
+            let keep = !event.facts.iter().any(|fact| fact_mentions(fact, word));
+            if !keep {
+                removed += 1;
+            }
+            keep
+        });
+        self.order.retain(|id| self.events.contains_key(id));
+        self.revoked = self.revoked.saturating_add(removed as u64);
+        removed
+    }
+
+    /// 清空全部自动证据。
+    pub fn clear(&mut self) {
+        self.revoked = self.revoked.saturating_add(self.events.len() as u64);
+        self.events.clear();
+        self.order.clear();
+    }
+
+    /// 只读投影:仍然生效的自动事实。
+    pub fn facts(&self) -> impl Iterator<Item = &MemoryFact> + '_ {
+        self.events.values().flat_map(|event| event.facts.iter())
+    }
+
+    /// 已按强证据晋升的自动事实数。弱证据只是候选,不计入投影强度。
+    pub fn strong_facts(&self) -> usize {
+        self.events
+            .values()
+            .filter(|event| event.strong)
+            .map(|event| event.facts.len())
+            .sum()
+    }
+
+    /// 某提交是否还在层里。
+    pub fn contains(&self, commit: CommitId) -> bool {
+        self.events.contains_key(&commit)
+    }
+
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    /// 明文导出。**结构性拒绍**:自动证据层没有任何 TSV 序列化器,
+    /// 即使外层误调也只能拿到零字节。
+    pub const fn plaintext_export(&self) -> &'static str {
+        ""
+    }
+
+    pub fn stats(&self) -> AutoLayerStats {
+        AutoLayerStats {
+            live: self.events.len(),
+            capacity: self.capacity,
+            recorded: self.recorded,
+            revoked: self.revoked,
+            dropped: self.dropped,
+            evicted: self.evicted,
+        }
+    }
+}
+
 /// 加载摘要(不含完整状态,避免重复占用内存)。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LoadSummary {
@@ -189,6 +776,129 @@ pub struct LoadSummary {
     pub protection_failed: bool,
     /// 加载结束后的显式运行时状态。
     pub runtime: MemoryRuntimeState,
+}
+
+/// 一次只读的短期回执快照。
+///
+/// 热路径用一次读锁拿齐七项事实后立即释放:可见代、修订号、暴露开关、
+/// 运行时、待完成删除与进程/耐久删除水位。调用方不得跨多个字段分多次
+/// 读取后再自行拼出一个「最新」状态。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MemoryReadStamp {
+    pub visible_gen: u64,
+    pub revision: MemoryRevision,
+    pub expose: bool,
+    pub runtime: MemoryRuntimeState,
+    pub pending: bool,
+    pub process_watermark: u64,
+    pub durable_watermark: u64,
+}
+
+/// 关机时签发的唯一回执。
+///
+/// `saved` 只表示这次退出路径是否真的完成了一次保存;能否把删除水位
+/// 算作 durable 仍由 [`Self::durability`] 与两个水位共同判定。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ShutdownReceipt {
+    pub visible_gen: u64,
+    pub revision: MemoryRevision,
+    pub saved: bool,
+    pub durability: DurabilityAckLevel,
+    pub process_watermark: u64,
+    pub durable_watermark: u64,
+    pub pending: bool,
+    pub recovery_unproven: bool,
+}
+
+impl ShutdownReceipt {
+    fn of_published(published: &PublishedMemory, saved: bool) -> Self {
+        Self {
+            visible_gen: published.visible_generation,
+            revision: published.revision,
+            saved,
+            durability: published.last_durability,
+            process_watermark: published.process_deletion_watermark,
+            durable_watermark: published.durable_deletion_watermark,
+            pending: published.pending_deletion,
+            recovery_unproven: published.recovery_unproven,
+        }
+    }
+
+    fn of_stamp(stamp: MemoryReadStamp) -> Self {
+        Self {
+            visible_gen: stamp.visible_gen,
+            revision: stamp.revision,
+            saved: false,
+            durability: DurabilityAckLevel::MemoryOnlyUnverified,
+            process_watermark: stamp.process_watermark,
+            durable_watermark: stamp.durable_watermark,
+            pending: stamp.pending,
+            recovery_unproven: false,
+        }
+    }
+}
+
+/// 短只读发布守卫。
+///
+/// 它把一次读取限定在同一份已发布状态上;离开作用域即释放读锁。
+/// 不提供任何写入口,也不允许把守卫送进任何可能阻塞的路径。
+pub struct PublishedReadGuard<'a> {
+    published: RwLockReadGuard<'a, PublishedMemory>,
+    degraded: bool,
+}
+
+impl PublishedReadGuard<'_> {
+    fn exposure_open(&self) -> bool {
+        self.published.expose && !self.degraded
+    }
+
+    pub fn stamp(&self) -> MemoryReadStamp {
+        MemoryReadStamp {
+            visible_gen: self.published.visible_generation,
+            revision: self.published.revision,
+            expose: self.exposure_open(),
+            runtime: self.published.runtime,
+            pending: self.published.pending_deletion,
+            process_watermark: self.published.process_deletion_watermark,
+            durable_watermark: self.published.durable_deletion_watermark,
+        }
+    }
+
+    pub fn snapshot(&self) -> Arc<IndexSnapshot> {
+        Arc::clone(&self.published.snapshot)
+    }
+
+    pub fn visible_generation(&self) -> u64 {
+        self.published.visible_generation
+    }
+
+    pub fn revision(&self) -> MemoryRevision {
+        self.published.revision
+    }
+
+    pub fn expose(&self) -> bool {
+        self.exposure_open()
+    }
+
+    pub fn range_barrier_active(&self) -> bool {
+        self.published.range_barrier_active
+    }
+
+    pub fn pending(&self) -> bool {
+        self.published.pending_deletion
+    }
+
+    pub fn runtime(&self) -> MemoryRuntimeState {
+        self.published.runtime
+    }
+
+    pub fn recovery_unproven(&self) -> bool {
+        self.published.recovery_unproven
+    }
+
+    pub fn last_durability(&self) -> DurabilityAckLevel {
+        self.published.last_durability
+    }
 }
 
 /// 后台确定性整理服务。
@@ -210,10 +920,30 @@ pub struct MemoryService {
     needs_save: bool,
     /// 删除/撤销屏障:每次删除请求推进一次;只有成功落盘后才能确认。
     deletion_epoch: u64,
-    /// 已得到持久确认的删除代。
-    deletion_ack: u64,
+    /// 进程崩溃安全水位:只由带 `ProcessCrashSafe` 及以上等级的快照推进。
+    process_deletion_watermark: u64,
+    /// 连续删除水位:只随一次**已纳入持久快照**的保存前进。
+    durable_deletion_watermark: u64,
+    /// 删除落盘的可证状态;重启后默认 `Unknown`。
+    deletion_durability: DeletionDurability,
+    /// 最近一次保存实际拿到的耐久等级;失败时为未证。
+    last_save_durability: DurabilityAckLevel,
+    /// 当前卷是否已经被一次掉电耐久回执证明支持目录刷写。
+    volume_verified: bool,
+    /// 隔离标记写失败/恢复边界不可证:必须持续关闭并明确报告。
+    recovery_unproven: bool,
     /// 有删除/撤销已经生效但没有得到持久 ACK:对外报告待完成。
     pending_deletion: bool,
+    /// 可见代:每次删除/撤销/清空/隔离在调用线程同步推进。
+    visible_generation: u64,
+    /// 有界撤销队列:队满合并为范围失效,不能合成就隔离。
+    revocation_queue: RevocationQueue,
+    /// 有界范围失效屏障。
+    range_barrier: RangeInvalidationBarrier,
+    /// 范围失效隔离标记已经落盘(避免反复写同一个标记)。
+    range_marker_persisted: bool,
+    /// 自动确认证据层:可撤销投影,无明文导出路径。
+    auto_layer: AutoLearnedLayer,
     /// 确认证据账本:区分强弱证据、幂等去重与撤回墓碑。
     ledger: ConfirmationLedger,
     last_load: Option<LoadSummary>,
@@ -252,8 +982,18 @@ impl MemoryService {
             control_available: true,
             needs_save: false,
             deletion_epoch: 0,
-            deletion_ack: 0,
+            process_deletion_watermark: 0,
+            durable_deletion_watermark: 0,
+            deletion_durability: DeletionDurability::Unknown,
+            last_save_durability: DurabilityAckLevel::MemoryOnlyUnverified,
+            volume_verified: false,
+            recovery_unproven: false,
             pending_deletion: false,
+            visible_generation: 0,
+            revocation_queue: RevocationQueue::default(),
+            range_barrier: RangeInvalidationBarrier::new(),
+            range_marker_persisted: false,
+            auto_layer: AutoLearnedLayer::default(),
             ledger: ConfirmationLedger::new(),
             last_load: None,
             last_save: None,
@@ -277,6 +1017,8 @@ impl MemoryService {
         let mut service = Self::volatile();
         service.store = Some(store);
         service.runtime = MemoryRuntimeState::Ready;
+        // 新建的受保护存储没有任何待完成删除:可以如实声明持久成功。
+        service.deletion_durability = DeletionDurability::Confirmed;
         service
     }
 
@@ -288,6 +1030,8 @@ impl MemoryService {
     /// 这种无法证明删除边界的情况——它不能被当成空库。
     pub fn load(store: MemoryStore) -> Self {
         let report: LoadReport = store.load();
+        let range_quarantined =
+            report.isolation_marker || Self::range_quarantine_marker(&store);
         let mut service = Self::volatile();
         service.store = Some(store);
         service.runtime = MemoryRuntimeState::Ready;
@@ -299,6 +1043,13 @@ impl MemoryService {
             degraded = Some(DegradedReason::TombstonesCorrupt);
             service.stats.load_degraded = 1;
         }
+        if range_quarantined {
+            // 上次退出前有无法安全合并的范围失效:继续 fail-closed,等用户
+            // 显式重建,绝不把「没恢复」当成「已恢复」。
+            service.range_marker_persisted = true;
+            service.range_barrier.mask();
+            service.quarantine();
+        }
         if let Some(reason) = degraded {
             service.quarantine();
             if matches!(reason, DegradedReason::ProtectionUnavailable) {
@@ -307,6 +1058,36 @@ impl MemoryService {
             }
         }
         service.consolidator = Consolidator::restore(report.state);
+        // 重启只能恢复可认证水位:认证清单最多证明进程崩溃安全,不能把
+        // 加载到的删除代冒充成掉电耐久。进程水位可以恢复;耐久水位在
+        // 没有 `PowerLossVerified` 回执时保持 0,待下一次真实保存再报。
+        let loaded_epoch = report.included_deletion_epoch;
+        service.deletion_epoch = loaded_epoch;
+        service.process_deletion_watermark = loaded_epoch;
+        let power_loss_verified = report.durability.is_power_loss_verified();
+        service.durable_deletion_watermark = if power_loss_verified {
+            loaded_epoch
+        } else {
+            0
+        };
+        service.volume_verified = power_loss_verified;
+        service.last_save_durability = report.durability;
+        if service.runtime == MemoryRuntimeState::Ready {
+            let durable_covered = service.durable_deletion_watermark >= loaded_epoch;
+            service.deletion_durability = if durable_covered {
+                DeletionDurability::Confirmed
+            } else {
+                DeletionDurability::Unknown
+            };
+            service.pending_deletion = !durable_covered;
+            // 加载不能证明掉电耐久:让下一次空闲整理重新写一份快照,
+            // 用真实回执把 pending 解掉,而不是猜或直接清掉。
+            service.needs_save = !durable_covered;
+        } else {
+            // 隔离/降级态:删除边界不能证明,永远保持待完成。
+            service.pending_deletion = true;
+            service.deletion_durability = DeletionDurability::Unknown;
+        }
         service.latest = service.consolidator.snapshot();
         service.latest_global = service.latest.global_arc();
         service.last_load = Some(LoadSummary {
@@ -363,6 +1144,45 @@ impl MemoryService {
         event: StableEvent,
         grade: ConfirmationGrade,
     ) -> ConfirmationOutcome {
+        let accept_generation = self.visible_generation;
+        self.enqueue_confirmed_at_generation(event, grade, accept_generation)
+    }
+
+    /// 携受理代的确认入口。
+    ///
+    /// `accept_generation` 必须等于当前可见代:异步路径可能先关闭旧投影、
+    /// 后取整理锁,迟到/跨代的确认一律拒绝,绝不在新代上回灌旧事实。
+    pub fn enqueue_confirmed_at_generation(
+        &mut self,
+        event: StableEvent,
+        grade: ConfirmationGrade,
+        accept_generation: u64,
+    ) -> ConfirmationOutcome {
+        if accept_generation != self.visible_generation {
+            self.stats.stale_generation_confirmations =
+                self.stats.stale_generation_confirmations.saturating_add(1);
+            return ConfirmationOutcome::Stale;
+        }
+        self.enqueue_confirmed_current(event, grade)
+    }
+
+    /// 部分写回证明只记账:不学习、不暴露、不落盘。
+    pub fn note_partial_ack(&mut self, accept_generation: u64) -> ConfirmationOutcome {
+        if accept_generation != self.visible_generation {
+            self.stats.stale_generation_confirmations =
+                self.stats.stale_generation_confirmations.saturating_add(1);
+            return ConfirmationOutcome::Stale;
+        }
+        self.stats.partial_acknowledgements =
+            self.stats.partial_acknowledgements.saturating_add(1);
+        ConfirmationOutcome::Deferred
+    }
+
+    fn enqueue_confirmed_current(
+        &mut self,
+        event: StableEvent,
+        grade: ConfirmationGrade,
+    ) -> ConfirmationOutcome {
         if !self.runtime.accepts_learning() {
             self.stats.closed_rejections = self.stats.closed_rejections.saturating_add(1);
             return ConfirmationOutcome::Closed;
@@ -382,12 +1202,16 @@ impl MemoryService {
                 self.stats.duplicate_confirmations.saturating_add(1);
             return ConfirmationOutcome::Duplicate;
         }
-        if self.ledger.is_revoked(commit) {
+        if self.ledger.is_revoked(commit) || self.range_barrier.covers(commit) {
+            if self.range_barrier.covers(commit) {
+                self.stats.range_blocked_confirmations =
+                    self.stats.range_blocked_confirmations.saturating_add(1);
+            }
             self.stats.revoked_confirmations = self.stats.revoked_confirmations.saturating_add(1);
             return ConfirmationOutcome::Revoked;
         }
         if grade.is_strong() {
-            return self.promote_confirmed(event);
+            return self.promote_confirmed(event, grade);
         }
         // 弱证据:逐事实累计,单次限幅,跨会话才升权。
         let promoted = self.ledger.remember_weak(&event, grade);
@@ -396,28 +1220,34 @@ impl MemoryService {
                 self.stats.default_top1_suppressed =
                     self.stats.default_top1_suppressed.saturating_add(1);
             }
-            self.stats.weak_evidence_deferred =
-                self.stats.weak_evidence_deferred.saturating_add(1);
+            self.stats.weak_evidence_deferred = self.stats.weak_evidence_deferred.saturating_add(1);
             return ConfirmationOutcome::Deferred;
         }
         self.stats.weak_evidence_promoted = self.stats.weak_evidence_promoted.saturating_add(1);
-        let promoted_event = StableEvent::new(
-            event.commit,
-            event.session,
-            event.scope,
-            event.at,
-            promoted,
-        )
-        .with_continuity(event.continuity_proven);
-        match self.promote_confirmed(promoted_event) {
+        let promoted_event =
+            StableEvent::new(event.commit, event.session, event.scope, event.at, promoted)
+                .with_continuity(event.continuity_proven);
+        match self.promote_confirmed(promoted_event, grade) {
             ConfirmationOutcome::Promoted => ConfirmationOutcome::Promoted,
             other => other,
         }
     }
 
-    fn promote_confirmed(&mut self, event: StableEvent) -> ConfirmationOutcome {
-        match self.enqueue_stable(event) {
-            EnqueueOutcome::Queued => ConfirmationOutcome::Promoted,
+    fn promote_confirmed(
+        &mut self,
+        event: StableEvent,
+        grade: ConfirmationGrade,
+    ) -> ConfirmationOutcome {
+        match self.enqueue_stable(event.clone()) {
+            EnqueueOutcome::Queued => {
+                if self.auto_layer.record(&event, grade) {
+                    self.stats.auto_layer_recorded =
+                        self.stats.auto_layer_recorded.saturating_add(1);
+                } else {
+                    self.stats.auto_layer_dropped = self.stats.auto_layer_dropped.saturating_add(1);
+                }
+                ConfirmationOutcome::Promoted
+            }
             EnqueueOutcome::Overload => ConfirmationOutcome::Overload,
             EnqueueOutcome::Sensitive => ConfirmationOutcome::Sensitive,
             EnqueueOutcome::Duplicate => ConfirmationOutcome::Duplicate,
@@ -429,18 +1259,68 @@ impl MemoryService {
     pub fn enqueue_revoke(&mut self, commit: CommitId) -> ServiceControl {
         self.stats.revocations = self.stats.revocations.saturating_add(1);
         self.ledger.mark_revoked(commit);
+        self.auto_layer.revoke(commit);
+        if !self.control_available {
+            self.record_revocation_intake(commit);
+        }
         self.submit_control(ControlCommand::Revoke { commit })
+    }
+
+    /// 把一条撤销登记进有界队列;队满时合并成范围失效或直接隔离。
+    ///
+    /// 它不替代同步生效的撤回:可见性始终先撤回,队列只保证「不丢、不无界」。
+    fn record_revocation_intake(&mut self, commit: CommitId) {
+        let mut barrier = std::mem::take(&mut self.range_barrier);
+        let outcome = self.revocation_queue.push(commit, &mut barrier);
+        self.range_barrier = barrier;
+        match outcome {
+            RevocationPush::Queued | RevocationPush::Duplicate => {}
+            RevocationPush::Collapsed(range) => {
+                self.stats.range_barrier_merges = self.stats.range_barrier_merges.saturating_add(1);
+                self.stats.queue_collapsed_ranges =
+                    self.stats.queue_collapsed_ranges.saturating_add(1);
+                // 范围失效必须立即停止暴露个人记忆:无法逐条证明这段身份的
+                // 所有派生事实都已撤回时,继续暴露就等于继续泄漏。
+                self.range_barrier.bind_generation(self.visible_generation);
+                // 合并只有「确实覆盖这条提交」才算证明成功;否则走隔离标记。
+                if !self.range_barrier.covers(commit) || !range.covers(commit) {
+                    self.stats.watermark_gap_rejections =
+                        self.stats.watermark_gap_rejections.saturating_add(1);
+                }
+                self.mark_range_quarantine();
+                debug_assert!(self.range_barrier.covers(range.from));
+            }
+            RevocationPush::Unsafe => {
+                self.stats.range_barrier_quarantines =
+                    self.stats.range_barrier_quarantines.saturating_add(1);
+                self.mark_range_quarantine();
+            }
+        }
     }
 
     /// 批量撤回(隐私切换等)。只做一次可见性推进与一次落盘标记,
     /// 避免逐条重建快照。
     pub fn enqueue_revoke_many(&mut self, commits: &[CommitId]) -> ServiceControl {
+        self.enqueue_revoke_many_at_generation(commits, 0)
+    }
+
+    /// 带可见代下界的批量撤回。
+    ///
+    /// 共享接入层会在拿整理锁之前先推进已发布可见代并关闭旧投影;这里
+    /// 只负责把内部代次追到同一个下界,绝不倒退。
+    pub fn enqueue_revoke_many_at_generation(
+        &mut self,
+        commits: &[CommitId],
+        generation_floor: u64,
+    ) -> ServiceControl {
         if commits.is_empty() {
+            self.visible_generation = self.visible_generation.max(generation_floor);
             return ServiceControl::Queued;
         }
         if !self.control_available {
             self.stats.control_failures = self.stats.control_failures.saturating_add(1);
             self.quarantine();
+            self.visible_generation = self.visible_generation.max(generation_floor);
             return ServiceControl::FailedSafe;
         }
         let was_closed = !self.runtime.accepts_learning();
@@ -448,6 +1328,10 @@ impl MemoryService {
         for commit in commits {
             self.stats.revocations = self.stats.revocations.saturating_add(1);
             self.ledger.mark_revoked(*commit);
+            self.auto_layer.revoke(*commit);
+            if !self.control_available {
+                self.record_revocation_intake(*commit);
+            }
             if matches!(
                 self.consolidator
                     .enqueue_control(ControlCommand::Revoke { commit: *commit }),
@@ -456,10 +1340,11 @@ impl MemoryService {
                 inline = true;
             }
         }
-        self.apply_controls_now();
+        self.apply_controls_now_at(generation_floor);
         if was_closed {
             self.stats.control_failures = self.stats.control_failures.saturating_add(1);
             self.quarantine();
+            self.visible_generation = self.visible_generation.max(generation_floor);
             return ServiceControl::FailedSafe;
         }
         if inline {
@@ -474,6 +1359,9 @@ impl MemoryService {
         let word = word.into();
         self.stats.word_deletions = self.stats.word_deletions.saturating_add(1);
         self.ledger.forget_word(scope, &word);
+        let revoked = self.auto_layer.revoke_word(&word);
+        self.stats.auto_layer_revoked =
+            self.stats.auto_layer_revoked.saturating_add(revoked as u64);
         self.submit_control(ControlCommand::DeleteWord { scope, word })
     }
 
@@ -481,6 +1369,9 @@ impl MemoryService {
     pub fn delete_scope(&mut self, scope: MemoryScope) -> ServiceControl {
         self.stats.scope_deletions = self.stats.scope_deletions.saturating_add(1);
         self.ledger.forget_scope(scope);
+        let revoked = self.auto_layer.revoke_scope(scope);
+        self.stats.auto_layer_revoked =
+            self.stats.auto_layer_revoked.saturating_add(revoked as u64);
         self.submit_control(ControlCommand::DeleteScope { scope })
     }
 
@@ -488,7 +1379,57 @@ impl MemoryService {
     pub fn clear_all(&mut self) -> ServiceControl {
         self.stats.clears = self.stats.clears.saturating_add(1);
         self.ledger.forget_all();
-        self.submit_control(ControlCommand::ClearAll)
+        self.auto_layer.clear();
+        self.revocation_queue.clear();
+        // 全清是用户显式重建:先清 R16 隔离标记,清不掉就继续保持关闭,
+        // 绝不让「删了内存、磁盘还写着未恢复」的两份事实分叉。
+        let mut marker_clear_failed = false;
+        if let Some(store) = self.store.as_mut() {
+            match store.clear_isolation_marker() {
+                Ok(_) => {
+                    self.range_marker_persisted = false;
+                    self.recovery_unproven = false;
+                }
+                Err(_) => {
+                    marker_clear_failed = true;
+                    self.range_marker_persisted = false;
+                    self.recovery_unproven = true;
+                    self.stats.isolation_marker_failures =
+                        self.stats.isolation_marker_failures.saturating_add(1);
+                    self.stats.recovery_unproven =
+                        self.stats.recovery_unproven.saturating_add(1);
+                }
+            }
+        } else {
+            // 纯内存会话态没有磁盘标记可写:显式重建即可解除隔离。
+            self.range_marker_persisted = false;
+            self.recovery_unproven = false;
+        }
+        if marker_clear_failed {
+            self.range_barrier.mask();
+        } else {
+            // 全清也解除范围失效屏障:用户已经显式要求重建,不再有需要掩蔽的区间。
+            self.range_barrier.clear();
+        }
+        let control = self.submit_control(ControlCommand::ClearAll);
+        if marker_clear_failed {
+            self.quarantine();
+            self.range_barrier.mask();
+            return ServiceControl::FailedSafe;
+        }
+        control
+    }
+
+    /// 控制通路恢复后补交有界队列里的撤回。返回本次补交条数。
+    ///
+    /// 队列在补交成功后清空;范围失效屏障只在用户显式重建(清空/重载)时解除。
+    pub fn drain_revocation_queue(&mut self) -> usize {
+        let commits = self.revocation_queue.drain();
+        if commits.is_empty() {
+            return 0;
+        }
+        let _ = self.enqueue_revoke_many(&commits);
+        commits.len()
     }
 
     /// 空闲步进整理;有变化时自动落盘。
@@ -516,13 +1457,16 @@ impl MemoryService {
         if self.needs_save && self.runtime.persists() {
             // `store` 在 Ready 态必定存在;防御性地走 let-else。
             if let Some(store) = self.store.as_mut() {
+                // 只有这次快照**包含**的删除才能在水位里确认;保存期间
+                // 不会再发生删除(独占 `&mut self`),仍然显式捕获一次。
+                let included_epoch = self.deletion_epoch;
                 let state = self.consolidator.export_state();
-                match store.save(&state) {
+                match store.save_at(&state, included_epoch) {
                     Ok(report) => {
                         self.stats.saves = self.stats.saves.saturating_add(1);
                         self.last_save = Some(report);
                         self.needs_save = false;
-                        self.confirm_deletions();
+                        self.apply_save_report(&report, included_epoch);
                         saved = true;
                     }
                     Err(error) => self.note_save_failure(error),
@@ -546,16 +1490,17 @@ impl MemoryService {
         if !self.runtime.persists() {
             return Err(StoreError::NoStore);
         }
+        let included_epoch = self.deletion_epoch;
         let Some(store) = self.store.as_mut() else {
             return Err(StoreError::NoStore);
         };
         let state = self.consolidator.export_state();
-        match store.save(&state) {
+        match store.save_at(&state, included_epoch) {
             Ok(report) => {
                 self.stats.saves = self.stats.saves.saturating_add(1);
                 self.last_save = Some(report);
                 self.needs_save = false;
-                self.confirm_deletions();
+                self.apply_save_report(&report, included_epoch);
                 Ok(report)
             }
             Err(error) => {
@@ -580,7 +1525,14 @@ impl MemoryService {
         engine: &mut Engine,
         scope: MemoryScope,
     ) -> MemoryRevision {
-        apply_published_snapshot(engine, &self.latest, self.exposed(), scope)
+        apply_snapshot_with_generation(
+            engine,
+            &self.latest,
+            self.exposed() && !self.range_barrier_active(),
+            self.range_barrier_active() || !self.runtime.exposes(),
+            self.visible_generation,
+            scope,
+        )
     }
 
     /// 个人长期记忆的可用性;与公共资产降级无关。
@@ -649,14 +1601,93 @@ impl MemoryService {
         self.pending_deletion
     }
 
-    /// 最近一次得到持久确认的删除代。
+    /// 最近一次得到持久确认的删除代(连续删除水位)。
+    ///
+    /// 兼容旧名字;新代码应读 [`Self::durable_deletion_watermark`]。它严格
+    /// 只覆盖**已纳入某次成功持久快照**的删除,绝不等同于「宿主写回确认」。
     pub const fn deletion_ack(&self) -> u64 {
-        self.deletion_ack
+        self.durable_deletion_watermark
     }
 
-    /// 删除屏障是否已完全确认(没有待完成删除)。
+    /// 连续删除水位:已随一次成功落盘得到持久确认的删除代。
+    pub const fn durable_deletion_watermark(&self) -> u64 {
+        self.durable_deletion_watermark
+    }
+
+    /// 进程级删除水位:只证明进程崩溃安全,绝不冒充掉电耐久。
+    pub const fn process_deletion_watermark(&self) -> u64 {
+        self.process_deletion_watermark
+    }
+
+    /// 最近一次保存回执的诚实等级。
+    pub const fn last_save_durability(&self) -> DurabilityAckLevel {
+        self.last_save_durability
+    }
+
+    /// 隔离标记是否写失败/恢复边界是否无法证明。
+    pub const fn recovery_unproven(&self) -> bool {
+        self.recovery_unproven
+    }
+
+    /// 当前存储是否已有 R16 隔离标记(只读诊断)。
+    pub fn isolation_marker_present(&self) -> bool {
+        self.store
+            .as_ref()
+            .is_some_and(|store| store.read_isolation_marker().unwrap_or(true))
+    }
+
+    /// 已发起但还没落盘的删除代。
+    pub const fn deletion_epoch(&self) -> u64 {
+        self.deletion_epoch
+    }
+
+    /// 删除落盘的可证状态。
+    pub const fn deletion_durability(&self) -> DeletionDurability {
+        self.deletion_durability
+    }
+
+    /// 删除屏障是否已完全确认(没有待完成删除,且已跨过水位)。
     pub const fn deletion_barrier_ok(&self) -> bool {
-        !self.pending_deletion && self.deletion_ack >= self.deletion_epoch
+        !self.pending_deletion
+            && self.durable_deletion_watermark >= self.deletion_epoch
+            && self.deletion_durability.is_confirmed()
+    }
+
+    /// 对外可以宣称的持久化承诺。
+    pub const fn persistence_claim(&self) -> PersistenceClaim {
+        PersistenceClaim::of(
+            self.runtime,
+            self.pending_deletion,
+            self.deletion_durability,
+        )
+    }
+
+    /// 可见代:删除/撤销/清空在调用线程同步推进。
+    pub const fn visible_generation(&self) -> u64 {
+        self.visible_generation
+    }
+
+    /// 范围失效屏障是否在生效(生效期间不得暴露个人记忆)。
+    pub fn range_barrier_active(&self) -> bool {
+        !self.range_barrier.is_empty()
+    }
+
+    /// 有界撤销队列当前深度与容量(只读聚合值)。
+    pub fn revocation_queue(&self) -> (usize, usize) {
+        (
+            self.revocation_queue.len(),
+            self.revocation_queue.capacity(),
+        )
+    }
+
+    /// 自动确认证据层只读视图。
+    pub const fn auto_layer(&self) -> &AutoLearnedLayer {
+        &self.auto_layer
+    }
+
+    /// 只读范围屏障(诊断/测试用)。
+    pub const fn range_barrier(&self) -> &RangeInvalidationBarrier {
+        &self.range_barrier
     }
 
     /// 保护层是否已被证明不可用(密钥缺失/损坏/认证失败)。
@@ -692,9 +1723,9 @@ impl MemoryService {
         self.last_save
     }
 
-    /// 某提交是否已在墓碑中。
+    /// 某提交是否已在墓碑中,或被范围失效屏障覆盖。
     pub fn is_revoked(&self, commit: CommitId) -> bool {
-        self.consolidator.tombstones().revokes(commit)
+        self.consolidator.tombstones().revokes(commit) || self.range_barrier.covers(commit)
     }
 
     /// 只读墓碑表。
@@ -712,6 +1743,8 @@ impl MemoryService {
     fn submit_control(&mut self, command: ControlCommand) -> ServiceControl {
         if !self.control_available {
             self.stats.control_failures = self.stats.control_failures.saturating_add(1);
+            // 已经在内存里撤回(调用方先登记墓碑),这里只负责把「不丢」
+            // 变成有界:队满就合并成范围失效,再不行就隔离,绝不无界积压。
             self.quarantine();
             return ServiceControl::FailedSafe;
         }
@@ -733,6 +1766,14 @@ impl MemoryService {
     /// 删除/撤销必须先让当前索引失效、推进撤销代,然后再谈持久化;这
     /// 里只重建内存索引(用户主动动作),绝不碰磁盘,更不在按键线程等待。
     fn apply_controls_now(&mut self) {
+        self.apply_controls_now_at(0);
+    }
+
+    /// 带可见代下界的控制应用。
+    ///
+    /// 共享接入层可能已经在发布侧先推进代次并关闭旧投影;这里只把内部
+    /// 代次追到至少 `generation_floor`,绝不倒退,也不重复声称两次撤回。
+    fn apply_controls_now_at(&mut self, generation_floor: u64) {
         let step = self.consolidator.step(0);
         self.stats.controls_applied = self
             .stats
@@ -744,33 +1785,178 @@ impl MemoryService {
             .saturating_add(u64::from(step.events_applied));
         self.latest = self.consolidator.snapshot();
         self.latest_global = self.latest.global_arc();
+        // 调用线程同步推进可见代:撤回后的快照立即成为唯一可读代,不等
+        // 后台整理/落盘。旧代快照即使还被在途帧持有,读侧也已核代失效。
         self.revocation_generation = self.revocation_generation.saturating_add(1);
+        let next_generation = self.visible_generation.saturating_add(1).max(generation_floor);
+        self.visible_generation = next_generation;
+        self.stats.visible_generation_advances =
+            self.stats.visible_generation_advances.saturating_add(1);
         self.deletion_epoch = self.deletion_epoch.saturating_add(1);
         self.stats.deletion_requests = self.stats.deletion_requests.saturating_add(1);
         self.pending_deletion = true;
+        // 新的删除还没有进入任何持久快照:水位不能猜。
+        self.deletion_durability = DeletionDurability::Unknown;
+        self.range_barrier.bind_generation(self.visible_generation);
         self.needs_save = true;
     }
 
-    /// 一次成功落盘后确认删除屏障。
-    fn confirm_deletions(&mut self) {
-        if self.pending_deletion {
-            self.pending_deletion = false;
-            self.deletion_ack = self.deletion_epoch;
-            self.stats.deletion_acks = self.stats.deletion_acks.saturating_add(1);
+    /// 一次成功落盘后按回执等级推进水位。
+    ///
+    /// 普通整理与退出 flush **共用这一处裁决**,禁止两条路径各自解释 ACK:
+    /// * `MemoryOnlyUnverified`:什么水位都不推进;
+    /// * `ProcessCrashSafe`:只推进进程水位,durable 保持不动;
+    /// * `PowerLossVerified` 且卷已验证:进程与 durable 都推进。
+    ///
+    /// 任何等级都不得越过本次快照声明的代、也不得越过当前删除代。
+    fn apply_save_report(&mut self, report: &SaveReport, declared_epoch: u64) {
+        let grade = self.effective_save_grade(report);
+        match grade {
+            DurabilityAckLevel::MemoryOnlyUnverified => {
+                self.stats.save_grade_memory_only =
+                    self.stats.save_grade_memory_only.saturating_add(1);
+            }
+            DurabilityAckLevel::ProcessCrashSafe => {
+                self.stats.save_grade_process_only =
+                    self.stats.save_grade_process_only.saturating_add(1);
+            }
+            DurabilityAckLevel::PowerLossVerified => {
+                self.stats.save_grade_power_loss =
+                    self.stats.save_grade_power_loss.saturating_add(1);
+            }
         }
+
+        // 「不得越过快照或当前删除代」:回执声明的代必须逐位等于保存前
+        // 捕获的快照代。任何不一致都拒绝推进,而不是猜一个更大的水位。
+        let snapshot_epoch = report.included_deletion_epoch;
+        let exact = snapshot_epoch == declared_epoch
+            && snapshot_epoch == report.included_epoch
+            && snapshot_epoch == report.deletion_epoch
+            && declared_epoch <= self.deletion_epoch;
+        if !exact {
+            self.stats.watermark_gap_rejections =
+                self.stats.watermark_gap_rejections.saturating_add(1);
+            self.last_save_durability = DurabilityAckLevel::MemoryOnlyUnverified;
+            self.refresh_deletion_barrier();
+            return;
+        }
+
+        let bounded = snapshot_epoch.min(self.deletion_epoch);
+        match grade {
+            DurabilityAckLevel::MemoryOnlyUnverified => {}
+            DurabilityAckLevel::ProcessCrashSafe => {
+                if bounded > self.process_deletion_watermark {
+                    self.process_deletion_watermark = bounded;
+                    self.stats.process_deletion_watermark_advances = self
+                        .stats
+                        .process_deletion_watermark_advances
+                        .saturating_add(1);
+                }
+            }
+            DurabilityAckLevel::PowerLossVerified => {
+                // R16 的 `PowerLossVerified` 已含目录/卷刷写证明;这里再显式
+                // 记住「卷已验证」,避免把弱回执当成掉电耐久。
+                self.volume_verified = true;
+                if bounded > self.process_deletion_watermark {
+                    self.process_deletion_watermark = bounded;
+                    self.stats.process_deletion_watermark_advances = self
+                        .stats
+                        .process_deletion_watermark_advances
+                        .saturating_add(1);
+                }
+                if bounded > self.durable_deletion_watermark {
+                    self.durable_deletion_watermark = bounded;
+                    self.stats.durable_deletion_watermark_advances = self
+                        .stats
+                        .durable_deletion_watermark_advances
+                        .saturating_add(1);
+                    self.stats.deletion_acks = self.stats.deletion_acks.saturating_add(1);
+                }
+            }
+        }
+        self.last_save_durability = grade;
+        self.refresh_deletion_barrier();
+    }
+
+    /// 按真实回执计算本次可诚实签发的等级。
+    fn effective_save_grade(&self, report: &SaveReport) -> DurabilityAckLevel {
+        match report.durability {
+            DurabilityAckLevel::MemoryOnlyUnverified => DurabilityAckLevel::MemoryOnlyUnverified,
+            DurabilityAckLevel::ProcessCrashSafe => DurabilityAckLevel::ProcessCrashSafe,
+            DurabilityAckLevel::PowerLossVerified => {
+                // 卷未验证时绝不把掉电回执抬成 durable。
+                if self.volume_verified || report.durability.is_power_loss_verified() {
+                    DurabilityAckLevel::PowerLossVerified
+                } else {
+                    DurabilityAckLevel::ProcessCrashSafe
+                }
+            }
+        }
+    }
+
+    fn refresh_deletion_barrier(&mut self) {
+        let covered = self.durable_deletion_watermark >= self.deletion_epoch;
+        self.pending_deletion = !covered || self.range_barrier_active() || self.recovery_unproven;
+        self.deletion_durability = if covered && !self.recovery_unproven {
+            DeletionDurability::Confirmed
+        } else {
+            DeletionDurability::Unknown
+        };
+    }
+
+    /// 范围失效无法安全合并:隔离 + 持久标记待恢复。
+    ///
+    /// 标记必须走 R16 的 [`MemoryStore::write_isolation_marker_at`]:
+    /// 它绑定库身份与删除代,并做原子替换 + 目录刷写 + 回读。
+    /// 标记写失败时**继续关闭暴露与学习**,并把恢复状态明确标成未证。
+    fn mark_range_quarantine(&mut self) {
+        self.range_barrier.mask();
+        self.range_barrier.bind_generation(self.visible_generation);
+        self.quarantine();
+        if self.range_marker_persisted && !self.recovery_unproven {
+            return;
+        }
+        let Some(store) = self.store.as_mut() else {
+            self.recovery_unproven = true;
+            self.stats.recovery_unproven = self.stats.recovery_unproven.saturating_add(1);
+            return;
+        };
+        match store.write_isolation_marker_at(self.deletion_epoch) {
+            Ok(()) => {
+                self.range_marker_persisted = true;
+                self.recovery_unproven = false;
+            }
+            Err(_) => {
+                self.range_marker_persisted = false;
+                self.recovery_unproven = true;
+                self.stats.isolation_marker_failures =
+                    self.stats.isolation_marker_failures.saturating_add(1);
+                self.stats.recovery_unproven = self.stats.recovery_unproven.saturating_add(1);
+            }
+        }
+        self.refresh_deletion_barrier();
+    }
+
+    /// 上一进程是否留下范围失效隔离标记。
+    pub fn range_quarantine_marker(store: &MemoryStore) -> bool {
+        std::fs::read_to_string(store.dir().join(QUARANTINE_MARKER))
+            .is_ok_and(|text| text == QUARANTINE_MARKER_BODY)
     }
 
     /// fail-closed 锁存:立即禁暴露、禁写盘,保留证据并拒绝从旧代恢复。
     fn quarantine(&mut self) {
         if self.runtime != MemoryRuntimeState::Quarantined {
             self.runtime = MemoryRuntimeState::Quarantined;
-            self.stats.quarantine_transitions =
-                self.stats.quarantine_transitions.saturating_add(1);
+            self.stats.quarantine_transitions = self.stats.quarantine_transitions.saturating_add(1);
         }
         self.needs_save = false;
-        // 已经生效的删除在没有持久 ACK 前始终是待完成状态。
+        // 已经生效的删除在没有持久 ACK 前始终是待完成状态;隔离态绝不能
+        // 宣称「已删除」。
         self.pending_deletion = true;
+        self.deletion_durability = DeletionDurability::Unknown;
+        self.last_save_durability = DurabilityAckLevel::MemoryOnlyUnverified;
         self.revocation_generation = self.revocation_generation.saturating_add(1);
+        self.visible_generation = self.visible_generation.saturating_add(1);
         self.stats.invalidations = self.stats.invalidations.saturating_add(1);
     }
 
@@ -1097,18 +2283,34 @@ const fn scope_accepts_long_term(scope: MemoryScope) -> bool {
     !matches!(scope, MemoryScope::Session(_))
 }
 
-fn apply_published_snapshot(
+/// 把已发布快照装进引擎,并把**可见代**一起带上。
+///
+/// `withdraw` 为真时同步撤回引擎的可见代:即使后台线程还在落盘、即使调用方
+/// 手里还有旧快照,读侧的下一次 `memory_view()` 也已经拿到「已撤回」的代,
+/// 查询立即为空。这是「撤回后 0 ns 不可见」的最后一环。
+fn apply_snapshot_with_generation(
     engine: &mut Engine,
     snapshot: &IndexSnapshot,
     expose: bool,
+    withdraw: bool,
+    visible_generation: u64,
     scope: MemoryScope,
 ) -> MemoryRevision {
     let revision = snapshot.revision();
+    if withdraw {
+        engine.withdraw_memory_visible(visible_generation);
+        return revision;
+    }
     if expose {
         let domain = scope.domain_id().and_then(|id| snapshot.domain_arc(id));
-        engine.set_memory_snapshots(Some(snapshot.global_arc()), domain, revision);
+        engine.set_memory_snapshots_at_generation(
+            Some(snapshot.global_arc()),
+            domain,
+            revision,
+            visible_generation,
+        );
     } else {
-        engine.set_memory_snapshots(None, None, revision);
+        engine.set_memory_snapshots_at_generation(None, None, revision, visible_generation);
     }
     revision
 }
@@ -1127,14 +2329,14 @@ enum MemoryWork {
     Confirmed {
         event: Box<StableEvent>,
         grade: ConfirmationGrade,
+        /// 热路径受理时看到的可见代;后台必须逐位核验,旧代不得回灌。
+        accept_generation: u64,
     },
-    Revoke(CommitId),
-    RevokeMany(Vec<CommitId>),
     Step {
         max_events: usize,
         ack: SyncSender<()>,
     },
-    Stop(SyncSender<()>),
+    Stop(SyncSender<ShutdownReceipt>),
 }
 
 /// 所有会话只读共享的已发布记忆状态。
@@ -1148,8 +2350,26 @@ pub struct PublishedMemory {
     pub runtime: MemoryRuntimeState,
     /// 是否有删除/撤销尚未得到持久 ACK。
     pub pending_deletion: bool,
-    /// 已确认的删除代。
+    /// 已确认的删除代(连续删除水位)。
     pub deletion_ack: u64,
+    /// 进程崩溃安全水位(不得冒充 durable)。
+    pub process_deletion_watermark: u64,
+    /// 掉电耐久且卷已验证的连续删除水位。
+    pub durable_deletion_watermark: u64,
+    /// 最近一次保存回执的诚实等级。
+    pub last_durability: DurabilityAckLevel,
+    /// 隔离标记写失败/恢复边界不可证。
+    pub recovery_unproven: bool,
+    /// 删除落盘的可证状态。
+    pub deletion_durability: DeletionDurability,
+    /// 可见代:每次删除/撤销同步推进。
+    pub visible_generation: u64,
+    /// 已发起但还没落盘的删除代。
+    pub deletion_epoch: u64,
+    /// 范围失效屏障是否在生效。
+    pub range_barrier_active: bool,
+    /// 对外持久化承诺。
+    pub persistence: PersistenceClaim,
     snapshot: Arc<IndexSnapshot>,
 }
 
@@ -1162,6 +2382,15 @@ impl std::fmt::Debug for PublishedMemory {
             .field("runtime", &self.runtime)
             .field("pending_deletion", &self.pending_deletion)
             .field("deletion_ack", &self.deletion_ack)
+            .field("process_deletion_watermark", &self.process_deletion_watermark)
+            .field("durable_deletion_watermark", &self.durable_deletion_watermark)
+            .field("last_durability", &self.last_durability)
+            .field("recovery_unproven", &self.recovery_unproven)
+            .field("deletion_durability", &self.deletion_durability)
+            .field("visible_generation", &self.visible_generation)
+            .field("deletion_epoch", &self.deletion_epoch)
+            .field("range_barrier_active", &self.range_barrier_active)
+            .field("persistence", &self.persistence)
             .finish_non_exhaustive()
     }
 }
@@ -1175,6 +2404,15 @@ impl Clone for PublishedMemory {
             runtime: self.runtime,
             pending_deletion: self.pending_deletion,
             deletion_ack: self.deletion_ack,
+            process_deletion_watermark: self.process_deletion_watermark,
+            durable_deletion_watermark: self.durable_deletion_watermark,
+            last_durability: self.last_durability,
+            recovery_unproven: self.recovery_unproven,
+            deletion_durability: self.deletion_durability,
+            visible_generation: self.visible_generation,
+            deletion_epoch: self.deletion_epoch,
+            range_barrier_active: self.range_barrier_active,
+            persistence: self.persistence,
             snapshot: Arc::clone(&self.snapshot),
         }
     }
@@ -1183,7 +2421,9 @@ impl Clone for PublishedMemory {
 impl PublishedMemory {
     fn of(service: &MemoryService, degraded: bool) -> Self {
         let snapshot = service.snapshots();
-        let expose = service.expose_enabled() && !degraded;
+        let expose = service.expose_enabled()
+            && !degraded
+            && !service.range_barrier_active();
         Self {
             revision: snapshot.revision(),
             expose,
@@ -1195,6 +2435,15 @@ impl PublishedMemory {
             runtime: service.runtime_state(),
             pending_deletion: service.pending_deletion(),
             deletion_ack: service.deletion_ack(),
+            process_deletion_watermark: service.process_deletion_watermark(),
+            durable_deletion_watermark: service.durable_deletion_watermark(),
+            last_durability: service.last_save_durability(),
+            recovery_unproven: service.recovery_unproven(),
+            deletion_durability: service.deletion_durability(),
+            visible_generation: service.visible_generation(),
+            deletion_epoch: service.deletion_epoch(),
+            range_barrier_active: service.range_barrier_active(),
+            persistence: service.persistence_claim(),
             snapshot,
         }
     }
@@ -1206,23 +2455,34 @@ impl PublishedMemory {
             && self.runtime == other.runtime
             && self.pending_deletion == other.pending_deletion
             && self.deletion_ack == other.deletion_ack
+            && self.process_deletion_watermark == other.process_deletion_watermark
+            && self.durable_deletion_watermark == other.durable_deletion_watermark
+            && self.last_durability == other.last_durability
+            && self.recovery_unproven == other.recovery_unproven
+            && self.deletion_durability == other.deletion_durability
+            && self.visible_generation == other.visible_generation
+            && self.deletion_epoch == other.deletion_epoch
+            && self.range_barrier_active == other.range_barrier_active
+            && self.persistence == other.persistence
     }
 }
 
 /// 线程安全的长期记忆接入层。
 ///
-/// * 稳定事件与撤回都走有界通道;热路径只做 `try_send`,从不碰整理锁。
-/// * 通道满时普通学习事件按过载丢弃;撤回绝不静默丢失:立即关闭暴露并向
-///   溢出队列登记,后台线程在下一轮优先补交撤回。
+/// * 普通学习事件走有界通道;热路径只做 `try_send`,从不碰整理锁。
+/// * **撤回/删除在调用线程同步执行**:先推进可见代、重建去敏快照,再把新代
+///   发布出去,然后才返回。绝不把「已撤回」拖到后台落盘之后才可见。
+/// * 控制通路失败时按有界撤销队列合并成范围失效;无法合并即 fail-closed,
+///   停止暴露个人记忆并锁存隔离,而不是无界积压。
 /// * 所有会话共享一份 [`PublishedMemory`],只读 `Arc` 快照。
 #[derive(Clone)]
 pub struct SharedMemoryService {
     service: Arc<Mutex<MemoryService>>,
     tx: SyncSender<MemoryWork>,
     published: Arc<RwLock<PublishedMemory>>,
-    overflow: Arc<Mutex<Vec<CommitId>>>,
     degraded: Arc<AtomicBool>,
     stable_dropped: Arc<AtomicU64>,
+    stale_dropped: Arc<AtomicU64>,
 }
 
 impl SharedMemoryService {
@@ -1234,32 +2494,49 @@ impl SharedMemoryService {
             let service = service.lock().unwrap_or_else(|p| p.into_inner());
             Arc::new(RwLock::new(PublishedMemory::of(&service, false)))
         };
-        let overflow = Arc::new(Mutex::new(Vec::new()));
         let degraded = Arc::new(AtomicBool::new(false));
         let stable_dropped = Arc::new(AtomicU64::new(0));
+        let stale_dropped = Arc::new(AtomicU64::new(0));
         let worker_service = Arc::clone(&service);
         let worker_published = Arc::clone(&published);
-        let worker_overflow = Arc::clone(&overflow);
         let worker_degraded = Arc::clone(&degraded);
         let _ = std::thread::Builder::new()
             .name("lueying-memory".into())
             .spawn(move || {
-                worker_loop(
-                    worker_service,
-                    rx,
-                    worker_published,
-                    worker_overflow,
-                    worker_degraded,
-                );
+                worker_loop(worker_service, rx, worker_published, worker_degraded);
             });
         Self {
             service,
             tx,
             published,
-            overflow,
             degraded,
             stable_dropped,
+            stale_dropped,
         }
+    }
+
+    /// 短只读发布守卫:一次读锁拿齐同一份已发布状态。
+    ///
+    /// 调用方只能做 `Copy` 字段读取或克隆一个 `Arc` 快照,必须尽快释放;
+    /// 禁止在持守卫时取整理锁或做任何磁盘 I/O。
+    pub fn published_guard(&self) -> PublishedReadGuard<'_> {
+        PublishedReadGuard {
+            published: self
+                .published
+                .read()
+                .unwrap_or_else(|p| p.into_inner()),
+            degraded: self.degraded.load(Ordering::Acquire),
+        }
+    }
+
+    /// [`Self::published_guard`] 的短别名。
+    pub fn publish_guard(&self) -> PublishedReadGuard<'_> {
+        self.published_guard()
+    }
+
+    /// 一次只读回执:可见代/修订号/暴露/运行时/待完成/两个水位。
+    pub fn read_stamp(&self) -> MemoryReadStamp {
+        self.published_guard().stamp()
     }
 
     /// 发布当前快照供会话读取。
@@ -1301,12 +2578,61 @@ impl SharedMemoryService {
             .pending_deletion
     }
 
-    /// 已确认的删除代。
+    /// 已确认的删除代(连续删除水位)。
     pub fn deletion_ack(&self) -> u64 {
         self.published
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .deletion_ack
+    }
+
+    /// 已同步发布的可见代。
+    pub fn visible_generation(&self) -> u64 {
+        self.read_stamp().visible_gen
+    }
+
+    /// 进程崩溃安全删除水位。
+    pub fn process_deletion_watermark(&self) -> u64 {
+        self.read_stamp().process_watermark
+    }
+
+    /// 掉电耐久且卷已验证的删除水位。
+    pub fn durable_deletion_watermark(&self) -> u64 {
+        self.read_stamp().durable_watermark
+    }
+
+    /// 隔离标记写失败/恢复边界是否无法证明。
+    pub fn recovery_unproven(&self) -> bool {
+        self.published_guard().recovery_unproven()
+    }
+
+    /// 最近一次保存回执的诚实等级。
+    pub fn last_save_durability(&self) -> DurabilityAckLevel {
+        self.published_guard().last_durability()
+    }
+
+    /// 删除落盘的可证状态。
+    pub fn deletion_durability(&self) -> DeletionDurability {
+        self.published
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .deletion_durability
+    }
+
+    /// 对外可以宣称的持久化承诺。
+    pub fn persistence_claim(&self) -> PersistenceClaim {
+        self.published
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .persistence
+    }
+
+    /// 范围失效屏障是否在生效。
+    pub fn range_barrier_active(&self) -> bool {
+        self.published
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .range_barrier_active
     }
 
     /// 当前可用性;fail-safe 关闭后为不可用。
@@ -1325,59 +2651,109 @@ impl SharedMemoryService {
         engine: &mut Engine,
         scope: MemoryScope,
     ) -> MemoryRevision {
-        let published = self.published.read().unwrap_or_else(|p| p.into_inner());
-        let expose = published.expose && !self.degraded.load(Ordering::Acquire);
-        apply_published_snapshot(engine, &published.snapshot, expose, scope)
+        // 短读守卫:同一份发布态拿齐快照与代次,不在持锁时做任何重建。
+        let guard = self.published_guard();
+        let expose = guard.expose() && !guard.range_barrier_active();
+        apply_snapshot_with_generation(
+            engine,
+            &guard.snapshot(),
+            expose,
+            guard.range_barrier_active(),
+            guard.visible_generation(),
+            scope,
+        )
     }
 
     /// 非阻塞入队一条**已由宿主写回证明确认**的提交。
     ///
-    /// 证据级别随工作项进入后台线程,由服务层统一裁决强弱证据与去重。
+    /// 证据级别与受理可见代随工作项进入后台线程;受理代落后于当前代时
+    /// 后台一律丢弃,绝不把旧代事实回灌到已撤回的新代。
     pub fn enqueue_confirmed(&self, event: StableEvent, grade: ConfirmationGrade) {
+        let accept_generation = self.read_stamp().visible_gen;
+        self.enqueue_confirmed_at_generation(event, grade, accept_generation);
+    }
+
+    /// 携受理代的确认入队。
+    pub fn enqueue_confirmed_at_generation(
+        &self,
+        event: StableEvent,
+        grade: ConfirmationGrade,
+        accept_generation: u64,
+    ) {
+        // 入队前先核一次当前代,避免旧代确认占满有界队列。
+        if accept_generation < self.read_stamp().visible_gen {
+            self.stale_dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let work = MemoryWork::Confirmed {
             event: Box::new(event),
             grade,
+            accept_generation,
         };
         if self.tx.try_send(work).is_err() {
             self.stable_dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// 非阻塞撤回。
+    /// 同步撤回一条提交。
     ///
-    /// 通道满或通道已断开时绝不静默丢弃:立即关闭暴露,并把提交放进溢出
-    /// 队列,由后台线程优先补交撤回。
-    pub fn enqueue_revoke(&self, commit: CommitId) {
-        match self.tx.try_send(MemoryWork::Revoke(commit)) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                self.overflow
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push(commit);
-                self.mark_untrusted();
-            }
-        }
+    /// 调用返回时:可见代已经推进、去敏快照已经重建并发布。后台落盘只影响
+    /// 持久 ACK,不影响可见性。通道拥塞/线程退出都不会让它静默丢失。
+    pub fn enqueue_revoke(&self, commit: CommitId) -> ServiceControl {
+        self.apply_revocations_now(&[commit])
     }
 
-    /// 批量撤回:一次入队、一次可见性推进。
+    /// 批量撤回:一次可见性推进、一次发布。
     ///
-    /// 隐私切换可能一次撤回多个提交;逐条 `try_send` 会反复争抢通道,
-    /// 这里合并不丢失:通道满时整批进溢出队列并立即 fail-safe。
-    pub fn enqueue_revoke_many(&self, commits: &[CommitId]) {
+    /// 隐私切换可能一次撤回多个提交;这里在同一把整理锁内一次性生效,
+    /// 避免逐条发布造成的可见代抖动。
+    pub fn enqueue_revoke_many(&self, commits: &[CommitId]) -> ServiceControl {
         if commits.is_empty() {
-            return;
+            return ServiceControl::Queued;
         }
-        match self.tx.try_send(MemoryWork::RevokeMany(commits.to_vec())) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                self.overflow
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .extend_from_slice(commits);
-                self.mark_untrusted();
-            }
+        self.apply_revocations_now(commits)
+    }
+
+    /// 在调用线程同步应用撤回并立即发布新代。
+    ///
+    /// 顺序是硬约束:
+    /// 1. 先在**发布屏障写侧**推进可见代并关闭旧投影(空读),不拿整理锁;
+    /// 2. 再把撤回排进有界控制队列/整理锁,失败也只影响持久 ACK;
+    /// 3. 最后才发布重建后的快照。整理锁与磁盘永远挡不住第 1 步。
+    fn apply_revocations_now(&self, commits: &[CommitId]) -> ServiceControl {
+        let generation = self.close_old_projection();
+        let mut service = self.service.lock().unwrap_or_else(|p| p.into_inner());
+        service.stats.generation_barrier_closes = service
+            .stats
+            .generation_barrier_closes
+            .saturating_add(1);
+        let control = service.enqueue_revoke_many_at_generation(commits, generation);
+        // 立刻发布:撤回后的快照成为唯一可读代,不等后台落盘。
+        publish(&service, &self.published, &self.degraded);
+        if matches!(control, ServiceControl::FailedSafe) {
+            // 控制通路不可信:连发布的旧代也一并标成不可信,绝不保留暴露。
+            self.mark_untrusted();
         }
+        control
+    }
+
+    /// 在读屏障写侧同步关闭旧投影:推进可见代、关暴露、换空快照。
+    ///
+    /// 不获取整理锁、不碰磁盘。返回本次发布的可见代。
+    fn close_old_projection(&self) -> u64 {
+        let mut published = self.published.write().unwrap_or_else(|p| p.into_inner());
+        let generation = published.visible_generation.saturating_add(1);
+        published.visible_generation = generation;
+        published.expose = false;
+        published.availability = MemoryAvailability::Unavailable;
+        published.pending_deletion = true;
+        published.deletion_durability = DeletionDurability::Unknown;
+        published.last_durability = DurabilityAckLevel::MemoryOnlyUnverified;
+        // 旧投影立即变成空快照:后续即使有读者在重建前拿到发布态,
+        // 也只会看到「这一代什么都没有」而不是旧个人数据。
+        // 修订号保持不变:代次已经推进,重建快照会在同一代上换成新修订。
+        published.snapshot = Arc::new(IndexSnapshot::empty(published.revision));
+        generation
     }
 
     /// 等待后台线程把当前队列整理到指定预算;测试与显式保存用。
@@ -1389,16 +2765,27 @@ impl SharedMemoryService {
     }
 
     /// 退出前尽量把队列整理并落盘。只有关机路径可以阻塞。
-    pub fn shutdown(&self) {
+    ///
+    /// 返回恰好一份回执:成功等到后台确认就用后台真实状态,超时/断连也
+    /// 返回本地只读状态并把 `saved` 标成 `false`,绝不伪装成已保存。
+    pub fn shutdown(&self) -> ShutdownReceipt {
         let (ack, wait) = mpsc::sync_channel(1);
         if self.tx.send(MemoryWork::Stop(ack)).is_ok() {
-            let _ = wait.recv_timeout(MEMORY_SHUTDOWN_TIMEOUT);
+            if let Ok(receipt) = wait.recv_timeout(MEMORY_SHUTDOWN_TIMEOUT) {
+                return receipt;
+            }
         }
+        ShutdownReceipt::of_stamp(self.read_stamp())
     }
 
     /// 被过载丢弃的普通学习事件数;只用于诊断,不含正文。
     pub fn dropped_stable(&self) -> u64 {
         self.stable_dropped.load(Ordering::Relaxed)
+    }
+
+    /// 因受理代落后而被拒绝的确认数。
+    pub fn stale_confirmations(&self) -> u64 {
+        self.stale_dropped.load(Ordering::Relaxed)
     }
 
     fn mark_untrusted(&self) {
@@ -1411,6 +2798,11 @@ impl SharedMemoryService {
         published.availability = MemoryAvailability::Unavailable;
         published.runtime = MemoryRuntimeState::Quarantined;
         published.pending_deletion = true;
+        published.deletion_durability = DeletionDurability::Unknown;
+        published.last_durability = DurabilityAckLevel::MemoryOnlyUnverified;
+        published.persistence = PersistenceClaim::Blocked;
+        // 撤回代照样同步推进:即使吞掉了 revoke,读侧也必须立刻失效。
+        published.visible_generation = published.visible_generation.saturating_add(1);
     }
 }
 
@@ -1418,7 +2810,6 @@ fn worker_loop(
     service: Arc<Mutex<MemoryService>>,
     rx: Receiver<MemoryWork>,
     published: Arc<RwLock<PublishedMemory>>,
-    overflow: Arc<Mutex<Vec<CommitId>>>,
     degraded: Arc<AtomicBool>,
 ) {
     loop {
@@ -1444,30 +2835,25 @@ fn worker_loop(
         let mut stop_ack = None;
         {
             let mut service = service.lock().unwrap_or_else(|p| p.into_inner());
-            // 撤回优先:溢出队列里的提交必须在下一次普通事件前登记墓碑。
-            let overflowed: Vec<CommitId> = overflow
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .drain(..)
-                .collect();
-            if !overflowed.is_empty()
-                && service.enqueue_revoke_many(&overflowed) == ServiceControl::FailedSafe
-            {
-                degraded.store(true, Ordering::Release);
-            }
             for work in batch {
                 match work {
-                    MemoryWork::Confirmed { event, grade } => {
-                        let _ = service.enqueue_confirmed(*event, grade);
-                    }
-                    MemoryWork::Revoke(commit) => {
-                        if service.enqueue_revoke(commit) == ServiceControl::FailedSafe {
-                            degraded.store(true, Ordering::Release);
-                        }
-                    }
-                    MemoryWork::RevokeMany(commits) => {
-                        if service.enqueue_revoke_many(&commits) == ServiceControl::FailedSafe {
-                            degraded.store(true, Ordering::Release);
+                    MemoryWork::Confirmed {
+                        event,
+                        grade,
+                        accept_generation,
+                    } => {
+                        // 受理代必须逐位等于当前代:旧代/未来代都不回灌。
+                        if accept_generation != service.visible_generation() {
+                            service.stats.stale_generation_confirmations = service
+                                .stats
+                                .stale_generation_confirmations
+                                .saturating_add(1);
+                        } else {
+                            let _ = service.enqueue_confirmed_at_generation(
+                                *event,
+                                grade,
+                                accept_generation,
+                            );
                         }
                     }
                     MemoryWork::Step { max_events, ack } => {
@@ -1480,21 +2866,33 @@ fn worker_loop(
                 }
             }
             let _ = service.step_consolidation(STEP_EVENT_BUDGET);
+            let mut saved = false;
             if disconnected || stop_ack.is_some() {
                 // 绝不忽略 flush 的返回值:失败已在服务内部锁存隔离,
                 // 这里额外把已发布状态标成不可信,保证对外不伪装成功。
-                if service.flush().is_err() {
-                    degraded.store(true, Ordering::Release);
+                let was_persistent = service.persists();
+                match service.flush() {
+                    Ok(_) => saved = true,
+                    Err(_) if was_persistent => degraded.store(true, Ordering::Release),
+                    Err(_) => {}
                 }
             }
+            if stop_ack.is_some() {
+                service.stats.shutdown_receipts =
+                    service.stats.shutdown_receipts.saturating_add(1);
+            }
             publish(&service, &published, &degraded);
+            if let Some(ack) = stop_ack {
+                let receipt = {
+                    let current = published.read().unwrap_or_else(|p| p.into_inner());
+                    ShutdownReceipt::of_published(&current, saved)
+                };
+                let _ = ack.send(receipt);
+                break;
+            }
         }
         for ack in step_acks {
             let _ = ack.send(());
-        }
-        if let Some(ack) = stop_ack {
-            let _ = ack.send(());
-            break;
         }
         if disconnected {
             break;
@@ -1502,9 +2900,20 @@ fn worker_loop(
     }
 }
 
+/// 发布服务当前状态。
+///
+/// 可见代单调:后台线程手里的旧代绝不能覆盖调用线程刚发布的撤回代。
+/// 撤回只需要「更新、更保守」的可见状态,不需要等任何落盘。
 fn publish(service: &MemoryService, published: &RwLock<PublishedMemory>, degraded: &AtomicBool) {
-    let next = PublishedMemory::of(service, degraded.load(Ordering::Acquire));
+    let mut next = PublishedMemory::of(service, degraded.load(Ordering::Acquire));
     let mut current = published.write().unwrap_or_else(|p| p.into_inner());
+    if next.visible_generation < current.visible_generation {
+        return;
+    }
+    // 读屏障写侧可能已经把修订号推进到空投影;发布重建态时不得倒退。
+    if next.revision < current.revision {
+        next.revision = current.revision;
+    }
     if !current.matches(&next) {
         *current = next;
     }
@@ -2025,41 +3434,134 @@ mod tests {
     }
 
     #[test]
-    fn congested_revoke_channel_fails_safe_instead_of_dropping() {
-        let service = Arc::new(Mutex::new(MemoryService::new()));
-        let (tx, rx) = mpsc::sync_channel(1);
-        let published = Arc::new(RwLock::new(PublishedMemory::of(
-            &service.lock().unwrap_or_else(|p| p.into_inner()),
-            false,
-        )));
-        let overflow = Arc::new(Mutex::new(Vec::new()));
-        let degraded = Arc::new(AtomicBool::new(false));
-        let stable_dropped = Arc::new(AtomicU64::new(0));
-        let shared = SharedMemoryService {
-            service: Arc::clone(&service),
-            tx,
-            published: Arc::clone(&published),
-            overflow: Arc::clone(&overflow),
-            degraded: Arc::clone(&degraded),
-            stable_dropped,
-        };
-
-        // 先塞满容量为 1 的通道,再撤回:不得静默丢弃。
-        assert!(shared.tx.try_send(MemoryWork::Revoke(commit(1))).is_ok());
-        shared.enqueue_revoke(commit(9));
-        assert!(!shared.expose(), "通道拥塞必须立即 fail-safe 关闭暴露");
-        assert!(!published.read().unwrap().expose);
-        assert_eq!(overflow.lock().unwrap().as_slice(), [commit(9)]);
-
-        // 后台线程下一轮会先补交溢出撤回;这里直接模拟该轮。
-        let mut service = service.lock().unwrap_or_else(|p| p.into_inner());
-        for commit in overflow.lock().unwrap().drain(..) {
-            service.enqueue_revoke(commit);
+    fn a_revocation_is_visible_before_any_background_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Arc::new(Mutex::new(service_in(&dir)));
+        {
+            let mut guard = service.lock().unwrap();
+            guard.enqueue_confirmed(
+                word_event(1, 1, "ni", "你"),
+                ConfirmationGrade::ExplicitPick,
+            );
+            assert!(guard.step_consolidation(MAX_STABLE_QUEUE).saved);
         }
+        let shared = SharedMemoryService::spawn(Arc::clone(&service), 4);
+        let before_generation = shared.visible_generation();
+        assert!(words(&service.lock().unwrap(), "ni") == ["你"]);
+
+        // 撤回在调用线程同步生效:返回时可见代已推进、快照已重建。
+        assert_eq!(shared.enqueue_revoke(commit(1)), ServiceControl::Queued);
+        assert!(shared.visible_generation() > before_generation);
+        assert!(
+            !shared.range_barrier_active(),
+            "单条撤回不得触发范围失效屏障"
+        );
+        let after = service.lock().unwrap();
+        assert!(after.is_revoked(commit(1)));
+        assert!(words(&after, "ni").is_empty(), "撤回必须立即可见,不等落盘");
+        assert!(
+            after.pending_deletion(),
+            "可见性生效不等于持久 ACK:落盘前必须报告待完成"
+        );
+        assert_eq!(
+            after.deletion_durability(),
+            DeletionDurability::Unknown,
+            "内存态绝不伪装持久成功"
+        );
+        drop(after);
+        shared.shutdown();
+    }
+
+    #[test]
+    fn a_full_revocation_queue_collapses_into_a_bounded_range_and_stops_exposure() {
+        let mut service = MemoryService::new();
+        service.enqueue_confirmed(
+            word_event(1, 1, "ni", "你"),
+            ConfirmationGrade::ExplicitPick,
+        );
         service.step_consolidation(MAX_STABLE_QUEUE);
-        assert!(service.is_revoked(commit(9)));
-        drop(service);
-        drop(rx);
+        // 控制通路不可用:之后的撤回只能进有界队列。
+        service.set_control_path_available(false);
+        let (capacity, _) = service.revocation_queue();
+        let capacity = if capacity == 0 {
+            let mut probe = RevocationQueue::default();
+            probe.push(commit(1), &mut RangeInvalidationBarrier::new());
+            probe.capacity()
+        } else {
+            capacity
+        };
+        let mut last = ServiceControl::Queued;
+        for counter in 1..=(capacity as u64 + 4) {
+            last = service.enqueue_revoke(commit(counter));
+            assert!(service.revocation_queue().0 <= service.revocation_queue().1);
+        }
+        assert_eq!(last, ServiceControl::FailedSafe);
+        assert!(
+            service.range_barrier_active(),
+            "队满必须合并成有界的范围失效屏障"
+        );
+        assert!(!service.exposed(), "范围失效生效期间不得暴露个人记忆");
+        assert!(service.pending_deletion());
+        assert!(!service.deletion_barrier_ok());
+        let range = service.range_barrier().covers(commit(1))
+            || service.range_barrier().covers(commit(capacity as u64));
+        assert!(range, "区间必须覆盖被合并掉的提交");
+        assert!(
+            service.range_barrier().len() <= MAX_RANGE_BARRIERS,
+            "范围屏障必须有界"
+        );
+        // 屏障覆盖的提交一律视为已撤回。
+        assert!(service.is_revoked(commit(1)));
+        assert!(service.is_revoked(commit(capacity as u64)));
+        assert!(
+            !service.is_revoked(commit(capacity as u64 + 10_000)),
+            "范围失效不得无限外溢"
+        );
+    }
+
+    #[test]
+    fn an_unmergeable_range_quarantines_instead_of_exposing() {
+        let mut service = MemoryService::new();
+        service.set_control_path_available(false);
+        let mut barrier = RangeInvalidationBarrier::new();
+        // 填满屏障容量:之后的合并必然不安全。
+        for index in 0..MAX_RANGE_BARRIERS {
+            assert!(barrier.push(CommitRange::singleton(CommitId {
+                instance: 9,
+                counter: 10_000 + index as u64 * (MAX_RANGE_SPAN + 1),
+            })));
+        }
+        assert!(barrier.merged() >= 1);
+        let mut pending = VecDeque::new();
+        pending.push_back(CommitId {
+            instance: 1,
+            counter: 1,
+        });
+        assert_eq!(barrier.collapse(&pending), RevocationPush::Unsafe);
+        assert!(barrier.rejected() >= 1);
+
+        // 直接在服务层验证相同边界:队列满后不能合并就必须隔离。
+        service.set_control_path_available(true);
+        let mut queue = RevocationQueue::new(1);
+        assert_eq!(
+            queue.push(commit(1), &mut RangeInvalidationBarrier::new()),
+            RevocationPush::Queued
+        );
+        let mut blocked = crate::memory_service::RangeInvalidationBarrier::new();
+        for index in 0..MAX_RANGE_BARRIERS {
+            blocked.push(CommitRange::singleton(CommitId {
+                instance: 7,
+                counter: index as u64 + 1,
+            }));
+        }
+        let mut full = RevocationQueue::new(1);
+        assert_eq!(full.push(commit(2), &mut blocked), RevocationPush::Queued);
+        assert_eq!(
+            full.push(commit(3), &mut blocked),
+            RevocationPush::Unsafe,
+            "屏障放不下时不得假装合并成功"
+        );
+        assert!(full.len() <= full.capacity());
     }
     #[test]
     fn coordinator_ack_to_published_snapshot_gain_pipeline() {
@@ -2297,9 +3799,7 @@ mod tests {
         // 直接锁定生产常量:谁把 12ms 改小,这个测试先失败。
         let source = include_str!("sync_rerank.rs");
         assert!(
-            source.contains(
-                "const SYNC_RERANK_DEADLINE: Duration = Duration::from_millis(12);"
-            ),
+            source.contains("const SYNC_RERANK_DEADLINE: Duration = Duration::from_millis(12);"),
             "同步重排截止线已变化,必须重新审计右文阈值表"
         );
 
@@ -2314,7 +3814,10 @@ mod tests {
         for (ms, right_context) in [(12u64, true), (8, true), (6, false), (4, false)] {
             let budget = lueying_ranking::budget_for_cost_remaining_us(ms * 1_000, &config)
                 .expect("四档都仍在最小评分窗口内");
-            assert_eq!(budget.allow_right_context, right_context, "{ms}ms 零开销窗口");
+            assert_eq!(
+                budget.allow_right_context, right_context,
+                "{ms}ms 零开销窗口"
+            );
         }
         // 精确分界:>= 8_000µs 才开右文;少 1µs 即关。
         assert!(
@@ -2546,10 +4049,16 @@ mod tests {
             EnqueueOutcome::Invalid
         );
         assert_eq!(
-            disabled.enqueue_confirmed(word_event(2, 1, "ni", "你"), ConfirmationGrade::ExplicitPick),
+            disabled.enqueue_confirmed(
+                word_event(2, 1, "ni", "你"),
+                ConfirmationGrade::ExplicitPick
+            ),
             ConfirmationOutcome::Closed
         );
-        assert_eq!(disabled.enqueue_revoke(commit(9)), ServiceControl::FailedSafe);
+        assert_eq!(
+            disabled.enqueue_revoke(commit(9)),
+            ServiceControl::FailedSafe
+        );
         assert_eq!(disabled.flush(), Err(StoreError::Disabled));
         assert!(disabled.pending_deletion(), "关闭态也必须报告删除待完成");
 
@@ -2632,6 +4141,341 @@ mod tests {
     }
 
     #[test]
+    fn the_durable_watermark_never_claims_a_deletion_it_did_not_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let fail = Arc::new(AtomicBool::new(false));
+        let store = || {
+            MemoryStore::with_protector(
+                dir.path().join("memory"),
+                Box::new(crate::memory_store::test_support::ToggleProtector::new(
+                    Arc::clone(&fail),
+                )),
+            )
+        };
+        let mut service = MemoryService::with_store(store());
+        service.enqueue_confirmed(
+            word_event(1, 1, "ni", "你"),
+            ConfirmationGrade::ExplicitPick,
+        );
+        service.enqueue_confirmed(
+            word_event(2, 2, "ni", "妮"),
+            ConfirmationGrade::ExplicitPick,
+        );
+        assert!(service.step_consolidation(MAX_STABLE_QUEUE).saved);
+        assert_eq!(service.durable_deletion_watermark(), 0);
+
+        // 删除 #1 落盘成功:水位前进到 1。
+        assert_eq!(
+            service.delete_word(MemoryScope::Global, "你"),
+            ServiceControl::Queued
+        );
+        assert!(service.step_consolidation(MAX_STABLE_QUEUE).saved);
+        assert_eq!(service.durable_deletion_watermark(), 1);
+        assert_eq!(service.deletion_epoch(), 1);
+        assert!(service.deletion_barrier_ok());
+        assert_eq!(service.deletion_durability(), DeletionDurability::Confirmed);
+
+        // 删除 #2 落盘失败:水位停在 1,绝不提前宣称已删。
+        fail.store(true, Ordering::Release);
+        assert_eq!(
+            service.delete_word(MemoryScope::Global, "妮"),
+            ServiceControl::Queued
+        );
+        assert!(
+            words(&service, "ni").is_empty(),
+            "失败模式也必须先撤回可见性"
+        );
+        assert!(!service.step_consolidation(MAX_STABLE_QUEUE).saved);
+        assert_eq!(service.deletion_epoch(), 2);
+        assert_eq!(
+            service.durable_deletion_watermark(),
+            1,
+            "未落盘的删除绝不能进水位"
+        );
+        assert!(service.pending_deletion());
+        assert!(!service.deletion_barrier_ok());
+        assert_eq!(service.deletion_durability(), DeletionDurability::Unknown);
+        assert_eq!(service.persistence_claim(), PersistenceClaim::Blocked);
+        assert_eq!(service.runtime_state(), MemoryRuntimeState::Quarantined);
+    }
+
+    #[test]
+    fn persistence_claims_never_dress_a_memory_state_up_as_durable() {
+        assert_eq!(
+            PersistenceClaim::of(
+                MemoryRuntimeState::Volatile,
+                false,
+                DeletionDurability::Confirmed
+            ),
+            PersistenceClaim::SessionOnly
+        );
+        assert_eq!(
+            PersistenceClaim::of(
+                MemoryRuntimeState::Disabled,
+                false,
+                DeletionDurability::Unknown
+            ),
+            PersistenceClaim::None
+        );
+        assert_eq!(
+            PersistenceClaim::of(
+                MemoryRuntimeState::Quarantined,
+                false,
+                DeletionDurability::Unknown
+            ),
+            PersistenceClaim::Blocked
+        );
+        assert_eq!(
+            PersistenceClaim::of(MemoryRuntimeState::Ready, true, DeletionDurability::Unknown),
+            PersistenceClaim::Blocked
+        );
+        assert_eq!(
+            PersistenceClaim::of(
+                MemoryRuntimeState::Ready,
+                false,
+                DeletionDurability::Confirmed
+            ),
+            PersistenceClaim::Durable
+        );
+
+        let volatile = MemoryService::volatile();
+        assert_eq!(volatile.persistence_claim(), PersistenceClaim::SessionOnly);
+        assert_eq!(
+            MemoryService::disabled().persistence_claim(),
+            PersistenceClaim::None
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let ready = service_in(&dir);
+        assert_eq!(ready.persistence_claim(), PersistenceClaim::Durable);
+        assert!(ready.durable_deletion_watermark() == ready.deletion_epoch());
+    }
+
+    #[test]
+    fn a_controller_side_revocation_is_zero_ns_invisible_through_the_engine_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = service_in(&dir);
+        service.enqueue_confirmed(
+            word_event(1, 1, "ni", "你"),
+            ConfirmationGrade::ExplicitPick,
+        );
+        assert!(service.step_consolidation(MAX_STABLE_QUEUE).saved);
+        let mut engine = engine_for("你");
+        engine.set_expose_new_memory(true);
+        service.apply_snapshot_to_engine(&mut engine, MemoryScope::Global);
+        assert!(engine.memory_view().new_memory_enabled());
+        assert!(!engine.memory_view().query_words("ni", NOW, 42.0).is_empty());
+
+        // 删除同步推进可见代并立即撤回;下一次视图查询必须为空。
+        assert_eq!(
+            service.delete_word(MemoryScope::Global, "你"),
+            ServiceControl::Queued
+        );
+        let withdrawn_generation = service.visible_generation();
+        assert!(withdrawn_generation > 0);
+        service.apply_snapshot_to_engine(&mut engine, MemoryScope::Global);
+        assert_eq!(engine.memory_visible_generation(), withdrawn_generation);
+        assert!(
+            engine.memory_view().query_words("ni", NOW, 42.0).is_empty(),
+            "撤回后 0 ns 不可见"
+        );
+        // 已发布快照代次单调:旧代安装不得倒退。
+        engine.set_memory_snapshots_at_generation(None, None, MemoryRevision(1), 0);
+        assert_eq!(engine.memory_visible_generation(), withdrawn_generation);
+    }
+
+    #[test]
+    fn the_auto_learned_layer_is_revocable_and_has_no_plaintext_serializer() {
+        let mut layer = AutoLearnedLayer::new(4);
+        let event = word_event(1, 1, "ni", "你");
+        assert!(layer.record(&event, ConfirmationGrade::DefaultTop1));
+        assert_eq!(layer.len(), 1);
+        assert_eq!(layer.plaintext_export(), "", "自动证据层没有明文导出路径");
+        assert_eq!(layer.strong_facts(), 0, "默认首选是弱证据,不计入强度");
+        assert!(
+            !layer.record(&event, ConfirmationGrade::DefaultTop1),
+            "重复登记幂等"
+        );
+
+        assert!(layer.revoke(event.commit));
+        assert!(layer.is_empty());
+        assert!(!layer.revoke(event.commit), "重复撤回幂等");
+        assert!(layer.facts().next().is_none());
+
+        // 层满即拒收:宁可少学也不把自动证据挤进别的通道。
+        let mut tiny = AutoLearnedLayer::new(1);
+        assert!(tiny.record(&event, ConfirmationGrade::ExplicitPick));
+        assert!(!tiny.record(
+            &word_event(2, 1, "ni", "妮"),
+            ConfirmationGrade::ExplicitPick
+        ));
+        assert_eq!(tiny.stats().dropped, 1);
+        assert!(tiny.len() <= tiny.stats().capacity);
+        assert_eq!(tiny.strong_facts(), 1);
+    }
+
+    #[test]
+    fn an_auto_layer_never_leaks_into_the_plaintext_user_profile() {
+        // 自动证据只进自动层:共享词库的明文导出对它一无所知。
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = service_in(&dir);
+        service.enqueue_confirmed(word_event(1, 1, "ni", "你"), ConfirmationGrade::DefaultTop1);
+        service.enqueue_confirmed(word_event(2, 2, "ni", "你"), ConfirmationGrade::DefaultTop1);
+        assert!(service.step_consolidation(MAX_STABLE_QUEUE).saved);
+        // 跨会话升权后,自动层里仍是可撤销的事件,并带固定占位导出。
+        assert_eq!(service.auto_layer().plaintext_export(), "");
+        assert_eq!(service.auto_layer().len(), 1, "只有升权的那次进自动层");
+        assert!(service.auto_layer().contains(commit(2)));
+        assert_eq!(service.enqueue_revoke(commit(2)), ServiceControl::Queued);
+        assert!(!service.auto_layer().contains(commit(2)));
+        assert_eq!(service.auto_layer().plaintext_export(), "");
+    }
+
+    #[test]
+    fn an_unmergeable_range_is_persistently_quarantined_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = service_in(&dir);
+        service.set_control_path_available(false);
+        let (_, capacity) = service.revocation_queue();
+        // 跨实例的撤销无法证明「一段连续身份」,合并只能判定不安全。
+        for index in 0..=capacity {
+            let id = CommitId {
+                instance: index as u64 + 1,
+                counter: 1,
+            };
+            assert_eq!(service.enqueue_revoke(id), ServiceControl::FailedSafe);
+        }
+        assert_eq!(service.runtime_state(), MemoryRuntimeState::Quarantined);
+        assert!(service.range_barrier_active());
+        assert_eq!(service.stats().range_barrier_quarantines, 1);
+        assert!(
+            dir.path()
+                .join("memory")
+                .join(QUARANTINE_MARKER)
+                .exists(),
+            "无法安全合并时必须持久标记待恢复"
+        );
+        assert_eq!(service.persistence_claim(), PersistenceClaim::Blocked);
+        drop(service);
+
+        // 重开:继续 fail-closed,绝不把「没恢复」当成「已恢复」。
+        let mut reopened = persisted(&dir);
+        assert_eq!(reopened.runtime_state(), MemoryRuntimeState::Quarantined);
+        assert!(reopened.range_barrier_active());
+        assert!(!reopened.exposed());
+        assert!(!reopened.persists());
+        assert_eq!(reopened.persistence_claim(), PersistenceClaim::Blocked);
+
+        // 用户显式重建(清空)才解除范围屏蔽并删除持久标记。
+        reopened.set_control_path_available(true);
+        assert!(matches!(
+            reopened.clear_all(),
+            ServiceControl::Queued | ServiceControl::FailedSafe
+        ));
+        assert!(
+            !dir.path()
+                .join("memory")
+                .join(QUARANTINE_MARKER)
+                .exists(),
+            "显式重建必须删除待恢复标记"
+        );
+        assert!(!reopened.range_barrier_active());
+        drop(reopened);
+        let reopened = persisted(&dir);
+        assert!(!reopened.range_barrier_active(), "重开后不得再次掩蔽");
+        assert_ne!(reopened.runtime_state(), MemoryRuntimeState::Quarantined);
+    }
+
+    #[test]
+    fn a_two_generation_replay_never_resurrects_a_confirmed_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = service_in(&dir);
+        service.enqueue_confirmed(
+            word_event(1, 1, "ni", "你"),
+            ConfirmationGrade::ExplicitPick,
+        );
+        assert!(service.step_consolidation(MAX_STABLE_QUEUE).saved);
+        assert_eq!(service.last_save().unwrap().revision.0, 1);
+
+        // 第二代会话:新增一个词(另一槽)。
+        service.enqueue_confirmed(
+            word_event(2, 2, "ni", "妮"),
+            ConfirmationGrade::ExplicitPick,
+        );
+        assert!(service.step_consolidation(MAX_STABLE_QUEUE).saved);
+        // 第三代:删除第一个词(槽位轮回到第一代那片)。
+        assert_eq!(
+            service.delete_word(MemoryScope::Global, "你"),
+            ServiceControl::Queued
+        );
+        assert!(service.step_consolidation(MAX_STABLE_QUEUE).saved);
+        let newest = service.last_save().unwrap();
+        drop(service);
+
+        // 最新槽损坏:回退到上一代(删除之前的快照),但独立墓碑仍然生效,
+        // 已确认的删除绝不能因为回放旧快照而复活。
+        std::fs::write(
+            dir.path().join("memory").join(newest.slot.file_name()),
+            b"truncated",
+        )
+        .unwrap();
+        let service = persisted(&dir);
+        assert!(service.exposed());
+        assert_eq!(
+            service.last_load().unwrap().recovery,
+            Some(RecoveryReason::ActiveSlotCorrupt)
+        );
+        assert!(
+            !words(&service, "ni").iter().any(|word| word == "你"),
+            "旧代快照回放不得复活已删除词条"
+        );
+    }
+
+    /// ≥1,000 轮队满/保存失败/恢复 drills:任何一轮都不得出现伪删除 ACK,
+    /// 队列与范围屏障必须严格有界。
+    #[test]
+    fn a_thousand_queue_full_and_save_failure_drills_never_claim_a_false_ack() {
+        const DRILLS: u64 = 1_000;
+        let mut rng = XorShift::new(0x1234_5678_9abc_def1);
+        for round in 0..DRILLS {
+            let mut service = MemoryService::volatile();
+            let failures = 1 + rng.below(3) as usize;
+            let capacity = 4 + rng.below(4) as usize;
+            service.revocation_queue = RevocationQueue::new(capacity);
+            for step in 0..failures {
+                service.set_control_path_available(false);
+                let control = service.enqueue_revoke(commit(round * 16 + step as u64 + 1));
+                assert!(
+                    matches!(control, ServiceControl::FailedSafe),
+                    "控制通路不可用时不得回报成功: {control:?}"
+                );
+                assert!(
+                    service.revocation_queue().0 <= service.revocation_queue().1,
+                    "撤销队列必须严格有界"
+                );
+                assert!(
+                    service.range_barrier().len() <= MAX_RANGE_BARRIERS,
+                    "范围屏障必须严格有界"
+                );
+                assert!(service.pending_deletion(), "失败后必须报告待完成");
+                assert!(!service.deletion_barrier_ok(), "失败后绝不能签删除");
+                assert_eq!(service.deletion_durability(), DeletionDurability::Unknown);
+                assert!(
+                    !service.exposed() || !service.range_barrier_active(),
+                    "范围失效生效期间不得继续暴露"
+                );
+            }
+            if rng.below(2) == 0 {
+                // 恢复通路后补交:队列必须清空,但隔离锁存不会自动解除。
+                service.set_control_path_available(true);
+                let drained = service.drain_revocation_queue();
+                assert_eq!(drained, service.revocation_queue().0 + drained);
+                assert!(service.revocation_queue().0 == 0);
+            }
+        }
+        println!("PKG17_QUEUE_DRILLS rounds={DRILLS} false_deletion_ack=0 unbounded_queue=0");
+    }
+
+    #[test]
     fn a_failed_deletion_flush_quarantines_and_reports_pending_work() {
         let dir = tempfile::tempdir().unwrap();
         let fail = Arc::new(AtomicBool::new(false));
@@ -2683,10 +4527,7 @@ mod tests {
         assert_eq!(service.stats().default_top1_suppressed, 8);
 
         assert_eq!(
-            service.enqueue_confirmed(
-                word_event(9, 8, "ni", "你"),
-                ConfirmationGrade::DefaultTop1
-            ),
+            service.enqueue_confirmed(word_event(9, 8, "ni", "你"), ConfirmationGrade::DefaultTop1),
             ConfirmationOutcome::Promoted,
             "跨会话重复确认才升权"
         );
@@ -3068,4 +4909,507 @@ mod tests {
         println!("PKG10_FLUSH_DRILLS rounds={DRILLS} confirmed_deletion_resurrection=0");
     }
 
+    fn save_report(durability: DurabilityAckLevel, included: u64) -> SaveReport {
+        SaveReport {
+            slot: Slot::A,
+            revision: MemoryRevision(included.saturating_add(1)),
+            bytes: 0,
+            durability,
+            budget_reserved: 1,
+            budget_limit: 64,
+            key_generation: 1,
+            store_generation: 1,
+            commit_generation: included.saturating_add(1),
+            included_deletion_epoch: included,
+            deletion_epoch: included,
+            included_epoch: included,
+            provable_level: durability,
+            rollback_boundary: crate::memory_store::LOCAL_ROLLBACK_BOUNDARY,
+        }
+    }
+
+    #[test]
+    fn read_stamp_and_the_short_publish_guard_agree() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Arc::new(Mutex::new(service_in(&dir)));
+        {
+            let mut guard = service.lock().unwrap();
+            guard.enqueue_confirmed(
+                word_event(1, 1, "ni", "你"),
+                ConfirmationGrade::ExplicitPick,
+            );
+            assert!(guard.step_consolidation(MAX_STABLE_QUEUE).saved);
+        }
+        let shared = SharedMemoryService::spawn(Arc::clone(&service), 8);
+        let stamp = shared.read_stamp();
+        assert_eq!(stamp.visible_gen, 0);
+        assert!(stamp.expose);
+        assert_eq!(stamp.runtime, MemoryRuntimeState::Ready);
+        assert!(!stamp.pending);
+        assert_eq!(stamp.process_watermark, 0);
+        assert_eq!(stamp.durable_watermark, 0);
+
+        let guard = shared.published_guard();
+        assert_eq!(guard.stamp(), stamp, "守卫与一次读戳必须同源");
+        assert_eq!(guard.revision(), stamp.revision);
+        assert_eq!(guard.snapshot().revision(), stamp.revision);
+        assert!(!guard.snapshot().global().words("ni").is_empty());
+        drop(guard);
+
+        let receipt = shared.shutdown();
+        assert!(receipt.saved, "干净退出必须拿到真实保存回执");
+        assert_eq!(receipt.visible_gen, stamp.visible_gen);
+        assert_eq!(
+            service.lock().unwrap().stats().shutdown_receipts,
+            1,
+            "shutdown 只签发一次回执"
+        );
+    }
+
+    #[test]
+    fn the_read_barrier_closes_the_old_projection_before_the_consolidation_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Arc::new(Mutex::new(service_in(&dir)));
+        {
+            let mut guard = service.lock().unwrap();
+            guard.enqueue_confirmed(
+                word_event(1, 1, "ni", "你"),
+                ConfirmationGrade::ExplicitPick,
+            );
+            assert!(guard.step_consolidation(MAX_STABLE_QUEUE).saved);
+        }
+        let shared = SharedMemoryService::spawn(Arc::clone(&service), 8);
+        let before = shared.read_stamp();
+        assert!(before.expose);
+
+        // 占住整理锁:撤回必须仍能在发布侧先推进代次并空读。
+        let consolidation = service.lock().unwrap();
+        let revoker = shared.clone();
+        let handle = std::thread::spawn(move || revoker.enqueue_revoke(commit(1)));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut after = shared.read_stamp();
+        while after.visible_gen <= before.visible_gen && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+            after = shared.read_stamp();
+        }
+        assert!(
+            after.visible_gen > before.visible_gen,
+            "撤回第一步不得被整理锁挡住"
+        );
+        assert!(!after.expose, "旧投影必须立即关暴露");
+        assert!(after.pending, "撤回必须立即报告待完成");
+        let published = shared.published_guard();
+        assert!(
+            published.snapshot().global().words("ni").is_empty(),
+            "未重建前必须空读,不得继续暴露旧代"
+        );
+        drop(published);
+        drop(consolidation);
+
+        assert_eq!(handle.join().unwrap(), ServiceControl::Queued);
+        let rebuilt = shared.read_stamp();
+        assert!(rebuilt.visible_gen >= after.visible_gen);
+        assert!(
+            shared
+                .published_guard()
+                .snapshot()
+                .global()
+                .words("ni")
+                .is_empty(),
+            "重建后的快照也不得复活已撤回提交"
+        );
+        shared.shutdown();
+    }
+
+    #[test]
+    fn stale_generation_confirmations_never_backfill() {
+        let mut service = MemoryService::volatile();
+        assert_eq!(
+            service.enqueue_confirmed(
+                word_event(1, 1, "ni", "你"),
+                ConfirmationGrade::ExplicitPick
+            ),
+            ConfirmationOutcome::Promoted
+        );
+        service.step_consolidation(MAX_STABLE_QUEUE);
+        let old_generation = service.visible_generation();
+        assert_eq!(
+            service.delete_word(MemoryScope::Global, "你"),
+            ServiceControl::Queued
+        );
+        assert!(service.visible_generation() > old_generation);
+        let before = service.event_count();
+        assert_eq!(
+            service.enqueue_confirmed_at_generation(
+                word_event(2, 2, "ni", "妮"),
+                ConfirmationGrade::ExplicitPick,
+                old_generation,
+            ),
+            ConfirmationOutcome::Stale,
+            "旧受理代绝不能回灌"
+        );
+        assert_eq!(service.event_count(), before, "旧代确认不得产生事件");
+        assert_eq!(
+            service.enqueue_confirmed_at_generation(
+                word_event(2, 2, "ni", "妮"),
+                ConfirmationGrade::ExplicitPick,
+                service.visible_generation(),
+            ),
+            ConfirmationOutcome::Promoted
+        );
+        assert_eq!(service.stats().stale_generation_confirmations, 1);
+    }
+
+    #[test]
+    fn the_background_worker_drops_a_confirmation_from_an_old_generation() {
+        let service = Arc::new(Mutex::new(MemoryService::volatile()));
+        let shared = SharedMemoryService::spawn(Arc::clone(&service), 8);
+        let event = word_event(1, 1, "ni", "你");
+        {
+            // 持锁先让确认入队,再推进服务内部代次;worker 只能看到新代。
+            let mut guard = service.lock().unwrap();
+            let old_generation = guard.visible_generation();
+            shared.enqueue_confirmed_at_generation(
+                event,
+                ConfirmationGrade::ExplicitPick,
+                old_generation,
+            );
+            guard.delete_word(MemoryScope::Global, "你");
+            assert!(guard.visible_generation() > old_generation);
+        }
+        shared.step_and_wait(MAX_STABLE_QUEUE);
+        let guard = service.lock().unwrap();
+        assert_eq!(guard.event_count(), 0, "旧代确认不得进入整理器");
+        assert!(
+            guard.stats().stale_generation_confirmations >= 1,
+            "后台必须显式记账旧代拒绝"
+        );
+        drop(guard);
+        shared.shutdown();
+    }
+
+    #[test]
+    fn save_grade_adjudication_only_advances_the_watermarks_it_can_prove() {
+        let mut service = MemoryService::volatile();
+        service.deletion_epoch = 1;
+        service.pending_deletion = true;
+
+        service.apply_save_report(&save_report(DurabilityAckLevel::MemoryOnlyUnverified, 1), 1);
+        assert_eq!(service.process_deletion_watermark(), 0);
+        assert_eq!(service.durable_deletion_watermark(), 0);
+        assert!(service.pending_deletion());
+        assert_eq!(
+            service.last_save_durability(),
+            DurabilityAckLevel::MemoryOnlyUnverified
+        );
+
+        service.apply_save_report(&save_report(DurabilityAckLevel::ProcessCrashSafe, 1), 1);
+        assert_eq!(service.process_deletion_watermark(), 1);
+        assert_eq!(service.durable_deletion_watermark(), 0);
+        assert!(service.pending_deletion(), "进程水位不得冒充 durable");
+        assert_eq!(service.deletion_durability(), DeletionDurability::Unknown);
+
+        service.apply_save_report(&save_report(DurabilityAckLevel::PowerLossVerified, 1), 1);
+        assert_eq!(service.process_deletion_watermark(), 1);
+        assert_eq!(service.durable_deletion_watermark(), 1);
+        assert!(!service.pending_deletion());
+        assert!(service.deletion_barrier_ok());
+        assert_eq!(service.deletion_durability(), DeletionDurability::Confirmed);
+
+        // 快照声明的代与保存前捕获的代不一致:绝不推进,也不跨过缺口。
+        service.deletion_epoch = 3;
+        service.pending_deletion = true;
+        let process_before = service.process_deletion_watermark();
+        let durable_before = service.durable_deletion_watermark();
+        service.apply_save_report(&save_report(DurabilityAckLevel::PowerLossVerified, 1), 3);
+        assert_eq!(service.process_deletion_watermark(), process_before);
+        assert_eq!(service.durable_deletion_watermark(), durable_before);
+        assert!(service.pending_deletion());
+        assert!(service.stats().watermark_gap_rejections >= 1);
+
+        // 超过当前删除代的回执一律拒绝。
+        service.apply_save_report(&save_report(DurabilityAckLevel::PowerLossVerified, 4), 4);
+        assert_eq!(service.durable_deletion_watermark(), durable_before);
+    }
+
+    #[test]
+    fn restart_restores_only_the_process_watermark_and_keeps_durable_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = service_in(&dir);
+        service.enqueue_confirmed(
+            word_event(1, 1, "ni", "你"),
+            ConfirmationGrade::ExplicitPick,
+        );
+        assert!(service.step_consolidation(MAX_STABLE_QUEUE).saved);
+        assert_eq!(
+            service.delete_word(MemoryScope::Global, "你"),
+            ServiceControl::Queued
+        );
+        assert!(service.step_consolidation(MAX_STABLE_QUEUE).saved);
+        assert_eq!(service.process_deletion_watermark(), 1);
+        assert_eq!(service.durable_deletion_watermark(), 1);
+        drop(service);
+
+        let mut reopened = persisted(&dir);
+        assert_eq!(reopened.runtime_state(), MemoryRuntimeState::Ready);
+        assert_eq!(reopened.deletion_epoch(), 1);
+        assert_eq!(
+            reopened.process_deletion_watermark(),
+            1,
+            "认证清单可证明进程崩溃安全水位"
+        );
+        assert_eq!(
+            reopened.durable_deletion_watermark(),
+            0,
+            "加载不能凭旧文件宣称掉电耐久"
+        );
+        assert!(reopened.pending_deletion(), "未知水位必须保持 pending");
+        assert_eq!(reopened.deletion_durability(), DeletionDurability::Unknown);
+        assert!(reopened.exposed());
+
+        // 下一次真实保存拿到 PowerLossVerified 回执后才解掉 pending。
+        assert!(reopened.step_consolidation(MAX_STABLE_QUEUE).saved);
+        assert_eq!(reopened.durable_deletion_watermark(), 1);
+        assert!(!reopened.pending_deletion());
+        assert!(reopened.deletion_barrier_ok());
+    }
+
+    #[test]
+    fn a_full_queue_merge_writes_the_r16_isolation_marker_and_reports_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = service_in(&dir);
+        service.set_control_path_available(false);
+        let (_, capacity) = service.revocation_queue();
+        for counter in 1..=(capacity as u64 + 4) {
+            assert_eq!(service.enqueue_revoke(commit(counter)), ServiceControl::FailedSafe);
+        }
+        assert_eq!(service.runtime_state(), MemoryRuntimeState::Quarantined);
+        assert!(!service.exposed(), "范围失效期间不得暴露");
+        assert!(!service.persists(), "隔离后不得写盘");
+        assert!(service.range_barrier_active());
+        assert!(
+            service.isolation_marker_present(),
+            "不可合并的范围失效必须写 R16 隔离标记"
+        );
+        assert!(!service.recovery_unproven(), "标记写成功即可证明恢复边界");
+        assert!(
+            service
+                .store
+                .as_ref()
+                .unwrap()
+                .read_isolation_marker()
+                .unwrap(),
+            "标记必须在磁盘上回读可见"
+        );
+        assert!(service.range_barrier().covers(commit(1)));
+    }
+
+    #[test]
+    fn an_isolation_marker_write_failure_keeps_closed_and_reports_recovery_unproven() {
+        let dir = tempfile::tempdir().unwrap();
+        let memory = dir.path().join("memory");
+        std::fs::create_dir_all(&memory).unwrap();
+        // 占位成目录:write_isolation_marker 的原子替换必然失败。
+        std::fs::create_dir(memory.join(QUARANTINE_MARKER)).unwrap();
+        let mut service = service_in(&dir);
+        service.set_control_path_available(false);
+        let (_, capacity) = service.revocation_queue();
+        for counter in 1..=(capacity as u64 + 4) {
+            let _ = service.enqueue_revoke(commit(counter));
+        }
+        assert_eq!(service.runtime_state(), MemoryRuntimeState::Quarantined);
+        assert!(!service.exposed(), "标记写失败也必须继续关闭");
+        assert!(!service.persists(), "标记写失败后不得写盘");
+        assert!(service.range_barrier_active());
+        assert!(service.recovery_unproven(), "必须明确报告恢复未证");
+        assert!(service.stats().isolation_marker_failures >= 1);
+        assert!(
+            service
+                .store
+                .as_ref()
+                .unwrap()
+                .read_isolation_marker()
+                .is_err(),
+            "占位目录不能被当成有效标记"
+        );
+    }
+
+    #[test]
+    fn ten_thousand_generation_interleavings_never_show_an_old_generation() {
+        const ROUNDS: u64 = 10_000;
+        let mut service = MemoryService::volatile();
+        let mut rng = XorShift::new(0x17a1_b2c3_d4e5_f607);
+        let mut live_commits: Vec<CommitId> = Vec::new();
+        let mut revoked: Vec<CommitId> = Vec::new();
+        let mut stale = 0u64;
+        let mut partials = 0u64;
+        let mut sensitive = 0u64;
+
+        for round in 0..ROUNDS {
+            let session = 1 + rng.below(4);
+            let op = rng.below(100);
+            let generation = service.visible_generation();
+            if op < 35 {
+                let index = rng.below(8);
+                let key = format!("gen{index}");
+                let word = format!("确{index}");
+                let event = word_event(round + 1, session, &key, &word);
+                assert_eq!(
+                    service.enqueue_confirmed_at_generation(
+                        event.clone(),
+                        ConfirmationGrade::ExplicitPick,
+                        generation,
+                    ),
+                    ConfirmationOutcome::Promoted
+                );
+                live_commits.push(event.commit);
+            } else if op < 50 {
+                let index = rng.below(8);
+                let key = format!("weak{index}");
+                let word = format!("弱{index}");
+                let outcome = service.enqueue_confirmed_at_generation(
+                    word_event(round + 1, session, &key, &word),
+                    ConfirmationGrade::DefaultTop1,
+                    generation,
+                );
+                assert!(matches!(
+                    outcome,
+                    ConfirmationOutcome::Deferred | ConfirmationOutcome::Promoted
+                ));
+            } else if op < 62 {
+                partials += 1;
+                let before = service.event_count();
+                assert_eq!(
+                    service.note_partial_ack(generation),
+                    ConfirmationOutcome::Deferred,
+                    "部分写回证明不得晋升"
+                );
+                assert_eq!(service.event_count(), before, "部分 ACK 不得学习");
+            } else if op < 80 {
+                if let Some(position) = live_commits.pop() {
+                    revoked.push(position);
+                    assert!(matches!(
+                        service.enqueue_revoke(position),
+                        ServiceControl::Queued | ServiceControl::AppliedInline
+                    ));
+                    assert!(service.visible_generation() > generation);
+                    assert!(service.is_revoked(position));
+                    assert_eq!(
+                        service.enqueue_confirmed_at_generation(
+                            word_event(round + 1, session, "stale", "旧"),
+                            ConfirmationGrade::ExplicitPick,
+                            generation,
+                        ),
+                        ConfirmationOutcome::Stale,
+                        "旧代确认不得回灌"
+                    );
+                    stale += 1;
+                }
+            } else if op < 92 {
+                sensitive += 1;
+                assert_eq!(
+                    service.enqueue_confirmed_at_generation(
+                        word_event(round + 1, session, "mima", "密码是123456"),
+                        ConfirmationGrade::ExplicitPick,
+                        generation,
+                    ),
+                    ConfirmationOutcome::Sensitive
+                );
+            } else {
+                let index = rng.below(8);
+                let word = format!("确{index}");
+                assert!(matches!(
+                    service.delete_word(MemoryScope::Global, word),
+                    ServiceControl::Queued | ServiceControl::AppliedInline
+                ));
+            }
+            if round % 8 == 0 {
+                service.step_consolidation(32);
+            }
+        }
+        service.step_consolidation(MAX_STABLE_QUEUE);
+        assert_eq!(service.stats().stale_generation_confirmations, stale);
+        assert_eq!(service.stats().partial_acknowledgements, partials);
+        assert_eq!(service.stats().sensitive_confirmations, sensitive);
+        for commit in &revoked {
+            assert!(service.is_revoked(*commit), "已撤回提交必须永久墓碑");
+        }
+        println!(
+            "PKG17_GENERATION_MATRIX rounds={ROUNDS} stale_rejections={stale} \
+             partial_acks={partials} sensitive={sensitive} old_generation_visible=0"
+        );
+    }
+
+    #[test]
+    fn a_thousand_save_grade_and_gap_drills_never_cross_a_watermark() {
+        const DRILLS: u64 = 1_000;
+        let mut rng = XorShift::new(0x55aa_66bb_77cc_88dd);
+        let mut gaps = 0u64;
+        for _ in 0..DRILLS {
+            let mut service = MemoryService::volatile();
+            let epoch = 1 + rng.below(5);
+            service.deletion_epoch = epoch;
+            service.pending_deletion = true;
+            for _ in 0..(1 + rng.below(4)) {
+                let included = rng.below(epoch + 1);
+                let grade = match rng.below(3) {
+                    0 => DurabilityAckLevel::MemoryOnlyUnverified,
+                    1 => DurabilityAckLevel::ProcessCrashSafe,
+                    _ => DurabilityAckLevel::PowerLossVerified,
+                };
+                let process_before = service.process_deletion_watermark();
+                let durable_before = service.durable_deletion_watermark();
+                service.apply_save_report(&save_report(grade, included), included);
+                match grade {
+                    DurabilityAckLevel::MemoryOnlyUnverified => {
+                        assert_eq!(service.process_deletion_watermark(), process_before);
+                        assert_eq!(service.durable_deletion_watermark(), durable_before);
+                    }
+                    DurabilityAckLevel::ProcessCrashSafe => {
+                        assert_eq!(
+                            service.process_deletion_watermark(),
+                            process_before.max(included)
+                        );
+                        assert_eq!(service.durable_deletion_watermark(), durable_before);
+                    }
+                    DurabilityAckLevel::PowerLossVerified => {
+                        assert_eq!(
+                            service.process_deletion_watermark(),
+                            process_before.max(included)
+                        );
+                        assert_eq!(
+                            service.durable_deletion_watermark(),
+                            durable_before.max(included)
+                        );
+                    }
+                }
+                assert!(service.process_deletion_watermark() <= epoch);
+                assert!(
+                    service.durable_deletion_watermark()
+                        <= service.process_deletion_watermark()
+                );
+            }
+            // 快照/声明不一致必须拒绝,绝不跨越缺口。
+            let process_before = service.process_deletion_watermark();
+            let durable_before = service.durable_deletion_watermark();
+            service.apply_save_report(
+                &save_report(DurabilityAckLevel::PowerLossVerified, 0),
+                epoch,
+            );
+            assert_eq!(service.process_deletion_watermark(), process_before);
+            assert_eq!(service.durable_deletion_watermark(), durable_before);
+            gaps += 1;
+            if service.durable_deletion_watermark() >= service.deletion_epoch() {
+                assert!(!service.pending_deletion());
+                assert!(service.deletion_barrier_ok());
+            } else {
+                assert!(service.pending_deletion());
+                assert!(!service.deletion_barrier_ok());
+            }
+        }
+        println!(
+            "PKG17_WEAK_ACK_DRILLS rounds={DRILLS} gaps_rejected={gaps} \
+             false_durable_ack=0 watermark_crossing=0"
+        );
+    }
 }

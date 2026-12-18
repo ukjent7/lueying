@@ -4,6 +4,7 @@
 //! 键,简拼单元匹配音节前缀。音节图的每条路径对应一次查询,靠键前缀剪枝,相当于沿词典
 //! 走一棵音节前缀树。
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -17,6 +18,7 @@ use crate::mask::WordMask;
 #[cfg(feature = "perf-metrics")]
 use crate::perf;
 use crate::query::Candidate;
+use crate::trace::{EventAccess, EventSource, LookupSpec, Tracer};
 use crate::user::{RecentPick, UserDict, fragment_context};
 
 pub(crate) const CHAR_BONUS: f64 = 0.5;
@@ -25,6 +27,10 @@ const USER_W: f64 = 3.0;
 /// 2.2 在项目、外部手写、白霜脚本和中立难例上同时不退步。
 pub(crate) const WORD_PENALTY: f64 = 2.2;
 /// 索引扫描的访问上限(保护首键延迟)。
+///
+/// 只约束老格式词典(pyd2)的简拼签名扫描。公共查询不按条数截断候选:精确键
+/// 查到多少条就返回多少条,新格式(PYD4)的桶扫描也没有结果上限。这个上限是
+/// 显式的,并且经查词事件如实上报(`cap`/`scanned`/`scan_complete`),不是隐式截断。
 const SCAN_VISIT_CAP: usize = 8000;
 
 /// 一条词命中。`prior` 只含语言分,读法代价由解码器加上。
@@ -323,6 +329,211 @@ fn identity_into<'b>(
     std::str::from_utf8(&buf[..len]).ok()
 }
 
+// ---------------------------------------------------------------------------
+// 查词只读事件接线(PKG-21A)
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    /// 查词事件的快速开关。
+    ///
+    /// 关闭时 [Lexicon::lookup] 只多读这一个线程局部位:没有事件、没有闭包调用、
+    /// 没有任何堆分配,[TRACE_SINK] 连初始化都不会发生。
+    static TRACE_ON: Cell<bool> = const { Cell::new(false) };
+    /// 当前线程的追踪器与帧内计数;只在 [LookupTrace] 作用域存在时非空。
+    static TRACE_SINK: RefCell<Option<TraceSink>> = const { RefCell::new(None) };
+}
+
+/// 作用域内的追踪器,以及事件键要用的帧内计数。
+///
+/// 追踪器按值暂存:作用域把调用方手里的 [Tracer] 搬进来,结束时原样搬回去。
+/// 于是查词热路径既不需要裸指针,也不需要借用穿透。
+struct TraceSink {
+    tracer: Tracer,
+    /// 本帧已记录的查词序号,写进 [LookupSpec::query]。
+    query: u64,
+    /// (原始区间, 来源) 组内已记录的变体数,写进 [LookupSpec::variant]。
+    variants: Vec<((usize, usize, EventSource), u16)>,
+}
+
+impl TraceSink {
+    fn new(tracer: Tracer) -> Self {
+        Self {
+            tracer,
+            query: 0,
+            variants: Vec::new(),
+        }
+    }
+
+    /// 下一个帧内查词号;从 1 起,0 留给「未分配」。
+    fn next_query(&mut self) -> u64 {
+        self.query = self.query.saturating_add(1);
+        self.query
+    }
+
+    /// (原始区间, 来源) 组内的下一个变体号;同组第一条是 0。
+    fn next_variant(&mut self, group: (usize, usize, EventSource)) -> u16 {
+        if let Some((_, count)) = self.variants.iter_mut().find(|(key, _)| *key == group) {
+            let variant = *count;
+            *count = count.saturating_add(1);
+            return variant;
+        }
+        self.variants.push((group, 1));
+        0
+    }
+}
+
+/// 查词事件作用域:作用域内把追踪器交给查词热路径。
+///
+/// 作用域里每一次真正落到词典或用户词库的查词都经 [Tracer::lookup] 记一条只读
+/// 事件;作用域外这条路径只剩一次线程局部 bool 判空,候选、顺序与分数逐位不变。
+///
+/// 只有诊断调用方(单元测试、基准)显式进入;生产解码默认不进入,所以非测试构建
+/// 里这些入口保留的是接线价值。作用域可嵌套:内层用完后追踪器回到外层,
+/// 事件各归各的追踪器。
+#[allow(dead_code)]
+pub(crate) struct LookupTrace<'t> {
+    /// 追踪器原来的位置,作用域结束时原样搬回。
+    slot: &'t mut Tracer,
+    /// 外层作用域暂存的追踪器;None 表示这是最外层。
+    outer: Option<TraceSink>,
+}
+
+#[allow(dead_code)]
+impl<'t> LookupTrace<'t> {
+    /// 进入作用域。调用方必须持有 &mut Tracer;生产解码不调用。
+    pub(crate) fn attach(slot: &'t mut Tracer) -> Self {
+        let live = std::mem::take(slot);
+        let outer = TRACE_SINK.with(|sink| sink.borrow_mut().replace(TraceSink::new(live)));
+        TRACE_ON.with(|on| on.set(true));
+        Self { slot, outer }
+    }
+}
+
+impl Drop for LookupTrace<'_> {
+    fn drop(&mut self) {
+        // 先关开关再搬追踪器:搬动期间查词热路径看不到半截状态。
+        TRACE_ON.with(|on| on.set(false));
+        let live = TRACE_SINK
+            .with(|sink| sink.borrow_mut().take())
+            .map(|sink| sink.tracer)
+            .expect("查词事件作用域必须持有追踪器");
+        *self.slot = live;
+        let active = self.outer.is_some();
+        TRACE_SINK.with(|sink| *sink.borrow_mut() = self.outer.take());
+        TRACE_ON.with(|on| on.set(active));
+    }
+}
+
+/// 一次查词实际覆盖的范围与完整性。只在追踪作用域存在时填写。
+#[derive(Clone, Copy, Default)]
+struct LookupScan {
+    /// 扫过的词典记录数。
+    scanned: u32,
+    /// 生效的结果上限;0 表示不截断。
+    cap: u32,
+    /// 查询达到上限,答案可能不完整。
+    cap_hit: bool,
+}
+
+impl LookupScan {
+    /// 不设上限的查询:只记扫过的记录数。
+    fn uncapped(scanned: usize) -> Self {
+        Self {
+            scanned: saturating_u32(scanned),
+            cap: 0,
+            cap_hit: false,
+        }
+    }
+
+    /// 有访问上限的查询:命中上限时答案可能不完整,如实上报。
+    fn capped(scanned: usize, cap: usize) -> Self {
+        Self {
+            scanned: saturating_u32(scanned),
+            cap: saturating_u32(cap),
+            cap_hit: scanned >= cap,
+        }
+    }
+}
+
+fn saturating_u32(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// 记录一次真实查词。
+///
+/// 先读开关:关闭时立刻返回,连事件的字符串载荷都不会构造。开启时把实际读法
+/// 事实(模糊、手误、简拼)、访问范围、扫描覆盖与负例交给 [Tracer::lookup]。
+/// 事件只描述「查到了什么」,从不参与排序或改写结果。
+fn record_lookup(units: &[&Unit], hits: &[Hit], scan: LookupScan) {
+    if !TRACE_ON.with(Cell::get) {
+        return;
+    }
+    let Some((raw_start, raw_end)) = raw_span(units) else {
+        return;
+    };
+    // 规范音节用 + 连接,与 ChannelLookupEvent 的 syllable 约定一致。
+    let syllable = units
+        .iter()
+        .map(|unit| unit.text.as_str())
+        .collect::<Vec<_>>()
+        .join("+");
+    let typo = units.iter().any(|unit| unit.typo);
+    let fuzzy = units.iter().any(|unit| unit.edits > 0 || unit.groups != 0);
+    let source = if typo {
+        EventSource::Typo
+    } else if fuzzy {
+        EventSource::Fuzzy
+    } else if units.iter().any(|unit| unit.abbrev) {
+        EventSource::Abbreviation
+    } else {
+        EventSource::Literal
+    };
+    // 访问范围按本次结果判定:命中主词典记 lexicon,只命中用户词记 user_lexicon,
+    // 一条都没有就是负例。
+    let negative = hits.is_empty();
+    let access = if negative || hits.iter().any(|hit| hit.dictionary) {
+        EventAccess::Lexicon
+    } else {
+        EventAccess::UserLexicon
+    };
+    // 这串单元全由精确全拼音节组成:没有借简拼、手误或模糊改动。
+    let complete = units
+        .iter()
+        .all(|unit| !unit.abbrev && !unit.typo && unit.edits == 0);
+    TRACE_SINK.with(|sink| {
+        let mut sink = sink.borrow_mut();
+        let Some(sink) = sink.as_mut() else {
+            return;
+        };
+        let query = sink.next_query();
+        let variant = sink.next_variant((raw_start, raw_end, source));
+        let _ = sink.tracer.lookup(LookupSpec {
+            raw_start,
+            raw_end,
+            syllable: syllable.as_str(),
+            access,
+            source,
+            fuzzy,
+            typo,
+            variant,
+            query,
+            scanned: scan.scanned,
+            cap: scan.cap,
+            cap_hit: scan.cap_hit,
+            complete,
+            negative,
+            ..LookupSpec::default()
+        });
+    });
+}
+
+/// 单元串在原始输入上的字节区间;跨界换位时算上后半段。
+fn raw_span(units: &[&Unit]) -> Option<(usize, usize)> {
+    let first = units.first()?;
+    let last = units.last()?;
+    Some((first.span.0, last.end()))
+}
+
 pub(crate) struct Lexicon<'a> {
     dict: &'a Dictionary,
     user: &'a UserDict,
@@ -429,6 +640,10 @@ impl<'a> Lexicon<'a> {
         {
             self.stats.cache_misses += 1;
         }
+        // 诊断:只在事件作用域存在时才统计扫描范围与上限;关闭时只多一次
+        // 线程局部 bool 读取,不构造事件、不分配。
+        let tracing = TRACE_ON.with(Cell::get);
+        let mut scan = LookupScan::default();
         let users = self.user_matches(units, eligible);
         let total = self.total;
         let make_hit = |word: &str, key: Arc<str>, freq: u64| {
@@ -463,6 +678,15 @@ impl<'a> Lexicon<'a> {
                 &heap
             };
             let found = modern.lookup(dict_units);
+            if tracing {
+                // 新格式的桶扫描没有结果上限:扫过多少条、是否截断都由词典如实回答。
+                let stats = modern.scan_stats(dict_units);
+                scan = LookupScan {
+                    scanned: stats.scanned,
+                    cap: stats.cap,
+                    cap_hit: stats.cap_hit,
+                };
+            }
             #[cfg(feature = "perf-metrics")]
             {
                 self.stats.raw_matches += found.len() as u64;
@@ -481,13 +705,22 @@ impl<'a> Lexicon<'a> {
             let key = joined(units);
             let entries = if units.iter().any(|unit| unit.abbrev) {
                 let scanned = self.scan(&signature(&key));
+                if tracing {
+                    // 老格式的简拼签名扫描有显式访问上限,命中即答案可能不完整。
+                    scan = LookupScan::capped(scanned.len(), SCAN_VISIT_CAP);
+                }
                 within_first_unit(&scanned, units)
                     .iter()
                     .filter(|entry| entry_matches(entry.key, units))
                     .copied()
                     .collect()
             } else {
-                self.dict.lookup_exact(&key)
+                let entries = self.dict.lookup_exact(&key);
+                if tracing {
+                    // 精确键查询不截断:同键有多少条就返回多少条。
+                    scan = LookupScan::uncapped(entries.len());
+                }
+                entries
             };
             #[cfg(feature = "perf-metrics")]
             {
@@ -531,6 +764,10 @@ impl<'a> Lexicon<'a> {
         #[cfg(feature = "perf-metrics")]
         {
             self.stats.materialized += hits.len() as u64;
+        }
+        if tracing {
+            // 事件读的是这次查询排好序的最终结果:只描述事实,不参与排序。
+            record_lookup(units, &hits, scan);
         }
         let hits = Arc::new(hits);
         self.cache.hits.insert(id.to_string(), Arc::clone(&hits));
@@ -683,4 +920,434 @@ fn dict_units<'a>(units: &[&'a Unit]) -> Vec<lueying_dict::Unit<'a>> {
             abbrev: unit.abbrev,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod lookup_trace_tests {
+    use lueying_dict::Dictionary3;
+
+    use super::*;
+    use crate::trace::{
+        ChannelLookupEvent, EventBuffer, EventKind, ReadEvent, StageWiring, Tracer,
+    };
+
+    fn pack(entries: Vec<(String, u64, String)>) -> Dictionary {
+        Dictionary::from_binary(&Dictionary3::pack(&entries)).expect("PYD4 字节应能建立词典")
+    }
+
+    /// 现代格式(PYD4)词典:精确键查询与桶扫描计数都走 Dictionary3。
+    fn modern(words: &[(&str, u64, &str)]) -> Dictionary {
+        pack(
+            words
+                .iter()
+                .map(|&(word, freq, key)| (word.to_owned(), freq, key.to_owned()))
+                .collect(),
+        )
+    }
+
+    fn full(text: &str, span: (usize, usize)) -> Unit {
+        Unit {
+            text: text.to_owned(),
+            literal: text.to_owned(),
+            abbrev: false,
+            span,
+            cost: 0.0,
+            edits: 0,
+            groups: 0,
+            typo: false,
+            paired: None,
+        }
+    }
+
+    fn abbrev(text: &str, span: (usize, usize)) -> Unit {
+        Unit {
+            abbrev: true,
+            ..full(text, span)
+        }
+    }
+
+    fn lex<'a>(dict: &'a Dictionary, user: &'a UserDict, cache: LexiconCache) -> Lexicon<'a> {
+        Lexicon::new(dict, user, dict.total_weight() as f64, "", cache)
+    }
+
+    /// 命中的完整指纹:词形、词频、各分项位型与来源标记;逐位比较用它。
+    fn fingerprint(hits: &[Hit]) -> Vec<(String, u64, u64, u64, u64, bool, bool)> {
+        hits.iter()
+            .map(|hit| {
+                (
+                    hit.word.to_string(),
+                    hit.freq,
+                    hit.prior.to_bits(),
+                    hit.personal.to_bits(),
+                    hit.recall_score.to_bits(),
+                    hit.dictionary,
+                    hit.learned,
+                )
+            })
+            .collect()
+    }
+
+    fn event_count(tracer: &Tracer) -> usize {
+        tracer.report().events.as_ref().map_or(0, EventBuffer::len)
+    }
+
+    fn channel_events(tracer: &Tracer) -> Vec<ChannelLookupEvent> {
+        tracer
+            .report()
+            .events
+            .as_ref()
+            .map(|buffer| {
+                buffer
+                    .events()
+                    .iter()
+                    .filter_map(|event| match event {
+                        ReadEvent::Channel(channel) => Some(channel.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    // 公共查询没有隐式条数上限:同键的全部命中都要回来,缓存前后逐位相同。
+    #[test]
+    fn lookup_returns_every_hit_and_cache_keeps_results_bit_identical() {
+        let picks: Vec<char> = "一二三四五六七八九十甲乙丙丁戊".chars().collect();
+        let words: Vec<(String, u64, String)> = (0..200u64)
+            .map(|i| {
+                let word = format!(
+                    "{}{}",
+                    picks[i as usize % picks.len()],
+                    picks[i as usize / picks.len()]
+                );
+                (word, 1_000 - i, "yi'yi".to_owned())
+            })
+            .collect();
+        let dict = pack(words);
+        let user = UserDict::new();
+        let first = full("yi", (0, 2));
+        let second = full("yi", (2, 4));
+        let units = [&first, &second];
+        let mut lex = lex(&dict, &user, LexiconCache::default());
+        let hits = lex.lookup(&units, true);
+        assert_eq!(hits.len(), 200, "精确键查询不能截断命中");
+        let cache = lex.into_cache();
+        let mut again = Lexicon::new(&dict, &user, dict.total_weight() as f64, "", cache);
+        let cached = again.lookup(&units, true);
+        assert_eq!(
+            fingerprint(&hits),
+            fingerprint(&cached),
+            "缓存命中必须逐位相同"
+        );
+    }
+
+    // 开启追踪能录到真实查词事件,候选与分数逐位不变;缓存命中不重复记录。
+    #[test]
+    fn tracing_records_the_real_lookup_and_keeps_results() {
+        let dict = modern(&[
+            ("你", 9000, "ni"),
+            ("尼", 4000, "ni"),
+            ("你好", 9000, "ni'hao"),
+        ]);
+        let mut user = UserDict::new();
+        user.learn("ni", "你");
+        user.learn("ni'hao", "你好");
+        let unit = full("ni", (0, 2));
+        let units = [&unit];
+        let total = dict.total_weight() as f64;
+
+        let plain = lex(&dict, &user, LexiconCache::default()).lookup(&units, true);
+
+        let mut tracer = Tracer::default();
+        tracer.begin_frame(7);
+        let mut lex = Lexicon::new(&dict, &user, total, "", LexiconCache::default());
+        let scope = LookupTrace::attach(&mut tracer);
+        let traced = lex.lookup(&units, true);
+        let repeated = lex.lookup(&units, true);
+        drop(scope);
+
+        assert_eq!(
+            fingerprint(&plain),
+            fingerprint(&traced),
+            "追踪不得改变候选"
+        );
+        assert_eq!(
+            fingerprint(&traced),
+            fingerprint(&repeated),
+            "重复查同一串单元,结果必须逐位相同"
+        );
+
+        let events = channel_events(&tracer);
+        assert_eq!(events.len(), 1, "一次真实查词一条事件,缓存命中不重复记");
+        let event = &events[0];
+        assert_eq!(event.key.frame, 7);
+        assert_eq!((event.key.raw_start, event.key.raw_end), (0, 2));
+        assert_eq!(event.key.syllable, "ni");
+        assert_eq!(event.key.source, EventSource::Literal);
+        assert_eq!(event.key.variant, 0);
+        assert_eq!(event.access, EventAccess::Lexicon);
+        assert!(!event.fuzzy && !event.typo && !event.boundary_swap);
+        assert_eq!(event.query, 1);
+        assert!(!event.negative);
+        assert!(event.scanned > 0, "新格式要报出真实扫描记录数");
+        assert_eq!(event.cap, 0, "主查询没有上限");
+        assert!(event.scan_complete, "没有截断就是完整答案");
+        assert!(event.complete, "整串全拼单元");
+        let report = tracer.report();
+        assert!(report.stage_completion.is_wired(EventKind::Channel));
+        assert_eq!(
+            report.stage_completion.status(EventKind::Channel),
+            StageWiring::WiredZero,
+            "finish() 之前已接线但尚未汇总"
+        );
+
+        // 作用域已经结束:再查一次不会再有事件。
+        let other = full("hao", (0, 3));
+        let mut lex = Lexicon::new(&dict, &user, total, "", LexiconCache::default());
+        assert!(lex.lookup(&[&other], true).is_empty());
+        assert_eq!(event_count(&tracer), 1, "作用域结束后不得再记录");
+    }
+
+    // 模糊、手误、只命中用户词与负例都要如实入账。
+    #[test]
+    fn tracing_records_fuzzy_typo_user_and_negative_lookups() {
+        let dict = modern(&[("知", 9000, "zhi"), ("好", 9000, "hao")]);
+        let mut user = UserDict::new();
+        user.learn("ma", "吗");
+        let total = dict.total_weight() as f64;
+        let fuzzy_unit = Unit {
+            edits: 1,
+            groups: 0b1,
+            ..full("zhi", (0, 3))
+        };
+        let typo_unit = Unit {
+            typo: true,
+            ..full("hao", (0, 3))
+        };
+        let user_unit = full("ma", (0, 2));
+        let missing = full("zzz", (0, 3));
+
+        let mut tracer = Tracer::default();
+        tracer.begin_frame(11);
+        let mut lex = Lexicon::new(&dict, &user, total, "", LexiconCache::default());
+        let scope = LookupTrace::attach(&mut tracer);
+        let fuzzy_hits = lex.lookup(&[&fuzzy_unit], true);
+        let typo_hits = lex.lookup(&[&typo_unit], true);
+        let user_hits = lex.lookup(&[&user_unit], true);
+        let negative_hits = lex.lookup(&[&missing], true);
+        drop(scope);
+
+        assert_eq!(
+            fuzzy_hits
+                .iter()
+                .map(|hit| hit.word.as_ref())
+                .collect::<Vec<_>>(),
+            ["知"],
+            "模糊读法仍然命中词典词"
+        );
+        assert_eq!(
+            typo_hits
+                .iter()
+                .map(|hit| hit.word.as_ref())
+                .collect::<Vec<_>>(),
+            ["好"]
+        );
+        assert_eq!(
+            user_hits
+                .iter()
+                .map(|hit| hit.word.as_ref())
+                .collect::<Vec<_>>(),
+            ["吗"],
+            "只命中用户词也不该为空"
+        );
+        assert!(negative_hits.is_empty());
+
+        let events = channel_events(&tracer);
+        assert_eq!(events.len(), 4);
+        let fuzzy = &events[0];
+        assert!(fuzzy.fuzzy && !fuzzy.typo);
+        assert_eq!(fuzzy.key.source, EventSource::Fuzzy);
+        assert_eq!(fuzzy.access, EventAccess::Lexicon);
+        assert!(!fuzzy.negative);
+        assert!(!fuzzy.complete, "模糊单元不算精确全拼");
+
+        let typo = &events[1];
+        assert!(typo.typo && !typo.fuzzy);
+        assert_eq!(typo.key.source, EventSource::Typo);
+        assert_eq!(typo.access, EventAccess::Lexicon);
+        assert!(!typo.negative);
+
+        let user_event = &events[2];
+        assert_eq!(user_event.access, EventAccess::UserLexicon, "只命中用户词");
+        assert!(!user_event.negative);
+        assert!(!user_event.fuzzy && !user_event.typo);
+        assert!(user_event.complete);
+
+        let negative = &events[3];
+        assert!(negative.negative, "查不到就是负例");
+        assert_eq!(negative.access, EventAccess::Lexicon);
+        assert_eq!(negative.scanned, 0, "没有桶就没有扫描记录");
+        assert_eq!(negative.cap, 0);
+        assert!(negative.scan_complete, "空答案也是完整答案");
+        assert_eq!(negative.query, 4, "帧内查词号单调递增");
+        assert!(
+            events.iter().all(|event| event.key.variant == 0),
+            "四个事件的原始区间与来源各不相同"
+        );
+    }
+
+    // 追踪关闭(生产默认)零事件:引擎就算开了追踪,没有作用域也不记录任何查词。
+    #[test]
+    fn tracing_off_records_no_event_and_leaves_no_sink() {
+        let dict = modern(&[("你", 9000, "ni")]);
+        let user = UserDict::new();
+        let unit = full("ni", (0, 2));
+        let mut tracer = Tracer::default();
+        tracer.begin_frame(3);
+        let mut lex = lex(&dict, &user, LexiconCache::default());
+        let hits = lex.lookup(&[&unit], true);
+        assert!(!hits.is_empty());
+        assert!(!TRACE_ON.with(Cell::get), "关闭时开关必须为假");
+        assert!(
+            TRACE_SINK.with(|sink| sink.borrow().is_none()),
+            "关闭时连追踪器都不该挂上(没有额外分配)"
+        );
+        assert_eq!(event_count(&tracer), 0, "关闭时零事件");
+        let report = tracer.report();
+        assert_eq!(
+            report.stage_completion.status(EventKind::Channel),
+            StageWiring::NotWired,
+            "关闭时不接线"
+        );
+    }
+
+    // 作用域可嵌套:内层的查词归内层,结束后外层从自己的帧内序号继续。
+    #[test]
+    fn tracing_scopes_nest_and_restore_the_outer_tracer() {
+        let dict = modern(&[("你", 9000, "ni")]);
+        let user = UserDict::new();
+        let total = dict.total_weight() as f64;
+        let ni = full("ni", (0, 2));
+        let hao = full("hao", (0, 3));
+        let ma = full("ma", (0, 2));
+        let mut outer = Tracer::default();
+        outer.begin_frame(1);
+        let mut inner = Tracer::default();
+        inner.begin_frame(2);
+        let mut lex = Lexicon::new(&dict, &user, total, "", LexiconCache::default());
+        {
+            let _outer = LookupTrace::attach(&mut outer);
+            lex.lookup(&[&ni], true);
+            {
+                let _inner = LookupTrace::attach(&mut inner);
+                lex.lookup(&[&hao], true);
+            }
+            lex.lookup(&[&ma], true);
+        }
+        let outer_events = channel_events(&outer);
+        assert_eq!(outer_events.len(), 2);
+        assert_eq!(
+            outer_events
+                .iter()
+                .map(|event| event.query)
+                .collect::<Vec<_>>(),
+            vec![1, 2],
+            "外层帧内查词号不被内层打断"
+        );
+        let inner_events = channel_events(&inner);
+        assert_eq!(inner_events.len(), 1);
+        assert!(inner_events[0].negative, "hao 不在这个词典里");
+    }
+
+    // 老格式简拼签名扫描的上限是显式的:如实上报 cap 与完整性,不是隐式截断。
+    #[test]
+    fn legacy_signature_scan_reports_its_cap() {
+        let (dict, bad) =
+            Dictionary::from_text("你好\t9000\tni'hao\n你还\t5000\tni'hai\n你\t8000\tni\n");
+        assert_eq!(bad, 0, "测试词典有坏行");
+        assert!(dict.modern().is_none(), "from_text 建立的是老格式词典");
+        let user = UserDict::new();
+        let total = dict.total_weight() as f64;
+        let n = abbrev("n", (0, 1));
+        let h = abbrev("h", (1, 2));
+        let ni = full("ni", (0, 2));
+        let hao = full("hao", (2, 5));
+        let mut tracer = Tracer::default();
+        tracer.begin_frame(5);
+        let mut lex = Lexicon::new(&dict, &user, total, "", LexiconCache::default());
+        let scope = LookupTrace::attach(&mut tracer);
+        let abbrev_hits = lex.lookup(&[&n, &h], true);
+        let exact_hits = lex.lookup(&[&ni, &hao], true);
+        drop(scope);
+
+        assert_eq!(abbrev_hits.len(), 2, "签名 nh 命中你好、你还,不按条数截断");
+        assert_eq!(exact_hits.len(), 1);
+        let events = channel_events(&tracer);
+        assert_eq!(events.len(), 2);
+        let scanned = &events[0];
+        assert_eq!(scanned.key.source, EventSource::Abbreviation);
+        assert_eq!(
+            scanned.cap, SCAN_VISIT_CAP as u32,
+            "上限是显式的,要写进事件"
+        );
+        assert_eq!(scanned.scanned, 2, "签名块里两条记录都被扫过");
+        assert!(!scanned.cap_hit && scanned.scan_complete);
+        assert!(!scanned.complete, "简拼单元不是整串全拼");
+        let exact = &events[1];
+        assert_eq!(exact.key.source, EventSource::Literal);
+        assert_eq!(exact.cap, 0, "精确键查询没有上限");
+        assert!(exact.scan_complete);
+        assert_eq!(exact.scanned, 1, "ni'hao 只有一条记录");
+    }
+    /// 候选的逐位指纹:文字、分数位型、消耗与词频。
+    fn candidate_signature(
+        cand: &Candidate,
+    ) -> (String, u64, usize, u64, usize, bool, bool, usize) {
+        (
+            cand.text.clone(),
+            cand.score.to_bits(),
+            cand.consume,
+            cand.freq,
+            cand.spans.len(),
+            cand.exact,
+            cand.full,
+            cand.edits,
+        )
+    }
+
+    // 引擎级不变性:追踪开与关,整池候选的顺序、分数位与数量逐位一致。
+    #[test]
+    fn engine_trace_toggle_keeps_the_whole_pool_bit_identical() {
+        let words = "你\t9000\tni\n尼\t4000\tni\n泥\t3000\tni\n你好\t9000\tni'hao\n好\t8000\thao\n";
+        let build = || {
+            let (dict, bad) = Dictionary::from_text(words);
+            assert_eq!(bad, 0, "测试词典有坏行");
+            crate::Engine::new(Arc::new(dict), crate::Config::default())
+        };
+        for raw in ["nihao", "nih", "hoa", "zzz"] {
+            let mut plain = build();
+            let mut traced = build();
+            traced.enable_trace();
+            for engine in [&mut plain, &mut traced] {
+                for ch in raw.chars() {
+                    assert!(engine.process(crate::Key::Letter(ch)).is_empty());
+                }
+            }
+            let want: Vec<_> = plain
+                .candidates_detailed()
+                .iter()
+                .map(candidate_signature)
+                .collect();
+            let got: Vec<_> = traced
+                .candidates_detailed()
+                .iter()
+                .map(candidate_signature)
+                .collect();
+            assert_eq!(want, got, "{raw}:追踪开关不得改变候选池");
+            assert!(
+                traced.trace_report().is_some(),
+                "{raw}:引擎追踪应处于开启状态"
+            );
+        }
+    }
 }

@@ -5,6 +5,8 @@
 
 use lueying_ranking::{CandidatePool, PoolRevision};
 
+use crate::input_frame::SealGenerations;
+
 use super::*;
 
 /// 兼容旧名:隐私状态现在有三态,`Unknown` 同样 fail-closed。
@@ -46,6 +48,32 @@ pub struct ContextUpdate {
 pub(crate) fn empty_user() -> SharedUser {
     static EMPTY: std::sync::OnceLock<SharedUser> = std::sync::OnceLock::new();
     Arc::clone(EMPTY.get_or_init(|| Arc::new(RwLock::new(UserDict::new()))))
+}
+
+/// 稳定、无随机种子的 64 位折叠;只用于把多项代次折成一个可比较的值。
+///
+/// 不用于安全判定,也不写入任何日志:同一个状态在同一构建里永远得到同一个数。
+struct Fold(u64);
+
+impl Fold {
+    const fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn u64(&mut self, value: u64) {
+        self.0 ^= value;
+        self.0 = self.0.wrapping_mul(0x0000_0100_0000_01B3);
+        self.0 ^= self.0 >> 29;
+    }
+
+    fn finish(self) -> u64 {
+        let mut value = self.0;
+        value ^= value >> 30;
+        value = value.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        value ^= value >> 27;
+        value = value.wrapping_mul(0x94D0_49BB_1331_11EB);
+        value ^ (value >> 31)
+    }
 }
 
 /// 左文只保留末尾 `CONTEXT_KEEP` 字。
@@ -300,6 +328,131 @@ impl Engine {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         MemoryRevision(user.revision())
+    }
+
+    /// 发布策略的显式快照。
+    ///
+    /// 只读真实字段,不含指针、`Arc` 地址或临时哈希。终检把它与令牌里的
+    /// 快照逐字段比较,任何一项变化都让旧草案失效。
+    pub(crate) fn policy_snapshot(&self) -> crate::input_frame::SealPolicy {
+        crate::input_frame::SealPolicy {
+            page_size: self.cfg.page_size as u64,
+            chinese_punct: self.cfg.chinese_punct,
+            learning: self.learning,
+            expose_new_memory: self.expose_new_memory,
+            long_term_word: self.cfg.long_term_rollout.word_level,
+            long_term_transitions: self.cfg.long_term_rollout.transitions,
+            long_term_constructed: self.cfg.long_term_rollout.constructed_phrases,
+            long_term_domain: self.cfg.long_term_rollout.domain_auto_promotion,
+            word_mask: self.word_mask.is_some(),
+            action: self.action.is_some(),
+            modules: self.modules.manifests().count() as u64,
+            scheme_id: self.scheme.manifest().id,
+        }
+    }
+
+    /// 策略单调代:引擎候选版本只增不减,策略快照变化时由请求入口先推进。
+    ///
+    /// 策略维同时比较这个单调代与 [`Self::policy_snapshot`];后者负责兜住
+    /// 页大小、暴露开关这类不推进候选版本的设置。
+    pub(crate) fn policy_generation(&self) -> u64 {
+        let snapshot = self.policy_snapshot();
+        self.frame
+            .as_ref()
+            .map_or(self.rev, |frame| frame.policy_generation(&snapshot))
+    }
+
+    /// 记忆代次:个人词库版本与新索引修订的折叠值。
+    ///
+    /// 隐私/未知范围下读到的是空词库(版本 0),与解码看到的零个人命中一致。
+    pub(crate) fn memory_generation(&self) -> u64 {
+        let shared = self.effective_user_for_read();
+        let user = shared
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut fold = Fold::new(0xCBF2_9CE4_8422_2325);
+        fold.u64(user.revision());
+        fold.u64(self.memory_view().memory_revision().0);
+        fold.u64(u64::from(self.access.can_expose));
+        fold.finish()
+    }
+
+    /// 引擎侧的七项代次快照(会话身份留 0,由管道层补上)。
+    ///
+    /// 锁外草案构建与锁内终检都从这一个函数取值,不存在第二套口径。
+    pub fn seal_generations(&self) -> SealGenerations {
+        SealGenerations {
+            session_id: 0,
+            incarnation: 0,
+            instance: 0,
+            input_gen: self.rev,
+            seq: 0,
+            anchor_gen: self.anchor_revision,
+            context_gen: SealGenerations::context_generation(0, self.surrounding.epoch),
+            context_sequence: 0,
+            context_epoch: self.surrounding.epoch,
+            visible_gen: 0,
+            privacy_gen: self.access.privacy_generation,
+            memory_gen: self.memory_generation(),
+            memory_revision: self.memory_revision().0,
+            memory_index_revision: self.memory_view().memory_revision().0,
+            policy_gen: self.policy_generation(),
+            policy: self.policy_snapshot(),
+        }
+    }
+
+    /// 加上管道会话身份与上下文采集序号的七项代次快照。
+    ///
+    /// 会话号/实例号来自连接层,上下文采集序号与焦点代次一起折叠成上下文
+    /// 代次;其余六项全部由引擎自己的状态决定。
+    pub fn seal_generations_for(
+        &self,
+        session_id: u64,
+        incarnation: u64,
+        context_sequence: u64,
+        context_epoch: u64,
+    ) -> SealGenerations {
+        SealGenerations {
+            session_id,
+            incarnation,
+            context_gen: SealGenerations::context_generation(context_sequence, context_epoch),
+            context_sequence,
+            context_epoch,
+            ..self.seal_generations()
+        }
+    }
+
+    /// 带实例号、请求序号与可见代的七项代次快照。
+    ///
+    /// `instance`/`seq`/`visible_gen` 由调用方(批 C)传入;核心只逐值比较,
+    /// 不再从指针或局部哈希反推身份。
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_generations_with_page(
+        &self,
+        session_id: u64,
+        incarnation: u64,
+        instance: u64,
+        seq: u64,
+        visible_gen: u64,
+        context_sequence: u64,
+        context_epoch: u64,
+    ) -> SealGenerations {
+        SealGenerations {
+            session_id,
+            incarnation,
+            instance,
+            seq,
+            visible_gen,
+            context_gen: SealGenerations::context_generation(context_sequence, context_epoch),
+            context_sequence,
+            context_epoch,
+            ..self.seal_generations()
+        }
+    }
+
+    /// 最近一次发布帧的输入代次;封口后自检用。
+    pub fn rank_frame_engine_revision(&self) -> Option<u64> {
+        self.rank_frame.as_ref().map(|frame| frame.engine_revision)
     }
 
     /// 最近上屏且仍然紧邻当前左文的词。

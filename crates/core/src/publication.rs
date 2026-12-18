@@ -130,6 +130,16 @@ impl PendingRankingFrame {
         }
     }
 
+    /// 交出底层共享载荷。之后任何 `data_mut` 都只会在写时复制,不再触及这里。
+    pub(crate) fn into_shared(self) -> Arc<PendingRankingFrameData> {
+        self.data
+    }
+
+    /// 从一份共享载荷重建句柄(只加一个 `Arc`)。
+    pub(crate) fn from_shared(data: Arc<PendingRankingFrameData>) -> Self {
+        Self { data }
+    }
+
     /// 当前还有几个句柄指向同一份载荷(只读诊断)。
     pub fn handle_count(&self) -> usize {
         Arc::strong_count(&self.data)
@@ -145,6 +155,14 @@ impl PendingRankingFrame {
     /// 原始召回候选条数。大于等于随后发布的条数。
     pub fn len(&self) -> usize {
         self.pool.len()
+    }
+
+    /// 冻结成完全脱离活引擎的 [`crate::input_frame::FrozenInput`]。
+    pub fn freeze_for_seal(
+        &self,
+        token: crate::input_frame::SealContextToken,
+    ) -> crate::input_frame::FrozenInput {
+        crate::input_frame::FrozenInput::freeze(self.clone(), token)
     }
 
     /// 发布名单为空时的音节切分回退。诊断只读。
@@ -182,18 +200,9 @@ impl PendingRankingFrame {
                 bytes += string_bytes(word);
             }
             bytes += candidate.spans.len() * std::mem::size_of::<(usize, usize)>();
-            bytes += candidate
-                .hint
-                .as_deref()
-                .map_or(0, string_bytes);
-            bytes += candidate
-                .learn_key
-                .as_deref()
-                .map_or(0, string_bytes);
-            bytes += candidate
-                .learn_text
-                .as_deref()
-                .map_or(0, string_bytes);
+            bytes += candidate.hint.as_deref().map_or(0, string_bytes);
+            bytes += candidate.learn_key.as_deref().map_or(0, string_bytes);
+            bytes += candidate.learn_text.as_deref().map_or(0, string_bytes);
             bytes += candidate.action.as_deref().map_or(0, string_bytes);
             bytes
         }
@@ -643,8 +652,7 @@ mod tests {
 
         // 每次取帧只加一个句柄,载荷地址不变;未发布前取帧不会重新解码。
         let data: *const PendingRankingFrameData = &*frame;
-        let clones: Vec<PendingRankingFrame> =
-            (0..4).map(|_| frame.clone()).collect();
+        let clones: Vec<PendingRankingFrame> = (0..4).map(|_| frame.clone()).collect();
         assert_eq!(frame.handle_count(), 5, "5 个句柄指向同一份载荷");
         for clone in &clones {
             assert!(std::ptr::eq(&**clone, data), "clone 不得复制载荷");
@@ -752,4 +760,1483 @@ mod tests {
         assert!(!engine.finalize_recompute(frame, None));
         assert_eq!(signature(&engine), before);
     }
+}
+
+/// Codex §2.12 封口专项:不可变基础页 + 锁外草案 + 锁内终检换页。
+///
+/// 这里的 10 万轮确定性交错不依赖线程调度:每一轮从固定种子展开「草案是否
+/// 就绪 / 等锁多久 / 哪一项代次漂移 / 新键是否已经接管 / 是否重复封口 /
+/// 草案是否 panic」,再用一个可注入时钟模拟「锁内取时」。全部轮次共用同一
+/// 把封口槽,输入代次逐轮唯一,因此判重状态不会跨轮串味。
+#[cfg(test)]
+mod seal_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use lueying_ranking::{CompletionStatus, ModelEvidence, RankFusion, ScoreBatch};
+
+    use super::*;
+    use crate::input_frame::{
+        CancelToken, DraftAbort, EnhancedPageDraft, ImmutableBasePage, MaterializedPage,
+        PageSealStamp, SealAudit, SealContextToken, SealDrift, SealFallback, SealGenerations,
+        SealPolicy, SealSlot, SealSwap, SealTarget, SealVerdict,
+    };
+    use crate::{Config, Engine, Key};
+    use lueying_dict::Dictionary;
+
+    /// 确定性伪随机:固定种子、固定序列,任何机器上都跑同样的 10 万轮。
+    fn next(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(0x5851_F42D_4C95_7F2D)
+            .wrapping_add(0x1405_7B7E_F767_814F);
+        *state ^ (*state >> 33)
+    }
+
+    /// 三个候选的小引擎:足够走到唯一发布器,又不引入资产依赖。
+    fn fixture() -> Engine {
+        let (dict, bad) = Dictionary::from_text("你\t1000\tni\n尼\t100\tni\n拟\t10\tni\n");
+        assert_eq!(bad, 0);
+        let mut engine = Engine::new(Arc::new(dict), Config::default());
+        for ch in "ni".chars() {
+            assert!(engine.process(Key::Letter(ch)).is_empty());
+        }
+        engine
+    }
+
+    /// 一次 `ni` 组合的发布前帧;10 万轮共用一份载荷(只加 `Arc`)。
+    fn fixture_frame() -> PendingRankingFrame {
+        let mut engine = fixture();
+        engine.prepare_ranking_frame().expect("fixture 有组合")
+    }
+
+    /// 空草案页:交错测试只关心令牌与换页动作,不关心候选正文。
+    fn blank_page(frame: &PendingRankingFrame, token: SealContextToken) -> MaterializedPage {
+        let mut candidate = Candidate::whole(2, "你".to_string(), 1.0);
+        candidate.words = vec!["你".to_string()];
+        MaterializedPage {
+            token,
+            pipeline: FramePipeline::Publisher,
+            candidates: vec![candidate],
+            hidden: Vec::new(),
+            hidden_reasons: Vec::new(),
+            frame: frame.clone(),
+            segment_spans: None,
+            trace: None,
+            installed_frame: Some(frame.input_frame.clone().with_seal(PageSealStamp {
+                token,
+                enhanced: true,
+            })),
+            aux: None,
+            enhanced: true,
+        }
+    }
+
+    /// 模拟的可见页与事务槽:换页动作在这里留下可核对的痕迹。
+    struct HookPage {
+        visible: Option<(u64, bool)>,
+        swaps: u64,
+        base_seals: u64,
+        base_failures: u64,
+        pending: bool,
+    }
+
+    impl HookPage {
+        fn new(input_gen: u64, pending: bool) -> Self {
+            Self {
+                visible: Some((input_gen, false)),
+                swaps: 0,
+                base_seals: 0,
+                base_failures: 0,
+                pending,
+            }
+        }
+
+        fn target(&mut self, live: SealGenerations) -> MockTarget<'_> {
+            MockTarget {
+                page: self,
+                live,
+                gate_closed: false,
+            }
+        }
+
+        /// 门禁关闭的目标:用来证明「本键有效但这一页不该上」会改封基础页。
+        fn gated(&mut self, live: SealGenerations) -> MockTarget<'_> {
+            MockTarget {
+                page: self,
+                live,
+                gate_closed: true,
+            }
+        }
+    }
+
+    struct MockTarget<'a> {
+        page: &'a mut HookPage,
+        live: SealGenerations,
+        /// 门禁拒绝:本键仍有效,只是这一页不该上。
+        gate_closed: bool,
+    }
+
+    impl SealTarget for MockTarget<'_> {
+        fn live(&self) -> SealGenerations {
+            self.live
+        }
+
+        fn swap_enhanced(&mut self, page: MaterializedPage) -> SealSwap {
+            // 事务槽已经不是这个键的 Pending:一个字节都不许落地。
+            if !self.page.pending {
+                return SealSwap::NotPending;
+            }
+            let generation = page.token().generations().input_gen;
+            if self.gate_closed || generation != self.live.input_gen {
+                return SealSwap::Rejected;
+            }
+            self.page.visible = Some((generation, true));
+            self.page.swaps = self.page.swaps.saturating_add(1);
+            self.page.pending = false;
+            SealSwap::Applied
+        }
+
+        fn seal_base(&mut self) -> bool {
+            // 事务槽已经不是这个键的 Pending:封不上,只记一次失败尝试。
+            if !self.page.pending {
+                self.page.base_failures = self.page.base_failures.saturating_add(1);
+                return false;
+            }
+            self.page.base_seals = self.page.base_seals.saturating_add(1);
+            self.page.pending = false;
+            true
+        }
+
+        fn visible_page(&self) -> Option<(u64, bool)> {
+            self.page.visible
+        }
+    }
+
+    /// 在独立窗口里静音 panic 输出。
+    ///
+    /// **不能**用 RAII 在 `Drop` 里恢复 hook:恢复本身在 unwind 中调用
+    /// `panic::set_hook` 会触发 non-unwinding panic 并 abort 整个测试进程。
+    /// 这里只在 `catch_unwind` 已经回收完之后立刻恢复。
+    struct MutePanics(Option<Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>>);
+
+    impl MutePanics {
+        fn new() -> Self {
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(|_| {}));
+            Self(Some(previous))
+        }
+
+        fn restore(self) {
+            std::panic::set_hook(self.0.expect("恢复之前的 panic hook"));
+        }
+    }
+
+    const ROUNDS: u64 = 100_000;
+
+    /// 10 万轮确定性交错:迟到、慢锁、代次漂移、新键接管、重复封口与 panic
+    /// 全部覆盖;只有四条同时成立才允许换增强页,硬指标恒为 0。
+    #[test]
+    fn one_hundred_thousand_interleavings_never_break_the_seal() {
+        let frame = fixture_frame();
+        let slot = SealSlot::new();
+        let epoch = Instant::now();
+        let mut rng = 0x2026_1216_0BAD_F00Du64;
+
+        let mut enhanced_rounds = 0u64;
+        let mut late_rounds = 0u64;
+        let mut drift_rounds = 0u64;
+        let mut panic_rounds = 0u64;
+        let mut late_draft_rounds = 0u64;
+        let mut late_base_rounds = 0u64;
+        let mut cancelled_rounds = 0u64;
+        let mut taken_rounds = 0u64;
+        let mut base_rounds = 0u64;
+        let mut duplicate_rounds = 0u64;
+
+        for round in 0..ROUNDS {
+            let bits = next(&mut rng);
+            let have_draft = bits & 1 != 0;
+            // 0 = 无漂移;1..=7 = 七项之一;8 = 会话实例。
+            let drift_index = ((bits >> 1) % 9) as u8;
+            let late = (bits >> 5) & 1 != 0;
+            let taken = (bits >> 6) & 1 != 0;
+            let duplicate = (bits >> 7) & 1 != 0;
+            let panic = (bits >> 8) % 8 == 0;
+            let wait_us = (bits >> 12) % 1_500;
+
+            // 每一轮的输入代次唯一:同一个封口槽也不会把两轮判成「重复封口」。
+            let input_gen = 1_000_003 + round;
+            let base_generations = SealGenerations {
+                session_id: 7,
+                incarnation: 3,
+                input_gen,
+                anchor_gen: 11,
+                context_gen: 13,
+                privacy_gen: 17,
+                memory_gen: 19,
+                policy_gen: 23,
+                ..SealGenerations::default()
+            };
+            let deadline = epoch + Duration::from_micros(12_000);
+            let mut live = base_generations;
+            match drift_index {
+                1 => live.session_id = live.session_id.wrapping_add(1),
+                2 => live.incarnation = live.incarnation.wrapping_add(1),
+                3 => live.input_gen = live.input_gen.wrapping_add(1),
+                4 => live.anchor_gen = live.anchor_gen.wrapping_add(1),
+                5 => live.context_gen = live.context_gen.wrapping_add(1),
+                6 => live.privacy_gen = live.privacy_gen.wrapping_add(1),
+                7 => live.memory_gen = live.memory_gen.wrapping_add(1),
+                8 => live.policy_gen = live.policy_gen.wrapping_add(1),
+                _ => {}
+            }
+            let token = SealContextToken::new(base_generations, deadline);
+            // 评分按时返回:草案在截止线还剩 2ms 时就绪;之后等锁 `wait_us`,
+            // `late` 再把等锁时间推过截止线。锁内取到的就是这个时刻。
+            let ready_at = deadline - Duration::from_micros(2_000);
+            let entered_at = ready_at
+                + Duration::from_micros(wait_us)
+                + if late {
+                    Duration::from_micros(5_000)
+                } else {
+                    Duration::ZERO
+                };
+            let clock = || entered_at;
+
+            let mut page = HookPage::new(input_gen, !taken);
+            // 新键出发:上一轮令牌立刻置位,本轮拿到一把新的。
+            let cancel = slot.begin_request();
+            let cancelled = round % 7 == 0;
+            if cancelled {
+                cancel.cancel();
+            }
+            if cancelled {
+                cancelled_rounds += 1;
+            }
+            if late {
+                late_rounds += 1;
+            }
+            if drift_index != 0 {
+                drift_rounds += 1;
+            }
+            if taken {
+                taken_rounds += 1;
+            }
+            if !have_draft {
+                base_rounds += 1;
+            }
+
+            if late && have_draft && !panic && !cancelled {
+                late_draft_rounds += 1;
+            }
+            let verdict = if have_draft && panic {
+                panic_rounds += 1;
+                // 锁外草案构建 panic:引擎与基础页这条路径上没有任何写入,
+                // 恢复后照实核对活代次,再安全回落基础页。
+                let before = page.visible;
+                let mute = MutePanics::new();
+                let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || -> EnhancedPageDraft {
+                        // 草案半成品在 panic 前已经拼好:目标就是证明它不会
+                        // 碰到引擎/基础页,也不会留在任何可命中的中间态。
+                        let _half = blank_page(&frame, token);
+                        panic!("注入:锁外草案构造中 panic");
+                    },
+                ));
+                // unwind 已经回收,此刻恢复 hook 不会触发 non-unwinding panic。
+                mute.restore();
+                assert!(poisoned.is_err(), "round {round}: 注入的 panic 必须被捕获");
+                let intact = page.visible == before && page.swaps == 0;
+                slot.note_draft_panic(intact);
+                let mut target = page.target(live);
+                slot.seal_base_with(token, SealFallback::DraftPanicked, clock, &mut target)
+            } else if !have_draft {
+                let mut target = page.target(live);
+                slot.seal_base(token, clock, &mut target)
+            } else if let Err(abort) = if cancelled {
+                Err(DraftAbort::Cancelled)
+            } else {
+                Ok(EnhancedPageDraft::new(blank_page(&frame, token)))
+            } {
+                let mut target = page.target(live);
+                slot.seal_base_with(token, SealFallback::Cancelled, clock, &mut target)
+                    .tap(|_| assert_eq!(abort, DraftAbort::Cancelled))
+            } else {
+                let draft = EnhancedPageDraft::new(blank_page(&frame, token));
+                let mut target = page.target(live);
+                let first = slot.seal_enhanced(draft, clock, &mut target);
+                // 只有第一次真的封上了(增强或基础),第二次才应被判重拒绝;
+                // 第一次都被抛弃的轮次里,槽还没有为本帧封过,不存在「重复封口」。
+                let sealed_once =
+                    !matches!(first, SealVerdict::Abandoned(_) | SealVerdict::Duplicate);
+                if duplicate && sealed_once {
+                    // 同一帧的第二次尝试:锁内判重直接拒,页面一个字节都不动。
+                    duplicate_rounds += 1;
+                    let before = page.visible;
+                    let again = EnhancedPageDraft::new(blank_page(&frame, token));
+                    let mut target = page.target(live);
+                    let second = slot.seal_enhanced(again, clock, &mut target);
+                    assert_eq!(
+                        second,
+                        SealVerdict::Duplicate,
+                        "round {round}: 二次封口必须被拒,实际 {second:?}"
+                    );
+                    assert_eq!(page.visible, before, "round {round}: 重复封口改动了可见页");
+                }
+                first
+            };
+
+            // ---- 独立于实现的判定 ----
+            let admissible =
+                have_draft && !panic && !cancelled && !late && drift_index == 0 && !taken;
+            if admissible {
+                enhanced_rounds += 1;
+            }
+            assert_eq!(
+                verdict.enhanced(),
+                admissible,
+                "round {round}: verdict={verdict:?} bits={bits:#x}"
+            );
+            assert_eq!(
+                page.visible,
+                Some((input_gen, admissible)),
+                "round {round}: 可见页与判定不一致"
+            );
+            assert!(page.swaps <= 1, "round {round}: 迟改/双封");
+            assert_eq!(
+                page.swaps,
+                u64::from(admissible),
+                "round {round}: 换页次数必须恰好等于允许次数"
+            );
+            if !admissible {
+                assert_eq!(
+                    page.visible,
+                    Some((input_gen, false)),
+                    "round {round}: 非增强轮改了可见页"
+                );
+                assert!(
+                    page.base_seals <= 1,
+                    "round {round}: 基础页被重复封口 {} 次",
+                    page.base_seals
+                );
+            }
+            if late && page.base_seals == 1 {
+                late_base_rounds += 1;
+            }
+            match verdict {
+                SealVerdict::Enhanced => {
+                    assert_eq!(page.base_seals, 0, "round {round}: 增强轮不得再封基础页");
+                }
+                SealVerdict::Base(reason) | SealVerdict::BaseOverDeadline(reason) => {
+                    assert_eq!(page.base_seals, 1, "round {round}: {reason:?}");
+                }
+                SealVerdict::Abandoned(reason) => {
+                    assert_eq!(page.base_seals, 0, "round {round}: {reason:?}");
+                }
+                SealVerdict::Duplicate => {}
+            }
+        }
+
+        // 场景覆盖:每一类都必须真的发生过,不能用大量跳过凑满 10 万轮。
+        assert!(enhanced_rounds > 1_000, "enhanced={enhanced_rounds}");
+        assert!(late_rounds > 1_000, "late={late_rounds}");
+        assert!(drift_rounds > 1_000, "drift={drift_rounds}");
+        assert!(panic_rounds > 500, "panic={panic_rounds}");
+        assert!(cancelled_rounds > 1_000, "cancelled={cancelled_rounds}");
+        assert!(taken_rounds > 1_000, "taken={taken_rounds}");
+        assert!(base_rounds > 1_000, "base={base_rounds}");
+        assert!(duplicate_rounds > 100, "duplicate={duplicate_rounds}");
+
+        let audit = slot.audit();
+        assert_eq!(audit.attempts, ROUNDS + duplicate_rounds);
+        assert_eq!(audit.sealed_enhanced, enhanced_rounds);
+        assert!(
+            audit.late_after_deadline >= late_draft_rounds,
+            "late_after_deadline={} < {late_draft_rounds}",
+            audit.late_after_deadline
+        );
+        assert!(
+            audit.base_over_deadline >= late_base_rounds,
+            "base_over_deadline={} < {late_base_rounds}",
+            audit.base_over_deadline
+        );
+        assert!(audit.draft_panicked >= panic_rounds);
+        assert!(audit.rejected_duplicate >= duplicate_rounds);
+        // 四项硬指标:迟改、陈旧落地、重复提交、panic 半截写入全为 0。
+        assert!(audit.is_clean(), "封口硬指标不为 0: {audit:?}");
+        assert_eq!(audit.late_reorder, 0);
+        assert_eq!(audit.stale_apply, 0);
+        assert_eq!(audit.duplicate_commit, 0);
+        assert_eq!(audit.partial_mutation_on_panic, 0);
+        // 只在显式 `--nocapture` 时打印:报告据此引用真实计数。
+        eprintln!(
+            "PKG19 seal interleavings: rounds={ROUNDS} enhanced={enhanced_rounds} \
+             late={late_rounds} late_draft={late_draft_rounds} drift={drift_rounds} \
+             panic={panic_rounds} cancelled={cancelled_rounds} taken={taken_rounds} \
+             base={base_rounds} duplicate={duplicate_rounds} \
+             sealed_base={} base_over_deadline={} audit_clean={}",
+            audit.sealed_base,
+            audit.base_over_deadline,
+            audit.is_clean()
+        );
+    }
+
+    /// 把「评分按时返回、但等锁越线」与「基础页自己越线」分开断言。
+    #[test]
+    fn a_reply_that_missed_the_lock_seals_base_and_records_the_timeout() {
+        let frame = fixture_frame();
+        let slot = SealSlot::new();
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(12);
+        let generations = SealGenerations {
+            session_id: 1,
+            incarnation: 1,
+            input_gen: frame.engine_revision,
+            anchor_gen: 2,
+            context_gen: 3,
+            privacy_gen: 4,
+            memory_gen: 5,
+            policy_gen: 6,
+            ..SealGenerations::default()
+        };
+        let token = SealContextToken::new(generations, deadline);
+        let mut page = HookPage::new(generations.input_gen, true);
+        // 评分在截止前 1ms 就回来了(草案已就绪),但等到锁时已经越线 1µs。
+        let after_deadline = deadline + Duration::from_micros(1);
+        let draft = EnhancedPageDraft::new(blank_page(&frame, token));
+        let mut target = page.target(generations);
+        let verdict = slot.seal_enhanced(draft, || after_deadline, &mut target);
+        assert_eq!(
+            verdict,
+            SealVerdict::BaseOverDeadline(SealFallback::DeadlineCrossed),
+            "越线只能封基础页"
+        );
+        assert_eq!(page.visible, Some((generations.input_gen, false)));
+        assert_eq!(page.swaps, 0, "迟改必须为 0");
+        assert_eq!(page.base_seals, 1);
+        let audit = slot.audit();
+        assert_eq!(audit.late_after_deadline, 1);
+        assert_eq!(audit.base_over_deadline, 1);
+        assert_eq!(audit.sealed_enhanced, 0);
+        assert_eq!(audit.late_reorder, 0);
+        assert!(audit.is_clean(), "{audit:?}");
+    }
+
+    /// 七项代次逐项漂移都必须拒换页;会话/输入之外仍然封同一帧的基础页。
+    #[test]
+    fn every_generation_drift_refuses_the_page_and_keeps_the_base_safe() {
+        let frame = fixture_frame();
+        let now = Instant::now();
+        let cases = [
+            (SealDrift::Session, 1u8),
+            (SealDrift::Input, 2),
+            (SealDrift::Anchor, 3),
+            (SealDrift::Context, 4),
+            (SealDrift::Privacy, 5),
+            (SealDrift::Memory, 6),
+            (SealDrift::Policy, 7),
+        ];
+        for (expected, which) in cases {
+            let slot = SealSlot::new();
+            let generations = SealGenerations {
+                session_id: 9,
+                incarnation: 2,
+                input_gen: frame.engine_revision,
+                anchor_gen: 30,
+                context_gen: 40,
+                privacy_gen: 50,
+                memory_gen: 60,
+                policy_gen: 70,
+                ..SealGenerations::default()
+            };
+            let token = SealContextToken::new(generations, now + Duration::from_secs(1));
+            let mut live = generations;
+            match which {
+                1 => live.session_id += 1,
+                2 => live.input_gen += 1,
+                3 => live.anchor_gen += 1,
+                4 => live.context_gen += 1,
+                5 => live.privacy_gen += 1,
+                6 => live.memory_gen += 1,
+                _ => live.policy_gen += 1,
+            }
+            let mut page = HookPage::new(generations.input_gen, true);
+            let draft = EnhancedPageDraft::new(blank_page(&frame, token));
+            let mut target = page.target(live);
+            let verdict = slot.seal_enhanced(draft, || now, &mut target);
+            assert_eq!(
+                verdict,
+                if expected.replaces_input() {
+                    SealVerdict::Abandoned(SealFallback::Drift(expected))
+                } else {
+                    SealVerdict::Base(SealFallback::Drift(expected))
+                },
+                "{expected:?}"
+            );
+            assert_eq!(page.swaps, 0, "{expected:?}: 陈旧页不得落地");
+            assert_eq!(page.visible, Some((generations.input_gen, false)));
+            let audit = slot.audit();
+            assert_eq!(audit.stale_apply, 0);
+            assert_eq!(audit.late_reorder, 0);
+            assert_eq!(audit.rejected_stale, 1, "{expected:?}");
+        }
+    }
+
+    /// 隐私代与记忆代在草案构建之后变化:必须拒换页,零陈旧提交。
+    #[test]
+    fn a_privacy_or_memory_drift_after_the_draft_is_built_still_refuses() {
+        let mut engine = fixture();
+        let frame = engine.prepare_ranking_frame().expect("有组合");
+        let batch = uniform_batch(&frame);
+        let now = Instant::now();
+        for bump in [0u8, 1] {
+            let token = SealContextToken::new(
+                engine.seal_generations_for(1, 1, 0, 0),
+                now + Duration::from_secs(1),
+            );
+            let base = ImmutableBasePage::freeze(frame.clone(), token);
+            let draft = engine
+                .build_enhanced_draft(
+                    &base,
+                    Some(&batch),
+                    &RankFusion::default(),
+                    &CancelToken::new(),
+                )
+                .expect("草案可构建");
+            let mut live = engine.seal_generations_for(1, 1, 0, 0);
+            if bump == 0 {
+                live.privacy_gen = live.privacy_gen.wrapping_add(1);
+            } else {
+                live.memory_gen = live.memory_gen.wrapping_add(1);
+            }
+            let slot = SealSlot::new();
+            let mut target = EngineTarget::new(&mut engine, live);
+            let verdict = slot.seal_enhanced(draft, || now, &mut target);
+            assert_eq!(
+                verdict,
+                SealVerdict::Base(SealFallback::Drift(if bump == 0 {
+                    SealDrift::Privacy
+                } else {
+                    SealDrift::Memory
+                }))
+            );
+            assert!(!target.swapped, "漂移后不得换页");
+            assert!(slot.audit().is_clean());
+        }
+    }
+
+    /// 新键在草案飞行途中接管事务槽:旧草案整份丢弃,一个字节都不落地。
+    #[test]
+    fn a_new_key_that_took_the_slot_abandons_the_draft() {
+        let frame = fixture_frame();
+        let slot = SealSlot::new();
+        let now = Instant::now();
+        let generations = SealGenerations {
+            session_id: 3,
+            incarnation: 1,
+            input_gen: frame.engine_revision,
+            anchor_gen: 1,
+            context_gen: 1,
+            privacy_gen: 1,
+            memory_gen: 1,
+            policy_gen: 1,
+            ..SealGenerations::default()
+        };
+        let token = SealContextToken::new(generations, now + Duration::from_secs(1));
+        let old = slot.begin_request();
+        let draft = EnhancedPageDraft::new(blank_page(&frame, token));
+        // 新键到达:同一把槽锁里先置位旧令牌,再发新令牌。
+        let fresh = slot.begin_request();
+        assert!(old.is_cancelled(), "新键必须立刻中止旧键无用功");
+        assert!(!fresh.is_cancelled());
+        assert!(old.check().is_err());
+        let mut page = HookPage::new(generations.input_gen, false);
+        let mut target = page.target(generations);
+        let verdict = slot.seal_enhanced(draft, || now, &mut target);
+        assert_eq!(
+            verdict,
+            SealVerdict::Abandoned(SealFallback::SlotNotPending),
+            "事务槽已经换主时不得发布任何页"
+        );
+        assert_eq!(page.swaps, 0);
+        assert_eq!(page.visible, Some((generations.input_gen, false)));
+        let audit = slot.audit();
+        assert_eq!(audit.abandoned, 1);
+        assert_eq!(audit.sealed_base, 0);
+        assert!(audit.is_clean(), "{audit:?}");
+    }
+
+    /// 真线程争同一把槽锁:增强页最多换一次,另一个只能被拒。
+    #[test]
+    fn concurrent_seals_of_one_frame_land_the_page_exactly_once() {
+        for _ in 0..200 {
+            let frame = fixture_frame();
+            let now = Instant::now();
+            let generations = SealGenerations {
+                session_id: 11,
+                incarnation: 1,
+                input_gen: frame.engine_revision,
+                anchor_gen: 1,
+                context_gen: 1,
+                privacy_gen: 1,
+                memory_gen: 1,
+                policy_gen: 1,
+                ..SealGenerations::default()
+            };
+            let token = SealContextToken::new(generations, now + Duration::from_secs(1));
+            let slot = Arc::new(SealSlot::new());
+            let page = Arc::new(Mutex::new(HookPage::new(generations.input_gen, true)));
+            let outcomes = Arc::new(Mutex::new(Vec::new()));
+            std::thread::scope(|scope| {
+                for _ in 0..2 {
+                    let slot = Arc::clone(&slot);
+                    let page = Arc::clone(&page);
+                    let outcomes = Arc::clone(&outcomes);
+                    let frame = frame.clone();
+                    scope.spawn(move || {
+                        let draft = EnhancedPageDraft::new(blank_page(&frame, token));
+                        let mut guard = page.lock().unwrap_or_else(|p| p.into_inner());
+                        let mut target = guard.target(generations);
+                        let verdict = slot.seal_enhanced(draft, || now, &mut target);
+                        outcomes
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(verdict);
+                    });
+                }
+            });
+            let outcomes = outcomes.lock().unwrap_or_else(|p| p.into_inner());
+            let enhanced = outcomes.iter().filter(|v| v.enhanced()).count();
+            assert_eq!(enhanced, 1, "只能有一个增强页: {outcomes:?}");
+            assert!(outcomes.contains(&SealVerdict::Duplicate), "{outcomes:?}");
+            let page = page.lock().unwrap_or_else(|p| p.into_inner());
+            assert_eq!(page.swaps, 1);
+            assert_eq!(page.visible, Some((generations.input_gen, true)));
+        }
+    }
+
+    // ---- 真引擎:草案与同步发布逐位一致、panic 零污染、恰好封一次 ----
+
+    fn uniform_batch(frame: &PendingRankingFrame) -> ScoreBatch {
+        ScoreBatch {
+            frame_identity: frame.frame_identity(),
+            model_revision: 1,
+            scores: frame
+                .pool
+                .iter()
+                .map(|c| (c.id, ModelEvidence::left_context(1.0, 1, 1.0)))
+                .collect(),
+            completion_status: CompletionStatus::Complete,
+        }
+    }
+
+    fn favor(frame: &PendingRankingFrame, keep: CandidateId) -> ScoreBatch {
+        ScoreBatch {
+            frame_identity: frame.frame_identity(),
+            model_revision: 1,
+            scores: frame
+                .pool
+                .iter()
+                .map(|candidate| {
+                    let evidence = if candidate.id == keep {
+                        ModelEvidence::left_context(4.0, 1, 1.0)
+                    } else {
+                        ModelEvidence::left_context(-4.0, 1, 1.0)
+                    };
+                    (candidate.id, evidence)
+                })
+                .collect(),
+            completion_status: CompletionStatus::Complete,
+        }
+    }
+
+    /// 全量签名:顺序、文本、分数位模式与首位资格。
+    fn signature(engine: &Engine) -> Vec<(String, u64, bool, bool)> {
+        engine
+            .candidates_detailed()
+            .iter()
+            .chain(engine.hidden_candidates())
+            .map(|candidate| {
+                (
+                    candidate.text.clone(),
+                    candidate.score.to_bits(),
+                    candidate.full,
+                    candidate.evidence_anchor,
+                )
+            })
+            .collect()
+    }
+
+    struct EngineTarget<'a> {
+        engine: &'a mut Engine,
+        live: SealGenerations,
+        swapped: bool,
+        sealed_base: bool,
+    }
+
+    impl<'a> EngineTarget<'a> {
+        fn new(engine: &'a mut Engine, live: SealGenerations) -> Self {
+            Self {
+                engine,
+                live,
+                swapped: false,
+                sealed_base: false,
+            }
+        }
+    }
+
+    impl SealTarget for EngineTarget<'_> {
+        fn live(&self) -> SealGenerations {
+            self.live
+        }
+
+        fn swap_enhanced(&mut self, page: MaterializedPage) -> SealSwap {
+            if self.engine.revision() != page.token().generations().input_gen {
+                return SealSwap::Rejected;
+            }
+            assert!(self.engine.apply_sealed_page(page));
+            self.swapped = true;
+            SealSwap::Applied
+        }
+
+        fn swap_prepared(
+            &mut self,
+            page: MaterializedPage,
+        ) -> (SealSwap, Option<crate::input_frame::RetiredPage>) {
+            if self.engine.revision() != page.token().generations().input_gen {
+                return (SealSwap::Rejected, None);
+            }
+            let retired = self.engine.install_prepared(page);
+            self.swapped = true;
+            (SealSwap::Applied, Some(retired))
+        }
+
+        fn seal_base(&mut self) -> bool {
+            self.sealed_base = true;
+            true
+        }
+
+        fn visible_page(&self) -> Option<(u64, bool)> {
+            self.engine
+                .rank_frame_engine_revision()
+                .map(|generation| (generation, true))
+        }
+    }
+
+    /// 锁外草案走完融合与发布后,落位结果必须与同步 `apply_score_batch`
+    /// 逐位一致;同一帧只能封一次。
+    #[test]
+    fn a_sealed_enhanced_page_matches_the_synchronous_publisher_bit_for_bit() {
+        let mut reference = fixture();
+        let mut sealed = fixture();
+        let frame = sealed.prepare_ranking_frame().expect("有组合");
+        let keep = frame.pool.iter().next().expect("有候选").id;
+        let batch = favor(&frame, keep);
+        let reference_frame = reference.prepare_ranking_frame().expect("有组合");
+        let expected = reference.apply_score_batch_with_report(
+            reference_frame,
+            Some(&batch),
+            &RankFusion::default(),
+        );
+        assert!(expected.applied, "{expected:?}");
+
+        let now = Instant::now();
+        let generations = sealed.seal_generations_for(1, 1, 0, 0);
+        let token = SealContextToken::new(generations, now + Duration::from_secs(1));
+        let base = ImmutableBasePage::freeze(frame.clone(), token);
+        let cancel = CancelToken::new();
+        let draft = sealed
+            .build_enhanced_draft(&base, Some(&batch), &RankFusion::default(), &cancel)
+            .expect("草案可构建");
+        let slot = SealSlot::new();
+        let mut target = EngineTarget::new(&mut sealed, generations);
+        let verdict = slot.seal_enhanced(draft, || now, &mut target);
+        assert_eq!(verdict, SealVerdict::Enhanced);
+        assert!(target.swapped);
+        assert_eq!(
+            signature(&sealed),
+            signature(&reference),
+            "两条路必须逐位一致"
+        );
+        let published = sealed.candidates().into_iter().next();
+        assert_eq!(published, expected.published_top1);
+        assert_eq!(slot.audit().sealed_enhanced, 1);
+        assert!(slot.audit().is_clean(), "{:?}", slot.audit());
+
+        // 第二次尝试:锁内判重拒绝,页面一个字节都不动。
+        let before = signature(&sealed);
+        let again = sealed
+            .build_enhanced_draft(&base, Some(&batch), &RankFusion::default(), &cancel)
+            .expect("草案可重建");
+        let mut target = EngineTarget::new(&mut sealed, generations);
+        let second = slot.seal_enhanced(again, || now, &mut target);
+        assert_eq!(second, SealVerdict::Duplicate);
+        assert!(!target.swapped);
+        assert_eq!(signature(&sealed), before, "重复封口不得改页");
+        let audit = slot.audit();
+        assert_eq!(audit.sealed_enhanced, 1);
+        assert_eq!(audit.rejected_duplicate, 1);
+        assert!(audit.is_clean(), "{audit:?}");
+    }
+
+    /// 锁外草案 panic:引擎逐位不变,安全回落基础页,零半截写入。
+    #[test]
+    fn a_draft_panic_leaves_the_engine_bit_identical_and_falls_back_to_base() {
+        let mut engine = fixture();
+        let frame = engine.prepare_ranking_frame().expect("有组合");
+        let batch = uniform_batch(&frame);
+        let now = Instant::now();
+        let generations = engine.seal_generations_for(1, 1, 0, 0);
+        let token = SealContextToken::new(generations, now + Duration::from_secs(1));
+        let base = ImmutableBasePage::freeze(frame.clone(), token);
+        let cancel = CancelToken::new();
+        let before = signature(&engine);
+        let before_generations = engine.seal_generations();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _draft = engine
+                .build_enhanced_draft(&base, Some(&batch), &RankFusion::default(), &cancel)
+                .expect("草案可构建");
+            panic!("注入:锁外草案构造中 panic");
+        }));
+        assert!(poisoned.is_err());
+        assert_eq!(signature(&engine), before, "草案 panic 污染了引擎状态");
+        assert_eq!(
+            engine.seal_generations(),
+            before_generations,
+            "草案 panic 改了活代次"
+        );
+        let slot = SealSlot::new();
+        slot.note_draft_panic(engine.seal_generations() == before_generations);
+        let mut target = EngineTarget::new(&mut engine, generations);
+        let verdict = slot.seal_base_with(token, SealFallback::DraftPanicked, || now, &mut target);
+        assert_eq!(verdict, SealVerdict::Base(SealFallback::DraftPanicked));
+        assert!(target.sealed_base);
+        assert_eq!(signature(&engine), before, "回落基础页不得改页");
+        let audit = slot.audit();
+        assert_eq!(audit.draft_panicked, 1);
+        assert_eq!(audit.partial_mutation_on_panic, 0);
+        assert!(audit.is_clean(), "{audit:?}");
+    }
+
+    /// 基础页物化与同步 `finalize_recompute(frame, None)` 逐位一致;
+    /// 不在截止线之前换页时只封基础页。
+    #[test]
+    fn base_page_materialization_matches_the_synchronous_no_model_path() {
+        let mut reference = fixture();
+        let mut engine = fixture();
+        let reference_frame = reference.prepare_ranking_frame().expect("有组合");
+        assert!(reference.finalize_recompute(reference_frame, None));
+        let frame = engine.prepare_ranking_frame().expect("有组合");
+        let now = Instant::now();
+        let token = SealContextToken::new(
+            engine.seal_generations_for(1, 1, 0, 0),
+            now + Duration::from_secs(1),
+        );
+        let base = ImmutableBasePage::freeze(frame.clone(), token);
+        let page = engine.materialize_base_page(&base);
+        assert_eq!(page.token(), token, "基础页必须带同一份令牌");
+        assert!(engine.apply_sealed_page(page));
+        assert_eq!(signature(&engine), signature(&reference));
+        assert_eq!(
+            engine.candidates().into_iter().next(),
+            reference.candidates().into_iter().next()
+        );
+
+        // 越线时只封基础页,可见页保持不变。
+        let slot = SealSlot::new();
+        let generations = engine.seal_generations_for(1, 1, 0, 0);
+        let late_token = SealContextToken::new(generations, now);
+        let before = signature(&engine);
+        let mut target = EngineTarget::new(&mut engine, generations);
+        let verdict = slot.seal_base(late_token, || now + Duration::from_micros(1), &mut target);
+        assert_eq!(
+            verdict,
+            SealVerdict::BaseOverDeadline(SealFallback::NoDraft)
+        );
+        assert_eq!(signature(&engine), before);
+        assert_eq!(slot.audit().base_over_deadline, 1);
+        assert_eq!(slot.audit().sealed_enhanced, 0);
+        assert!(slot.audit().is_clean());
+    }
+
+    /// 取消令牌在构建前/中透传:已取消的令牌不再构建草案。
+    #[test]
+    fn a_cancelled_token_never_builds_a_draft() {
+        let mut engine = fixture();
+        let frame = engine.prepare_ranking_frame().expect("有组合");
+        let batch = uniform_batch(&frame);
+        let token = SealContextToken::new(
+            engine.seal_generations_for(1, 1, 0, 0),
+            Instant::now() + Duration::from_secs(1),
+        );
+        let base = ImmutableBasePage::freeze(frame, token);
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let outcome =
+            engine.build_enhanced_draft(&base, Some(&batch), &RankFusion::default(), &cancel);
+        assert_eq!(outcome.err(), Some(DraftAbort::Cancelled));
+        assert!(cancel.check().is_err());
+    }
+
+    /// 审计值是一个普通值对象:默认干净,任何一项违约都能被看见。
+    #[test]
+    fn the_audit_is_a_plain_value_and_reports_violations() {
+        let clean = SealAudit::default();
+        assert!(clean.is_clean());
+        let dirty = SealAudit {
+            late_reorder: 1,
+            ..SealAudit::default()
+        };
+        assert!(!dirty.is_clean());
+        let dirty = SealAudit {
+            partial_mutation_on_panic: 1,
+            ..SealAudit::default()
+        };
+        assert!(!dirty.is_clean());
+    }
+
+    /// 本键仍有效但这一页被门禁拒绝:同一次锁内改封基础页,不留下 Pending。
+    #[test]
+    fn a_gate_rejection_seals_the_base_in_the_same_critical_section() {
+        let frame = fixture_frame();
+        let slot = SealSlot::new();
+        let now = Instant::now();
+        let generations = SealGenerations {
+            session_id: 5,
+            incarnation: 1,
+            input_gen: frame.engine_revision,
+            anchor_gen: 2,
+            context_gen: 2,
+            privacy_gen: 2,
+            memory_gen: 2,
+            policy_gen: 2,
+            ..SealGenerations::default()
+        };
+        let token = SealContextToken::new(generations, now + Duration::from_secs(1));
+        let mut page = HookPage::new(generations.input_gen, true);
+        let draft = EnhancedPageDraft::new(blank_page(&frame, token));
+        let mut target = page.gated(generations);
+        let verdict = slot.seal_enhanced(draft, || now, &mut target);
+        assert_eq!(verdict, SealVerdict::Base(SealFallback::NoDraft));
+        assert_eq!(page.swaps, 0);
+        assert_eq!(page.base_seals, 1, "拒绝换页后必须同一次锁内封基础页");
+        assert_eq!(page.visible, Some((generations.input_gen, false)));
+        let audit = slot.audit();
+        assert_eq!(audit.rejected_stale, 1);
+        assert_eq!(audit.sealed_base, 1);
+        assert_eq!(audit.sealed_enhanced, 0);
+        assert!(audit.is_clean(), "{audit:?}");
+    }
+
+    /// 一千次真 panic 的锁外草案:引擎逐位不变,每次都安全回落基础页。
+    #[test]
+    fn a_thousand_real_draft_panics_leave_zero_partial_state() {
+        let mut engine = fixture();
+        let frame = engine.prepare_ranking_frame().expect("有组合");
+        let batch = uniform_batch(&frame);
+        let now = Instant::now();
+        let generations = engine.seal_generations_for(1, 1, 0, 0);
+        let token = SealContextToken::new(generations, now + Duration::from_secs(60));
+        let base = ImmutableBasePage::freeze(frame.clone(), token);
+        let cancel = CancelToken::new();
+        let slot = SealSlot::new();
+        let before = signature(&engine);
+        let before_generations = engine.seal_generations();
+        for round in 0..1_000 {
+            let mute = MutePanics::new();
+            let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _draft = engine
+                    .build_enhanced_draft(&base, Some(&batch), &RankFusion::default(), &cancel)
+                    .expect("草案可构建");
+                panic!("注入:第 {round} 轮锁外草案 panic");
+            }));
+            mute.restore();
+            assert!(poisoned.is_err());
+            assert_eq!(signature(&engine), before, "第 {round} 轮污染了候选表");
+            assert_eq!(
+                engine.seal_generations(),
+                before_generations,
+                "第 {round} 轮改了活代次"
+            );
+            slot.note_draft_panic(engine.seal_generations() == before_generations);
+        }
+        assert_eq!(signature(&engine), before);
+        let audit = slot.audit();
+        assert_eq!(audit.draft_panicked, 1_000);
+        assert_eq!(audit.partial_mutation_on_panic, 0);
+        assert_eq!(audit.stale_apply, 0);
+        assert_eq!(audit.late_reorder, 0);
+        assert!(audit.is_clean(), "{audit:?}");
+    }
+
+    /// 令牌只有一个截止来源:恰好落在截止点仍按时,晚 1µs 即越线。
+    #[test]
+    fn the_token_keeps_one_monotonic_deadline_and_a_single_boundary() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(12);
+        let token = SealContextToken::new(SealGenerations::default(), deadline);
+        assert_eq!(token.deadline(), deadline);
+        assert!(!token.expired_at(deadline), "恰好落在截止点仍算按时");
+        assert!(token.expired_at(deadline + Duration::from_nanos(1)));
+        assert_eq!(token.remaining(deadline), Duration::ZERO);
+        assert_eq!(token.remaining(now), Duration::from_millis(12));
+        assert_eq!(
+            token.remaining(deadline + Duration::from_secs(1)),
+            Duration::ZERO
+        );
+        // 七项代次的比较顺序固定:重连优先于同实例内的任何漂移。
+        let base = SealGenerations {
+            session_id: 1,
+            incarnation: 2,
+            input_gen: 3,
+            anchor_gen: 4,
+            context_gen: 5,
+            privacy_gen: 6,
+            memory_gen: 7,
+            policy_gen: 8,
+            ..SealGenerations::default()
+        };
+        let all_moved = SealGenerations {
+            session_id: 9,
+            incarnation: 9,
+            input_gen: 9,
+            anchor_gen: 9,
+            context_gen: 9,
+            privacy_gen: 9,
+            memory_gen: 9,
+            policy_gen: 9,
+            ..SealGenerations::default()
+        };
+        assert_eq!(base.first_mismatch(&all_moved), Some(SealDrift::Session));
+        assert_eq!(base.first_mismatch(&base), None);
+        for drift in [
+            SealDrift::Session,
+            SealDrift::Input,
+            SealDrift::Anchor,
+            SealDrift::Context,
+            SealDrift::Privacy,
+            SealDrift::Memory,
+            SealDrift::Policy,
+        ] {
+            // 标签与序号稳定:报告与测试只引用它们。
+            assert!(!drift.label().is_empty());
+            assert!(drift.ordinal() < 7);
+        }
+    }
+
+    /// 帧的逐字段签名:文本、基础分位模式与池身份。
+    fn frozen_signature(frame: &PendingRankingFrame) -> Vec<(String, u64, usize)> {
+        frame
+            .pool
+            .iter()
+            .map(|candidate| {
+                (
+                    candidate.text.clone(),
+                    candidate.legacy_score.to_bits(),
+                    candidate.id.index(),
+                )
+            })
+            .collect()
+    }
+
+    /// 一份确定的最终分数:目标候选 100,其余 0。
+    fn final_scores(frame: &PendingRankingFrame, keep: CandidateId) -> Vec<(CandidateId, f64)> {
+        frame
+            .pool
+            .iter()
+            .map(|candidate| (candidate.id, if candidate.id == keep { 100.0 } else { 0.0 }))
+            .collect()
+    }
+
+    /// 预建基础/增强页、索引、trace 与只读视图,然后固定数落位。
+    #[test]
+    fn a_frozen_draft_prebuilds_both_pages_index_view_and_installs_once() {
+        let _guard = DRAFT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut engine = fixture();
+        let frame = engine.prepare_ranking_frame().expect("有组合");
+        let keep = frame.pool.iter().next().expect("有候选").id;
+        let target_text = frame.pool.get(keep).expect("候选在池里").text.clone();
+        let scores = final_scores(&frame, keep);
+        let now = Instant::now();
+        let generations = engine.seal_generations_with_page(7, 3, 11, 101, 202, 1, 2);
+        let token = SealContextToken::new(generations, now + Duration::from_secs(5));
+        assert_eq!(token.instance(), 11);
+        assert_eq!(token.seq(), 101);
+        assert_eq!(token.visible_gen(), 202);
+        assert_eq!(token.policy_generation(), generations.policy_gen);
+
+        let frozen = engine.freeze_for_seal(&frame, token);
+        let before = engine.candidates_detailed().to_vec();
+        let prepared = frozen
+            .build_draft(Some(&scores), &CancelToken::new())
+            .expect("草案可构建");
+        assert_eq!(prepared.token(), token);
+        assert!(!prepared.base().is_empty());
+        let enhanced = prepared.enhanced().expect("有增强页");
+        assert_eq!(enhanced.len(), prepared.base().len());
+        let index = prepared.index().expect("预建索引");
+        assert_eq!(index.len(), enhanced.len());
+        assert_eq!(index.first_index_of(&target_text), Some(0));
+        let view = prepared.view().expect("预建只读视图");
+        assert_eq!(view.token(), Some(token));
+        assert!(view.enhanced());
+        assert_eq!(view.entries().len(), enhanced.len());
+        assert_eq!(view.entries()[0].text, target_text);
+
+        let retired = engine.install_prepared(prepared);
+        assert_eq!(
+            retired
+                .candidates
+                .iter()
+                .map(|c| c.text.clone())
+                .collect::<Vec<_>>(),
+            before.iter().map(|c| c.text.clone()).collect::<Vec<_>>(),
+            "旧页必须原样交给 RetiredPage"
+        );
+        assert!(retired.input_frame.is_some());
+        assert!(retired.rank_frame.is_some());
+        assert_eq!(engine.candidates()[0], target_text);
+        let identity = engine.current_page_identity().expect("有当前页");
+        assert!(identity.enhanced);
+        assert!(identity.sealed);
+        assert_eq!(identity.token, Some(token));
+        assert_eq!(identity.generations.instance, 11);
+        assert_eq!(identity.generations.seq, 101);
+        assert_eq!(identity.generations.visible_gen, 202);
+        assert_eq!(identity.page_id, 202);
+        assert_eq!(identity.actions.len(), engine.candidates().len());
+        assert_eq!(identity.actions[0].text, target_text);
+        assert_eq!(engine.install_page_token(), Some(token));
+    }
+
+    /// 失败/主动选择基础页时只落基础页;增强页整份丢弃。
+    #[test]
+    fn selecting_base_never_installs_the_enhanced_page() {
+        let _guard = DRAFT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut engine = fixture();
+        let frame = engine.prepare_ranking_frame().expect("有组合");
+        let keep = frame.pool.iter().next().expect("有候选").id;
+        let scores = final_scores(&frame, keep);
+        let token = SealContextToken::new(
+            engine.seal_generations_with_page(1, 1, 9, 10, 11, 0, 0),
+            Instant::now() + Duration::from_secs(5),
+        );
+        let frozen = engine.freeze_for_seal(&frame, token);
+        let mut prepared = frozen
+            .build_draft(Some(&scores), &CancelToken::new())
+            .expect("草案可构建");
+        assert!(prepared.has_enhanced());
+        prepared.choose_base();
+        let retired = engine.install_prepared(prepared);
+        assert!(!retired.is_empty());
+        assert!(
+            retired.unused.is_some(),
+            "未选中的增强页必须随 RetiredPage 离开临界区"
+        );
+        let identity = engine.current_page_identity().expect("有当前页");
+        assert!(!identity.enhanced, "选择基础页时不得换增强页");
+        assert_eq!(engine.candidates()[0], "你");
+    }
+
+    /// 任意阶段 panic:冻结帧、基础页与引擎逐字段不变。
+    #[test]
+    fn a_panic_in_any_draft_stage_leaves_the_base_page_bit_identical() {
+        let _guard = DRAFT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut engine = fixture();
+        let frame = engine.prepare_ranking_frame().expect("有组合");
+        let keep = frame.pool.iter().next().expect("有候选").id;
+        let scores = final_scores(&frame, keep);
+        let token = SealContextToken::new(
+            engine.seal_generations_with_page(2, 2, 12, 13, 14, 0, 0),
+            Instant::now() + Duration::from_secs(5),
+        );
+        let frozen = engine.freeze_for_seal(&frame, token);
+        let frame_before = frozen_signature(&frame);
+        let engine_before = signature(&engine);
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::input_frame::DRAFT_PANIC_AT.store(0, std::sync::atomic::Ordering::Release);
+            }
+        }
+        for stage in 1..=5 {
+            let _reset = Reset;
+            crate::input_frame::DRAFT_PANIC_AT.store(stage, std::sync::atomic::Ordering::Release);
+            let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = frozen.build_draft(Some(&scores), &CancelToken::new());
+            }));
+            assert!(poisoned.is_err(), "stage {stage} 必须注入 panic");
+            assert_eq!(
+                frozen_signature(&frame),
+                frame_before,
+                "stage {stage} 改了冻结帧"
+            );
+            assert_eq!(signature(&engine), engine_before, "stage {stage} 改了引擎");
+        }
+    }
+
+    /// 构造完的增强页直接走 seal_prepared:旧页随返回值离开临界区。
+    #[test]
+    fn seal_prepared_returns_the_retired_page_for_out_of_lock_destruction() {
+        let _guard = DRAFT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut engine = fixture();
+        let frame = engine.prepare_ranking_frame().expect("有组合");
+        let keep = frame.pool.iter().next().expect("有候选").id;
+        let scores = final_scores(&frame, keep);
+        let now = Instant::now();
+        let generations = engine.seal_generations_with_page(4, 2, 21, 22, 23, 3, 4);
+        let token = SealContextToken::new(generations, now + Duration::from_secs(5));
+        let frozen = engine.freeze_for_seal(&frame, token);
+        let prepared = frozen
+            .build_draft(Some(&scores), &CancelToken::new())
+            .expect("草案可构建");
+        let before = engine.candidates();
+        let slot = SealSlot::new();
+        let mut target = EngineTarget::new(&mut engine, generations);
+        let (verdict, retired) = slot.seal_prepared(prepared, || now, &mut target);
+        assert_eq!(verdict, SealVerdict::Enhanced);
+        let retired = retired.expect("增强换页必须交回旧页");
+        assert_eq!(
+            retired
+                .candidates
+                .iter()
+                .map(|c| c.text.clone())
+                .collect::<Vec<_>>(),
+            before
+        );
+        assert!(target.swapped);
+        assert_eq!(slot.audit().sealed_enhanced, 1);
+        assert!(slot.audit().is_clean());
+        let identity = engine.current_page_identity().expect("有当前页");
+        assert_eq!(identity.generations.seq, 22);
+        assert_eq!(identity.generations.instance, 21);
+        assert_eq!(identity.page_id, 23);
+    }
+
+    /// 策略单调代在页大小变化时前进,而输入代次不动。
+    #[test]
+    fn policy_generation_is_monotonic_and_independent_of_input_revision() {
+        let mut engine = fixture();
+        let first = engine.seal_generations();
+        engine.set_page_size(9);
+        let second = engine.seal_generations();
+        assert_eq!(first.input_gen, second.input_gen, "页大小不推进输入代");
+        assert!(
+            second.policy_gen > first.policy_gen,
+            "策略代必须前进: {} -> {}",
+            first.policy_gen,
+            second.policy_gen
+        );
+        assert_ne!(first.policy, second.policy, "策略快照必须不同");
+        // 同一策略重复采样不再推进。
+        assert_eq!(engine.seal_generations().policy_gen, second.policy_gen);
+    }
+
+    /// 策略快照变化(页大小)必须拒换页;不是哈希或指针比较。
+    #[test]
+    fn a_policy_snapshot_change_rejects_the_prepared_page() {
+        let mut engine = fixture();
+        let frame = engine.prepare_ranking_frame().expect("有组合");
+        let keep = frame.pool.iter().next().expect("有候选").id;
+        let scores = final_scores(&frame, keep);
+        let now = Instant::now();
+        let token = SealContextToken::new(
+            engine.seal_generations_with_page(1, 1, 1, 1, 1, 0, 0),
+            now + Duration::from_secs(5),
+        );
+        let frozen = engine.freeze_for_seal(&frame, token);
+        let draft = frozen
+            .build_draft(Some(&scores), &CancelToken::new())
+            .expect("草案可构建")
+            .into_enhanced_draft()
+            .expect("有增强");
+        engine.set_page_size(9);
+        let mut live = token.generations();
+        live.policy = engine.seal_generations().policy;
+        let slot = SealSlot::new();
+        let mut page = HookPage::new(live.input_gen, true);
+        let mut target = page.target(live);
+        let verdict = slot.seal_enhanced(draft, || now, &mut target);
+        assert_eq!(
+            verdict,
+            SealVerdict::Base(SealFallback::Drift(SealDrift::Policy))
+        );
+        assert_eq!(page.swaps, 0);
+        assert_eq!(page.visible, Some((live.input_gen, false)));
+    }
+
+    /// 非法分数(越界/非有限)在锁外就被拒;基础页仍是唯一回退。
+    #[test]
+    fn invalid_scores_abort_without_touching_the_page() {
+        let _guard = DRAFT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut engine = fixture();
+        let frame = engine.prepare_ranking_frame().expect("有组合");
+        let token = SealContextToken::new(
+            engine.seal_generations_with_page(1, 1, 1, 1, 1, 0, 0),
+            Instant::now() + Duration::from_secs(5),
+        );
+        let frozen = engine.freeze_for_seal(&frame, token);
+        let bad = [
+            (CandidateId(999), 1.0),
+            (frame.pool.iter().next().unwrap().id, f64::NAN),
+        ];
+        assert_eq!(
+            frozen.build_draft(Some(&bad), &CancelToken::new()).err(),
+            Some(DraftAbort::BatchRejected)
+        );
+        assert!(
+            frozen
+                .build_draft(Some(&[]), &CancelToken::new())
+                .expect("空分数组只交基础页")
+                .enhanced()
+                .is_none()
+        );
+    }
+
+    /// 帧冻结后即使引擎被移动/继续变化,草案仍只读冻结数据。
+    #[test]
+    fn a_frozen_input_is_independent_of_the_live_engine() {
+        let _guard = DRAFT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut engine = fixture();
+        let frame = engine.prepare_ranking_frame().expect("有组合");
+        let keep = frame.pool.iter().next().expect("有候选").id;
+        let scores = final_scores(&frame, keep);
+        let token = SealContextToken::new(
+            engine.seal_generations_with_page(1, 1, 1, 1, 1, 0, 0),
+            Instant::now() + Duration::from_secs(5),
+        );
+        let frozen = engine.freeze_for_seal(&frame, token);
+        drop(engine);
+        let prepared = frozen
+            .build_draft(Some(&scores), &CancelToken::new())
+            .expect("引擎已丢弃仍可构建");
+        assert_eq!(prepared.token(), token);
+        assert!(prepared.has_enhanced());
+    }
+
+    /// 10 万轮七维逐项漂移 + 序号/可见代 ABA:旧页绝不回灌。
+    #[test]
+    fn one_hundred_thousand_aba_and_drift_rounds_never_restore_an_old_page() {
+        let slot = SealSlot::new();
+        let epoch = Instant::now();
+        let mut rng = 0x2026_1217_5EA1_ABAu64;
+        let mut last_seq = 0u64;
+        let mut last_visible = 0u64;
+        let mut stale_rounds = 0u64;
+        let mut drifted = [0u64; 7];
+        let mut sealed = 0u64;
+
+        for round in 0..100_000u64 {
+            let bits = next(&mut rng);
+            let drift = ((bits >> 1) % 8) as u8;
+            let aba_seq = (bits >> 20) & 1 == 0 && last_seq > 0;
+            let aba_visible = (bits >> 21) & 1 == 0 && last_visible > 0;
+            let seq = if aba_seq {
+                (bits >> 3) % last_seq + 1
+            } else {
+                last_seq + 1
+            };
+            let visible_gen = if aba_visible {
+                (bits >> 9) % last_visible + 1
+            } else {
+                last_visible + 1
+            };
+            let generations = SealGenerations {
+                session_id: 3,
+                incarnation: 2,
+                instance: 19,
+                input_gen: 1_000_000 + round,
+                seq,
+                anchor_gen: 31,
+                context_gen: 41,
+                context_sequence: 5,
+                context_epoch: 6,
+                visible_gen,
+                privacy_gen: 51,
+                memory_gen: 61,
+                memory_revision: 7,
+                memory_index_revision: 8,
+                policy_gen: 71,
+                policy: SealPolicy::default(),
+            };
+            let token = SealContextToken::new(generations, epoch + Duration::from_secs(60));
+            let mut live = generations;
+            match drift {
+                1 => live.session_id += 1,
+                2 => live.input_gen += 1,
+                3 => live.anchor_gen += 1,
+                4 => live.context_gen += 1,
+                5 => live.privacy_gen += 1,
+                6 => live.memory_gen += 1,
+                7 => live.policy_gen += 1,
+                _ => {}
+            }
+            let stale = (seq != 0 && seq <= last_seq)
+                || (visible_gen != 0 && visible_gen <= last_visible && aba_visible);
+            let mut page = HookPage::new(generations.input_gen, true);
+            let mut target = page.target(live);
+            let verdict = slot.seal_base(token, || epoch, &mut target);
+            if stale {
+                stale_rounds += 1;
+                let expected = if drift == 1 {
+                    // 重连优先于 ABA:换会话时先报会话漂移。
+                    SealVerdict::Abandoned(SealFallback::Drift(SealDrift::Session))
+                } else {
+                    SealVerdict::Abandoned(SealFallback::StaleSequence)
+                };
+                assert_eq!(verdict, expected, "round {round}: ABA 旧令牌必须被拒");
+                assert_eq!(page.base_seals, 0);
+            } else {
+                last_seq = seq;
+                last_visible = visible_gen;
+                if drift == 1 || drift == 2 {
+                    assert!(
+                        matches!(verdict, SealVerdict::Abandoned(SealFallback::Drift(_))),
+                        "round {round}: {verdict:?}"
+                    );
+                } else {
+                    assert!(verdict.sealed_base(), "round {round}: {verdict:?}");
+                    sealed += 1;
+                }
+                if drift != 0 {
+                    drifted[usize::from(drift - 1)] += 1;
+                }
+            }
+        }
+        assert!(stale_rounds > 1_000, "stale={stale_rounds}");
+        assert!(sealed > 1_000, "sealed={sealed}");
+        assert!(drifted.iter().all(|&count| count > 1_000), "{drifted:?}");
+        assert!(slot.audit().is_clean(), "{:?}", slot.audit());
+        eprintln!(
+            "PKG19 ABA rounds=100000 stale={stale_rounds} sealed={sealed} drifted={drifted:?} \
+             attempts={} audit_clean={}",
+            slot.audit().attempts,
+            slot.audit().is_clean()
+        );
+    }
+
+    /// 并发测试共享的静音锁:测试注入点会改进程级静态,必须串行。
+    static DRAFT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// 小工具:`tap` 只用来在表达式里断言,不改变值。
+    trait Tap: Sized {
+        fn tap(self, f: impl FnOnce(&Self)) -> Self {
+            f(&self);
+            self
+        }
+    }
+
+    impl<T> Tap for T {}
 }

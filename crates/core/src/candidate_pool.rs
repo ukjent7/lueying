@@ -24,6 +24,7 @@ use lueying_ranking::{
 use crate::channel;
 use crate::input_frame::InputFrame;
 use crate::query::Candidate;
+use crate::trace;
 
 /// 适配旧候选所需的输入位置证据。
 ///
@@ -35,6 +36,13 @@ pub struct LegacyView<'a> {
     pub raw: &'a str,
     pub query: &'a str,
     pub raw_to_query: &'a [usize],
+}
+
+impl<'a> LegacyView<'a> {
+    /// 从输入证据视图构造适配视图;诊断与池事件复用同一份位置映射。
+    pub fn of_frame(frame: &'a InputFrame) -> Self {
+        frame.view()
+    }
 }
 
 impl LegacyView<'_> {
@@ -441,6 +449,216 @@ pub(crate) fn learn_policy_of(cand: &Candidate) -> LearnPolicy {
     } else {
         LearnPolicy::Chinese
     }
+}
+
+/// 稳定的来源标签,供只读事件与报告使用。
+fn source_label(source: Source) -> &'static str {
+    match source {
+        Source::Dictionary => "dictionary",
+        Source::Composition => "composition",
+        Source::UserWord => "user_word",
+        Source::RawMemory => "raw_memory",
+        Source::RecentPick => "recent_pick",
+        Source::EnglishDictionary => "english_dictionary",
+        Source::EnglishMemory => "english_memory",
+        Source::MixedComposition => "mixed_composition",
+        Source::CustomPhrase => "custom_phrase",
+        Source::Quick => "quick",
+        Source::Prediction => "prediction",
+        Source::Emoji => "emoji",
+        Source::Address => "address",
+        Source::Action => "action",
+        Source::Literal => "literal",
+        Source::CodeTable => "code_table",
+    }
+}
+
+/// 把发布器的隐藏理由映射成事件理由。
+fn event_reason(reason: lueying_ranking::trace::LossReason) -> trace::EventReason {
+    use lueying_ranking::trace::LossReason;
+    match reason {
+        LossReason::NoDictionaryHit => trace::EventReason::NegativeLookup,
+        LossReason::TraversalBudget => trace::EventReason::EnumerationBudget,
+        LossReason::NodeCap => trace::EventReason::NodeCap,
+        LossReason::BeamCap => trace::EventReason::BeamCap,
+        LossReason::MergedEquivalent => trace::EventReason::MergedEquivalent,
+        LossReason::InvalidCoverage => trace::EventReason::Other("invalid_coverage"),
+        LossReason::ModelBudget => trace::EventReason::ModelAdmission,
+        LossReason::ModelUnknownToken => trace::EventReason::Other("model_unknown_token"),
+        LossReason::ModelUnavailable => trace::EventReason::Other("model_unavailable"),
+        LossReason::ModelTimeout => trace::EventReason::Other("model_timeout"),
+        LossReason::ModelRejected => trace::EventReason::Other("model_rejected"),
+        LossReason::LowerUtility => trace::EventReason::LowerUtility,
+        LossReason::CompositionBudget => trace::EventReason::CompositionBudget,
+        LossReason::FamilyBudget => trace::EventReason::FamilyBudget,
+        LossReason::EnglishPrefixBudget => trace::EventReason::EnglishPrefixBudget,
+        LossReason::UserRejected => trace::EventReason::Other("user_rejected"),
+        LossReason::SupersededRevision => trace::EventReason::Other("superseded_revision"),
+        LossReason::MaskedWord => trace::EventReason::Other("masked_word"),
+        LossReason::ModuleFiltered => trace::EventReason::ModuleFiltered,
+    }
+}
+
+/// 只读导出末列 path -> action -> pool -> 家族 -> 发布位置与每次拒因。
+///
+/// `raw_candidates` 是唯一发布器之前的完整召回池(`PendingRankingFrame::
+/// raw_candidates`),`published` 是发布名单,`hidden`/`hidden_reasons` 是发布器
+/// 明确隐藏的候选及理由。函数只读这些切片,不排序、不去重、不改任何候选。
+/// 只有诊断调用方显式传入 [`trace::EventSink`] 时才会记录。
+pub fn materialization_events(
+    frame_id: u64,
+    raw_candidates: &[Candidate],
+    view: &LegacyView<'_>,
+    published: &[Candidate],
+    hidden: &[Candidate],
+    hidden_reasons: &[lueying_ranking::trace::LossReason],
+    sink: &mut trace::EventSink<'_>,
+) {
+    let published_position: std::collections::HashMap<&str, u32> = published
+        .iter()
+        .enumerate()
+        .map(|(index, cand)| (cand.text.as_str(), u32::try_from(index).unwrap_or(u32::MAX)))
+        .collect();
+    let hidden_reason: std::collections::HashMap<&str, lueying_ranking::trace::LossReason> = hidden
+        .iter()
+        .zip(hidden_reasons)
+        .map(|(cand, reason)| (cand.text.as_str(), *reason))
+        .collect();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (order, cand) in raw_candidates.iter().enumerate() {
+        seen.insert(cand.text.as_str());
+        let source = source_of(cand);
+        let raw_end = cand.spans.last().map_or(0, |span| span.1);
+        let mut key = trace::EventStateKey::new(frame_id, 0, raw_end, &cand.text);
+        key.consume_end = raw_end;
+        key.source = match source {
+            Source::Dictionary => trace::EventSource::Literal,
+            Source::Composition => trace::EventSource::Literal,
+            Source::UserWord | Source::RawMemory | Source::RecentPick => trace::EventSource::User,
+            Source::Quick | Source::CustomPhrase | Source::Address => trace::EventSource::Quick,
+            Source::Action => trace::EventSource::Action,
+            Source::EnglishDictionary | Source::EnglishMemory => trace::EventSource::English,
+            _ => trace::EventSource::Module,
+        };
+        key.variant = u16::try_from(order).unwrap_or(u16::MAX);
+        key.score_bits = cand.score.to_bits();
+        key.order = u32::try_from(order).unwrap_or(u32::MAX);
+        let mut path = Vec::with_capacity(cand.spans.len().max(cand.words.len()));
+        let mut parent = 0u32;
+        let mut previous_end = 0usize;
+        for (index, &(start, end)) in cand.spans.iter().enumerate() {
+            let word = cand.words.get(index).cloned().unwrap_or_default();
+            let mut state = trace::EventStateKey::new(frame_id, start, end, &word);
+            state.consume_end = end;
+            state.word = u32::try_from(index + 1).unwrap_or(u32::MAX);
+            state.parent = parent;
+            state.source = key.source;
+            state.variant = key.variant;
+            state.score_bits = key.score_bits;
+            state.order = u32::try_from(index).unwrap_or(u32::MAX);
+            parent = state.word;
+            previous_end = end;
+            path.push(state);
+        }
+        // `words` and `spans` are not required to have the same length; append
+        // words without a span after the last consumed byte so no path state is
+        // silently lost.
+        for (index, word) in cand.words.iter().enumerate().skip(cand.spans.len()) {
+            let mut state = trace::EventStateKey::new(frame_id, previous_end, previous_end, word);
+            state.consume_end = previous_end;
+            state.word = u32::try_from(index + 1).unwrap_or(u32::MAX);
+            state.parent = parent;
+            state.source = key.source;
+            state.variant = key.variant;
+            state.score_bits = key.score_bits;
+            state.order = u32::try_from(index).unwrap_or(u32::MAX);
+            parent = state.word;
+            path.push(state);
+        }
+        let action_detail = cand.event_action_detail();
+        let action = action_detail.kind;
+        let action_id = action_detail.action_id.clone();
+        let publish = published_position.get(cand.text.as_str()).copied();
+        let mut rejects = Vec::new();
+        if publish.is_none()
+            && let Some(reason) = hidden_reason.get(cand.text.as_str())
+        {
+            rejects.push((trace::EventStage::Publish, event_reason(*reason)));
+        }
+        let pool = if cand.merged_paths > 0 {
+            trace::EventPool::Merged
+        } else {
+            trace::EventPool::Accepted
+        };
+        sink.materialize(trace::MaterializePublishEvent {
+            key,
+            path,
+            text: cand.text.clone(),
+            text_chars: cand.event_text_chars(),
+            action,
+            action_id,
+            action_detail,
+            pool,
+            merged_paths: cand.merged_paths,
+            representative: (pool == trace::EventPool::Merged).then(|| cand.text.clone()),
+            family: source_label(source).to_string(),
+            plan: trace::PlanSlot::default(),
+            publish,
+            rejects,
+            detail: if publish.is_some() {
+                "published".to_string()
+            } else if hidden_reason.contains_key(cand.text.as_str()) {
+                "hidden by the publication budget".to_string()
+            } else {
+                "in the pre-publication pool but not published; reason not exposed".to_string()
+            },
+        });
+    }
+    // Published/hidden candidates outside the frame pool must still appear as
+    // dropped events instead of vanishing from the evidence set.
+    for (index, cand) in published
+        .iter()
+        .chain(hidden.iter())
+        .enumerate()
+        .filter(|(_, cand)| !seen.contains(cand.text.as_str()))
+    {
+        let source = source_of(cand);
+        let raw_end = cand.spans.last().map_or(0, |span| span.1);
+        let mut key = trace::EventStateKey::new(frame_id, 0, raw_end, &cand.text);
+        key.consume_end = raw_end;
+        key.source = trace::EventSource::Unknown;
+        key.variant = u16::try_from(index).unwrap_or(u16::MAX);
+        key.score_bits = cand.score.to_bits();
+        key.order = u32::try_from(index).unwrap_or(u32::MAX);
+        let action_detail = cand.event_action_detail();
+        let action = action_detail.kind;
+        let action_id = action_detail.action_id.clone();
+        let publish = published_position.get(cand.text.as_str()).copied();
+        let mut rejects = Vec::new();
+        if publish.is_none()
+            && let Some(reason) = hidden_reason.get(cand.text.as_str())
+        {
+            rejects.push((trace::EventStage::Publish, event_reason(*reason)));
+        }
+        sink.materialize(trace::MaterializePublishEvent {
+            key,
+            path: Vec::new(),
+            text: cand.text.clone(),
+            text_chars: cand.event_text_chars(),
+            action,
+            action_id,
+            action_detail,
+            pool: trace::EventPool::Dropped,
+            merged_paths: cand.merged_paths,
+            representative: None,
+            family: source_label(source).to_string(),
+            plan: trace::PlanSlot::default(),
+            publish,
+            rejects,
+            detail: "candidate is outside the pre-publication pool".to_string(),
+        });
+    }
+    let _ = view;
 }
 
 #[cfg(test)]

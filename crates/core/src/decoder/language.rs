@@ -62,6 +62,33 @@ impl Gain {
         }
     }
 
+    /// 只读诊断:两份增益的逐字段最大绝对差。
+    ///
+    /// 同一组证据走标量快路与完整组装时必须处处为 `0.0`;只在测试与基准里调用,
+    /// 产品构建里整个函数不编译。
+    // 只有单元测试会引用它;`perf-metrics` 基准构建里保留但不调用。
+    #[allow(dead_code)]
+    #[cfg(any(test, feature = "perf-metrics"))]
+    pub(super) fn max_abs_diff(&self, other: &Self) -> f64 {
+        [
+            (self.total, other.total),
+            (self.chars, other.chars),
+            (self.lexical, other.lexical),
+            (self.word, other.word),
+            (self.boundary, other.boundary),
+            (self.left_gram, other.left_gram),
+            (self.word_pair, other.word_pair),
+            (self.virtual_delta, other.virtual_delta),
+            (self.full_cover, other.full_cover),
+            (self.right_word, other.right_word),
+            (self.right_char, other.right_char),
+            (self.end_of_clause, other.end_of_clause),
+        ]
+        .iter()
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f64::max)
+    }
+
     /// 转成跨 crate 诊断结构。只在按需物化完整增益时调用;热循环不碰这些字段。
     pub(super) fn evidence(self) -> lueying_ranking::LanguageEvidence {
         lueying_ranking::LanguageEvidence {
@@ -211,6 +238,52 @@ impl<'a> RightPlan<'a> {
     pub(super) fn raw(&self) -> Option<&'a str> {
         self.raw
     }
+
+    /// 只读诊断:本次右文落在哪一支。
+    ///
+    /// 生产默认路径(内部列没有右文)必须落在 [`RightKind::Unknown`]:实验性的末列 R
+    /// 预备默认关闭,只有最后一列真有右文时才可能给出边界分。
+    // 只有单元测试会引用它;`perf-metrics` 基准构建里保留但不调用。
+    #[allow(dead_code)]
+    #[cfg(any(test, feature = "perf-metrics"))]
+    pub(super) fn kind(&self) -> RightKind {
+        match self.character {
+            RightChar::Unknown => RightKind::Unknown,
+            RightChar::Empty => RightKind::Empty,
+            RightChar::End => RightKind::End,
+            RightChar::Han { .. } => RightKind::Han,
+            RightChar::Other => RightKind::Other,
+        }
+    }
+
+    /// 只读诊断:右文首字符是基本汉字时预先算好的 ROOT 分;其余分支为 `None`。
+    // 只有单元测试会引用它;`perf-metrics` 基准构建里保留但不调用。
+    #[allow(dead_code)]
+    #[cfg(any(test, feature = "perf-metrics"))]
+    pub(super) fn root_logp_q(&self) -> Option<i32> {
+        match self.character {
+            RightChar::Han { root_logp_q, .. } => Some(root_logp_q),
+            _ => None,
+        }
+    }
+}
+
+/// [`RightChar`] 的可比较标签,只用于只读诊断与测试断言。
+// 只有单元测试会引用它;`perf-metrics` 基准构建里保留但不调用。
+#[allow(dead_code)]
+#[cfg(any(test, feature = "perf-metrics"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RightKind {
+    /// 没有右文:不加边界分。
+    Unknown,
+    /// 右文是空串:半权句末。
+    Empty,
+    /// 右文以标点开头:完整句末。
+    End,
+    /// 右文以基本汉字开头:半权条件续接对数增益。
+    Han,
+    /// 其他开头字符,或没有字符模型。
+    Other,
 }
 
 /// 句末分。历史与状态两种形式的取值逐位相同。
@@ -309,6 +382,28 @@ impl<'a> Language<'a> {
         total_gain(e.chars, word_chars, lexical, word_gain, boundary)
     }
 
+    /// 只读校验钩子:同一组证据分别走标量快路 [`Self::assemble_total`] 与完整组装
+    /// [`Self::assemble_evidence`],返回两条算术链总分的绝对差。
+    ///
+    /// 正常输入恒为 `0.0`(逐位相同)。只在测试与基准里调用,不进热循环。
+    // 只有单元测试会引用它;`perf-metrics` 基准构建里保留但不调用。
+    #[allow(dead_code)]
+    #[cfg(any(test, feature = "perf-metrics"))]
+    pub(super) fn assemble_total_delta(
+        self,
+        h: &History,
+        word_chars: usize,
+        lexical: f64,
+        complete: bool,
+        e: Evidence,
+    ) -> f64 {
+        let total = self.assemble_total(h, word_chars, lexical, complete, e);
+        let full = self
+            .assemble_evidence(h, word_chars, lexical, complete, e)
+            .total;
+        (total - full).abs()
+    }
+
     /// 单条尾历史的完整增益。保留为公共兼容入口:批量路径见
     /// [`super::batch::score_source_group`],两者逐位相同。
     ///
@@ -402,6 +497,96 @@ fn total_gain(chars: f64, word_chars: usize, lexical: f64, word_gain: f64, bound
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn history(single_word: bool) -> History {
+        History {
+            suffix: String::new(),
+            single_word,
+            chars: None,
+            last: None,
+        }
+    }
+
+    /// 标量快路 `assemble_total` 与完整组装 `assemble_evidence` 必须逐位同分。
+    ///
+    /// 生产默认路由只调前者;后者是正确性参考。两条链的差别只在「要不要留下明细」,
+    /// 一共取一批历史 × 证据组合把差压满。
+    #[test]
+    fn scalar_total_matches_full_assembly() {
+        let language: Language<'_> = Language(None);
+        let samples = [
+            evidence(),
+            Evidence::default(),
+            Evidence {
+                chars: -7.5,
+                left: 3.0,
+                pair: -1.25,
+                internal: 0.,
+                right_word: 0.,
+                right_char: 0.,
+                end_of_clause: 0.,
+            },
+            Evidence {
+                chars: 0.125,
+                left: 0.,
+                pair: 0.,
+                internal: 6.,
+                right_word: -0.5,
+                right_char: 1.75,
+                end_of_clause: 2.5,
+            },
+        ];
+        for sample in samples {
+            for complete in [false, true] {
+                for single_word in [false, true] {
+                    for word_chars in [1usize, 2, 8] {
+                        for lexical in [-1.5, 0., 0.75] {
+                            let h = history(single_word);
+                            let delta = language.assemble_total_delta(
+                                &h,
+                                word_chars,
+                                lexical,
+                                complete,
+                                sample,
+                            );
+                            assert!(delta <= 1e-6, "分差超限 {delta}");
+                            assert_eq!(delta, 0.0, "标量快路必须与完整组装逐位相同");
+                            let full = language.assemble_evidence(
+                                &h,
+                                word_chars,
+                                lexical,
+                                complete,
+                                sample,
+                            );
+                            let again = language.assemble_evidence(
+                                &h,
+                                word_chars,
+                                lexical,
+                                complete,
+                                sample,
+                            );
+                            assert_eq!(full.max_abs_diff(&again), 0.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 右文分支的只读标签:没有右文时必须落在 `Unknown`(末列 R 预备默认关闭)。
+    #[test]
+    fn right_kind_labels_without_a_model() {
+        assert_eq!(RightPlan::new(None, None).kind(), RightKind::Unknown);
+        assert_eq!(RightPlan::new(Some(""), None).kind(), RightKind::Empty);
+        assert_eq!(RightPlan::new(Some("。"), None).kind(), RightKind::End);
+        assert_eq!(RightPlan::new(Some("！"), None).kind(), RightKind::End);
+        // 没有字符模型时基本汉字开头也只当普通字符:续接分从不参与组装。
+        assert_eq!(RightPlan::new(Some("计算"), None).kind(), RightKind::Other);
+        assert_eq!(RightPlan::new(Some("abc"), None).kind(), RightKind::Other);
+        assert_eq!(RightPlan::new(None, None).root_logp_q(), None);
+        assert!(!RightPlan::new(None, None).has_char_bonus());
+        assert!(!RightPlan::new(Some("abc"), None).has_char_bonus());
+    }
 
     fn evidence() -> Evidence {
         Evidence {

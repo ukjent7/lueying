@@ -96,6 +96,175 @@ impl MixedSpan {
     }
 }
 
+/// 混合解码的只读拒因。
+///
+/// 这是诊断词汇:解码结果与不追踪时逐位相同,拒因只回答「哪条跨度/路径为什么
+/// 没进候选」,供混输消融直接消费。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum MixedRefusal {
+    /// 原始输入不满足混合解码的前提(太短、被隔音符包住、含非小写字母等)。
+    InputRejected,
+    /// 整串就是一个完整英文词:英文模块接管,混合不重复造候选。
+    CompleteEnglishWhole,
+    /// 整串已经是词典里的中文词:拆词混合路径不许抢走它。
+    FullChineseWord,
+    /// 内部不足 3 字符的英文跨度缺少边界或已确认证据。
+    ShortInternalEnglish,
+    /// 英文前缀只允许出现在末端。
+    NonTerminalPrefix,
+    /// 连续英文必须合成一个跨度,不能链式接两个英文边。
+    ConsecutiveEnglish,
+    /// 超过中英文切换预算。
+    SwitchBudget,
+    /// 束宽裁剪。
+    BeamCap,
+    /// 只有单语跨度的路径不是混合候选。
+    PureLanguagePath,
+    /// 同一文字已有更高分路径。
+    DuplicateText,
+    /// 末端前缀补全超出条数预算。
+    PrefixCandidateBudget,
+    /// 混合候选条数上限。
+    CandidateLimit,
+    /// 同一位置的边预算裁剪(中文词条或英文命中)。
+    EdgeBudget,
+}
+
+impl MixedRefusal {
+    /// 稳定的诊断标签,不含任何用户文本。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InputRejected => "input_rejected",
+            Self::CompleteEnglishWhole => "complete_english_whole",
+            Self::FullChineseWord => "full_chinese_word",
+            Self::ShortInternalEnglish => "short_internal_english",
+            Self::NonTerminalPrefix => "non_terminal_prefix",
+            Self::ConsecutiveEnglish => "consecutive_english",
+            Self::SwitchBudget => "switch_budget",
+            Self::BeamCap => "beam_cap",
+            Self::PureLanguagePath => "pure_language_path",
+            Self::DuplicateText => "duplicate_text",
+            Self::PrefixCandidateBudget => "prefix_candidate_budget",
+            Self::CandidateLimit => "candidate_limit",
+            Self::EdgeBudget => "edge_budget",
+        }
+    }
+}
+
+/// 一条混合解码拒因记录。
+///
+/// 跨度级记录带原始击键区间、跨度文字与规范词面;聚合记录(束宽、边预算、
+/// 条数上限)只带次数。两类都用 `count` 汇总,便于消融对齐。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MixedTraceEvent {
+    /// 拒因。
+    pub reason: MixedRefusal,
+    /// 原始击键区间;聚合记录为 `None`。
+    pub range: Option<(usize, usize)>,
+    /// 被拒的跨度文字;聚合记录为空。
+    pub text: String,
+    /// 规范词面或读音键;没有时为空。
+    pub canonical: String,
+    /// 同一原因合并的条数,至少 1。
+    pub count: usize,
+}
+
+impl MixedTraceEvent {
+    /// 是否按跨度身份记录(带原始击键区间)。
+    pub fn is_span_level(&self) -> bool {
+        self.range.is_some()
+    }
+}
+
+/// 混合解码的只读追踪。
+///
+/// 只在显式调用 [`recall_traced`] 时构建:没有追踪时解码不分配任何诊断结构,
+/// 候选列表与不追踪时逐位相同。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MixedTrace {
+    events: Vec<MixedTraceEvent>,
+}
+
+impl MixedTrace {
+    /// 全部拒因记录,按发生顺序。
+    pub fn events(&self) -> &[MixedTraceEvent] {
+        &self.events
+    }
+
+    /// 记录条数(聚合记录算一条)。
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    /// 没有任何拒因。
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    /// 某个拒因累计拒掉的条数(含聚合记录的次数)。
+    pub fn counted(&self, reason: MixedRefusal) -> usize {
+        self.events
+            .iter()
+            .filter(|event| event.reason == reason)
+            .map(|event| event.count)
+            .sum()
+    }
+
+    /// 跨度级记录。
+    pub fn span_events(&self) -> impl Iterator<Item = &MixedTraceEvent> {
+        self.events.iter().filter(|event| event.is_span_level())
+    }
+
+    fn push_span(
+        &mut self,
+        reason: MixedRefusal,
+        range: (usize, usize),
+        text: &str,
+        canonical: &str,
+    ) {
+        self.events.push(MixedTraceEvent {
+            reason,
+            range: Some(range),
+            text: text.to_owned(),
+            canonical: canonical.to_owned(),
+            count: 1,
+        });
+    }
+
+    fn push_count(&mut self, reason: MixedRefusal, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.events.push(MixedTraceEvent {
+            reason,
+            range: None,
+            text: String::new(),
+            canonical: String::new(),
+            count,
+        });
+    }
+}
+
+/// 记录一条跨度级拒因;追踪关闭时是一次 `Option` 判空。
+fn note_span(
+    trace: &mut Option<&mut MixedTrace>,
+    reason: MixedRefusal,
+    range: (usize, usize),
+    text: &str,
+    canonical: &str,
+) {
+    if let Some(trace) = trace.as_deref_mut() {
+        trace.push_span(reason, range, text, canonical);
+    }
+}
+
+/// 记录一条聚合拒因;追踪关闭时是一次 `Option` 判空。
+fn note_count(trace: &mut Option<&mut MixedTrace>, reason: MixedRefusal, count: usize) {
+    if let Some(trace) = trace.as_deref_mut() {
+        trace.push_count(reason, count);
+    }
+}
+
 /// 混合解码所需的只读输入。
 pub struct MixedInput<'a> {
     /// 用户实际敲下的原始击键。
@@ -143,7 +312,15 @@ struct State {
 
 /// 一次混合召回。
 pub fn recall(input: &MixedInput<'_>) -> Vec<Candidate> {
-    let states = decode(input);
+    recall_traced(input, None)
+}
+
+/// 带只读追踪的混合召回。
+///
+/// 候选与 [`recall`] 逐位相同,唯一区别是多一份按跨度身份记录的拒因;追踪
+/// 关闭时不构建任何诊断结构。
+pub fn recall_traced(input: &MixedInput<'_>, trace: Option<&mut MixedTrace>) -> Vec<Candidate> {
+    let states = decode(input, trace);
     let started = perf::Phase::start();
     let out = states
         .into_iter()
@@ -157,7 +334,9 @@ pub fn recall(input: &MixedInput<'_>) -> Vec<Candidate> {
 }
 
 /// 解码到最终路径。候选构造与路径证据分开,测试可以直接检查每个跨度。
-fn decode(input: &MixedInput<'_>) -> Vec<State> {
+///
+/// `trace` 只写诊断记录,不参与任何剪枝或排序决定。
+fn decode(input: &MixedInput<'_>, mut trace: Option<&mut MixedTrace>) -> Vec<State> {
     let raw = input.raw;
     // 英文跨度按原始击键竞争;只接受小写字母与内部隔音符,大写和其他
     // 符号交给后续版本。
@@ -166,23 +345,43 @@ fn decode(input: &MixedInput<'_>) -> Vec<State> {
         || raw.ends_with('\'')
         || !raw.bytes().all(|b| b.is_ascii_lowercase() || b == b'\'')
     {
+        note_count(&mut trace, MixedRefusal::InputRejected, 1);
         return Vec::new();
     }
     if english::complete_word(raw, input.english_user).is_some() {
+        note_span(
+            &mut trace,
+            MixedRefusal::CompleteEnglishWhole,
+            (0, raw.len()),
+            raw,
+            raw,
+        );
         return Vec::new();
     }
     let started = perf::Phase::start();
     let syllables = syllables_of(input);
     let full_word = !syllables.is_empty() && full_chinese_word(&syllables, input);
     started.done_detail(perf::DETAIL_MIXED_SYLLABLES);
-    if syllables.is_empty() || full_word {
+    if syllables.is_empty() {
+        // 音节分析没有产出任何可竞争的跨度:与输入不合法同属前置拒绝。
+        note_count(&mut trace, MixedRefusal::InputRejected, 1);
+        return Vec::new();
+    }
+    if full_word {
+        note_span(
+            &mut trace,
+            MixedRefusal::FullChineseWord,
+            (0, raw.len()),
+            raw,
+            "",
+        );
         return Vec::new();
     }
     let total = input.dict.total_weight().max(1) as f64;
     let now = crate::user::now();
     let half_life = input.user.correction_half_life();
     let started = perf::Phase::start();
-    let chinese = chinese_edges(&syllables, input, total, now, half_life);
+    let chinese = chinese_edges(&syllables, input, total, now, half_life, &mut trace);
     started.done_detail(perf::DETAIL_MIXED_EDGES);
     let dp_started = perf::Phase::start();
     let mut states: Vec<Vec<State>> = vec![Vec::new(); raw.len() + 1];
@@ -207,42 +406,79 @@ fn decode(input: &MixedInput<'_>) -> Vec<State> {
             states[position + 1].extend(seeds);
             continue;
         }
-        cap_states(&mut seeds);
-        let english = english_edges_at(position, input);
+        cap_states(&mut seeds, &mut trace);
+        let english = english_edges_at(position, input, &mut trace);
         for state in seeds {
             for edge in chinese.get(position).into_iter().flatten() {
-                push_state(&mut states[edge.span.range.1], &state, edge, raw.len());
+                push_state(
+                    &mut states[edge.span.range.1],
+                    &state,
+                    edge,
+                    raw.len(),
+                    &mut trace,
+                );
             }
             for edge in &english {
-                push_state(&mut states[edge.span.range.1], &state, edge, raw.len());
+                push_state(
+                    &mut states[edge.span.range.1],
+                    &state,
+                    edge,
+                    raw.len(),
+                    &mut trace,
+                );
             }
         }
     }
 
-    let mut finals: Vec<State> = std::mem::take(&mut states[raw.len()])
-        .into_iter()
-        .filter(|state| state.has_chinese && state.has_english)
-        .collect();
+    let mut finals: Vec<State> = std::mem::take(&mut states[raw.len()]);
+    let before_language_filter = finals.len();
+    finals.retain(|state| state.has_chinese && state.has_english);
+    // 只有单语跨度的路径本来就不是混合候选;这一条按次数汇总,不逐条刷屏。
+    note_count(
+        &mut trace,
+        MixedRefusal::PureLanguagePath,
+        before_language_filter - finals.len(),
+    );
     finals.sort_by(|a, b| b.score.total_cmp(&a.score));
     let mut seen = HashSet::new();
     let mut prefixes = 0usize;
     let mut out = Vec::new();
+    let mut limited = 0usize;
     for state in finals {
+        if out.len() >= MAX_MIXED_CANDIDATES {
+            limited += 1;
+            continue;
+        }
         let text: String = state.spans.iter().map(|span| span.text.as_str()).collect();
-        if !seen.insert(text) {
+        if seen.contains(&text) {
+            note_span(
+                &mut trace,
+                MixedRefusal::DuplicateText,
+                (0, raw.len()),
+                &text,
+                "",
+            );
+            continue;
+        }
+        // 文字先登记再检查前缀预算,与不追踪时的顺序完全一致。
+        if state.has_prefix && prefixes >= MAX_PREFIX_CANDIDATES {
+            note_span(
+                &mut trace,
+                MixedRefusal::PrefixCandidateBudget,
+                (0, raw.len()),
+                &text,
+                "",
+            );
+            seen.insert(text);
             continue;
         }
         if state.has_prefix {
-            if prefixes >= MAX_PREFIX_CANDIDATES {
-                continue;
-            }
             prefixes += 1;
         }
+        seen.insert(text);
         out.push(state);
-        if out.len() >= MAX_MIXED_CANDIDATES {
-            break;
-        }
     }
+    note_count(&mut trace, MixedRefusal::CandidateLimit, limited);
     dp_started.done_detail(perf::DETAIL_MIXED_DP);
     out
 }
@@ -318,6 +554,7 @@ fn chinese_edges(
     total: f64,
     now: u64,
     half_life: f64,
+    trace: &mut Option<&mut MixedTrace>,
 ) -> Vec<Vec<Edge>> {
     let mut edges: Vec<Vec<Edge>> = vec![Vec::new(); input.raw.len() + 1];
     for start_index in 0..syllables.len() {
@@ -358,8 +595,16 @@ fn chinese_edges(
                     .then_with(|| a.span.text.cmp(&b.span.text))
             });
             let mut seen = HashSet::new();
+            let before_dedupe = picks.len();
             picks.retain(|edge| seen.insert(edge.span.text.clone()));
+            note_count(
+                trace,
+                MixedRefusal::DuplicateText,
+                before_dedupe - picks.len(),
+            );
+            let before_budget = picks.len();
             picks.truncate(MAX_CHINESE_WORDS);
+            note_count(trace, MixedRefusal::EdgeBudget, before_budget - picks.len());
             edges[start].extend(picks);
         }
         // 同一位置的中文边按分数截断,英文边由 DP 单独枚举。
@@ -369,7 +614,13 @@ fn chinese_edges(
                 .then_with(|| a.span.range.cmp(&b.span.range))
                 .then_with(|| a.span.text.cmp(&b.span.text))
         });
+        let before_budget = edges[start].len();
         edges[start].truncate(MAX_CHINESE_WORDS * MAX_WORD_SYLLABLES);
+        note_count(
+            trace,
+            MixedRefusal::EdgeBudget,
+            before_budget - edges[start].len(),
+        );
     }
     edges
 }
@@ -389,7 +640,11 @@ fn chinese_edge(range: (usize, usize), text: &str, key: &str, score: f64, freq: 
     }
 }
 
-fn english_edges_at(position: usize, input: &MixedInput<'_>) -> Vec<Edge> {
+fn english_edges_at(
+    position: usize,
+    input: &MixedInput<'_>,
+    trace: &mut Option<&mut MixedTrace>,
+) -> Vec<Edge> {
     let raw = input.raw;
     let mut edges = Vec::new();
     for end in position + 2..=raw.len() {
@@ -398,10 +653,19 @@ fn english_edges_at(position: usize, input: &MixedInput<'_>) -> Vec<Edge> {
             continue;
         }
         let terminal = end == raw.len();
-        if let Some(hit) = english::complete_word(typed, input.english_user)
-            && (terminal || typed.len() >= 3 || hit.personal || has_boundary(raw, position, end))
-        {
-            edges.push(english_edge((position, end), hit, false));
+        if let Some(hit) = english::complete_word(typed, input.english_user) {
+            if terminal || typed.len() >= 3 || hit.personal || has_boundary(raw, position, end) {
+                edges.push(english_edge((position, end), hit, false));
+            } else {
+                // 内部不足 3 字符的英文没有边界/个人证据:整词也不能成边。
+                note_span(
+                    trace,
+                    MixedRefusal::ShortInternalEnglish,
+                    (position, end),
+                    &hit.word,
+                    &hit.key,
+                );
+            }
         }
         if terminal {
             for hit in english::terminal_prefixes(typed, input.english_user, TERMINAL_PREFIXES) {
@@ -416,8 +680,16 @@ fn english_edges_at(position: usize, input: &MixedInput<'_>) -> Vec<Edge> {
             .then_with(|| a.span.text.cmp(&b.span.text))
     });
     let mut seen = HashSet::new();
+    let before_dedupe = edges.len();
     edges.retain(|edge| seen.insert((edge.span.range, edge.span.text.clone())));
+    note_count(
+        trace,
+        MixedRefusal::DuplicateText,
+        before_dedupe - edges.len(),
+    );
+    let before_budget = edges.len();
     edges.truncate(MAX_ENGLISH_WORDS);
+    note_count(trace, MixedRefusal::EdgeBudget, before_budget - edges.len());
     edges
 }
 
@@ -460,20 +732,47 @@ fn has_boundary(raw: &str, start: usize, end: usize) -> bool {
     before || after
 }
 
-fn push_state(target: &mut Vec<State>, state: &State, edge: &Edge, raw_len: usize) {
+fn push_state(
+    target: &mut Vec<State>,
+    state: &State,
+    edge: &Edge,
+    raw_len: usize,
+    trace: &mut Option<&mut MixedTrace>,
+) {
     let english = edge.span.is_english();
     // 连续英文必须合成一个跨度:否则 `chat`+`GPT` 会拆散品牌词 `ChatGPT`,
     // 英文内部的分词也不是本模块要解决的问题。
     if english && state.last_english == Some(true) {
+        note_span(
+            trace,
+            MixedRefusal::ConsecutiveEnglish,
+            edge.span.range,
+            &edge.span.text,
+            &edge.span.canonical,
+        );
         return;
     }
     let switched = state.last_english.is_some_and(|last| last != english);
     let switches = state.switches + usize::from(switched);
     if switches > MAX_MIXED_SWITCHES {
+        note_span(
+            trace,
+            MixedRefusal::SwitchBudget,
+            edge.span.range,
+            &edge.span.text,
+            &edge.span.canonical,
+        );
         return;
     }
     // 末端前缀已经是 `end == raw.len()` 的边;这里再防御一次内部前缀。
     if edge.span.kind.is_prefix() && edge.span.range.1 != raw_len {
+        note_span(
+            trace,
+            MixedRefusal::NonTerminalPrefix,
+            edge.span.range,
+            &edge.span.text,
+            &edge.span.canonical,
+        );
         return;
     }
     let mut next = State {
@@ -492,8 +791,9 @@ fn push_state(target: &mut Vec<State>, state: &State, edge: &Edge, raw_len: usiz
 
 /// 每个位置按「上一跨度语言 + 已用切换数」分别保留束宽,避免纯中文路径把
 /// 刚开始的英文跨度全部挤掉。
-fn cap_states(states: &mut Vec<State>) {
+fn cap_states(states: &mut Vec<State>, trace: &mut Option<&mut MixedTrace>) {
     states.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let before = states.len();
     let mut counts = [0usize; 8];
     states.retain(|state| {
         let group = usize::from(state.last_english.unwrap_or(false)) * 4 + state.switches.min(3);
@@ -504,6 +804,7 @@ fn cap_states(states: &mut Vec<State>) {
         *slot += 1;
         true
     });
+    note_count(trace, MixedRefusal::BeamCap, before - states.len());
 }
 
 fn candidate_for(raw_len: usize, text: String, state: State) -> Candidate {
@@ -565,15 +866,18 @@ mod tests {
         let dict = dict();
         let segments = crate::channel::first_path(raw);
         let raw_to_query: Vec<usize> = (0..=raw.len()).collect();
-        decode(&MixedInput {
-            raw,
-            query: raw,
-            raw_to_query: &raw_to_query,
-            segments: &segments,
-            dict: &dict,
-            user,
-            english_user,
-        })
+        decode(
+            &MixedInput {
+                raw,
+                query: raw,
+                raw_to_query: &raw_to_query,
+                segments: &segments,
+                dict: &dict,
+                user,
+                english_user,
+            },
+            None,
+        )
     }
 
     fn texts(states: &[State]) -> Vec<String> {
@@ -740,5 +1044,125 @@ mod tests {
         .expect("mixed candidate");
         assert_eq!(cand.source, Some(Source::MixedComposition));
         assert_eq!(cand.learn_key.as_deref(), Some("wo'zai'yong'chatgpt"));
+    }
+    /// 召回签名:文字、分数位模式、跨度与切分。追踪开/关必须逐位一致。
+    fn signature(cands: &[Candidate]) -> Vec<(String, u64, Vec<(usize, usize)>, Vec<String>)> {
+        cands
+            .iter()
+            .map(|cand| {
+                (
+                    cand.text.clone(),
+                    cand.score.to_bits(),
+                    cand.spans.clone(),
+                    cand.words.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// 同一次输入:带追踪与不带追踪的召回签名必须完全相同,并返回追踪记录。
+    fn traced_against_plain(raw: &str, user: &UserDict) -> MixedTrace {
+        let dict = dict();
+        let segments = crate::channel::first_path(raw);
+        let raw_to_query: Vec<usize> = (0..=raw.len()).collect();
+        let plain = recall(&MixedInput {
+            raw,
+            query: raw,
+            raw_to_query: &raw_to_query,
+            segments: &segments,
+            dict: &dict,
+            user,
+            english_user: None,
+        });
+        let mut trace = MixedTrace::default();
+        let traced = recall_traced(
+            &MixedInput {
+                raw,
+                query: raw,
+                raw_to_query: &raw_to_query,
+                segments: &segments,
+                dict: &dict,
+                user,
+                english_user: None,
+            },
+            Some(&mut trace),
+        );
+        assert_eq!(
+            signature(&plain),
+            signature(&traced),
+            "{raw}: 追踪改变了召回结果"
+        );
+        trace
+    }
+
+    /// 开启追踪不得改变任何召回候选(全序、分数位模式、跨度与切分)。
+    #[test]
+    fn tracing_does_not_change_recalled_candidates() {
+        let user = UserDict::new();
+        for raw in [
+            "wozaiyongchatgpt",
+            "yonggoog",
+            "yonggoxie",
+            "apiwoapiwoapi",
+            "wohewo",
+            "he",
+            "hello",
+            "wo'he'wo",
+        ] {
+            traced_against_plain(raw, &user);
+        }
+    }
+
+    /// 每条被拒的跨度/路径都有明确拒因,聚合记录只带次数。
+    #[test]
+    fn trace_names_why_a_span_never_became_a_candidate() {
+        let user = UserDict::new();
+        // 太短:整体拒绝。
+        let trace = traced_against_plain("he", &user);
+        assert_eq!(trace.counted(MixedRefusal::InputRejected), 1);
+        assert_eq!(trace.events()[0].reason, MixedRefusal::InputRejected);
+        // 整串是完整英文词:交给英文模块,混合不重复造候选。
+        let trace = traced_against_plain("hello", &user);
+        assert_eq!(trace.counted(MixedRefusal::CompleteEnglishWhole), 1);
+        let event = trace.span_events().next().expect("跨度级拒因");
+        assert_eq!(event.range, Some((0, 5)));
+        assert_eq!(event.text, "hello");
+        assert_eq!(event.count, 1);
+        // 内部不足 3 字符的英文缺少边界:整词边被拒。
+        let trace = traced_against_plain("wohewo", &user);
+        assert!(
+            trace.counted(MixedRefusal::ShortInternalEnglish) > 0,
+            "{:?}",
+            trace.events()
+        );
+        // 超过切换预算的路径被逐个记下。
+        let trace = traced_against_plain("apiwoapiwoapi", &user);
+        assert!(
+            trace.counted(MixedRefusal::SwitchBudget) > 0,
+            "{:?}",
+            trace.events()
+        );
+        // 用户已学过的整串中文词:拆词混合路径必须让位。
+        let mut learned = UserDict::new();
+        learned.learn("wo'zai", "我在");
+        let trace = traced_against_plain("wozai", &learned);
+        assert_eq!(trace.counted(MixedRefusal::FullChineseWord), 1);
+        // 聚合记录只带次数,不带跨度身份。
+        let trace = traced_against_plain("wozaiyongchatgpt", &user);
+        assert!(!trace.is_empty());
+        for event in trace.events() {
+            if matches!(
+                event.reason,
+                MixedRefusal::BeamCap
+                    | MixedRefusal::EdgeBudget
+                    | MixedRefusal::PureLanguagePath
+                    | MixedRefusal::CandidateLimit
+            ) {
+                assert!(event.count >= 1, "{event:?}");
+                assert_eq!(event.range, None, "{event:?}");
+                assert!(event.text.is_empty(), "{event:?}");
+            }
+            assert!(!event.reason.as_str().is_empty());
+        }
     }
 }

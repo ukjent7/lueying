@@ -45,6 +45,105 @@ pub(crate) const SUFFIX_PENALTY: f64 = 1.0;
 const USER_BONUS: f64 = 6.0;
 const USER_WEIGHT: f64 = 0.8;
 
+/// 英文召回的只读拒因。
+///
+/// 召回器只追加候选、不决定展示位置;这里的记录回答「哪个英文命中为什么没有
+/// 进入候选表」,供混输消融对齐首损。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum RecallRefusal {
+    /// 当前组合命中快捷触发串,英文模块让位。
+    QuickTrigger,
+    /// 原始输入不是可召回的英文键(太短或含非小写字母)。
+    InputRejected,
+    /// 静态前缀超出召回预算。
+    StaticPrefixBudget,
+    /// 用户前缀超出召回预算。
+    UserPrefixBudget,
+    /// 同一规范词面已经占位。
+    DuplicateWord,
+    /// 去重后的召回总数上限。
+    RecallLimit,
+}
+
+impl RecallRefusal {
+    /// 稳定的诊断标签,不含任何用户文本。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::QuickTrigger => "quick_trigger",
+            Self::InputRejected => "input_rejected",
+            Self::StaticPrefixBudget => "static_prefix_budget",
+            Self::UserPrefixBudget => "user_prefix_budget",
+            Self::DuplicateWord => "duplicate_word",
+            Self::RecallLimit => "recall_limit",
+        }
+    }
+}
+
+/// 一条英文召回拒因记录,按(击键键, 规范词面)精确索引。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecallTraceEvent {
+    /// 拒因。
+    pub reason: RecallRefusal,
+    /// 击键键(小写)。
+    pub key: String,
+    /// 规范词面(专名保留大小写)。
+    pub word: String,
+}
+
+/// 英文召回的只读追踪。
+///
+/// 只在显式调用 [`recall_traced`] 时构建:没有追踪时召回不分配任何诊断结构,
+/// 追加到候选表的条目与不追踪时逐位相同。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RecallTrace {
+    events: Vec<RecallTraceEvent>,
+}
+
+impl RecallTrace {
+    /// 全部拒因记录,按发生顺序。
+    pub fn events(&self) -> &[RecallTraceEvent] {
+        &self.events
+    }
+
+    /// 记录条数。
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    /// 没有任何拒因。
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    /// 某个拒因累计拒掉的条数。
+    pub fn counted(&self, reason: RecallRefusal) -> usize {
+        self.events
+            .iter()
+            .filter(|event| event.reason == reason)
+            .count()
+    }
+
+    /// 按规范词面找第一次被拒的记录。
+    pub fn refused(&self, word: &str) -> Option<&RecallTraceEvent> {
+        self.events.iter().find(|event| event.word == word)
+    }
+
+    fn push(&mut self, reason: RecallRefusal, key: &str, word: &str) {
+        self.events.push(RecallTraceEvent {
+            reason,
+            key: key.to_owned(),
+            word: word.to_owned(),
+        });
+    }
+}
+
+/// 记录一条拒因;追踪关闭时是一次 `Option` 判空。
+fn note(trace: &mut Option<&mut RecallTrace>, reason: RecallRefusal, key: &str, word: &str) {
+    if let Some(trace) = trace.as_deref_mut() {
+        trace.push(reason, key, word);
+    }
+}
+
 /// 内置英文混输模块。只召回,不插入固定位置。
 #[derive(Default)]
 pub struct EnglishModule;
@@ -61,12 +160,25 @@ impl Module for EnglishModule {
     }
 
     fn candidates(&self, ctx: &CandidateContext<'_>, cands: &mut Vec<Candidate>) {
+        Self::recall_traced(ctx, cands, None);
+    }
+}
+
+impl EnglishModule {
+    /// 英文召回本体。`trace` 只写诊断记录,不改变召回结果。
+    fn recall_traced(
+        ctx: &CandidateContext<'_>,
+        cands: &mut Vec<Candidate>,
+        mut trace: Option<&mut RecallTrace>,
+    ) {
         // 快捷触发串(v/u 前缀等)由快捷模块接管,英文不掺和。
         if ctx.quick_trigger {
+            note(&mut trace, RecallRefusal::QuickTrigger, ctx.raw, ctx.raw);
             return;
         }
         let raw = ctx.raw;
         if raw.len() < 2 || !raw.bytes().all(|b| b.is_ascii_lowercase()) {
+            note(&mut trace, RecallRefusal::InputRejected, raw, raw);
             return;
         }
         let users = ctx
@@ -143,23 +255,42 @@ impl Module for EnglishModule {
             if !exact {
                 if pick.user {
                     if user_prefixes >= USER_PREFIX_RECALL {
+                        note(
+                            &mut trace,
+                            RecallRefusal::UserPrefixBudget,
+                            pick.key,
+                            pick.word,
+                        );
                         continue;
                     }
                     user_prefixes += 1;
                 } else {
                     if static_prefixes >= STATIC_PREFIX_RECALL {
+                        note(
+                            &mut trace,
+                            RecallRefusal::StaticPrefixBudget,
+                            pick.key,
+                            pick.word,
+                        );
                         continue;
                     }
                     static_prefixes += 1;
                 }
             }
             if !seen.insert(pick.word) {
+                note(
+                    &mut trace,
+                    RecallRefusal::DuplicateWord,
+                    pick.key,
+                    pick.word,
+                );
+                continue;
+            }
+            if recalled.len() >= RECALL_LIMIT {
+                note(&mut trace, RecallRefusal::RecallLimit, pick.key, pick.word);
                 continue;
             }
             recalled.push(pick);
-            if recalled.len() >= RECALL_LIMIT {
-                break;
-            }
         }
 
         // 只追加召回结果,不改变中文候选的相对顺序。
@@ -393,3 +524,130 @@ fn table() -> &'static [StaticEntry] {
 #[cfg(test)]
 #[path = "english_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod trace_tests {
+    use super::*;
+    use crate::{Candidate, CivilTime, UserDict};
+
+    /// 一个只读上下文:与引擎装配时的字段一一对应,不含任何个人数据。
+    fn context<'a>(raw: &'a str, user: &'a UserDict, quick_trigger: bool) -> CandidateContext<'a> {
+        CandidateContext {
+            raw,
+            query: raw,
+            scheme: "full",
+            quick_trigger,
+            context: "",
+            host: "",
+            now: CivilTime {
+                year: 2026,
+                month: 1,
+                day: 1,
+                hour: 0,
+                minute: 0,
+                second: 0,
+                weekday: 4,
+            },
+            previous: None,
+            user,
+            english_user: Some(user),
+        }
+    }
+
+    fn texts(cands: &[Candidate]) -> Vec<String> {
+        cands.iter().map(|cand| cand.text.clone()).collect()
+    }
+
+    /// 追踪开/关的召回结果必须逐位一致,并返回拒因记录。
+    fn recall_both(raw: &str, user: &UserDict, quick_trigger: bool) -> (Vec<String>, RecallTrace) {
+        let ctx = context(raw, user, quick_trigger);
+        let mut plain = Vec::new();
+        EnglishModule::recall_traced(&ctx, &mut plain, None);
+        let mut traced = Vec::new();
+        let mut trace = RecallTrace::default();
+        EnglishModule::recall_traced(&ctx, &mut traced, Some(&mut trace));
+        assert_eq!(texts(&plain), texts(&traced), "{raw}: 追踪改变了英文召回");
+        (texts(&plain), trace)
+    }
+
+    /// 同前缀的 10 条用户英文词:用来验证用户前缀预算与召回总数上限。
+    fn user_with_prefix_words(prefix: &str) -> UserDict {
+        let mut user = UserDict::new();
+        for suffix in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"] {
+            user.learn_english(&format!("{prefix}{suffix}"));
+        }
+        user
+    }
+
+    /// 开启追踪不得改变召回候选的顺序与内容。
+    #[test]
+    fn tracing_does_not_change_recalled_words() {
+        let user = user_with_prefix_words("zzzq");
+        for raw in [
+            "ba", "bu", "co", "go", "goo", "goog", "hello", "zzzq", "zzz", "a", "B", "rq",
+        ] {
+            recall_both(raw, &user, false);
+        }
+        recall_both("rq", &user, true);
+    }
+
+    /// 每条被拒的命中都有明确拒因,且按(键, 规范词面)可精确查回。
+    #[test]
+    fn trace_names_why_a_pick_was_not_recalled() {
+        let user = UserDict::new();
+        // 输入不合法:太短。
+        let (words, trace) = recall_both("a", &user, false);
+        assert!(words.is_empty());
+        assert_eq!(trace.counted(RecallRefusal::InputRejected), 1);
+        assert_eq!(
+            trace.refused("a").map(|event| event.reason),
+            Some(RecallRefusal::InputRejected)
+        );
+        // 输入不合法:含大写。
+        let (words, trace) = recall_both("B", &user, false);
+        assert!(words.is_empty());
+        assert_eq!(trace.counted(RecallRefusal::InputRejected), 1);
+        // 快捷触发串:英文让位,一条候选都不追加。
+        let (words, trace) = recall_both("rq", &user, true);
+        assert!(words.is_empty());
+        assert_eq!(trace.counted(RecallRefusal::QuickTrigger), 1);
+        // 静态前缀预算:he 的前缀命中远超 16 条。
+        let (words, trace) = recall_both("he", &user, false);
+        assert!(!words.is_empty());
+        assert!(
+            trace.counted(RecallRefusal::StaticPrefixBudget) > 0,
+            "he 的前缀命中远超 16 条: {}",
+            trace.len()
+        );
+        for event in trace.events() {
+            assert!(event.key.starts_with("he"), "{event:?}");
+            assert!(!event.reason.as_str().is_empty());
+            assert!(!event.word.is_empty());
+        }
+        // 召回总数上限:exact 1 条 + 静态前缀 16 条 + 用户前缀 8 条 = 24,
+        // 第 25 条命中只能被上限拒掉。
+        let learned = user_with_prefix_words("he");
+        let (words, trace) = recall_both("he", &learned, false);
+        assert_eq!(words.len(), RECALL_LIMIT, "{words:?}");
+        assert!(
+            trace.counted(RecallRefusal::RecallLimit) > 0,
+            "去重后仍超过 24 条: {}",
+            trace.len()
+        );
+        for event in trace.events() {
+            if event.reason == RecallRefusal::RecallLimit {
+                assert!(event.key.starts_with("he"), "{event:?}");
+            }
+        }
+        // 用户前缀预算:同前缀 10 条用户词只召回 8 条。
+        let learned = user_with_prefix_words("zzzq");
+        let (words, trace) = recall_both("zzzq", &learned, false);
+        assert_eq!(words.len(), USER_PREFIX_RECALL, "{words:?}");
+        assert_eq!(trace.counted(RecallRefusal::UserPrefixBudget), 2);
+        assert_eq!(trace.len(), 2);
+        for event in trace.events() {
+            assert!(event.reason == RecallRefusal::UserPrefixBudget);
+            assert!(event.key.starts_with("zzzq"), "{event:?}");
+        }
+    }
+}

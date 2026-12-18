@@ -383,6 +383,170 @@ pub fn compute_family_stats(candidates: &[Candidate]) -> Vec<(u32, u16)> {
         .collect()
 }
 
+/// 家族判定用的候选精确身份:池内序号 + 规范文字 + 消费跨度 + 读音键。
+///
+/// 家族预算的只读追踪必须按精确身份索引,不能只按文字:同一文字可能有补全、
+/// 前缀与整句三种消费跨度,按文字归因会把它们错误合并成一条。
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct FamilyIdentity {
+    /// 当前池版本内的序号。
+    pub id: CandidateId,
+    /// 规范展示文字。
+    pub text: String,
+    /// 原始击键上的消费终点。
+    pub raw_end: usize,
+    /// 消费的音节数。
+    pub consumed_units: usize,
+    /// 学习键(规范化读音串);没有读音时为空。
+    pub reading_key: Option<String>,
+}
+
+impl FamilyIdentity {
+    /// 从候选取只读身份。只克隆文字与读音键,不改候选。
+    pub fn of(candidate: &Candidate) -> Self {
+        Self {
+            id: candidate.id,
+            text: candidate.text.clone(),
+            raw_end: candidate.coverage.raw_end,
+            consumed_units: candidate.coverage.consumed_units,
+            reading_key: candidate.learning.key.clone(),
+        }
+    }
+
+    /// 文字与消费跨度是否一致(忽略池内序号)。
+    ///
+    /// 发布器的文字去重按文字占位;追踪靠这个方法区分「同文异消费」。
+    pub fn same_shape(&self, other: &Self) -> bool {
+        self.text == other.text
+            && self.raw_end == other.raw_end
+            && self.consumed_units == other.consumed_units
+    }
+}
+
+/// 一次家族预算判定。与 `crate::publish::PublishTraceRecord::family` 对齐。
+///
+/// 只记录发布器已经做过的判定:锚点是家族里第一条入选的候选,`selected` 是
+/// 判定时该家族已占用的名额(不含本条),`cap` 是本次生效的上限。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FamilyBudgetCheck {
+    /// 家族锚点的精确身份。
+    pub anchor: FamilyIdentity,
+    /// 判定时该家族已占用的名额(含锚点、不含本条)。
+    pub selected: usize,
+    /// 本次生效的家族上限。
+    pub cap: usize,
+    /// 本条是否让入(只有让入的候选才继续竞争整句预算)。
+    pub admitted: bool,
+}
+
+impl FamilyBudgetCheck {
+    /// 判定是否越界(越界即被家族预算隐藏)。
+    pub fn is_full(&self) -> bool {
+        !self.admitted && self.selected >= self.cap
+    }
+}
+
+/// 一个近似家族的只读归档。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FamilyGroup {
+    /// 锚点在候选切片里的位置。
+    pub anchor_index: usize,
+    /// 锚点的精确身份。
+    pub anchor: FamilyIdentity,
+    /// 家族成员(不含锚点),按输入顺序。
+    pub members: Vec<FamilyIdentity>,
+}
+
+impl FamilyGroup {
+    /// 家族总条数(锚点 + 成员)。
+    pub fn len(&self) -> usize {
+        self.members.len() + 1
+    }
+
+    /// 恒为 false:每个家族至少有一条锚点。
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// 身份是否属于本家族。
+    pub fn contains(&self, identity: &FamilyIdentity) -> bool {
+        self.anchor == *identity || self.members.iter().any(|member| member == identity)
+    }
+}
+
+/// 只读家族账本:按召回顺序把整句候选归档到家族锚点。
+///
+/// 与 `compute_family_stats` 共用同一份 `same_family` 定义,但只做诊断归档:
+/// 不改变任何候选,不参与发布决策,只在追踪开启时构建。锚点是家族里第一条
+/// 满足整句条件的候选,后续成员一律以它为锚点判定,不做无条件传递闭包。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FamilyLedger {
+    groups: Vec<FamilyGroup>,
+}
+
+impl FamilyLedger {
+    /// 扫描候选切片建立账本。只读:不写回候选。
+    pub fn collect(candidates: &[Candidate]) -> Self {
+        let mut groups: Vec<FamilyGroup> = Vec::new();
+        for (index, candidate) in candidates.iter().enumerate() {
+            // 与发布器共用同一份前置条件;英文、短词、非整句、简拼一律不成族。
+            if family_char_len(candidate).is_none() {
+                continue;
+            }
+            let identity = FamilyIdentity::of(candidate);
+            let mut placed = false;
+            for group in groups.iter_mut() {
+                let anchor = &candidates[group.anchor_index];
+                if same_family(anchor, candidate) {
+                    group.members.push(identity.clone());
+                    placed = true;
+                    break;
+                }
+            }
+            if !placed {
+                groups.push(FamilyGroup {
+                    anchor_index: index,
+                    anchor: identity,
+                    members: Vec::new(),
+                });
+            }
+        }
+        Self { groups }
+    }
+
+    /// 全部家族,按锚点的输入顺序。
+    pub fn groups(&self) -> &[FamilyGroup] {
+        &self.groups
+    }
+
+    /// 家族条数。
+    pub fn len(&self) -> usize {
+        self.groups.len()
+    }
+
+    /// 是否有任何家族。
+    pub fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+
+    /// 按精确身份找家族;同文异消费不会互相命中。
+    pub fn group_of(&self, identity: &FamilyIdentity) -> Option<&FamilyGroup> {
+        self.groups.iter().find(|group| group.contains(identity))
+    }
+
+    /// 全部成员身份(含锚点),按输入顺序。
+    pub fn identities(&self) -> impl Iterator<Item = &FamilyIdentity> {
+        self.groups
+            .iter()
+            .flat_map(|group| std::iter::once(&group.anchor).chain(group.members.iter()))
+    }
+
+    /// 只保留真正成族的家族(至少两条),与家族预算相关的那部分。
+    pub fn multi_member(&self) -> impl Iterator<Item = &FamilyGroup> {
+        self.groups.iter().filter(|group| !group.members.is_empty())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -671,5 +835,135 @@ mod tests {
                 ("他家电", "")
             ]
         );
+    }
+    /// 家族账本与逐对 `same_family` 完全一致:成员都真的同族,条数与朴素计数相同。
+    #[test]
+    fn family_ledger_groups_match_the_pairwise_predicate() {
+        let candidates = mixed_candidates();
+        let ledger = FamilyLedger::collect(&candidates);
+        assert!(!ledger.is_empty(), "混合池必须至少有一个家族");
+        let mut grouped = 0usize;
+        for group in ledger.groups() {
+            let anchor = &candidates[group.anchor_index];
+            assert_eq!(group.anchor, FamilyIdentity::of(anchor));
+            for member in &group.members {
+                let candidate = candidates
+                    .iter()
+                    .find(|candidate| FamilyIdentity::of(candidate) == *member)
+                    .expect("成员身份必须来自输入切片");
+                assert!(
+                    same_family(anchor, candidate),
+                    "账本成员必须真的同族: {} vs {}",
+                    anchor.text,
+                    candidate.text
+                );
+                grouped += 1;
+            }
+        }
+        // 独立参照:用旧版逐对判定重写「锚点优先」的贪心归档,不复用账本逻辑。
+        fn eligible(candidate: &Candidate) -> bool {
+            candidate.language != Language::English
+                && candidate.coverage.kind == Coverage::Whole
+                && candidate
+                    .learning
+                    .key
+                    .as_deref()
+                    .is_some_and(full_reading_key)
+                && all_han(&candidate.text, 4)
+                && candidate.text.chars().count() == candidate.coverage.consumed_units
+        }
+        let mut anchors: Vec<usize> = Vec::new();
+        let mut expected: Vec<Vec<usize>> = Vec::new();
+        for (index, candidate) in candidates.iter().enumerate() {
+            if !eligible(candidate) {
+                continue;
+            }
+            let mut placed = false;
+            for (slot, &anchor_index) in anchors.iter().enumerate() {
+                if reference_same_family(&candidates[anchor_index], candidate) {
+                    expected[slot].push(index);
+                    placed = true;
+                    break;
+                }
+            }
+            if !placed {
+                anchors.push(index);
+                expected.push(Vec::new());
+            }
+        }
+        let actual: Vec<Vec<usize>> = ledger
+            .groups()
+            .iter()
+            .map(|group| {
+                group
+                    .members
+                    .iter()
+                    .map(|member| {
+                        candidates
+                            .iter()
+                            .position(|candidate| FamilyIdentity::of(candidate) == *member)
+                            .expect("成员身份必须来自输入切片")
+                    })
+                    .collect()
+            })
+            .collect();
+        let actual_anchors: Vec<usize> = ledger
+            .groups()
+            .iter()
+            .map(|group| group.anchor_index)
+            .collect();
+        assert_eq!(actual_anchors, anchors, "锚点选择必须与逐对参照一致");
+        assert_eq!(actual, expected, "家族成员必须与逐对参照一致");
+        assert_eq!(
+            grouped,
+            expected.iter().map(Vec::len).sum::<usize>(),
+            "账本成员数必须等于参照"
+        );
+    }
+
+    /// 同文异消费:文字相同、消费跨度不同的两条候选不会互相命中家族。
+    #[test]
+    fn family_identity_keeps_same_text_with_different_spans_apart() {
+        let mut left = sentence("他家的电话是多少", "ta'jia'de'dian'hua'shi'duo'shao");
+        let mut right = left.clone();
+        left.coverage.raw_end = 42;
+        right.coverage.raw_end = 24;
+        let left = FamilyIdentity::of(&left);
+        let right = FamilyIdentity::of(&right);
+        assert_eq!(left.text, right.text);
+        assert!(!left.same_shape(&right), "同文异消费不能被当成同一身份");
+        assert_ne!(left, right);
+        // 消费跨度一致的同一身份才相等。
+        assert!(left.same_shape(&left.clone()));
+    }
+
+    /// 家族预算判定记录锚点身份、已用名额与上限。
+    #[test]
+    fn family_budget_check_exposes_anchor_and_capacity() {
+        let candidates = vec![
+            sentence("今天天气真好", "jin'tian'tian'qi'zhen'hao"),
+            sentence("今田天气真好", "jin'tian'tian'qi'zhen'hao"),
+            sentence("今天天气真美", "jin'tian'tian'qi'zhen'hao"),
+        ];
+        let ledger = FamilyLedger::collect(&candidates);
+        let group = ledger.multi_member().next().expect("三条同族候选必须成族");
+        assert_eq!(group.len(), 3);
+        let check = FamilyBudgetCheck {
+            anchor: group.anchor.clone(),
+            selected: 2,
+            cap: 2,
+            admitted: false,
+        };
+        assert!(check.is_full());
+        assert!(ledger.group_of(&group.anchor).is_some());
+        let unknown = FamilyIdentity {
+            id: CandidateId(99),
+            ..group.anchor.clone()
+        };
+        assert!(
+            ledger.group_of(&unknown).is_none(),
+            "身份不同的候选不得命中家族"
+        );
+        assert_eq!(ledger.identities().count(), 3);
     }
 }

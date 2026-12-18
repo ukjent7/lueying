@@ -8,6 +8,15 @@ use windows::Win32::UI::TextServices::ITfKeyEventSink_Impl;
 
 use super::*;
 
+/// 按键回调重入守卫:无论正常返回还是 panic 展开,都归还深度。
+struct KeyGuard<'a>(&'a Shared);
+
+impl Drop for KeyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.key_leave();
+    }
+}
+
 impl ITfKeyEventSink_Impl for TextService_Impl {
     /// 同一个应用里换输入框时线程焦点不变,由这条通知处理;失焦先落定拼音。
     fn OnSetFocus(&self, fforeground: BOOL) -> Result<()> {
@@ -26,6 +35,11 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
             match catch_unwind(AssertUnwindSafe(|| {
                 // 下一个请求发出前先清掉编辑会话攒下的写回证明。
                 crate::client::flush_commit_acks(&state.shared, &state.client);
+                // 重入保护:语言栏/模式回调在按键处理中重入时直接放行。
+                if !state.shared.key_enter() {
+                    return Ok(FALSE);
+                }
+                let _guard = KeyGuard(&state.shared);
                 let vk = wparam.0 as u32;
                 // 自驱键馈刚代驱过这个键,宿主又问一次:回放结论,不再往返 Server。
                 if let Some(eaten) = crate::keyfeed::replay(vk, lparam.0) {
@@ -59,10 +73,22 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                     let Some(reply) = state.request(Request::ToggleFullwidth {
                         session: state.shared.session,
                     }) else {
+                        // 已经完整写出但没拿到应答:服务端可能已经切换,绝不本地透传
+                        // 这个空格(会多打一个空格);吃掉它,等下一轮 Sync 对齐。
+                        if state.shared.take_consumed_unverified() {
+                            log("切全角请求已消费待核实:吃掉该键");
+                            state.shared.touch();
+                            return Ok(true.into());
+                        }
                         return Ok(FALSE);
                     };
-                    state.adopt_mode(&reply);
-                    state.remember(context, reply, vk, true);
+                    // 先验票并入待应用;通过后才同步全局模式。
+                    if !state.remember(context, reply, vk, true) {
+                        return Ok(FALSE);
+                    }
+                    if let Some(pending) = state.pending.borrow().as_ref() {
+                        state.adopt_mode(&pending.reply);
+                    }
                     return Ok(true.into());
                 }
                 let Some(key) = state.mapped_key(vk, scan) else {
@@ -100,7 +126,14 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                     session: state.shared.session,
                     key,
                 }) else {
-                    // Server 不在:全部放行(宁可英文直通,不能死键盘)。
+                    // 请求已完整写出但应答丢失:服务端可能已消费这个键。
+                    // 本地再打一遍会重复输入,所以吃掉它,由下一轮 Sync 对齐文档。
+                    if state.shared.take_consumed_unverified() {
+                        log("按键已消费待核实:吃掉该键,禁止本地重打");
+                        state.shared.touch();
+                        return Ok(true.into());
+                    }
+                    // Server 不在/请求未完整写出:全部放行(宁可英文直通,不能死键盘)。
                     return Ok(FALSE);
                 };
                 // 只记事件、开关与长度:上屏词与内联拼音绝不进日志。
@@ -112,11 +145,21 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                     crate::logfmt::preedit_chars(&reply.preedit)
                 ));
                 // 英文模式下字母会直通,但语言栏仍要跟上全局模式。
-                state.adopt_mode(&reply);
                 if reply.passthrough {
+                    let verdict = state.verify_reply_now(&reply);
+                    if !verdict.allows_global() {
+                        return Ok(FALSE);
+                    }
+                    state.adopt_mode(&reply);
                     return Ok(FALSE);
                 }
-                state.remember(context, reply, vk, false);
+                // 先验票并入待应用;验票不过绝不消费这个键。
+                if !state.remember(context, reply, vk, false) {
+                    return Ok(FALSE);
+                }
+                if let Some(pending) = state.pending.borrow().as_ref() {
+                    state.adopt_mode(&pending.reply);
+                }
                 crate::context_probe::request(
                     context,
                     state.client_id.get(),
@@ -140,6 +183,11 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
             match catch_unwind(AssertUnwindSafe(|| {
                 // 下一个请求发出前先清掉编辑会话攒下的写回证明。
                 crate::client::flush_commit_acks(&state.shared, &state.client);
+                // 重入保护:同一键在预演/应用回调里重入时只走一次。
+                if !state.shared.key_enter() {
+                    return Ok(FALSE);
+                }
+                let _guard = KeyGuard(&state.shared);
                 let vk = wparam.0 as u32;
                 // 密码框/空上下文:即使预演阶段留下了应答,也不能把组句/上屏写进去。
                 if let Ok(context) = pic.ok()

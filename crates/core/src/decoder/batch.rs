@@ -137,18 +137,188 @@ pub(super) struct BatchScratch {
     /// 结束状态是词尾消费完整个词之后的全局 `StateId`,不在本列的局部闭包里,所以按值记表
     /// 而不是按局部下标展开数组;容量只随本组真正出现过的结束状态增长。
     right_char_cache: HashMap<CharEnd, f64>,
+    /// 只读诊断计数:关闭诊断时是 ZST,既不占内存也不产生指令。
+    diag: Diag,
 }
 
 /// 一个源列的字符分走哪条路径。只影响算法选择,不影响候选集合。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Route {
     /// 逐词 `score_prepared`:无自动机、单条尾历史、或没有可批量的词。
+    #[default]
     Scalar,
     /// 自动机逐词评分:极小矩阵不值得建表。
     Direct,
     /// 状态闭包矩阵。
     Matrix,
 }
+
+#[cfg(any(test, feature = "perf-metrics"))]
+impl Route {
+    /// [`Diag`] 里三张表的下标。
+    fn index(self) -> usize {
+        match self {
+            Route::Scalar => 0,
+            Route::Direct => 1,
+            Route::Matrix => 2,
+        }
+    }
+}
+
+/// 条件增益的只读诊断计数(§5.6 / §6.2 / §6.4)。
+///
+/// 只在单元测试与 `perf-metrics` 基准构建里存在:产品构建里 [`Diag`] 是 ZST,下面
+/// 每一处累加都编译成空,热循环不多一条指令。所有字段都是累计量,不参与任何评分、
+/// 入束或排序决定,只把标量 / 逐词 / 矩阵三条路径和它们的规模分开摆出来。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Diag {
+    /// 最近一个源列走的路径。
+    #[cfg(any(test, feature = "perf-metrics"))]
+    route: Route,
+    /// 三条路径各自的源列组数,下标见 [`Route::index`]。
+    #[cfg(any(test, feature = "perf-metrics"))]
+    groups: [u64; 3],
+    /// 三条路径各自评过的 (词, 尾历史) 单元数,下标见 [`Route::index`]。
+    #[cfg(any(test, feature = "perf-metrics"))]
+    rows: [u64; 3],
+    /// 矩阵路线填过的格子数(`状态数 × 词数`)。
+    #[cfg(any(test, feature = "perf-metrics"))]
+    matrix_cells: u64,
+    /// 首字直接命中次数(状态 × 首字组)。
+    #[cfg(any(test, feature = "perf-metrics"))]
+    direct_hits: u64,
+    /// 从 fail 状态继承下来的矩阵格子数:状态去重后省掉的那部分推进。
+    #[cfg(any(test, feature = "perf-metrics"))]
+    inherited_cells: u64,
+    /// 矩阵第四步词内续打的字符数。
+    #[cfg(any(test, feature = "perf-metrics"))]
+    continuation_chars: u64,
+    /// 左搭配预查询项数:词数 × 本列不同后缀 seed 数(左项规模)。
+    #[cfg(any(test, feature = "perf-metrics"))]
+    left_cells: u64,
+    /// 词对预查询项数:词数 × 本列不同上一词数(右项规模)。
+    #[cfg(any(test, feature = "perf-metrics"))]
+    pair_cells: u64,
+    /// 右文去重表里真正算过的结束状态数。
+    #[cfg(any(test, feature = "perf-metrics"))]
+    right_ends: u64,
+    /// 右文去重表命中、直接复用的次数。
+    #[cfg(any(test, feature = "perf-metrics"))]
+    right_reused: u64,
+}
+
+impl Diag {
+    /// 一个源列开评:记下本次走的路径,并给该路径的组数加一。
+    #[inline(always)]
+    fn start_group(&mut self, route: Route) {
+        #[cfg(any(test, feature = "perf-metrics"))]
+        {
+            self.route = route;
+            self.groups[route.index()] += 1;
+        }
+        #[cfg(not(any(test, feature = "perf-metrics")))]
+        let _ = route;
+    }
+
+    /// 标量 `score_prepared` 路径评了一个 (词, 尾历史) 单元。
+    #[inline(always)]
+    fn scalar_row(&mut self) {
+        #[cfg(any(test, feature = "perf-metrics"))]
+        {
+            self.rows[Route::Scalar.index()] += 1;
+        }
+    }
+
+    /// 自动机逐词路径评了一个 (词, 尾历史) 单元。
+    #[inline(always)]
+    fn direct_row(&mut self) {
+        #[cfg(any(test, feature = "perf-metrics"))]
+        {
+            self.rows[Route::Direct.index()] += 1;
+        }
+    }
+
+    /// 矩阵路径取了一个 (词, 尾历史) 单元。
+    #[inline(always)]
+    fn matrix_row(&mut self) {
+        #[cfg(any(test, feature = "perf-metrics"))]
+        {
+            self.rows[Route::Matrix.index()] += 1;
+        }
+    }
+
+    /// 矩阵一次性填了 `cells` 个格子。
+    #[inline(always)]
+    fn matrix_cells(&mut self, cells: u64) {
+        #[cfg(any(test, feature = "perf-metrics"))]
+        {
+            self.matrix_cells += cells;
+        }
+        #[cfg(not(any(test, feature = "perf-metrics")))]
+        let _ = cells;
+    }
+
+    /// `n` 次首字直接命中。
+    #[inline(always)]
+    fn direct_hits(&mut self, n: u64) {
+        #[cfg(any(test, feature = "perf-metrics"))]
+        {
+            self.direct_hits += n;
+        }
+        #[cfg(not(any(test, feature = "perf-metrics")))]
+        let _ = n;
+    }
+
+    /// 一个从 fail 状态继承下来的格子。
+    #[inline(always)]
+    fn inherited(&mut self) {
+        #[cfg(any(test, feature = "perf-metrics"))]
+        {
+            self.inherited_cells += 1;
+        }
+    }
+
+    /// 一次词内续打字符。
+    #[inline(always)]
+    fn continuation(&mut self) {
+        #[cfg(any(test, feature = "perf-metrics"))]
+        {
+            self.continuation_chars += 1;
+        }
+    }
+
+    /// 左搭配与词对预查询一次汇总 `left` / `pairs` 项。
+    #[inline(always)]
+    fn batched(&mut self, left: u64, pairs: u64) {
+        #[cfg(any(test, feature = "perf-metrics"))]
+        {
+            self.left_cells += left;
+            self.pair_cells += pairs;
+        }
+        #[cfg(not(any(test, feature = "perf-metrics")))]
+        let _ = (left, pairs);
+    }
+
+    /// 右文续接分:命中去重表(`true`)还是新算一个结束状态(`false`)。
+    #[inline(always)]
+    fn right_char(&mut self, reused: bool) {
+        #[cfg(any(test, feature = "perf-metrics"))]
+        {
+            if reused {
+                self.right_reused += 1;
+            } else {
+                self.right_ends += 1;
+            }
+        }
+        #[cfg(not(any(test, feature = "perf-metrics")))]
+        let _ = reused;
+    }
+}
+
+/// 关闭诊断时 [`Diag`] 必须是 ZST:这是编译期断言,产品构建多一个字节都过不了,
+/// 也就不可能给 `BatchScratch` 加内存或给热循环加指令。
+#[cfg(not(any(test, feature = "perf-metrics")))]
+const _: () = assert!(std::mem::size_of::<Diag>() == 0);
 
 /// 给一个源列(同一 `start` 的连续词节点)算好所有尾历史的字符证据,把每个节点的尾增益
 /// 压成标量总增益写进 `BeamScratch::total_by_tail`,并按旧顺序生成入束对。节点外层、
@@ -195,6 +365,8 @@ pub(super) fn score_source_group(
             Route::Matrix
         };
     }
+    // 诊断:记下本组走的是哪条路径,以及该路径的组数。
+    batch.diag.start_group(route);
     if route == Route::Matrix
         && let (Some(automaton), Some(plan)) = (automaton, plan)
     {
@@ -261,6 +433,7 @@ pub(super) fn score_source_group(
                 let pair = pair_row[usize::from(ids.last)];
                 let cell = cell_row[usize::from(ids.char_state)];
                 counters.gain();
+                batch.diag.matrix_row();
                 // 只要 `total`:明细在路径入束时才由 [`Materializer`] 重算。
                 total_by_tail[tail_index] = language.assemble_total(
                     tail,
@@ -301,6 +474,12 @@ pub(super) fn score_source_group(
                         _ => (0., 0.),
                     },
                 };
+                // 诊断:逐单元区分「标量 `score_prepared`」与「矩阵取格」两种取值来源。
+                match (route, word_tokens) {
+                    (Route::Scalar, _) | (_, WordTokens::General) => batch.diag.scalar_row(),
+                    (Route::Direct, _) => batch.diag.direct_row(),
+                    (Route::Matrix, _) => batch.diag.matrix_row(),
+                }
                 let chars_data = match (route, word_tokens) {
                     (Route::Scalar, _) | (_, WordTokens::General) => model.map(|model| {
                         counters.score(node.chars);
@@ -402,6 +581,7 @@ impl BatchScratch {
             );
         }
         counters.left_many((group.len() * seeds) as u64);
+        self.diag.batched((group.len() * seeds) as u64, 0);
     }
 
     /// §6.3:每个词与每个不同上一词只查一次词对增益。
@@ -429,6 +609,7 @@ impl BatchScratch {
             );
         }
         counters.pair_many(active * group.len() as u64);
+        self.diag.batched(0, (group.len() * previous) as u64);
     }
 
     /// §6.2:某个词与某个后缀计划的左搭配分。按计划里的下标顺序(从长到短)
@@ -466,8 +647,10 @@ impl BatchScratch {
             return 0.;
         }
         if let Some(&bonus) = self.right_char_cache.get(&end) {
+            self.diag.right_char(true);
             return bonus;
         }
+        self.diag.right_char(false);
         counters.right_char();
         let bonus = plan.char_bonus(model, end);
         self.right_char_cache.insert(end, bonus);
@@ -559,6 +742,7 @@ impl BatchScratch {
         self.state_count = states;
         self.char_cells.clear();
         self.char_cells.resize(words * states, CharCell::default());
+        self.diag.matrix_cells((words * states) as u64);
         evidence.char_matrix(states as u64, words as u64);
         // 第一步:ROOT 行。
         for word in 0..words {
@@ -587,6 +771,7 @@ impl BatchScratch {
                     end_state: inherited.end_state,
                 };
                 evidence.inherited();
+                self.diag.inherited();
             }
             let id = plan.active_states[state];
             if automaton.edge_len(id) == 0 {
@@ -595,7 +780,9 @@ impl BatchScratch {
             // 第三步:本状态的出边与词首求交。
             self.direct_hits.clear();
             self.intersect(automaton, id);
-            evidence.direct_edges(self.direct_hits.len() as u64);
+            let hits = self.direct_hits.len() as u64;
+            evidence.direct_edges(hits);
+            self.diag.direct_hits(hits);
             // 第四步:覆盖直接命中。单字词直接写首字结果,多字词只推进 `tokens[1..]`。
             for hit in 0..self.direct_hits.len() {
                 let DirectHit {
@@ -620,6 +807,7 @@ impl BatchScratch {
                         score_q += step.logp_q;
                         end_state = step.next;
                         evidence.continuation();
+                        self.diag.continuation();
                     }
                     self.char_cells[word * states + state] = CharCell {
                         logp_q: score_q,
@@ -699,6 +887,7 @@ impl BatchScratch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decoder::language::RightKind;
     use crate::decoder::{BEAM, History, Language, Link, Node, Reading, State, build_column, tail};
     use lueying_dict::conditional::{
         CharHistory, ConditionalModel, EMPTY, END, MAGIC, SLOT, char_key, checksum, index, slot,
@@ -1376,5 +1565,328 @@ mod tests {
         let _ = std::fs::remove_file(&bare_path);
         let _ = std::fs::remove_file(&gram_path);
         assert_eq!(std::mem::size_of::<super::super::Pair>(), 16);
+    }
+
+    /// 逐条尾历史的标量参考分:与 `Materializer` 同一条算术链,完全不碰批量路径。
+    fn scalar_reference(
+        language: Language<'_>,
+        column: &Column,
+        group: &[Arc<Node>],
+        right: Option<&str>,
+        final_column: bool,
+    ) -> Vec<f64> {
+        let mut out = Vec::with_capacity(group.len() * column.beam.len());
+        for word in group {
+            for (state_index, base) in column.beam.iter().enumerate() {
+                let tail = &column.tails[column.tail_of[state_index]];
+                let gain = language.gain(
+                    tail,
+                    &word.word,
+                    word.chars,
+                    word.lexical,
+                    right,
+                    final_column,
+                );
+                out.push(base.score + word.score() + gain.total - base.unlearned(word));
+            }
+        }
+        out
+    }
+
+    /// 按分降序的下标序列。同分时保持原序(稳定排序),所以「全序零差」等价于
+    /// 两条路径的下标序列逐项相同。
+    fn order_of(scores: &[f64]) -> Vec<u32> {
+        let mut at: Vec<u32> = (0..scores.len() as u32).collect();
+        at.sort_by(|&a, &b| scores[b as usize].total_cmp(&scores[a as usize]));
+        at
+    }
+
+    /// 生产默认路由核验:干净旧 `auto`,阈值 32,实验性末列 R 预备默认关闭。
+    ///
+    /// 这一条只是断言,不改任何东西:阈值 32 是纯算法选择(矩阵还是逐词),
+    /// 标量路径只作正确性参考,三条路径的候选集合与分数必须完全一致。
+    #[test]
+    fn production_default_route_is_clean_auto() {
+        // `状态数 × 词数` 不超过 32 时退回自动机逐词,不建矩阵。
+        assert_eq!(SMALL_MATRIX, 32);
+        // 出边不超过 12 时顺序扫描:只是求交算法选择,不影响取值。
+        assert_eq!(SMALL_EDGES, 12);
+        // 末列 R 预备默认关闭:没有右文时不产生任何边界分,也不进右文去重表。
+        let none = RightPlan::new(None, None);
+        assert_eq!(none.kind(), RightKind::Unknown);
+        assert!(!none.has_char_bonus());
+        assert_eq!(none.root_logp_q(), None);
+        // 有字符模型时才有汉字续接分支;ROOT 分与 `advance(默认历史, 首字)` 逐位相同。
+        let (model, bin, lyci) = fixture_model("default");
+        assert_eq!(RightPlan::new(None, Some(&model)).kind(), RightKind::Unknown);
+        let han = RightPlan::new(Some("计"), Some(&model));
+        assert_eq!(han.kind(), RightKind::Han);
+        let root = han.root_logp_q().expect("汉字分支带 ROOT 分");
+        let logp = model.advance(&mut CharHistory::default(), '计').logp;
+        assert_eq!((f64::from(root) / SCALE).to_bits(), logp.to_bits());
+        let _ = std::fs::remove_file(&lyci);
+        let _ = std::fs::remove_file(&bin);
+    }
+
+    /// §5.6:标量参考与默认路径在固定历史/状态下分差 ≤ 1e-6,且全序零差。
+    ///
+    /// 默认路由三条分支各走一遍:大组走矩阵、极小组走自动机逐词、单条尾历史走
+    /// 标量 `score_prepared`。三条都必须与逐条标量参考逐位同分,排序序列一模一样。
+    #[test]
+    fn default_route_matches_scalar_reference() {
+        let (model, bin, lyci) = fixture_model("reference");
+        let (base, gram_path) = collocation(
+            &[
+                ("一", "一二三", 2.5),
+                ("二", "计算", 1.5),
+                ("一二", "二三", 1.1),
+                ("一", "三二一", 3.0),
+                ("二三", "计算一下", 1.9),
+            ],
+            "reference-left",
+        );
+        let gram = base.with_conditional(model);
+        let model = gram.conditional().expect("conditional model");
+        let context = "说人";
+        let beam = vec![
+            path(&["一"]),
+            path(&["二"]),
+            path(&["一二"]),
+            path(&["一", "二三"]),
+        ];
+        let column = Column::new(Vec::new(), beam, context, Some(&gram));
+        let plan = column.plan.as_ref().expect("状态闭包");
+        assert!(column.tails.len() > 1);
+        let group: Vec<Arc<Node>> = ["一", "一二", "二三", "一二三", "三二一", "a好"]
+            .iter()
+            .map(|word| node(word))
+            .collect();
+        assert!(
+            plan.active_states.len() * group.len() > SMALL_MATRIX,
+            "这组必须走矩阵"
+        );
+        let basic = group
+            .iter()
+            .filter(|node| matches!(WordTokens::of(&node.word), WordTokens::Basic { .. }))
+            .count() as u64;
+        let language = Language(Some(&gram));
+        let input = Input {
+            raw: "yi",
+            context,
+            language,
+            right_plan: RightPlan::new(None, Some(model)),
+        };
+        // 一、默认路由:大组走矩阵。
+        let mut scratch = BeamScratch::default();
+        let mut evidence = perf::Evidence::default();
+        score_source_group(
+            0,
+            &group,
+            &column,
+            &input,
+            None,
+            true,
+            &mut scratch,
+            &mut evidence,
+        );
+        let diag = scratch.batch.diag;
+        assert_eq!(diag.route, Route::Matrix);
+        assert_eq!(diag.groups[Route::Matrix.index()], 1);
+        assert_eq!(
+            diag.matrix_cells,
+            (plan.active_states.len() * group.len()) as u64,
+            "矩阵一格不多一格不少"
+        );
+        assert_eq!(
+            diag.rows[Route::Matrix.index()],
+            basic * column.tails.len() as u64,
+            "可批量词才取矩阵格子"
+        );
+        assert_eq!(
+            diag.rows[Route::Scalar.index()],
+            (group.len() as u64 - basic) * column.tails.len() as u64,
+            "非基本汉字的词退回 score_prepared"
+        );
+        assert_eq!(diag.rows[Route::Direct.index()], 0);
+        assert!(diag.direct_hits > 0, "矩阵必须命中过首字直接边");
+        assert!(diag.inherited_cells > 0, "矩阵必须走过 fail 继承");
+        assert!(diag.continuation_chars > 0, "多字词必须续打过词内字符");
+        assert!(diag.left_cells > 0 && diag.pair_cells > 0);
+        let want = scalar_reference(language, &column, &group, None, true);
+        assert_eq!(scratch.next.len(), want.len());
+        for (at, (pair, reference)) in scratch.next.iter().zip(&want).enumerate() {
+            let delta = (pair.score - reference).abs();
+            assert!(delta <= 1e-6, "第 {at} 对分差 {delta} 超限");
+            assert_eq!(
+                pair.score.to_bits(),
+                reference.to_bits(),
+                "第 {at} 对必须与标量参考逐位相同"
+            );
+        }
+        let got: Vec<f64> = scratch.next.iter().map(|pair| pair.score).collect();
+        assert_eq!(order_of(&got), order_of(&want), "全序必须零差");
+
+        // 二、极小矩阵:同一个词只剩 17 个格子,退回自动机逐词。
+        let single: Vec<Arc<Node>> = vec![node("一二三")];
+        let mut direct = BeamScratch::default();
+        let mut direct_evidence = perf::Evidence::default();
+        score_source_group(
+            0,
+            &single,
+            &column,
+            &input,
+            None,
+            true,
+            &mut direct,
+            &mut direct_evidence,
+        );
+        assert_eq!(direct.batch.diag.route, Route::Direct);
+        assert_eq!(direct.batch.diag.groups[Route::Direct.index()], 1);
+        assert_eq!(
+            direct.batch.diag.rows[Route::Direct.index()],
+            column.tails.len() as u64
+        );
+        assert_eq!(direct.batch.diag.matrix_cells, 0, "逐词路径不建矩阵");
+        let want = scalar_reference(language, &column, &single, None, true);
+        let got: Vec<f64> = direct.next.iter().map(|pair| pair.score).collect();
+        for (at, (got, reference)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(got.to_bits(), reference.to_bits(), "逐词第 {at} 对");
+        }
+        assert_eq!(order_of(&got), order_of(&want), "逐词全序必须零差");
+
+        // 三、单条尾历史:标量 `score_prepared` 参考路径。
+        let start = Column::start(context, Some(&gram));
+        assert_eq!(start.tails.len(), 1);
+        let start_plan = start.plan.as_ref().expect("状态闭包");
+        let mut scalar = BeamScratch::default();
+        let mut scalar_evidence = perf::Evidence::default();
+        score_source_group(
+            0,
+            &group,
+            &start,
+            &input,
+            None,
+            true,
+            &mut scalar,
+            &mut scalar_evidence,
+        );
+        assert_eq!(scalar.batch.diag.route, Route::Scalar);
+        assert_eq!(scalar.batch.diag.groups[Route::Scalar.index()], 1);
+        assert_eq!(
+            scalar.batch.diag.rows[Route::Scalar.index()],
+            group.len() as u64
+        );
+        assert_eq!(scalar.batch.diag.rows[Route::Matrix.index()], 0);
+        assert_eq!(scalar.batch.diag.matrix_cells, 0);
+        assert_eq!(
+            scalar.batch.diag.left_cells,
+            (group.len() * start_plan.left_seed_values.len()) as u64
+        );
+        let want = scalar_reference(language, &start, &group, None, true);
+        let got: Vec<f64> = scalar.next.iter().map(|pair| pair.score).collect();
+        for (at, (got, reference)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(got.to_bits(), reference.to_bits(), "标量第 {at} 对");
+        }
+        assert_eq!(order_of(&got), order_of(&want), "标量全序必须零差");
+
+        let _ = std::fs::remove_file(&lyci);
+        let _ = std::fs::remove_file(&bin);
+        let _ = std::fs::remove_file(&gram_path);
+    }
+
+    /// 只读诊断:状态去重数、左右项规模与右文去重命中都只记账,不改变任何取值。
+    #[test]
+    fn diag_reports_plan_scale_and_dedup() {
+        let (model, bin, lyci) = fixture_model("scale");
+        let (base, gram_path) = collocation(
+            &[("一", "一二", 1.5), ("二三", "计算", 2.0)],
+            "scale-left",
+        );
+        let gram = base.with_conditional(model);
+        let model = gram.conditional().expect("conditional model");
+        let context = "说人";
+        // 同一文本出现两次:束宽大于尾历史数,尾历史按内容去重。
+        let beam = vec![
+            path(&["一"]),
+            path(&["一"]),
+            path(&["二"]),
+            path(&["一二"]),
+            path(&["一", "二三"]),
+        ];
+        let column = Column::new(Vec::new(), beam, context, Some(&gram));
+        assert!(column.tails.len() < column.beam.len(), "尾历史必须去重");
+        let plan = column.plan.as_ref().expect("状态闭包");
+        let stats = plan.verify().expect("列计划必须自洽");
+        assert_eq!(stats.tails, column.tails.len());
+        assert_eq!(stats.tails, plan.tail_ids.len());
+        assert_eq!(stats.active_states, plan.active_states.len());
+        assert!(stats.predicted_states >= 1 && stats.predicted_states <= stats.tails);
+        assert!(stats.active_states >= stats.predicted_states);
+        assert!(stats.suffix_plans <= stats.tails);
+        assert!(
+            stats.left_seeds < stats.tails * 3,
+            "后缀 seed 已按内容去重"
+        );
+        assert!(stats.previous_seeds >= 1 && stats.previous_seeds <= stats.tails + 1);
+        assert_eq!(stats.clause_start_tails, 0);
+        assert_eq!(plan.stats(), stats, "两次读取同一份表必须相同");
+
+        // 句首列:整条尾历史是句首,不预哈希任何后缀 seed。
+        let start = Column::start("上一句。", Some(&gram));
+        let clause = start
+            .plan
+            .as_ref()
+            .expect("状态闭包")
+            .verify()
+            .expect("句首列自洽");
+        assert_eq!(clause.tails, 1);
+        assert_eq!(clause.clause_start_tails, 1);
+        assert_eq!(clause.left_seeds, 0);
+
+        // 右文续接分:每个 (词, 尾历史) 要么新算一个结束状态,要么命中去重表。
+        let group: Vec<Arc<Node>> = ["一", "一二", "二三", "一二三", "三二一", "一二三一二"]
+            .iter()
+            .map(|word| node(word))
+            .collect();
+        assert!(
+            plan.active_states.len() * group.len() > SMALL_MATRIX,
+            "这组必须走矩阵"
+        );
+        let right = Some("计算一下");
+        let input = Input {
+            raw: "yi",
+            context,
+            language: Language(Some(&gram)),
+            right_plan: RightPlan::new(right, Some(model)),
+        };
+        let mut scratch = BeamScratch::default();
+        let mut evidence = perf::Evidence::default();
+        score_source_group(
+            0,
+            &group,
+            &column,
+            &input,
+            right,
+            true,
+            &mut scratch,
+            &mut evidence,
+        );
+        let diag = scratch.batch.diag;
+        let cells = (group.len() * column.tails.len()) as u64;
+        assert_eq!(diag.route, Route::Matrix);
+        assert_eq!(
+            diag.right_ends + diag.right_reused,
+            cells,
+            "每个单元只算一次或复用一次"
+        );
+        assert!(diag.right_ends >= 1);
+        assert_eq!(
+            scratch.batch.right_char_cache.len() as u64,
+            diag.right_ends,
+            "去重表条目数就是新算过的结束状态数"
+        );
+        let _ = std::fs::remove_file(&lyci);
+        let _ = std::fs::remove_file(&bin);
+        let _ = std::fs::remove_file(&gram_path);
     }
 }

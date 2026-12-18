@@ -13,6 +13,8 @@ use lueying_dict::syllables::{
     initial_alternatives_scored, is_syllable,
 };
 
+use crate::trace;
+
 /// 每处模糊改动的代价,等同词频减半;与青简、清风及 librime/libime 同轴。
 const FUZZY_COST: f64 = std::f64::consts::LN_2;
 /// 整串能按全拼读完时,混入简拼单元的代价。`hen` 切成 `he` + `n` 能把「很亮」读成
@@ -228,6 +230,97 @@ pub(crate) fn analyze(raw: &str, fuzzy: &Fuzzy, typos: bool) -> Lattice {
         single_syllable,
         full_path_count,
     }
+}
+
+/// 只读导出真实音节图的全部边,包括私有的手误与跨界换位边。
+///
+/// 这是 `PKG-20` 的只读事件入口:调用方显式构造 [`trace::EventSink`] 才记录,
+/// 生产解码路径从不调用它,因此关闭门后既没有事件分配也没有额外分支。
+/// `frame` 只用于把同一帧的事件分到一组;`order` 按图遍历顺序单调递增。
+pub(crate) fn record_edges(
+    raw: &str,
+    fuzzy: &Fuzzy,
+    typos: bool,
+    frame: u64,
+    sink: &mut trace::EventSink<'_>,
+) {
+    let lattice = analyze(raw, fuzzy, typos);
+    let mut order = 0u32;
+    for (pos, units) in lattice.edges.iter().enumerate() {
+        for (variant, unit) in units.iter().enumerate() {
+            let mut event_units = Vec::with_capacity(if unit.paired.is_some() { 2 } else { 1 });
+            event_units.push(trace::ChannelUnit {
+                syllable: unit.text.clone(),
+                abbrev: unit.abbrev,
+                typo: unit.typo,
+                raw_start: unit.span.0,
+                raw_end: unit.span.1,
+            });
+            let mut syllable = unit.text.clone();
+            if let Some(tail) = unit.paired.as_deref() {
+                event_units.push(trace::ChannelUnit {
+                    syllable: tail.text.clone(),
+                    abbrev: tail.abbrev,
+                    typo: tail.typo,
+                    raw_start: tail.span.0,
+                    raw_end: tail.span.1,
+                });
+                syllable.push('+');
+                syllable.push_str(&tail.text);
+            }
+            let source = if unit.paired.is_some() {
+                trace::EventSource::BoundarySwap
+            } else if unit.typo {
+                trace::EventSource::Typo
+            } else if unit.edits > 0 {
+                trace::EventSource::Fuzzy
+            } else if unit.abbrev {
+                trace::EventSource::Abbreviation
+            } else {
+                trace::EventSource::Literal
+            };
+            let mut key = trace::EventStateKey::new(frame, unit.span.0, unit.end(), &syllable);
+            key.consume_end = unit.end();
+            key.source = source;
+            key.variant = u16::try_from(variant).unwrap_or(u16::MAX);
+            key.score_bits = unit.cost.to_bits();
+            key.order = order;
+            order = order.saturating_add(1);
+            sink.channel(trace::ChannelLookupEvent {
+                key,
+                typo: unit.typo,
+                fuzzy: unit.edits > 0,
+                boundary_swap: unit.paired.is_some(),
+                raw_start: unit.span.0,
+                raw_end: unit.end(),
+                syllable,
+                units: event_units,
+                cost: unit.cost,
+                query: pos as u64,
+                access: trace::EventAccess::Channel,
+                scanned: 0,
+                cap: 0,
+                scan_truncated: lattice.full_path_count == u16::MAX,
+                cap_hit: false,
+                scan_complete: lattice.full_path_count != u16::MAX,
+                complete: lattice.complete,
+                negative: false,
+            });
+        }
+    }
+}
+
+/// 只读便利入口:把一帧的真实音节图边收进有界事件缓冲。
+///
+/// 缓冲到 [`trace::EVENT_LIMIT`] 即停止并置 `overflowed()`;调用方必须把溢出
+/// 当作 `Unknown`,不得在截断事件集上做肯定归因。
+pub fn edge_events(raw: &str, fuzzy: &Fuzzy, typos: bool, frame: u64) -> trace::EventBuffer {
+    let mut buffer = trace::EventBuffer::new();
+    {
+        let mut sink = trace::EventSink::new(&mut buffer);
+        record_edges(raw, fuzzy, typos, frame, &mut sink);
+    }
+    buffer
 }
 
 /// 整串(去掉末尾隔音符)是否恰好是一个完整音节。

@@ -27,14 +27,33 @@
 //!
 //! 动态预算把「还剩多少时间」直接映射到 4 个固定档位,并预留融合与发布的
 //! 成本;剩余不足 1ms 时返回 `None`,调用方必须直接使用基础结果。
+//!
+//! 只读账目(PKG-24A):[`AdmissionLedger`] 给池内每条候选记一条账,包含池序、
+//! 基础分名次、桶归属、消费跨度、入选槽位或唯一拒因。[`admit_traced`] /
+//! [`admit_with_traced`] 在**同一条**准入实现上打开记账;不打开时用零实现 sink,
+//! 没有额外分配、没有补账扫描,计划与改造前逐位一致。入池候选 = 入选 + 显式
+//! 拒因,零静默丢弃由 [`AdmissionLedger::verify`] 逐候选证明。
+//!
+//! 简拼竞争加速(PKG-24B):全简拼输入常在池里给出大量读完输入的中文整串,旧的
+//! 保护桶轮转把它们与前缀、组合按同一顺序排队,短简拼整词排在 `Other` 深处,
+//! 在小预算里很难拿到名额。第二段因此增加一个**只在证据成立时**才打开的变体:
+//! 池超限、基础分名次最前的 16 个中文竞争整串里至少 4 个、至少 3/4 是简拼读法、
+//! 且窗口里没有精确中文整串时,各桶稳定分出 H 队列(该项是简拼整段,且无拒绝、
+//! 补全、弱读与纠错);先照旧轮转一轮保住每个非空桶的第一次机会,之后每两次成功
+//! 入账在 H 队首里插一次「原 rank 最小者」,成功上限 `floor(cap / 3)`。未触发帧与
+//! 显式自定义的保守配置逐位走旧路:领先段、第一保护分类、桶配额、取消、Trie 预算
+//! 与账目守恒都不动。
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use crate::candidate::{
-    Candidate, CandidateId, CandidatePool, Coverage, Language, LexicalForm, ReadingKind,
+    Candidate, CandidateId, CandidateIdentity, CandidatePool, Coverage, InputCoverage, Language,
+    LexicalForm, PoolOrder, ReadingKind,
 };
 use crate::evidence::ScoreBudget;
+use crate::fusion::is_chinese_whole_competitive;
+use crate::trace::{AdmissionRejectReason, PlanOutcome, PlanStop};
 
 /// 规格候选上限(5B.3 的初始最大限制)。
 pub const MAX_CANDIDATES: usize = 384;
@@ -351,6 +370,29 @@ impl TransactionKey {
     pub const fn is_same_instance(self, session: u64, incarnation: u64) -> bool {
         self.session == session && self.incarnation == incarnation
     }
+
+    /// 三元身份;事务槽与守卫按它唯一。
+    pub const fn id(self) -> TransactionId {
+        TransactionId {
+            session: self.session,
+            incarnation: self.incarnation,
+            request_seq: self.request_seq,
+        }
+    }
+}
+
+/// 事务的三元身份:`(session, instance, request_seq)`。
+///
+/// 完整 [`TransactionKey`] 还带引擎、池、上下文与隐私等版本字段;守卫查找与
+/// 槽唯一性只认这三元组,封口时仍逐项核验完整键,避免同序号的不同版本混用。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct TransactionId {
+    /// 管道会话号。
+    pub session: u64,
+    /// 会话实例世代号;重连后必须换新。
+    pub incarnation: u64,
+    /// 同一实例内单调递增的请求序号。
+    pub request_seq: u64,
 }
 
 /// 开始一次事务的结果。
@@ -469,6 +511,24 @@ impl TransactionAudit {
             && self.duplicate_commit == 0
             && self.unbounded_wait == 0
     }
+
+    /// 合并守卫留在槽内的审计增量;只用饱和加法,快照不会回绕。
+    fn absorb(&mut self, other: Self) {
+        self.began = self.began.saturating_add(other.began);
+        self.replaced_pending = self.replaced_pending.saturating_add(other.replaced_pending);
+        self.cancelled = self.cancelled.saturating_add(other.cancelled);
+        self.sealed_base = self.sealed_base.saturating_add(other.sealed_base);
+        self.sealed_enhanced = self.sealed_enhanced.saturating_add(other.sealed_enhanced);
+        self.rejected_late = self.rejected_late.saturating_add(other.rejected_late);
+        self.rejected_stale = self.rejected_stale.saturating_add(other.rejected_stale);
+        self.rejected_duplicate = self
+            .rejected_duplicate
+            .saturating_add(other.rejected_duplicate);
+        self.late_reorder = self.late_reorder.saturating_add(other.late_reorder);
+        self.stale_apply = self.stale_apply.saturating_add(other.stale_apply);
+        self.duplicate_commit = self.duplicate_commit.saturating_add(other.duplicate_commit);
+        self.unbounded_wait = self.unbounded_wait.saturating_add(other.unbounded_wait);
+    }
 }
 
 /// 每个会话一份的事务槽状态。
@@ -479,9 +539,113 @@ struct SlotState {
     last_sealed: Option<(TransactionKey, SealKind)>,
     /// 最近封口历史,只留键与页类型,便于事后审计;不保存任何正文。
     history: std::collections::VecDeque<(TransactionKey, SealKind)>,
+    /// 会话被 `forget_session` 作废后留下的墓碑;旧守卫与旧键都不能再写。
+    forgotten: bool,
+    /// 守卫路径的审计增量;完成路径只写这里,不取全局 audit 锁。
+    audit: TransactionAudit,
 }
 
 const HISTORY_CAPACITY: usize = 64;
+
+/// 单个 `(session, instance, request_seq)` 事务的终态守卫。
+///
+/// 守卫在进入事务时由 [`TransactionRegistry::pending_guard`] 查找取得,手里
+/// 直接拿着该会话的**最后一把槽锁**(`Arc<Mutex<SlotState>>`),不再回查会话
+/// 映射表。取消、替换与完成都在这同一个槽上做状态迁移,因此:
+///
+/// * [`PendingGuard::is_pending`] 只观察本槽当前是否仍属于本键;
+/// * [`PendingGuard::finish_base`] / [`PendingGuard::finish_enhanced`] 在本槽
+///   内一次核验、一次迁移,先到者胜,后到者返回 `false`;
+/// * 终态只写一次,守卫本身不提供 `begin`,过期键不能借守卫复活;
+/// * 完成路径不再获取 map/audit 锁,也不执行任何提交闭包。
+///
+/// 增强完成失败关闭:槽被替换、取消、遗忘或锁中毒时一律返回 `false`,不写
+/// 任何增强终态。基础完成是安全页,允许在毒锁下恢复内层状态后写入。
+pub struct PendingGuard {
+    key: TransactionKey,
+    slot: Arc<Mutex<SlotState>>,
+}
+
+impl PendingGuard {
+    /// 本键是否仍等待终态。
+    pub fn is_pending(&self) -> bool {
+        let Ok(state) = self.slot.lock() else {
+            return false;
+        };
+        !state.forgotten
+            && matches!(
+                state.current,
+                Some((current, TransactionPhase::Pending)) if current == self.key
+            )
+    }
+
+    /// 写基础终态;只有本次真正完成迁移时返回 `true`。
+    pub fn finish_base(&self) -> bool {
+        let mut state = match self.slot.lock() {
+            Ok(state) => state,
+            // 基础页是安全页:毒锁里恢复内层状态,尽量封基础页而不是把
+            // 整个会话留在无法终结的 Pending。
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if state.forgotten {
+            Self::count_rejection(&mut state, CommitOutcome::RejectedStale);
+            return false;
+        }
+        match TransactionRegistry::check(&state, self.key, SealKind::Base) {
+            Ok(()) => {
+                TransactionRegistry::finish(&mut state, SealKind::Base);
+                state.audit.sealed_base = state.audit.sealed_base.saturating_add(1);
+                true
+            }
+            Err(outcome) => {
+                Self::count_rejection(&mut state, outcome);
+                false
+            }
+        }
+    }
+
+    /// 写增强终态;只有本次真正完成迁移时返回 `true`。
+    ///
+    /// 任何异常都失败关闭:不落增强页,不把状态改成基础页,也不回退执行
+    /// 外部闭包。调用方若需要安全页,应显式再调 [`PendingGuard::finish_base`]。
+    pub fn finish_enhanced(&self) -> bool {
+        // 增强路径不恢复毒锁:状态不可证时宁可拒绝。
+        let Ok(mut state) = self.slot.lock() else {
+            return false;
+        };
+        if state.forgotten {
+            Self::count_rejection(&mut state, CommitOutcome::RejectedStale);
+            return false;
+        }
+        match TransactionRegistry::check(&state, self.key, SealKind::Enhanced) {
+            Ok(()) => {
+                TransactionRegistry::finish(&mut state, SealKind::Enhanced);
+                state.audit.sealed_enhanced = state.audit.sealed_enhanced.saturating_add(1);
+                true
+            }
+            Err(outcome) => {
+                Self::count_rejection(&mut state, outcome);
+                false
+            }
+        }
+    }
+
+    /// 审计增量只写本槽;`audit()` 汇总时再合并,完成路径不碰全局 audit 锁。
+    fn count_rejection(state: &mut SlotState, outcome: CommitOutcome) {
+        match outcome {
+            CommitOutcome::RejectedLate => {
+                state.audit.rejected_late = state.audit.rejected_late.saturating_add(1);
+            }
+            CommitOutcome::RejectedStale => {
+                state.audit.rejected_stale = state.audit.rejected_stale.saturating_add(1);
+            }
+            CommitOutcome::RejectedDuplicate => {
+                state.audit.rejected_duplicate = state.audit.rejected_duplicate.saturating_add(1);
+            }
+            CommitOutcome::Committed | CommitOutcome::FellBackToBase => {}
+        }
+    }
+}
 
 /// 按键事务的唯一封口器。
 ///
@@ -526,10 +690,119 @@ impl TransactionRegistry {
         state.next_seq
     }
 
+    /// 进入事务前查找守卫:只接受当前仍 Pending 的完整键。
+    ///
+    /// 这里**不**调用 [`Self::begin`]:终态键、被替换键和过期键都返回 `None`,
+    /// 旧守卫因此没有复活入口。返回的守卫直接持有该会话槽的最后一把锁,
+    /// 后续完成路径不再查 map。
+    pub fn pending_guard(&self, key: TransactionKey) -> Option<PendingGuard> {
+        let slot = self.slot(key.session);
+        {
+            let state = slot.lock().unwrap_or_else(|p| p.into_inner());
+            if state.forgotten
+                || !matches!(
+                    state.current,
+                    Some((current, TransactionPhase::Pending)) if current == key
+                )
+            {
+                return None;
+            }
+        }
+        Some(PendingGuard { key, slot })
+    }
+
+    /// [`Self::pending_guard`] 的短别名。
+    pub fn guard(&self, key: TransactionKey) -> Option<PendingGuard> {
+        self.pending_guard(key)
+    }
+
+    /// 按三元身份查找守卫;版本字段取槽里当前键的完整值。
+    pub fn pending_guard_by_id(&self, id: TransactionId) -> Option<PendingGuard> {
+        let slot = self.slot(id.session);
+        let state = slot.lock().unwrap_or_else(|p| p.into_inner());
+        if state.forgotten {
+            return None;
+        }
+        match state.current {
+            Some((key, TransactionPhase::Pending)) if key.id() == id => {
+                drop(state);
+                Some(PendingGuard {
+                    key,
+                    slot: Arc::clone(&slot),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// [`Self::pending_guard_by_id`] 的三参数形式。
+    pub fn guard_for(
+        &self,
+        session: u64,
+        incarnation: u64,
+        request_seq: u64,
+    ) -> Option<PendingGuard> {
+        self.pending_guard_by_id(TransactionId {
+            session,
+            incarnation,
+            request_seq,
+        })
+    }
+
+    /// 登记并取守卫;只有 `begin` 接受且仍 Pending 时返回。
+    ///
+    /// 旧键的 `begin` 会被水位拒绝,因此这个入口不能复活过期事务。
+    pub fn begin_guard(&self, key: TransactionKey) -> Option<PendingGuard> {
+        if !self.begin(key).accepted() {
+            return None;
+        }
+        self.pending_guard(key)
+    }
+
     /// 登记一个新事务;旧 Pending 立即作废,终态不受影响。
     pub fn begin(&self, key: TransactionKey) -> BeginOutcome {
         let slot = self.slot(key.session);
         let mut state = slot.lock().unwrap_or_else(|p| p.into_inner());
+        if state.forgotten {
+            let previous = state
+                .current
+                .map(|(key, _)| key)
+                .or_else(|| state.last_sealed.map(|(key, _)| key));
+            if let Some(previous) = previous {
+                let newer = key.incarnation > previous.incarnation
+                    || (key.incarnation == previous.incarnation
+                        && key.request_seq > previous.request_seq);
+                if !newer {
+                    let duplicate = key.incarnation == previous.incarnation
+                        && key.request_seq == previous.request_seq;
+                    drop(state);
+                    self.bump(|audit| {
+                        if duplicate {
+                            audit.rejected_duplicate = audit.rejected_duplicate.saturating_add(1);
+                        } else {
+                            audit.rejected_stale = audit.rejected_stale.saturating_add(1);
+                        }
+                    });
+                    return if duplicate {
+                        BeginOutcome::RejectedDuplicate
+                    } else {
+                        BeginOutcome::RejectedStale
+                    };
+                }
+            }
+            // 只在真正换到更新实例/序号后重开槽;旧键的 begin 到此已被拒,
+            // 不会借遗忘后的墓碑复活。
+            state.forgotten = false;
+            state.current = Some((key, TransactionPhase::Pending));
+            state.last_sealed = None;
+            state.history.clear();
+            state.next_seq = state.next_seq.max(key.request_seq);
+            drop(state);
+            self.bump(|audit| {
+                audit.began = audit.began.saturating_add(1);
+            });
+            return BeginOutcome::Started;
+        }
         if let Some((current, phase)) = state.current
             && phase == TransactionPhase::Pending
         {
@@ -605,10 +878,11 @@ impl TransactionRegistry {
     pub fn is_current(&self, key: TransactionKey) -> bool {
         let slot = self.slot(key.session);
         let state = slot.lock().unwrap_or_else(|p| p.into_inner());
-        matches!(
-            state.current,
-            Some((current, TransactionPhase::Pending)) if current == key
-        )
+        !state.forgotten
+            && matches!(
+                state.current,
+                Some((current, TransactionPhase::Pending)) if current == key
+            )
     }
 
     /// 当前键的状态。
@@ -726,10 +1000,26 @@ impl TransactionRegistry {
         true
     }
 
-    /// 重连后丢弃整个会话槽;旧事务不再可能命中。
+    /// 重连/下线后作废整个会话槽;旧事务不再可能命中。
+    ///
+    /// 槽保留为墓碑而不是立即删除:旧键的 `begin` 仍会被水位拒绝,旧守卫也
+    /// 不能再写终态。新实例必须换更大的 `incarnation`(或至少拿到更大的
+    /// `request_seq`)才能重新开始。
     pub fn forget_session(&self, session: u64) {
-        let mut slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
-        slots.remove(&session);
+        let slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(slot) = slots.get(&session) else {
+            return;
+        };
+        let mut state = slot.lock().unwrap_or_else(|p| p.into_inner());
+        let watermark = state
+            .current
+            .map(|(key, _)| key)
+            .or_else(|| state.last_sealed.map(|(key, _)| key));
+        state.forgotten = true;
+        // 只留一条水位键当墓碑,清掉旧历史;旧键仍无法 begin。
+        state.current = watermark.map(|key| (key, TransactionPhase::Cancelled));
+        state.last_sealed = None;
+        state.history.clear();
     }
 
     /// 记录一次真实的无截止等待(正常路径必须为 0)。
@@ -740,8 +1030,17 @@ impl TransactionRegistry {
     }
 
     /// 审计快照。
+    ///
+    /// 守卫的完成/拒绝计数留在各会话槽里(完成路径不取全局 audit 锁),
+    /// 这里在持有 map 读锁时逐个槽合并,保证快照不丢计数。
     pub fn audit(&self) -> TransactionAudit {
-        *self.audit.lock().unwrap_or_else(|p| p.into_inner())
+        let mut total = *self.audit.lock().unwrap_or_else(|p| p.into_inner());
+        let slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+        for slot in slots.values() {
+            let state = slot.lock().unwrap_or_else(|p| p.into_inner());
+            total.absorb(state.audit);
+        }
+        total
     }
 
     fn check(state: &SlotState, key: TransactionKey, kind: SealKind) -> Result<(), CommitOutcome> {
@@ -973,6 +1272,11 @@ impl Bucket {
         Self::Other,
     ];
 
+    /// 数组下标;与 [`Self::ALL`] 的顺序一致。
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
     /// 稳定的诊断标签。
     pub const fn label(self) -> &'static str {
         match self {
@@ -1100,9 +1404,31 @@ pub struct Admission {
     pub bucket: Bucket,
 }
 
+/// 简拼竞争加速的一次只读摘要。
+///
+/// 只记录准入自己算出来的事实:采样窗口、简拼占比、H 队列规模与 H 名额。它不
+/// 参与任何决定,也不改变计划顺序;未触发时全部为 0。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AccelerationReport {
+    /// 是否进入简拼竞争加速分支(池超限且采样窗口给出简拼竞争证据)。
+    pub triggered: bool,
+    /// 采样窗口里看到的中文竞争整串条数,最多 16 条。
+    pub sampled_heads: usize,
+    /// 采样窗口里 [`ReadingKind::Abbreviation`] 的条数。
+    pub abbreviation_heads: usize,
+    /// 通过 H 资格的候选总数(按桶分队后的两段队列之和)。
+    pub h_pool: usize,
+    /// H 加速成功上限 `floor(cap / 3)`。
+    pub h_cap: usize,
+    /// H 加速实际入账的成功数。
+    pub h_admitted: usize,
+}
+
 /// 一次准入的完整规划。
 ///
 /// 条目顺序就是模型应当看到的准入顺序;[`Self::ids`] 可直接构造评分请求。
+/// 计划本身不记账:逐候选的池序、桶归属与拒因在 [`TracedAdmission`] 的
+/// [`AdmissionLedger`] 里,由 [`admit_traced`] 一并返回。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AdmissionPlan {
     entries: Vec<Admission>,
@@ -1110,6 +1436,7 @@ pub struct AdmissionPlan {
     deferred: usize,
     truncated: bool,
     cancelled: bool,
+    acceleration: AccelerationReport,
 }
 
 impl AdmissionPlan {
@@ -1138,7 +1465,7 @@ impl AdmissionPlan {
         self.trie_nodes
     }
 
-    /// 池内没有准入的候选条数。
+    /// 池内没有准入的候选条数;逐候选拒因见 [`AdmissionLedger`]。
     pub fn deferred(&self) -> usize {
         self.deferred
     }
@@ -1151,6 +1478,13 @@ impl AdmissionPlan {
     /// 是否因协作取消/剩余预算耗尽而提前停止。
     pub fn is_cancelled(&self) -> bool {
         self.cancelled
+    }
+
+    /// 简拼竞争加速的只读摘要;没进入分支时全部为 0。
+    ///
+    /// 触发判定与 H 名额完全由准入自己算,摘要只做观察,不参与决定。
+    pub fn acceleration(&self) -> AccelerationReport {
+        self.acceleration
     }
 
     /// 某个候选是否准入。
@@ -1172,6 +1506,335 @@ impl AdmissionPlan {
             .iter()
             .filter(|entry| entry.bucket == bucket)
             .count()
+    }
+}
+
+/// 准入计划里一条候选的只读账目。
+///
+/// 账目只描述**已经发生的准入决定**:池序、基础分名次、桶归属、本次实际新增的
+/// Trie 节点数,以及拿到槽位还是被显式拒绝。它不参与排序,也不回写候选。
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanRecord {
+    /// 精确候选身份(文本、来源、语言、读法、消费跨度)。
+    pub identity: CandidateIdentity,
+    /// 基础分名次(0 起,与 [`rank_by_base_score`] 同一口径)。
+    pub rank: u32,
+    /// 归属桶;从未进入轮转的候选按第一保护证据归属。
+    pub bucket: Bucket,
+    /// 准入槽位(0 起,即 [`AdmissionPlan::entries`] 的下标);拒绝时为 `None`。
+    pub slot: Option<u32>,
+    /// 本次实际新增的字符前缀 Trie 节点数;拒绝时为 0(没有占用)。
+    pub trie_cost: u16,
+    /// 入选或被拒的唯一处置。
+    pub outcome: PlanOutcome,
+}
+
+impl PlanRecord {
+    /// 池内身份。
+    pub fn id(&self) -> CandidateId {
+        self.identity.id
+    }
+
+    /// 池序。
+    pub fn pool_order(&self) -> PoolOrder {
+        self.identity.pool_order
+    }
+
+    /// 是否入选。
+    pub fn is_admitted(&self) -> bool {
+        self.outcome.is_admitted()
+    }
+
+    /// 拒因;入选时为 `None`。
+    pub fn reject_reason(&self) -> Option<AdmissionRejectReason> {
+        self.outcome.reason()
+    }
+}
+
+/// 账目与计划不一致的显式错误。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LedgerError {
+    /// 记录条数与池大小不符:有候选被静默丢弃或重复记账。
+    RecordCount { expected: usize, actual: usize },
+    /// 按池序排好后逐个核对时发现缺位或乱序。
+    MissingRecord(PoolOrder),
+    /// 入选条数与计划不一致。
+    AdmittedMismatch { plan: usize, ledger: usize },
+    /// 拒绝条数与计划的 `deferred` 不一致。
+    DeferredMismatch { plan: usize, ledger: usize },
+    /// 记录的槽位指向了别的候选(或拒绝记录带了槽位)。
+    SlotMismatch(CandidateId),
+    /// 记录的桶与计划不一致。
+    BucketMismatch(CandidateId),
+}
+
+/// 一次准入的只读账目。
+///
+/// 池内每条候选恰好一条记录,按池序排列;`入池候选 = 入选 + 显式拒因`,没有
+/// 第三种结局。账目同时冻结本次生效的预算、领先段名额与各桶实际占用,事后能
+/// 回答「这条为什么没进模型」,而不是只看一个 `deferred` 数字。
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdmissionLedger {
+    pool_len: usize,
+    config: AdmissionConfig,
+    budget: ScoreBudget,
+    leading_slots: usize,
+    stop: PlanStop,
+    trie_nodes: usize,
+    truncated: bool,
+    quota_used: [usize; Bucket::COUNT],
+    records: Vec<PlanRecord>,
+}
+
+impl AdmissionLedger {
+    /// 池内候选总数(账目分母)。
+    pub fn pool_len(&self) -> usize {
+        self.pool_len
+    }
+
+    /// 记录条数;守恒时必须等于 [`Self::pool_len`]。
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    /// 没有候选的池。
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    /// 全部记录,按池序。
+    pub fn records(&self) -> &[PlanRecord] {
+        &self.records
+    }
+
+    /// 按池内身份取记录。
+    pub fn record(&self, id: CandidateId) -> Option<&PlanRecord> {
+        self.records
+            .get(id.index())
+            .filter(|record| record.identity.id == id)
+    }
+
+    /// 按「文本 + 消费跨度」取记录;同文异消费是两条不同的记录。
+    pub fn find(&self, text: &str, coverage: InputCoverage) -> Option<&PlanRecord> {
+        self.records
+            .iter()
+            .find(|record| record.identity.text == text && record.identity.coverage == coverage)
+    }
+
+    /// 入选记录,按池序。
+    pub fn admitted(&self) -> impl Iterator<Item = &PlanRecord> + '_ {
+        self.records.iter().filter(|record| record.is_admitted())
+    }
+
+    /// 拒绝记录,按池序。
+    pub fn rejected(&self) -> impl Iterator<Item = &PlanRecord> + '_ {
+        self.records.iter().filter(|record| !record.is_admitted())
+    }
+
+    /// 入选条数。
+    pub fn admitted_count(&self) -> usize {
+        self.records
+            .iter()
+            .filter(|record| record.is_admitted())
+            .count()
+    }
+
+    /// 拒绝条数。
+    pub fn rejected_count(&self) -> usize {
+        self.records.len() - self.admitted_count()
+    }
+
+    /// 某个拒因的条数。
+    pub fn rejected_count_of(&self, reason: AdmissionRejectReason) -> usize {
+        self.records
+            .iter()
+            .filter(|record| record.reject_reason() == Some(reason))
+            .count()
+    }
+
+    /// 停止原因。
+    pub fn stop(&self) -> PlanStop {
+        self.stop
+    }
+
+    /// 本次生效的配置(已按帧预算收紧)。
+    pub fn config(&self) -> AdmissionConfig {
+        self.config
+    }
+
+    /// 本帧预算原文。
+    pub fn budget(&self) -> ScoreBudget {
+        self.budget
+    }
+
+    /// 基础分领先段的名额。
+    pub fn leading_slots(&self) -> usize {
+        self.leading_slots
+    }
+
+    /// 实际展开的字符前缀节点数。
+    pub fn trie_nodes(&self) -> usize {
+        self.trie_nodes
+    }
+
+    /// 是否有候选因候选或 Trie 节点上限被跳过。
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// 某个桶实际占用的名额(含基础分领先段)。
+    pub fn quota_used(&self, bucket: Bucket) -> usize {
+        self.quota_used[bucket.index()]
+    }
+
+    /// 某个桶的配额;`Other` 没有配额,返回 `usize::MAX`。
+    pub fn quota_of(&self, bucket: Bucket) -> usize {
+        self.config.quotas.of(bucket)
+    }
+
+    /// 校验逐候选守恒与计划对齐。
+    ///
+    /// 逐项核对:记录数 = 池大小、按池序无缺位、入选槽位与桶和计划一致、
+    /// 入选数 = 计划条数、拒绝数 = 计划 `deferred`。
+    pub fn verify(&self, plan: &AdmissionPlan) -> Result<(), LedgerError> {
+        if self.records.len() != self.pool_len {
+            return Err(LedgerError::RecordCount {
+                expected: self.pool_len,
+                actual: self.records.len(),
+            });
+        }
+        for (index, record) in self.records.iter().enumerate() {
+            let order = PoolOrder(u32::try_from(index).unwrap_or(u32::MAX));
+            if record.identity.pool_order != order {
+                return Err(LedgerError::MissingRecord(order));
+            }
+            if record.is_admitted() {
+                let Some(slot) = record.slot else {
+                    return Err(LedgerError::SlotMismatch(record.identity.id));
+                };
+                if plan.entries().get(slot as usize).map(|entry| entry.id)
+                    != Some(record.identity.id)
+                {
+                    return Err(LedgerError::SlotMismatch(record.identity.id));
+                }
+                if plan.bucket_of(record.identity.id) != Some(record.bucket) {
+                    return Err(LedgerError::BucketMismatch(record.identity.id));
+                }
+            } else if record.slot.is_some() {
+                return Err(LedgerError::SlotMismatch(record.identity.id));
+            }
+        }
+        if self.admitted_count() != plan.len() {
+            return Err(LedgerError::AdmittedMismatch {
+                plan: plan.len(),
+                ledger: self.admitted_count(),
+            });
+        }
+        if self.rejected_count() != plan.deferred() {
+            return Err(LedgerError::DeferredMismatch {
+                plan: plan.deferred(),
+                ledger: self.rejected_count(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// 一次追踪准入的结果:计划与账目。
+#[derive(Clone, Debug, PartialEq)]
+pub struct TracedAdmission {
+    plan: AdmissionPlan,
+    ledger: AdmissionLedger,
+}
+
+impl TracedAdmission {
+    /// 准入计划;与未追踪入口逐位相同。
+    pub fn plan(&self) -> &AdmissionPlan {
+        &self.plan
+    }
+
+    /// 只读账目。
+    pub fn ledger(&self) -> &AdmissionLedger {
+        &self.ledger
+    }
+
+    /// 拆开取走计划与账目。
+    pub fn into_parts(self) -> (AdmissionPlan, AdmissionLedger) {
+        (self.plan, self.ledger)
+    }
+}
+
+/// 协作停止点的返回值。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AdmissionHalt {
+    /// 继续跑。
+    Continue,
+    /// 新键、焦点变化、重连等协作取消。
+    Cancelled,
+    /// 剩余时间耗尽。
+    TimedOut,
+}
+
+impl AdmissionHalt {
+    /// 是否要停下。
+    const fn is_abort(self) -> bool {
+        !matches!(self, Self::Continue)
+    }
+
+    /// 对应的计划停止原因。
+    const fn stop(self) -> PlanStop {
+        match self {
+            Self::Continue => PlanStop::Completed,
+            Self::Cancelled => PlanStop::Cancelled,
+            Self::TimedOut => PlanStop::TimedOut,
+        }
+    }
+}
+
+/// 追踪准入的只读输入:停止探测与模型词表门。
+///
+/// 两个都是**调用方事实**,准入不猜:
+///
+/// * `halt` 返回 [`AdmissionHalt::Cancelled`] / [`AdmissionHalt::TimedOut`] 时在下一个
+///   检查点停下,未尝试的候选记对应拒因;
+/// * `unscorable` 声明「这条候选无法被当前模型评分」(空文本、全部 OOV token),
+///   被它挡下的候选记 [`AdmissionRejectReason::OutOfVocabulary`]。
+///
+/// 都不设置时,追踪计划与未追踪入口逐位相同。
+#[derive(Default)]
+pub struct TraceOptions<'a> {
+    /// 协作停止点;每个检查点调用一次。
+    pub halt: Option<&'a mut dyn FnMut() -> AdmissionHalt>,
+    /// 模型词表门;返回 `true` 表示这条候选无法评分。
+    pub unscorable: Option<&'a dyn Fn(&Candidate) -> bool>,
+}
+
+impl<'a> TraceOptions<'a> {
+    /// 不设停止点与词表门:计划与 [`admit_candidates`] 逐位相同。
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// 设置协作停止点。
+    pub fn with_halt(mut self, halt: &'a mut dyn FnMut() -> AdmissionHalt) -> Self {
+        self.halt = Some(halt);
+        self
+    }
+
+    /// 设置模型词表门。
+    pub fn with_unscorable(mut self, unscorable: &'a dyn Fn(&Candidate) -> bool) -> Self {
+        self.unscorable = Some(unscorable);
+        self
+    }
+}
+
+impl std::fmt::Debug for TraceOptions<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TraceOptions")
+            .field("halt", &self.halt.is_some())
+            .field("unscorable", &self.unscorable.is_some())
+            .finish()
     }
 }
 
@@ -1238,95 +1901,90 @@ pub fn admit_with_until<F>(
 where
     F: FnMut() -> bool,
 {
-    let config = config.within_budget(budget);
-    let ranked = rank_by_base_score(pool, base_scores);
-    let leading = config.leading_slots(pool.len());
-    let mut stopped = false;
-    let mut filler = Filler {
-        pool,
-        entries: Vec::with_capacity(config.max_candidates.min(pool.len())),
-        admitted: HashSet::new(),
-        prefixes: HashSet::new(),
-        trie_nodes: 0,
-        max_trie_nodes: config.max_trie_nodes,
-        truncated: false,
+    let halt = move || {
+        if cancelled() {
+            AdmissionHalt::Cancelled
+        } else {
+            AdmissionHalt::Continue
+        }
     };
+    let (run, _) = run_plan(pool, base_scores, budget, config, halt, SilentSink);
+    run.plan
+}
 
-    // 第 1 段:基础分领先段。名次就是证据,不再按桶重新分配。
-    for (index, &(id, _)) in ranked.iter().take(leading).enumerate() {
-        if index % CANCEL_CHECK_STRIDE == 0 && cancelled() {
-            stopped = true;
-            break;
-        }
-        filler.try_admit(id, Bucket::BaseRank);
-    }
+/// 用默认配置追踪准入:不设停止点、不设词表门。
+///
+/// 计划与 [`admit_candidates`] 逐位相同,额外返回按池序排列的只读账目:
+/// 池序、基础分名次、桶归属、消费跨度、入选槽位或唯一拒因,以及本次生效的
+/// 预算与配额。
+pub fn admit_traced(
+    pool: &CandidatePool,
+    base_scores: &[(CandidateId, f64)],
+    budget: &ScoreBudget,
+) -> TracedAdmission {
+    admit_with_traced(
+        pool,
+        base_scores,
+        budget,
+        AdmissionConfig::default(),
+        TraceOptions::default(),
+    )
+}
 
-    // 第 2 段:领先段之外的保护桶。一个候选只进一个桶:按第一保护证据归类,
-    // 没有保护证据的进 `Other`(它们仍按名次排队,只是排在所有桶之后)。
-    let mut lists: [Vec<CandidateId>; Bucket::COUNT] = std::array::from_fn(|_| Vec::new());
-    if !stopped {
-        for &(id, _) in ranked.iter().skip(leading) {
-            let Some(candidate) = pool.get(id) else {
-                continue;
-            };
-            let bucket = protection_of(candidate).unwrap_or(Bucket::Other);
-            lists[bucket as usize].push(id);
-        }
-
-        let mut cursors = [0usize; Bucket::COUNT];
-        let mut used = [0usize; Bucket::COUNT];
-        'rotation: loop {
-            if cancelled() {
-                stopped = true;
-                break;
-            }
-            let mut progressed = false;
-            for (slot, bucket) in Bucket::ALL.into_iter().enumerate() {
-                let quota = config.quotas.of(bucket);
-                while used[slot] < quota {
-                    if cancelled() {
-                        stopped = true;
-                        break 'rotation;
-                    }
-                    let Some(&id) = lists[slot].get(cursors[slot]) else {
-                        break;
-                    };
-                    cursors[slot] += 1;
-                    if filler.entries.len() >= config.max_candidates {
-                        filler.truncated = true;
-                        break 'rotation;
-                    }
-                    if filler.try_admit(id, bucket) {
-                        used[slot] += 1;
-                        progressed = true;
-                        break;
-                    }
-                }
-            }
-            if !progressed {
-                break;
-            }
-        }
-    }
-
-    let trie_nodes = filler.trie_nodes;
-    let truncated = filler.truncated;
-    let entries = filler.entries;
-    AdmissionPlan {
-        deferred: pool.len().saturating_sub(entries.len()),
-        entries,
-        trie_nodes,
-        truncated,
-        cancelled: stopped,
+/// 追踪准入的显式配置版本。
+///
+/// 与 [`admit_with`] 走同一条实现:`options` 为空时计划逐位相同,只多一份账目。
+/// 记账只在打开追踪时分配;关闭追踪的入口(本模块全部未追踪函数)不读账、
+/// 不扫未尝试候选,计划与改造前逐位一致。
+pub fn admit_with_traced(
+    pool: &CandidatePool,
+    base_scores: &[(CandidateId, f64)],
+    budget: &ScoreBudget,
+    config: AdmissionConfig,
+    options: TraceOptions<'_>,
+) -> TracedAdmission {
+    let TraceOptions { halt, unscorable } = options;
+    let mut halt = halt;
+    let halt = move || match halt.as_mut() {
+        Some(probe) => probe(),
+        None => AdmissionHalt::Continue,
+    };
+    let (run, sink) = run_plan(
+        pool,
+        base_scores,
+        budget,
+        config,
+        halt,
+        RecordingSink::new(pool.len(), unscorable),
+    );
+    let ledger = sink.into_ledger(&run);
+    debug_assert!(
+        ledger.verify(&run.plan).is_ok(),
+        "准入账目必须逐候选守恒: {:?}",
+        ledger.verify(&run.plan)
+    );
+    TracedAdmission {
+        plan: run.plan,
+        ledger,
     }
 }
 
 /// 协作取消检查步长;每 4 条候选看一次时钟/取消标志。
 const CANCEL_CHECK_STRIDE: usize = 4;
 
+/// 一次准入尝试的结果;账目按它写入选或拒因。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AdmitAttempt {
+    /// 已准入,拿到槽位与本次新增的 Trie 节点数。
+    Admitted { slot: u32, trie_cost: usize },
+    /// 字符前缀 Trie 节点预算装不下。
+    TrieBudget,
+    /// 同一身份重复出现;正常路径不会触发。
+    Duplicate,
+}
+
 /// 准入填充器:两段共用同一份已准入集合与字符前缀 Trie 预算。
 struct Filler<'pool> {
-    pool: &'pool CandidatePool,
     entries: Vec<Admission>,
     admitted: HashSet<CandidateId>,
     prefixes: HashSet<&'pool str>,
@@ -1337,25 +1995,648 @@ struct Filler<'pool> {
 
 impl<'pool> Filler<'pool> {
     /// 准入一条候选;装不进节点预算时只跳过自己。
-    fn try_admit(&mut self, id: CandidateId, bucket: Bucket) -> bool {
-        if self.admitted.contains(&id) {
-            return false;
+    fn try_admit(&mut self, candidate: &'pool Candidate, bucket: Bucket) -> AdmitAttempt {
+        if self.admitted.contains(&candidate.id) {
+            return AdmitAttempt::Duplicate;
         }
-        let pool = self.pool;
-        let Some(candidate) = pool.get(id) else {
-            return false;
-        };
         let cost = trie_cost(&candidate.text, &self.prefixes);
         if self.trie_nodes + cost > self.max_trie_nodes {
             self.truncated = true;
-            return false;
+            return AdmitAttempt::TrieBudget;
         }
         trie_add(&candidate.text, &mut self.prefixes);
         self.trie_nodes += cost;
-        self.admitted.insert(id);
-        self.entries.push(Admission { id, bucket });
-        true
+        self.admitted.insert(candidate.id);
+        let slot = u32::try_from(self.entries.len()).unwrap_or(u32::MAX);
+        self.entries.push(Admission {
+            id: candidate.id,
+            bucket,
+        });
+        AdmitAttempt::Admitted {
+            slot,
+            trie_cost: cost,
+        }
     }
+}
+
+/// 准入记账口。
+///
+/// 追踪关闭时只有 [`SilentSink`] 一个实现:所有方法内联为空,补账扫描整段在
+/// 编译期消失,计划与改造前逐位一致;打开时用 [`RecordingSink`] 记一条账。
+trait PlanSink {
+    /// 编译期开关;关闭时连未尝试候选的补账扫描都不发生。
+    const ENABLED: bool;
+
+    /// 候选拿到准入槽位。
+    fn admitted(
+        &mut self,
+        candidate: &Candidate,
+        rank: usize,
+        bucket: Bucket,
+        slot: u32,
+        trie_cost: usize,
+    );
+
+    /// 候选在本次尝试中被拒绝。
+    fn rejected(
+        &mut self,
+        candidate: &Candidate,
+        rank: usize,
+        bucket: Bucket,
+        reason: AdmissionRejectReason,
+    );
+
+    /// 停止后补记从未尝试的候选;记过的候选由实现自己跳过。
+    fn unreached(
+        &mut self,
+        candidate: &Candidate,
+        rank: usize,
+        bucket: Bucket,
+        reason: AdmissionRejectReason,
+    );
+
+    /// 调用方声明的模型词表门;默认全部可评分。
+    fn unscorable(&self, _candidate: &Candidate) -> bool {
+        false
+    }
+}
+
+/// 零实现 sink:追踪关闭时唯一的实例。
+struct SilentSink;
+
+impl PlanSink for SilentSink {
+    const ENABLED: bool = false;
+
+    fn admitted(&mut self, _: &Candidate, _: usize, _: Bucket, _: u32, _: usize) {}
+
+    fn rejected(&mut self, _: &Candidate, _: usize, _: Bucket, _: AdmissionRejectReason) {}
+
+    fn unreached(&mut self, _: &Candidate, _: usize, _: Bucket, _: AdmissionRejectReason) {}
+}
+
+/// 记账 sink:只为一次追踪运行分配。
+struct RecordingSink<'gate> {
+    seen: Vec<bool>,
+    records: Vec<PlanRecord>,
+    unscorable: Option<&'gate dyn Fn(&Candidate) -> bool>,
+}
+
+impl<'gate> RecordingSink<'gate> {
+    fn new(pool_len: usize, unscorable: Option<&'gate dyn Fn(&Candidate) -> bool>) -> Self {
+        Self {
+            seen: vec![false; pool_len],
+            records: Vec::with_capacity(pool_len),
+            unscorable,
+        }
+    }
+
+    /// 记一条账;同一池序只留第一条。
+    fn note(
+        &mut self,
+        candidate: &Candidate,
+        rank: usize,
+        bucket: Bucket,
+        slot: Option<u32>,
+        trie_cost: usize,
+        outcome: PlanOutcome,
+    ) {
+        let order = PoolOrder::of(candidate);
+        match self.seen.get_mut(order.index()) {
+            Some(seen) if !*seen => *seen = true,
+            // 重复记账会让守恒校验失败;这里只保留第一条,不吞掉池内缺位。
+            _ => return,
+        }
+        self.records.push(PlanRecord {
+            identity: CandidateIdentity::of(candidate),
+            rank: u32::try_from(rank).unwrap_or(u32::MAX),
+            bucket,
+            slot,
+            trie_cost: u16::try_from(trie_cost).unwrap_or(u16::MAX),
+            outcome,
+        });
+    }
+
+    /// 收尾:按池序排好,并把各桶实际占用汇总进账目。
+    fn into_ledger(mut self, run: &PlanRun) -> AdmissionLedger {
+        self.records
+            .sort_by_key(|record| record.identity.pool_order);
+        let mut quota_used = [0usize; Bucket::COUNT];
+        for record in &self.records {
+            if record.is_admitted() {
+                quota_used[record.bucket.index()] += 1;
+            }
+        }
+        AdmissionLedger {
+            pool_len: self.seen.len(),
+            config: run.config,
+            budget: run.budget,
+            leading_slots: run.leading,
+            stop: run.stop,
+            trie_nodes: run.plan.trie_nodes,
+            truncated: run.plan.truncated,
+            quota_used,
+            records: self.records,
+        }
+    }
+}
+
+impl PlanSink for RecordingSink<'_> {
+    const ENABLED: bool = true;
+
+    fn admitted(
+        &mut self,
+        candidate: &Candidate,
+        rank: usize,
+        bucket: Bucket,
+        slot: u32,
+        trie_cost: usize,
+    ) {
+        self.note(
+            candidate,
+            rank,
+            bucket,
+            Some(slot),
+            trie_cost,
+            PlanOutcome::Admitted,
+        );
+    }
+
+    fn rejected(
+        &mut self,
+        candidate: &Candidate,
+        rank: usize,
+        bucket: Bucket,
+        reason: AdmissionRejectReason,
+    ) {
+        self.note(
+            candidate,
+            rank,
+            bucket,
+            None,
+            0,
+            PlanOutcome::Rejected(reason),
+        );
+    }
+
+    fn unreached(
+        &mut self,
+        candidate: &Candidate,
+        rank: usize,
+        bucket: Bucket,
+        reason: AdmissionRejectReason,
+    ) {
+        self.note(
+            candidate,
+            rank,
+            bucket,
+            None,
+            0,
+            PlanOutcome::Rejected(reason),
+        );
+    }
+
+    fn unscorable(&self, candidate: &Candidate) -> bool {
+        self.unscorable.is_some_and(|gate| gate(candidate))
+    }
+}
+
+/// 一次运行的非账目摘要;追踪关闭时同样只含定长字段。
+struct PlanRun {
+    plan: AdmissionPlan,
+    stop: PlanStop,
+    leading: usize,
+    config: AdmissionConfig,
+    budget: ScoreBudget,
+}
+
+/// 简拼竞争加速的采样窗口:只看基础分名次最前的这些中文竞争整串。
+const ABBREV_ACCEL_WINDOW: usize = 16;
+/// 采样窗口里至少要有的中文竞争整串条数;少于它不算「简拼占多数」。
+const ABBREV_ACCEL_MIN_HEADS: usize = 4;
+/// 采样窗口里简拼读法的最小占比(分子,分母):`≥ 3/4` 才算简拼竞争。
+const ABBREV_ACCEL_RATIO: (usize, usize) = (3, 4);
+/// H 加速成功数上限的除数:`floor(cap / 3)`。
+const ABBREV_ACCEL_DIVISOR: usize = 3;
+/// 每两次成功入账换一次 H 加速。
+const ABBREV_ACCEL_CREDIT: usize = 2;
+
+/// 一帧的简拼竞争证据:采样窗口里的整串条数与其中简拼条数。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct AbbrevCompetition {
+    heads: usize,
+    abbreviation: usize,
+}
+
+/// 显式自定义的保守配置:配额或领先占比被改写后一律走旧路。
+///
+/// 只有默认准入策略(默认配额 + 默认领先占比)才允许打开简拼竞争加速;消融与
+/// 显式覆盖因此保持 PKG24A 之前的逐位行为,不给实验臂引入新变量。
+fn uses_default_admission_policy(config: &AdmissionConfig) -> bool {
+    config.quotas == BucketQuotas::default() && config.leading_percent == LEADING_PERCENT
+}
+
+/// 简拼竞争证据:基础分名次最前的 16 个中文竞争 Whole 里至少 4 个、至少 3/4 是
+/// 简拼读法,且窗口里没有精确中文整串。任一条件不成立就返回 `None`。
+///
+/// 只看**头部**证据:名次很靠后的简拼整串不构成「这一帧的全简拼竞争」,池没超限
+/// 时也没有取舍,两者都不该改变准入顺序。
+fn abbreviation_competition(
+    pool: &CandidatePool,
+    ranked: &[(CandidateId, f64)],
+) -> Option<AbbrevCompetition> {
+    let mut competition = AbbrevCompetition {
+        heads: 0,
+        abbreviation: 0,
+    };
+    let mut exact = 0usize;
+    for &(id, _) in ranked {
+        let Some(candidate) = pool.get(id) else {
+            continue;
+        };
+        if !is_chinese_whole_competitive(candidate) {
+            continue;
+        }
+        competition.heads += 1;
+        if candidate.reading.kind == ReadingKind::Abbreviation {
+            competition.abbreviation += 1;
+        }
+        if has_exact_reading(candidate) {
+            exact += 1;
+        }
+        if competition.heads == ABBREV_ACCEL_WINDOW {
+            break;
+        }
+    }
+    if competition.heads < ABBREV_ACCEL_MIN_HEADS || exact > 0 {
+        return None;
+    }
+    let (numerator, denominator) = ABBREV_ACCEL_RATIO;
+    if competition.abbreviation * denominator < competition.heads * numerator {
+        return None;
+    }
+    Some(competition)
+}
+
+/// H 候选资格:该类的整段读法,且没有拒绝、补全、弱读与纠错证据。
+///
+/// 「拒绝」是用户明确误选惩罚(`PersonalEvidence::explicit_rejection`),不是本轮
+/// 准入没给名额;「补全」是末音节补全/联想(`Learning::completion`);「弱读」是
+/// 只作次级简拼读法的标记(`Reading::weaker`);「纠错」是手误、模糊改动与学习
+/// 层纠正(`needs_correction`)。
+///
+/// 资格只看**候选自身**:不读目标文本、不猜词长、不改变桶归属;组合路径与独立
+/// 整词一视同仁,各自留在自己的保护桶里竞争。
+fn is_acceleration_candidate(candidate: &Candidate) -> bool {
+    candidate.coverage.kind == Coverage::Whole
+        && candidate.reading.kind == ReadingKind::Abbreviation
+        && !candidate.source.is_english()
+        && candidate.language != Language::English
+        && !candidate.reading.weaker
+        && !candidate.learning.completion
+        && !candidate.personal.is_rejected()
+        && !needs_correction(candidate)
+}
+
+/// 各桶 H 队首里原 `rank` 最小的一项;配额已满的桶不参与,已尝试的旧项跳过。
+///
+/// 返回 `(桶下标, 候选, 原 rank)`;同 rank 不可能出现(名次唯一),平手按
+/// [`Bucket::ALL`] 的轮转顺序,保持确定。
+fn next_acceleration_head(
+    h_lists: &[Vec<(CandidateId, usize)>; Bucket::COUNT],
+    h_cursors: &mut [usize; Bucket::COUNT],
+    attempted: &[bool],
+    used: &[usize; Bucket::COUNT],
+    quotas: &BucketQuotas,
+) -> Option<(usize, CandidateId, usize)> {
+    let mut best: Option<(usize, CandidateId, usize)> = None;
+    for bucket in Bucket::ALL {
+        let slot = bucket.index();
+        if used[slot] >= quotas.of(bucket) {
+            continue;
+        }
+        let mut cursor = h_cursors[slot];
+        let mut head = None;
+        while let Some(&(id, rank)) = h_lists[slot].get(cursor) {
+            if attempted.get(id.index()).copied().unwrap_or(true) {
+                cursor += 1;
+            } else {
+                head = Some((id, rank));
+                break;
+            }
+        }
+        h_cursors[slot] = cursor;
+        let Some((id, rank)) = head else {
+            continue;
+        };
+        match best {
+            Some((_, _, best_rank)) if best_rank <= rank => {}
+            _ => best = Some((slot, id, rank)),
+        }
+    }
+    best
+}
+
+/// 一次准入的唯一实现:两段式计划 + 可选只读记账。
+///
+/// 顺序固定为「基础分领先段 → 保护桶轮转」,与蓝图一致;记账只观察决定,
+/// 不改决定。追踪关闭时 [`PlanSink::ENABLED`] 为 `false`,补账扫描整段消失,
+/// 也没有任何额外分配。
+fn run_plan<S: PlanSink>(
+    pool: &CandidatePool,
+    base_scores: &[(CandidateId, f64)],
+    budget: &ScoreBudget,
+    config: AdmissionConfig,
+    mut halt: impl FnMut() -> AdmissionHalt,
+    mut sink: S,
+) -> (PlanRun, S) {
+    let config = config.within_budget(budget);
+    let ranked = rank_by_base_score(pool, base_scores);
+    let leading = config.leading_slots(pool.len());
+    let mut stop = PlanStop::Completed;
+    let mut filler = Filler {
+        entries: Vec::with_capacity(config.max_candidates.min(pool.len())),
+        admitted: HashSet::new(),
+        prefixes: HashSet::new(),
+        trie_nodes: 0,
+        max_trie_nodes: config.max_trie_nodes,
+        truncated: false,
+    };
+
+    // 第 1 段:基础分领先段。名次就是证据,不再按桶重新分配。
+    for (rank, &(id, _)) in ranked.iter().take(leading).enumerate() {
+        if rank % CANCEL_CHECK_STRIDE == 0 {
+            let halted = halt();
+            if halted.is_abort() {
+                stop = halted.stop();
+                break;
+            }
+        }
+        let Some(candidate) = pool.get(id) else {
+            continue;
+        };
+        if sink.unscorable(candidate) {
+            sink.rejected(
+                candidate,
+                rank,
+                Bucket::BaseRank,
+                AdmissionRejectReason::OutOfVocabulary,
+            );
+            continue;
+        }
+        match filler.try_admit(candidate, Bucket::BaseRank) {
+            AdmitAttempt::Admitted { slot, trie_cost } => {
+                sink.admitted(candidate, rank, Bucket::BaseRank, slot, trie_cost)
+            }
+            AdmitAttempt::TrieBudget => sink.rejected(
+                candidate,
+                rank,
+                Bucket::BaseRank,
+                AdmissionRejectReason::TrieBudget,
+            ),
+            AdmitAttempt::Duplicate => sink.rejected(
+                candidate,
+                rank,
+                Bucket::BaseRank,
+                AdmissionRejectReason::Duplicate,
+            ),
+        }
+    }
+
+    // 第 2 段:领先段之外的保护桶。一个候选只进一个桶:按第一保护证据归类,
+    // 没有保护证据的进 Other(它们仍按名次排队,只是排在所有桶之后)。
+    //
+    // 简拼竞争加速(PKG-24B)只改这一段:证据成立时每个桶再稳定分出一条 H 队列,
+    // 先照旧轮转一轮保住各非空桶的第一次机会,之后每两次成功入账在 H 队首里插
+    // 一次「原 rank 最小者」。未触发时 `accelerated` 为 `false`、`attempted` 零长,
+    // 这一段与旧路逐位一致。
+    let mut acceleration = AccelerationReport::default();
+    if stop == PlanStop::Completed {
+        let mut lists: [Vec<(CandidateId, usize)>; Bucket::COUNT] =
+            std::array::from_fn(|_| Vec::new());
+        for (rank, &(id, _)) in ranked.iter().enumerate().skip(leading) {
+            let Some(candidate) = pool.get(id) else {
+                continue;
+            };
+            let bucket = protection_of(candidate).unwrap_or(Bucket::Other);
+            lists[bucket.index()].push((id, rank));
+        }
+
+        // 触发条件:池超限 + 默认准入策略 + 采样窗口给出简拼竞争证据。
+        if uses_default_admission_policy(&config) && pool.len() > config.max_candidates {
+            if let Some(competition) = abbreviation_competition(pool, &ranked) {
+                acceleration.triggered = true;
+                acceleration.sampled_heads = competition.heads;
+                acceleration.abbreviation_heads = competition.abbreviation;
+                acceleration.h_cap = config.max_candidates / ABBREV_ACCEL_DIVISOR;
+            }
+        }
+
+        // H 队列:同一份 ranked 顺序,按第一保护桶稳定分队,各自独立游标。
+        let mut h_lists: [Vec<(CandidateId, usize)>; Bucket::COUNT] =
+            std::array::from_fn(|_| Vec::new());
+        if acceleration.triggered {
+            for bucket in Bucket::ALL {
+                for &(id, rank) in &lists[bucket.index()] {
+                    if pool.get(id).is_some_and(is_acceleration_candidate) {
+                        h_lists[bucket.index()].push((id, rank));
+                    }
+                }
+            }
+            acceleration.h_pool = h_lists.iter().map(Vec::len).sum();
+        }
+        let accelerated = acceleration.h_pool > 0 && acceleration.h_cap > 0;
+        // 已尝试位图:每个候选只尝试一次;追踪 sink 的 `seen` 语义不变(只记首次)。
+        let mut attempted = if accelerated {
+            vec![false; pool.len()]
+        } else {
+            Vec::new()
+        };
+
+        let mut cursors = [0usize; Bucket::COUNT];
+        let mut h_cursors = [0usize; Bucket::COUNT];
+        let mut used = [0usize; Bucket::COUNT];
+        let mut h_used = 0usize;
+        // 已入账但还没换成 H 名额的成功数;第一轮永远是旧轮转,故初值为 0。
+        let mut credit = 0usize;
+        'rotation: loop {
+            let halted = halt();
+            if halted.is_abort() {
+                stop = halted.stop();
+                break;
+            }
+            let mut progressed = false;
+
+            // H 加速:取各桶 H 队首里原 rank 最小者;Trie 装不下只跳过自己。
+            if accelerated && h_used < acceleration.h_cap && credit >= ABBREV_ACCEL_CREDIT {
+                'head: loop {
+                    let halted = halt();
+                    if halted.is_abort() {
+                        stop = halted.stop();
+                        break 'rotation;
+                    }
+                    let Some((slot, id, rank)) = next_acceleration_head(
+                        &h_lists,
+                        &mut h_cursors,
+                        &attempted,
+                        &used,
+                        &config.quotas,
+                    ) else {
+                        break 'head;
+                    };
+                    h_cursors[slot] += 1;
+                    attempted[id.index()] = true;
+                    if filler.entries.len() >= config.max_candidates {
+                        filler.truncated = true;
+                        stop = PlanStop::CandidateCap;
+                        break 'rotation;
+                    }
+                    let Some(candidate) = pool.get(id) else {
+                        continue 'head;
+                    };
+                    let bucket = Bucket::ALL[slot];
+                    if sink.unscorable(candidate) {
+                        sink.rejected(
+                            candidate,
+                            rank,
+                            bucket,
+                            AdmissionRejectReason::OutOfVocabulary,
+                        );
+                        continue 'head;
+                    }
+                    match filler.try_admit(candidate, bucket) {
+                        AdmitAttempt::Admitted {
+                            slot: entry,
+                            trie_cost,
+                        } => {
+                            used[slot] += 1;
+                            h_used += 1;
+                            credit = credit.saturating_sub(ABBREV_ACCEL_CREDIT);
+                            progressed = true;
+                            sink.admitted(candidate, rank, bucket, entry, trie_cost);
+                            break 'head;
+                        }
+                        AdmitAttempt::TrieBudget => sink.rejected(
+                            candidate,
+                            rank,
+                            bucket,
+                            AdmissionRejectReason::TrieBudget,
+                        ),
+                        AdmitAttempt::Duplicate => {
+                            sink.rejected(candidate, rank, bucket, AdmissionRejectReason::Duplicate)
+                        }
+                    }
+                }
+            }
+
+            // 旧轮转一轮:每个非空桶一次机会;H 已尝试过的项按位图跳过。
+            // 没有 H 或 H 用尽时,这一段就是普通回填。
+            if !progressed {
+                let mut accepted = 0usize;
+                for (slot, bucket) in Bucket::ALL.into_iter().enumerate() {
+                    let quota = config.quotas.of(bucket);
+                    while used[slot] < quota {
+                        let halted = halt();
+                        if halted.is_abort() {
+                            stop = halted.stop();
+                            break 'rotation;
+                        }
+                        let Some(&(id, rank)) = lists[slot].get(cursors[slot]) else {
+                            break;
+                        };
+                        cursors[slot] += 1;
+                        let retried = !attempted.is_empty() && attempted[id.index()];
+                        if !attempted.is_empty() {
+                            attempted[id.index()] = true;
+                        }
+                        if retried {
+                            continue;
+                        }
+                        if filler.entries.len() >= config.max_candidates {
+                            filler.truncated = true;
+                            stop = PlanStop::CandidateCap;
+                            break 'rotation;
+                        }
+                        let Some(candidate) = pool.get(id) else {
+                            continue;
+                        };
+                        if sink.unscorable(candidate) {
+                            sink.rejected(
+                                candidate,
+                                rank,
+                                bucket,
+                                AdmissionRejectReason::OutOfVocabulary,
+                            );
+                            continue;
+                        }
+                        match filler.try_admit(candidate, bucket) {
+                            AdmitAttempt::Admitted {
+                                slot: entry,
+                                trie_cost,
+                            } => {
+                                used[slot] += 1;
+                                accepted += 1;
+                                progressed = true;
+                                sink.admitted(candidate, rank, bucket, entry, trie_cost);
+                                break;
+                            }
+                            AdmitAttempt::TrieBudget => sink.rejected(
+                                candidate,
+                                rank,
+                                bucket,
+                                AdmissionRejectReason::TrieBudget,
+                            ),
+                            AdmitAttempt::Duplicate => sink.rejected(
+                                candidate,
+                                rank,
+                                bucket,
+                                AdmissionRejectReason::Duplicate,
+                            ),
+                        }
+                    }
+                }
+                credit = credit.saturating_add(accepted);
+            }
+            if !progressed {
+                break;
+            }
+        }
+        acceleration.h_admitted = h_used;
+    }
+
+    // 补账:停止或配额用尽后从未尝试的候选也要有唯一拒因,零静默丢弃。
+    // 追踪关闭时这一整段在编译期消失。
+    if S::ENABLED {
+        let reason = stop.unreached_reason();
+        for (rank, &(id, _)) in ranked.iter().enumerate() {
+            let Some(candidate) = pool.get(id) else {
+                continue;
+            };
+            let bucket = protection_of(candidate).unwrap_or(Bucket::Other);
+            sink.unreached(candidate, rank, bucket, reason);
+        }
+    }
+
+    let trie_nodes = filler.trie_nodes;
+    let truncated = filler.truncated;
+    let entries = filler.entries;
+    let plan = AdmissionPlan {
+        deferred: pool.len().saturating_sub(entries.len()),
+        entries,
+        trie_nodes,
+        truncated,
+        cancelled: stop.is_abort(),
+        acceleration,
+    };
+    (
+        PlanRun {
+            plan,
+            stop,
+            leading,
+            config,
+            budget: *budget,
+        },
+        sink,
+    )
 }
 
 /// 按实测单线程 CPU 耗时校准的准入预算配置。
@@ -2729,6 +4010,260 @@ mod tests {
         }
     }
 
+    /// 守卫按三元身份唯一,多个句柄共用同一槽,终态只写一次。
+    #[test]
+    fn pending_guard_is_unique_by_identity_and_writes_one_terminal_state() {
+        let registry = TransactionRegistry::new();
+        let key = tx_key(1, 1, 1, 1, 1, 0xA1);
+        assert_eq!(registry.begin(key), BeginOutcome::Started);
+        // 同键 begin 幂等;begin_guard 必须能拿到同一个槽。
+        let by_key = registry.begin_guard(key).expect("by key");
+        let by_id = registry.pending_guard_by_id(key.id()).expect("by id");
+        let by_triple = registry
+            .guard_for(key.session, key.incarnation, key.request_seq)
+            .expect("by triple");
+        assert!(by_key.is_pending() && by_id.is_pending() && by_triple.is_pending());
+
+        assert!(by_key.finish_base());
+        assert!(!by_key.finish_base(), "重复基础完成必须失败");
+        assert!(!by_key.finish_enhanced(), "基础终态后增强必须失败关闭");
+        assert!(!by_id.finish_enhanced(), "第二个守卫不得再写终态");
+        assert!(!by_triple.finish_base(), "第三个守卫不得再写终态");
+        assert!(!by_key.is_pending());
+
+        assert_eq!(registry.phase(key), Some(TransactionPhase::SealedBase));
+        assert_eq!(registry.history(key.session).len(), 1);
+        let audit = registry.audit();
+        assert_eq!(audit.sealed_base, 1);
+        assert_eq!(audit.sealed_enhanced, 0);
+        assert!(audit.rejected_duplicate >= 2, "{audit:?}");
+        assert!(audit.rejected_late >= 1, "{audit:?}");
+        assert_eq!(audit.duplicate_commit, 0);
+        assert!(audit.is_clean());
+
+        // 终态键不再发守卫;开始路径也不能复活它。
+        assert!(registry.pending_guard(key).is_none());
+        assert!(registry.pending_guard_by_id(key.id()).is_none());
+        assert!(registry.begin_guard(key).is_none());
+    }
+
+    /// 取消、替代与旧键 begin 共用同一个槽:旧守卫立即失效且不能复活。
+    #[test]
+    fn pending_guard_shares_its_slot_with_cancel_and_replacement() {
+        let registry = TransactionRegistry::new();
+        let first = tx_key(1, 1, 1, 1, 1, 0x01);
+        assert_eq!(registry.begin(first), BeginOutcome::Started);
+        let first_guard = registry.pending_guard(first).expect("first guard");
+        assert!(first_guard.is_pending());
+        assert!(registry.cancel_session(
+            first.session,
+            first.incarnation,
+            CancelReason::PrivacyChanged
+        ));
+        assert!(!first_guard.is_pending(), "取消后守卫必须立刻失效");
+        assert!(!first_guard.finish_base(), "取消后基础完成必须失败");
+        assert!(!first_guard.finish_enhanced(), "取消后增强完成必须失败");
+        assert_eq!(registry.phase(first), Some(TransactionPhase::Cancelled));
+
+        let second = tx_key(2, 1, 2, 2, 1, 0x02);
+        assert_eq!(registry.begin(second), BeginOutcome::Started);
+        let second_guard = registry.pending_guard(second).expect("second guard");
+        // 旧键不能再 begin 复活,也不能替换当前 Pending。
+        assert!(registry.begin_guard(first).is_none());
+        assert!(second_guard.is_pending());
+
+        let third = tx_key(3, 1, 3, 3, 1, 0x03);
+        assert_eq!(registry.begin(third), BeginOutcome::ReplacedPending);
+        assert!(!second_guard.is_pending(), "替代后旧守卫必须失效");
+        assert!(!second_guard.finish_enhanced(), "替代后旧守卫不得写增强");
+        let third_guard = registry.pending_guard(third).expect("third guard");
+        assert!(third_guard.finish_enhanced());
+        assert!(!third_guard.finish_base());
+        assert_eq!(
+            registry.phase(third),
+            Some(TransactionPhase::SealedEnhanced)
+        );
+
+        let audit = registry.audit();
+        assert_eq!(audit.sealed_base, 0);
+        assert_eq!(audit.sealed_enhanced, 1);
+        assert!(audit.cancelled >= 2, "取消 + 替代都计撤销: {audit:?}");
+        assert_eq!(audit.duplicate_commit, 0);
+        assert_eq!(audit.late_reorder, 0);
+        assert_eq!(audit.stale_apply, 0);
+        assert!(audit.is_clean(), "{audit:?}");
+    }
+
+    /// 增强终态独占:增强之后再封基础必须失败,不能出现双终态。
+    #[test]
+    fn enhanced_terminal_is_exclusive_and_base_cannot_overwrite_it() {
+        let registry = TransactionRegistry::new();
+        let key = tx_key(1, 1, 1, 1, 1, 0xE1);
+        assert!(registry.begin(key).accepted());
+        let guard = registry.pending_guard(key).expect("guard");
+        assert!(guard.finish_enhanced());
+        assert!(!guard.finish_enhanced());
+        assert!(!guard.finish_base(), "增强终态后基础页不得覆盖");
+        assert_eq!(registry.phase(key), Some(TransactionPhase::SealedEnhanced));
+        let audit = registry.audit();
+        assert_eq!(audit.sealed_base, 0);
+        assert_eq!(audit.sealed_enhanced, 1);
+        assert_eq!(audit.duplicate_commit, 0);
+        assert!(audit.is_clean(), "{audit:?}");
+    }
+
+    /// 可控时序的等待过期:等待方在 finish 之前先看到取消,增强必须失败关闭。
+    #[test]
+    fn a_waiting_guard_sees_expiry_before_it_can_finish() {
+        use std::sync::{Arc, mpsc};
+
+        let registry = Arc::new(TransactionRegistry::new());
+        let key = tx_key(1, 1, 1, 1, 1, 0x77);
+        assert!(registry.begin(key).accepted());
+        let guard = Arc::new(registry.pending_guard(key).expect("guard"));
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let waiter = {
+            let guard = Arc::clone(&guard);
+            std::thread::spawn(move || {
+                release_rx.recv().expect("release");
+                let won = guard.finish_enhanced();
+                done_tx.send(won).expect("done");
+            })
+        };
+        // 可控时序:等待方停在 finish 之前,先让预算过期/组合结束。
+        assert!(registry.cancel(key, CancelReason::CompositionEnded));
+        assert!(!guard.is_pending());
+        release_tx.send(()).expect("release");
+        assert!(!done_rx.recv().expect("done"), "过期后增强必须失败关闭");
+        waiter.join().expect("waiter");
+        assert_eq!(registry.phase(key), Some(TransactionPhase::Cancelled));
+        let audit = registry.audit();
+        assert_eq!(audit.sealed_base, 0);
+        assert_eq!(audit.sealed_enhanced, 0);
+        assert_eq!(audit.duplicate_commit, 0);
+        assert_eq!(audit.late_reorder, 0);
+    }
+
+    /// 旧守卫等待到替代发生之后才醒来,只能失败;新键仍能安全封口。
+    #[test]
+    fn a_waiting_old_guard_cannot_finish_after_replacement() {
+        use std::sync::{Arc, mpsc};
+
+        let registry = Arc::new(TransactionRegistry::new());
+        let old = tx_key(1, 1, 1, 1, 1, 0x31);
+        assert!(registry.begin(old).accepted());
+        let guard = Arc::new(registry.pending_guard(old).expect("old guard"));
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let waiter = {
+            let guard = Arc::clone(&guard);
+            std::thread::spawn(move || {
+                release_rx.recv().expect("release");
+                let won = guard.finish_base();
+                done_tx.send(won).expect("done");
+            })
+        };
+        // 等待方还停在 finish 之前,新键先完成替代。
+        let new = tx_key(2, 1, 2, 1, 1, 0x32);
+        assert_eq!(registry.begin(new), BeginOutcome::ReplacedPending);
+        assert!(!guard.is_pending());
+        assert!(!registry.is_current(old));
+        release_tx.send(()).expect("release");
+        assert!(!done_rx.recv().expect("done"), "替代后旧守卫不得封基础页");
+        waiter.join().expect("waiter");
+
+        let new_guard = registry.pending_guard(new).expect("new guard");
+        assert!(new_guard.finish_base());
+        assert!(!new_guard.finish_enhanced());
+        assert_eq!(registry.phase(new), Some(TransactionPhase::SealedBase));
+        let audit = registry.audit();
+        assert_eq!(audit.sealed_base, 1);
+        assert_eq!(audit.sealed_enhanced, 0);
+        assert_eq!(audit.duplicate_commit, 0);
+        assert!(audit.rejected_stale >= 1, "{audit:?}");
+        assert!(audit.is_clean(), "{audit:?}");
+    }
+
+    /// 双线程同时完成只能有一个赢家;固定种子 128 轮,双终态恒为 0。
+    #[test]
+    fn concurrent_guard_finishes_never_produce_two_terminal_states() {
+        use std::sync::{Arc, Barrier};
+
+        for round in 0..128u64 {
+            let registry = TransactionRegistry::new();
+            let key = tx_key(1, 1, round + 1, 1, 1, 0xC0DE ^ round);
+            assert_eq!(registry.begin(key), BeginOutcome::Started);
+            let guard = Arc::new(registry.pending_guard(key).expect("guard"));
+            let barrier = Arc::new(Barrier::new(3));
+            let mut handles = Vec::new();
+            for enhanced in [false, true] {
+                let guard = Arc::clone(&guard);
+                let barrier = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    if enhanced {
+                        guard.finish_enhanced()
+                    } else {
+                        guard.finish_base()
+                    }
+                }));
+            }
+            barrier.wait();
+            let wins: Vec<bool> = handles
+                .into_iter()
+                .map(|handle| handle.join().expect("finish thread"))
+                .collect();
+            assert_eq!(
+                wins.iter().filter(|won| **won).count(),
+                1,
+                "round={round} wins={wins:?}"
+            );
+            let phase = registry.phase(key).expect("terminal phase");
+            assert!(matches!(
+                phase,
+                TransactionPhase::SealedBase | TransactionPhase::SealedEnhanced
+            ));
+            let audit = registry.audit();
+            assert_eq!(
+                audit.sealed_base + audit.sealed_enhanced,
+                1,
+                "round={round}"
+            );
+            assert_eq!(audit.duplicate_commit, 0);
+            assert!(audit.is_clean(), "round={round} audit={audit:?}");
+            assert_eq!(registry.history(key.session).len(), 1);
+        }
+    }
+
+    /// 会话遗忘留下墓碑:旧守卫与旧键都不能复活,新实例仍可安全封口。
+    #[test]
+    fn a_forgotten_session_cannot_be_resurrected_by_an_old_guard_or_begin() {
+        let registry = TransactionRegistry::new();
+        let old = tx_key(1, 1, 1, 1, 1, 0x71);
+        assert!(registry.begin(old).accepted());
+        let guard = registry.pending_guard(old).expect("guard");
+        registry.forget_session(old.session);
+        assert!(!guard.is_pending());
+        assert!(!guard.finish_base());
+        assert!(!guard.finish_enhanced());
+        assert_eq!(registry.phase(old), Some(TransactionPhase::Cancelled));
+        assert!(!registry.begin(old).accepted(), "旧键不得借墓碑复活");
+        assert!(registry.begin_guard(old).is_none());
+
+        let new = tx_key(2, 1, 2, 1, 1, 0x72);
+        assert_eq!(registry.begin(new), BeginOutcome::Started);
+        let guard = registry.pending_guard(new).expect("new guard");
+        assert!(guard.finish_base());
+        assert!(!guard.finish_enhanced());
+        assert_eq!(registry.phase(new), Some(TransactionPhase::SealedBase));
+        let audit = registry.audit();
+        assert_eq!(audit.sealed_base, 1);
+        assert_eq!(audit.sealed_enhanced, 0);
+        assert_eq!(audit.duplicate_commit, 0);
+        assert!(audit.is_clean(), "{audit:?}");
+    }
+
     /// 可见页封口:同输入代次内的改序/迟到增强/旧版本全部拒绝,重复包不重绘。
     #[test]
     fn display_seal_rejects_reorder_duplicate_and_stale_pages() {
@@ -2841,5 +4376,1302 @@ mod tests {
         let ids: Vec<CandidateId> = plan.ids().collect();
         assert_eq!(ids, [whole_id, english_id]);
         assert!(!ids.contains(&prefix_id));
+    }
+
+    /// 逐候选守恒:池内每条候选恰好一条账,入池 = 入选 + 显式拒因。
+    #[test]
+    fn every_pool_candidate_gets_exactly_one_explicit_ledger_entry() {
+        let mut pool = CandidatePool::new(crate::PoolRevision(21));
+        for index in 0..500usize {
+            let mut candidate = Candidate::new(format!("守恒{index}"), Source::Dictionary);
+            candidate.legacy_score = 500.0 - index as f64;
+            candidate.coverage =
+                InputCoverage::whole(candidate.text.len(), candidate.text.len(), 3);
+            match index {
+                96..=191 => mark_exact(&mut candidate),
+                192..=287 => mark_composition(&mut candidate),
+                288..=335 => mark_boundary(&mut candidate),
+                336..=367 => mark_whole(&mut candidate),
+                368..=415 => mark_correction(&mut candidate),
+                _ => {}
+            }
+            pool.insert(candidate);
+        }
+        let budgets = [
+            ScoreBudget::UNLIMITED,
+            ScoreBudget {
+                max_candidates: 64,
+                ..ScoreBudget::UNLIMITED
+            },
+            ScoreBudget {
+                max_candidates: 20,
+                max_trie_nodes: 96,
+                ..ScoreBudget::UNLIMITED
+            },
+            ScoreBudget {
+                max_candidates: 7,
+                max_trie_nodes: 12,
+                ..ScoreBudget::UNLIMITED
+            },
+        ];
+        for budget in budgets {
+            let traced = admit_traced(&pool, &scores(&pool), &budget);
+            let plan = traced.plan();
+            let ledger = traced.ledger();
+            assert_eq!(ledger.verify(plan), Ok(()), "账目必须与计划逐条对齐");
+            assert_eq!(ledger.len(), pool.len(), "池内每条候选恰好一条记录");
+            assert_eq!(ledger.pool_len(), pool.len());
+            assert_eq!(ledger.admitted_count(), plan.len());
+            assert_eq!(ledger.rejected_count(), plan.deferred());
+            assert_eq!(
+                ledger.admitted_count() + ledger.rejected_count(),
+                pool.len(),
+                "入池 = 入选 + 显式拒因"
+            );
+            let orders: Vec<PoolOrder> = ledger
+                .records()
+                .iter()
+                .map(|record| record.identity.pool_order)
+                .collect();
+            let expected: Vec<PoolOrder> = (0..pool.len() as u32).map(PoolOrder).collect();
+            assert_eq!(orders, expected, "账目按池序完整覆盖,不缺不重");
+            let explained: usize = AdmissionRejectReason::ALL
+                .iter()
+                .map(|&reason| ledger.rejected_count_of(reason))
+                .sum();
+            assert_eq!(
+                explained,
+                ledger.rejected_count(),
+                "每条拒绝都必须有唯一理由,零静默丢弃"
+            );
+            for record in ledger.records() {
+                if record.is_admitted() {
+                    let slot = record.slot.expect("入选必须有槽位");
+                    assert_eq!(plan.bucket_of(record.identity.id), Some(record.bucket));
+                    assert_eq!(
+                        plan.entries().get(slot as usize).map(|entry| entry.id),
+                        Some(record.identity.id)
+                    );
+                } else {
+                    assert!(record.slot.is_none(), "被拒候选不能占槽位");
+                    assert!(!plan.contains(record.identity.id));
+                    assert!(record.reject_reason().is_some());
+                    assert_eq!(record.trie_cost, 0, "被拒候选不占节点预算");
+                }
+            }
+        }
+    }
+
+    /// 拒因来自真实原因:桶配额、候选上限与 Trie 预算各自可归因。
+    #[test]
+    fn rejection_reasons_are_attributed_to_their_real_cause() {
+        let mut pool = CandidatePool::new(crate::PoolRevision(22));
+        for index in 0..500usize {
+            let mut candidate = Candidate::new(format!("配额{index}"), Source::Dictionary);
+            candidate.legacy_score = 500.0 - index as f64;
+            mark_exact(&mut candidate);
+            pool.insert(candidate);
+        }
+
+        let traced = admit_traced(&pool, &scores(&pool), &unlimited());
+        assert_eq!(traced.ledger().verify(traced.plan()), Ok(()));
+        assert_eq!(
+            traced.plan().count(Bucket::ExactReading),
+            EXACT_READING_QUOTA
+        );
+        assert_eq!(
+            traced.ledger().quota_used(Bucket::ExactReading),
+            EXACT_READING_QUOTA
+        );
+        assert_eq!(traced.ledger().stop(), PlanStop::Completed);
+        assert!(
+            traced
+                .ledger()
+                .rejected_count_of(AdmissionRejectReason::BucketQuota)
+                > 0,
+            "配额用尽后的候选必须记 BucketQuota"
+        );
+
+        let budget = ScoreBudget {
+            max_candidates: 9,
+            ..ScoreBudget::UNLIMITED
+        };
+        let traced = admit_traced(&pool, &scores(&pool), &budget);
+        assert_eq!(traced.plan().len(), 9);
+        assert_eq!(traced.ledger().stop(), PlanStop::CandidateCap);
+        assert!(traced.ledger().truncated());
+        assert!(
+            traced
+                .ledger()
+                .rejected_count_of(AdmissionRejectReason::CandidateCap)
+                > 0
+        );
+        assert_eq!(traced.ledger().verify(traced.plan()), Ok(()));
+
+        let mut pool = CandidatePool::new(crate::PoolRevision(23));
+        for (index, text) in ["abcdefgh", "abc", "abd", "ab"].into_iter().enumerate() {
+            let mut candidate = Candidate::new(text, Source::Dictionary);
+            candidate.legacy_score = 10.0 - index as f64;
+            pool.insert(candidate);
+        }
+        let budget = ScoreBudget {
+            max_trie_nodes: 4,
+            ..ScoreBudget::UNLIMITED
+        };
+        let traced = admit_traced(&pool, &scores(&pool), &budget);
+        assert_eq!(traced.plan().len(), 3);
+        let rejected: Vec<&PlanRecord> = traced.ledger().rejected().collect();
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].identity.text, "abcdefgh");
+        assert_eq!(
+            rejected[0].reject_reason(),
+            Some(AdmissionRejectReason::TrieBudget)
+        );
+        assert_eq!(traced.ledger().verify(traced.plan()), Ok(()));
+    }
+
+    /// 同文异消费不合并:文本相同、消费跨度不同的两条候选各自记账、各自准入。
+    #[test]
+    fn identical_text_with_different_consumption_stays_two_ledger_entries() {
+        let mut pool = CandidatePool::new(crate::PoolRevision(24));
+        let mut whole = Candidate::new("好", Source::Dictionary);
+        whole.coverage = InputCoverage::whole(6, 6, 2);
+        whole.reading.kind = ReadingKind::FullPinyin;
+        whole.reading.exact = true;
+        whole.legacy_score = 9.0;
+        let whole_id = pool.insert(whole).id();
+
+        let mut prefix = Candidate::new("好", Source::Dictionary);
+        prefix.coverage = InputCoverage {
+            kind: Coverage::Prefix,
+            raw_end: 3,
+            query_end: 3,
+            consumed_units: 1,
+            remaining_raw: 3,
+        };
+        prefix.reading.kind = ReadingKind::FullPinyin;
+        prefix.reading.exact = true;
+        prefix.legacy_score = 8.0;
+        let prefix_id = pool.insert(prefix).id();
+
+        let traced = admit_traced(&pool, &scores(&pool), &unlimited());
+        assert_eq!(
+            traced.plan().ids().collect::<Vec<_>>(),
+            [whole_id, prefix_id],
+            "同文异消费各自准入,不按文本合并"
+        );
+        let ledger = traced.ledger();
+        assert_eq!(ledger.len(), 2, "文本相同也必须两条账");
+        let whole_record = ledger.record(whole_id).expect("整串身份");
+        let prefix_record = ledger.record(prefix_id).expect("前缀身份");
+        assert_eq!(whole_record.identity.text, prefix_record.identity.text);
+        assert_ne!(whole_record.identity, prefix_record.identity);
+        assert_ne!(
+            whole_record.identity.coverage,
+            prefix_record.identity.coverage
+        );
+        assert_eq!(whole_record.identity.consumption_span(), (6, 6, 2, 0));
+        assert_eq!(prefix_record.identity.consumption_span(), (3, 3, 1, 3));
+        assert!(
+            !whole_record
+                .identity
+                .same_occurrence(&prefix_record.identity)
+        );
+        assert_eq!(
+            ledger
+                .find("好", whole_record.identity.coverage)
+                .map(PlanRecord::id),
+            Some(whole_id)
+        );
+        assert_eq!(
+            ledger
+                .find("好", prefix_record.identity.coverage)
+                .map(PlanRecord::id),
+            Some(prefix_id)
+        );
+        assert_eq!(pool.id_of("好"), Some(whole_id), "文本级查找只有一个答案");
+        assert_eq!(ledger.verify(traced.plan()), Ok(()));
+    }
+
+    /// 重放计划一致:同一帧跑两遍,计划与账目逐条相同,且与未追踪入口一致。
+    #[test]
+    fn replaying_the_same_frame_reproduces_plan_and_ledger() {
+        let mut pool = CandidatePool::new(crate::PoolRevision(25));
+        for index in 0..300usize {
+            let mut candidate = Candidate::new(format!("重放{index}"), Source::Dictionary);
+            candidate.legacy_score = 300.0 - index as f64;
+            candidate.coverage =
+                InputCoverage::whole(candidate.text.len(), candidate.text.len(), 2);
+            match index % 11 {
+                0 => mark_exact(&mut candidate),
+                3 => mark_composition(&mut candidate),
+                6 => mark_boundary(&mut candidate),
+                9 => mark_whole(&mut candidate),
+                _ => {}
+            }
+            pool.insert(candidate);
+        }
+        let budget = ScoreBudget {
+            max_candidates: 40,
+            max_trie_nodes: 160,
+            ..ScoreBudget::UNLIMITED
+        };
+        let first = admit_traced(&pool, &scores(&pool), &budget);
+        let second = admit_traced(&pool, &scores(&pool), &budget);
+        assert_eq!(first.plan(), second.plan(), "同一帧的计划必须逐条一致");
+        assert_eq!(first.ledger(), second.ledger(), "账目必须逐条一致");
+        let untraced = admit_candidates(&pool, &scores(&pool), &budget);
+        assert_eq!(first.plan(), &untraced, "追踪不改变计划");
+        assert_eq!(first.ledger().verify(&untraced), Ok(()));
+    }
+
+    /// 关闭追踪零行为变化:未追踪入口与追踪入口的计划逐位相同。
+    #[test]
+    fn tracing_off_returns_exactly_the_same_plan() {
+        let mut pool = CandidatePool::new(crate::PoolRevision(26));
+        for index in 0..400usize {
+            let mut candidate = Candidate::new(format!("帧{index}"), Source::Dictionary);
+            candidate.legacy_score = 400.0 - index as f64;
+            match index % 5 {
+                0 => mark_exact(&mut candidate),
+                1 => mark_composition(&mut candidate),
+                2 => mark_boundary(&mut candidate),
+                3 => mark_whole(&mut candidate),
+                _ => mark_correction(&mut candidate),
+            }
+            pool.insert(candidate);
+        }
+        let cases = [
+            (ScoreBudget::UNLIMITED, AdmissionConfig::default()),
+            (
+                ScoreBudget {
+                    max_candidates: 32,
+                    ..ScoreBudget::UNLIMITED
+                },
+                AdmissionConfig::default(),
+            ),
+            (
+                ScoreBudget {
+                    max_candidates: 20,
+                    max_trie_nodes: 64,
+                    ..ScoreBudget::UNLIMITED
+                },
+                AdmissionConfig {
+                    leading_percent: 25,
+                    ..AdmissionConfig::default()
+                },
+            ),
+            (
+                ScoreBudget {
+                    max_candidates: 1,
+                    max_trie_nodes: 0,
+                    ..ScoreBudget::UNLIMITED
+                },
+                AdmissionConfig::default(),
+            ),
+            (
+                ScoreBudget::UNLIMITED,
+                AdmissionConfig {
+                    leading_percent: 0,
+                    ..AdmissionConfig::default()
+                },
+            ),
+        ];
+        for (budget, config) in cases {
+            let untraced = admit_with(&pool, &scores(&pool), &budget, config);
+            let traced = admit_with_traced(
+                &pool,
+                &scores(&pool),
+                &budget,
+                config,
+                TraceOptions::default(),
+            );
+            assert_eq!(untraced, *traced.plan(), "追踪不能改变任何一条准入决定");
+            assert_eq!(traced.ledger().config(), config.within_budget(&budget));
+            assert_eq!(
+                traced.ledger().leading_slots(),
+                config.within_budget(&budget).leading_slots(pool.len())
+            );
+            assert_eq!(traced.ledger().verify(traced.plan()), Ok(()));
+        }
+    }
+
+    /// 停止探测区分取消与超时,未尝试候选各自拿到显式理由。
+    #[test]
+    fn halt_probes_record_cancelled_and_timed_out_separately() {
+        let pool = pool_with((0..200).map(|index| format!("停{index}")), |index| {
+            200.0 - index as f64
+        });
+        {
+            let mut checks = 0usize;
+            let mut halt = || {
+                checks += 1;
+                if checks >= 2 {
+                    AdmissionHalt::TimedOut
+                } else {
+                    AdmissionHalt::Continue
+                }
+            };
+            let traced = admit_with_traced(
+                &pool,
+                &scores(&pool),
+                &unlimited(),
+                AdmissionConfig::default(),
+                TraceOptions::default().with_halt(&mut halt),
+            );
+            assert!(traced.plan().is_cancelled());
+            assert_eq!(traced.ledger().stop(), PlanStop::TimedOut);
+            assert!(
+                traced
+                    .ledger()
+                    .rejected_count_of(AdmissionRejectReason::TimedOut)
+                    > 0
+            );
+            assert_eq!(
+                traced
+                    .ledger()
+                    .rejected_count_of(AdmissionRejectReason::Cancelled),
+                0
+            );
+            assert_eq!(traced.ledger().verify(traced.plan()), Ok(()));
+            assert_eq!(
+                traced.ledger().admitted_count() + traced.ledger().rejected_count(),
+                pool.len(),
+                "超时也不能丢候选"
+            );
+        }
+        {
+            let mut checks = 0usize;
+            let mut halt = || {
+                checks += 1;
+                if checks >= 3 {
+                    AdmissionHalt::Cancelled
+                } else {
+                    AdmissionHalt::Continue
+                }
+            };
+            let traced = admit_with_traced(
+                &pool,
+                &scores(&pool),
+                &unlimited(),
+                AdmissionConfig::default(),
+                TraceOptions::default().with_halt(&mut halt),
+            );
+            assert!(traced.plan().is_cancelled());
+            assert_eq!(traced.ledger().stop(), PlanStop::Cancelled);
+            assert!(
+                traced
+                    .ledger()
+                    .rejected_count_of(AdmissionRejectReason::Cancelled)
+                    > 0
+            );
+            assert_eq!(
+                traced
+                    .ledger()
+                    .rejected_count_of(AdmissionRejectReason::TimedOut),
+                0
+            );
+            assert_eq!(traced.ledger().verify(traced.plan()), Ok(()));
+        }
+    }
+
+    /// 模型词表门把无法评分的候选记成 OOV,而不是静默丢进批次。
+    #[test]
+    fn the_model_vocabulary_gate_records_oov_instead_of_dropping_silently() {
+        let mut pool = CandidatePool::new(crate::PoolRevision(27));
+        let mut normal = Candidate::new("词", Source::Dictionary);
+        normal.legacy_score = 2.0;
+        let normal_id = pool.insert(normal).id();
+        let mut empty = Candidate::new("", Source::Literal);
+        empty.legacy_score = 1.0;
+        let empty_id = pool.insert(empty).id();
+
+        // 不传门:计划与未追踪路径一致,空文本仍按原策略准入。
+        let plain = admit_traced(&pool, &scores(&pool), &unlimited());
+        assert_eq!(
+            plain.plan(),
+            &admit_candidates(&pool, &scores(&pool), &unlimited())
+        );
+        assert!(plain.plan().contains(empty_id));
+
+        // 传门:空文本被显式记 OOV,计划里不再出现,守恒不变。
+        let unscorable = |candidate: &Candidate| candidate.text.is_empty();
+        let traced = admit_with_traced(
+            &pool,
+            &scores(&pool),
+            &unlimited(),
+            AdmissionConfig::default(),
+            TraceOptions::default().with_unscorable(&unscorable),
+        );
+        assert_eq!(traced.plan().ids().collect::<Vec<_>>(), [normal_id]);
+        assert!(!traced.plan().contains(empty_id));
+        let record = traced.ledger().record(empty_id).expect("空文本必须有账");
+        assert_eq!(
+            record.reject_reason(),
+            Some(AdmissionRejectReason::OutOfVocabulary)
+        );
+        assert_eq!(traced.ledger().verify(traced.plan()), Ok(()));
+        assert_eq!(
+            traced.ledger().admitted_count() + traced.ledger().rejected_count(),
+            2
+        );
+    }
+
+    /// 账目词汇稳定且互不相同,停止原因可反推未尝试候选的拒因。
+    #[test]
+    fn admission_ledger_vocabulary_has_unique_stable_labels() {
+        let mut labels: Vec<&'static str> = AdmissionRejectReason::ALL
+            .iter()
+            .map(|reason| reason.as_str())
+            .collect();
+        let total = labels.len();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), total, "拒因名字必须互不相同");
+        assert!(
+            AdmissionRejectReason::ALL
+                .iter()
+                .all(|reason| !reason.as_str().is_empty())
+        );
+        assert!(AdmissionRejectReason::CandidateCap.is_budget());
+        assert!(AdmissionRejectReason::TimedOut.is_abort());
+        assert!(!AdmissionRejectReason::OutOfVocabulary.is_budget());
+        for stop in [
+            PlanStop::Completed,
+            PlanStop::CandidateCap,
+            PlanStop::Cancelled,
+            PlanStop::TimedOut,
+        ] {
+            assert!(!stop.as_str().is_empty());
+            assert_eq!(
+                stop.is_abort(),
+                matches!(stop, PlanStop::Cancelled | PlanStop::TimedOut),
+                "只有取消与超时算中止"
+            );
+            assert_eq!(
+                stop.abort_reason(),
+                stop.unreached_reason()
+                    .is_abort()
+                    .then(|| stop.unreached_reason())
+            );
+        }
+        assert_eq!(
+            PlanStop::Completed.unreached_reason(),
+            AdmissionRejectReason::BucketQuota,
+            "正常跑完时没被尝试的候选只卡在桶配额"
+        );
+    }
+
+    // ---- PKG24B:简拼竞争加速 ----
+
+    /// 把一条候选标成「中文竞争整串的简拼读法」。
+    fn mark_abbreviation_whole(candidate: &mut Candidate) {
+        candidate.coverage = InputCoverage::whole(
+            candidate.text.len(),
+            candidate.text.len(),
+            candidate.text.chars().count(),
+        );
+        candidate.reading.kind = ReadingKind::Abbreviation;
+        candidate.reading.exact = false;
+    }
+
+    /// 去掉加速摘要,只比较准入结果本身(PKG24B 之前的计划口径)。
+    fn without_acceleration(mut plan: AdmissionPlan) -> AdmissionPlan {
+        plan.acceleration = AccelerationReport::default();
+        plan
+    }
+
+    fn pool_of(candidates: Vec<Candidate>, revision: u64) -> CandidatePool {
+        let mut pool = CandidatePool::new(crate::PoolRevision(revision));
+        for candidate in candidates {
+            pool.insert(candidate);
+        }
+        pool
+    }
+
+    /// 参照实现用的填充器:语义与 Filler 相同,只用拥有的前缀串。
+    #[derive(Default)]
+    struct ReferenceFiller {
+        entries: Vec<Admission>,
+        admitted: HashSet<CandidateId>,
+        prefixes: HashSet<String>,
+        trie_nodes: usize,
+        max_trie_nodes: usize,
+        truncated: bool,
+    }
+
+    impl ReferenceFiller {
+        fn try_admit(&mut self, candidate: &Candidate, bucket: Bucket) -> bool {
+            if self.admitted.contains(&candidate.id) {
+                return false;
+            }
+            let mut cost = 0usize;
+            if !candidate.text.is_empty() {
+                for (index, _) in candidate
+                    .text
+                    .char_indices()
+                    .filter(|(index, _)| *index > 0)
+                {
+                    if !self.prefixes.contains(&candidate.text[..index]) {
+                        cost += 1;
+                    }
+                }
+                if !self.prefixes.contains(candidate.text.as_str()) {
+                    cost += 1;
+                }
+            }
+            if self.trie_nodes + cost > self.max_trie_nodes {
+                self.truncated = true;
+                return false;
+            }
+            if !candidate.text.is_empty() {
+                for (index, _) in candidate
+                    .text
+                    .char_indices()
+                    .filter(|(index, _)| *index > 0)
+                {
+                    self.prefixes.insert(candidate.text[..index].to_owned());
+                }
+                self.prefixes.insert(candidate.text.clone());
+            }
+            self.trie_nodes += cost;
+            self.admitted.insert(candidate.id);
+            self.entries.push(Admission {
+                id: candidate.id,
+                bucket,
+            });
+            true
+        }
+    }
+
+    /// PKG24B 之前的第二段(领先段 + 保护桶轮转)的逐项复刻,用作对照臂。
+    fn legacy_plan(
+        pool: &CandidatePool,
+        base_scores: &[(CandidateId, f64)],
+        budget: &ScoreBudget,
+        config: AdmissionConfig,
+    ) -> AdmissionPlan {
+        let config = config.within_budget(budget);
+        let ranked = rank_by_base_score(pool, base_scores);
+        let leading = config.leading_slots(pool.len());
+        let mut filler = ReferenceFiller {
+            max_trie_nodes: config.max_trie_nodes,
+            ..ReferenceFiller::default()
+        };
+        let mut stop = PlanStop::Completed;
+
+        for &(id, _) in ranked.iter().take(leading) {
+            let Some(candidate) = pool.get(id) else {
+                continue;
+            };
+            filler.try_admit(candidate, Bucket::BaseRank);
+        }
+
+        let mut lists: [Vec<(CandidateId, usize)>; Bucket::COUNT] =
+            std::array::from_fn(|_| Vec::new());
+        for (rank, &(id, _)) in ranked.iter().enumerate().skip(leading) {
+            let Some(candidate) = pool.get(id) else {
+                continue;
+            };
+            let bucket = protection_of(candidate).unwrap_or(Bucket::Other);
+            lists[bucket.index()].push((id, rank));
+        }
+        let mut cursors = [0usize; Bucket::COUNT];
+        let mut used = [0usize; Bucket::COUNT];
+        'rotation: loop {
+            let mut progressed = false;
+            for (slot, bucket) in Bucket::ALL.into_iter().enumerate() {
+                let quota = config.quotas.of(bucket);
+                while used[slot] < quota {
+                    let Some(&(id, _)) = lists[slot].get(cursors[slot]) else {
+                        break;
+                    };
+                    cursors[slot] += 1;
+                    if filler.entries.len() >= config.max_candidates {
+                        filler.truncated = true;
+                        stop = PlanStop::CandidateCap;
+                        break 'rotation;
+                    }
+                    let Some(candidate) = pool.get(id) else {
+                        continue;
+                    };
+                    if filler.try_admit(candidate, bucket) {
+                        used[slot] += 1;
+                        progressed = true;
+                        break;
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+
+        AdmissionPlan {
+            deferred: pool.len().saturating_sub(filler.entries.len()),
+            entries: filler.entries,
+            trie_nodes: filler.trie_nodes,
+            truncated: filler.truncated,
+            cancelled: stop.is_abort(),
+            acceleration: AccelerationReport::default(),
+        }
+    }
+
+    /// 一次简拼竞争帧的配方。
+    ///
+    /// 名次按覆盖层排序(整串先于前缀),所以整串的插入顺序就是窗口顺序:
+    /// 混合读法整串在前、简拼整串紧随,精确整串与精确前缀各自带自己的保护证据。
+    #[derive(Clone, Copy, Default)]
+    struct FrameSpec {
+        /// 简拼读法的中文竞争整串(Other 桶的 H 项)。
+        abbreviation: usize,
+        /// 混合读法整串:同桶但**不是** H,只用来看队首竞争。
+        mixed: usize,
+        /// 精确全拼整串(ExactReading 桶),用来否决触发。
+        exact_whole: usize,
+        /// 精确前缀(ExactReading 桶),占位竞争者。
+        exact_prefixes: usize,
+        /// 无证据前缀(Other 桶),占位竞争者。
+        plain_prefixes: usize,
+        /// 简拼整串是否标弱读(触发但不产生 H)。
+        weaker: bool,
+        /// 简拼整串的文本长度:长文本会撞窄 Trie。
+        long: bool,
+    }
+
+    fn frame(spec: FrameSpec, revision: u64) -> CandidatePool {
+        let mut candidates = Vec::new();
+        let mut score = 1_000.0;
+        let whole = |candidates: &mut Vec<Candidate>, text: String, score: f64| {
+            let mut candidate = Candidate::new(text, Source::Dictionary);
+            candidate.legacy_score = score;
+            candidate.coverage =
+                InputCoverage::whole(candidate.text.len(), candidate.text.len(), 2);
+            candidates.push(candidate);
+        };
+        for index in 0..spec.mixed {
+            whole(&mut candidates, format!("混合{index}"), score);
+            let last = candidates.last_mut().expect("刚推入");
+            last.reading.kind = ReadingKind::MixedPinyin;
+            score -= 1.0;
+        }
+        let text_of = |index: usize| {
+            if spec.long {
+                // 每个长串的首字都不同:各自要付整条字符前缀,窄 Trie 装不下。
+                let heads = ['甲', '乙', '丙', '丁', '戊', '己', '庚', '辛', '壬', '癸'];
+                let head = heads[index % heads.len()];
+                format!("{head}事故责任单位{index}")
+            } else {
+                format!("简拼{index}")
+            }
+        };
+        for index in 0..spec.abbreviation {
+            whole(&mut candidates, text_of(index), score);
+            let last = candidates.last_mut().expect("刚推入");
+            last.reading.kind = ReadingKind::Abbreviation;
+            last.reading.exact = false;
+            last.reading.weaker = spec.weaker;
+            score -= 1.0;
+        }
+        for index in 0..spec.exact_whole {
+            whole(&mut candidates, format!("精确{index}"), score);
+            let last = candidates.last_mut().expect("刚推入");
+            mark_exact(last);
+            score -= 1.0;
+        }
+        let mut prefix_score = 500.0;
+        for index in 0..spec.exact_prefixes {
+            let mut candidate = Candidate::new(format!("精确前缀{index}"), Source::Dictionary);
+            candidate.legacy_score = prefix_score;
+            mark_exact(&mut candidate);
+            candidates.push(candidate);
+            prefix_score -= 1.0;
+        }
+        for index in 0..spec.plain_prefixes {
+            let mut candidate = Candidate::new(format!("普通前缀{index}"), Source::Dictionary);
+            candidate.legacy_score = prefix_score;
+            candidates.push(candidate);
+            prefix_score -= 1.0;
+        }
+        pool_of(candidates, revision)
+    }
+
+    /// 简拼整串在计划里的条数。
+    fn abbreviation_admitted(pool: &CandidatePool, plan: &AdmissionPlan) -> usize {
+        plan.ids()
+            .filter(|id| {
+                pool.get(*id)
+                    .is_some_and(|candidate| candidate.reading.kind == ReadingKind::Abbreviation)
+            })
+            .count()
+    }
+
+    fn narrow_budget(cap: usize) -> ScoreBudget {
+        ScoreBudget {
+            max_candidates: cap,
+            ..ScoreBudget::UNLIMITED
+        }
+    }
+
+    /// 触发条件:池超限、窗口至少 4 条中文竞争整串、简拼至少 3/4、没有精确整串。
+    #[test]
+    fn abbreviation_acceleration_needs_a_required_whole_head_window() {
+        let config = AdmissionConfig::default();
+        let budget = narrow_budget(12);
+        let report = |spec: FrameSpec| {
+            let pool = frame(spec, 41);
+            let plan = admit_with(&pool, &scores(&pool), &budget, config);
+            (plan.acceleration(), plan.len(), pool.len())
+        };
+
+        let head = FrameSpec {
+            abbreviation: 12,
+            mixed: 4,
+            ..FrameSpec::default()
+        };
+        let (triggered, len, pool_len) = report(head);
+        assert!(triggered.triggered, "12/16 简拼整串:应当开加速分支");
+        assert_eq!(triggered.sampled_heads, 16);
+        assert_eq!(triggered.abbreviation_heads, 12);
+        assert_eq!(triggered.h_pool, 12, "12 条简拼整段全部有 H 资格");
+        assert_eq!(triggered.h_cap, 4, "floor(12 / 3)");
+        assert_eq!(len, 12);
+        assert!(pool_len > 12, "前提:池超过候选上限");
+
+        let three = report(FrameSpec {
+            abbreviation: 3,
+            ..FrameSpec::default()
+        });
+        assert!(!three.0.triggered, "窗口 3 条少于下限 4 条");
+
+        let half = report(FrameSpec {
+            abbreviation: 3,
+            mixed: 3,
+            ..FrameSpec::default()
+        });
+        assert!(!half.0.triggered, "3/6 只有一半,低于 3/4");
+
+        let two_thirds = report(FrameSpec {
+            abbreviation: 4,
+            mixed: 2,
+            ..FrameSpec::default()
+        });
+        assert!(!two_thirds.0.triggered, "4/6 约 2/3,仍低于 3/4");
+
+        let exact = report(FrameSpec {
+            abbreviation: 6,
+            mixed: 1,
+            exact_whole: 1,
+            ..FrameSpec::default()
+        });
+        assert!(!exact.0.triggered, "窗口里有精确中文整串时不加速");
+
+        // 池没超限:没有取舍,一条也不动。
+        let pool = frame(head, 42);
+        let roomy = admit_with(&pool, &scores(&pool), &narrow_budget(64), config);
+        assert!(!roomy.acceleration().triggered, "池装得下时不触发");
+        assert_eq!(roomy.len(), pool.len());
+
+        // 显式自定义的保守配置:配额或领先占比被改写就走旧路。
+        for custom in [
+            AdmissionConfig {
+                leading_percent: 50,
+                ..AdmissionConfig::default()
+            },
+            AdmissionConfig {
+                quotas: BucketQuotas {
+                    composition: 0,
+                    ..BucketQuotas::default()
+                },
+                ..AdmissionConfig::default()
+            },
+        ] {
+            let pool = frame(head, 43);
+            let plan = admit_with(&pool, &scores(&pool), &budget, custom);
+            assert!(!plan.acceleration().triggered, "自定义保守配置不触发");
+            assert_eq!(
+                plan,
+                legacy_plan(&pool, &scores(&pool), &budget, custom),
+                "显式自定义配置逐位走旧路"
+            );
+        }
+    }
+
+    /// 两三字独立简拼词:H 队首把旧轮转轮不到的简拼整词救回来。
+    #[test]
+    fn abbreviation_acceleration_lifts_two_and_three_char_words_out_of_other() {
+        // 窗口 16 条:4 条混合整串排在 Other 队首,12 条两三字简拼整词紧跟其后。
+        let pool = frame(
+            FrameSpec {
+                abbreviation: 12,
+                mixed: 4,
+                exact_prefixes: 20,
+                plain_prefixes: 10,
+                ..FrameSpec::default()
+            },
+            44,
+        );
+        let budget = narrow_budget(12);
+        let config = AdmissionConfig::default();
+
+        let legacy = legacy_plan(&pool, &scores(&pool), &budget, config);
+        assert_eq!(legacy.len(), 12);
+
+        let traced = admit_traced(&pool, &scores(&pool), &budget);
+        let plan = traced.plan();
+        assert_eq!(traced.ledger().verify(plan), Ok(()), "账目逐候选守恒");
+        assert_eq!(plan.len(), 12);
+        let report = plan.acceleration();
+        assert!(report.triggered);
+        assert_eq!(report.h_pool, 12);
+        assert_eq!(report.h_admitted, 3, "12 槽里每两次成功换一次 H");
+        assert_eq!(
+            abbreviation_admitted(&pool, &legacy),
+            2,
+            "旧路只轮到 Other 队首的两条简拼整词"
+        );
+        assert_eq!(
+            abbreviation_admitted(&pool, plan),
+            4,
+            "加速后简拼整词翻倍:旧路 2 条 + H 多救 2 条"
+        );
+        assert!(abbreviation_admitted(&pool, plan) > abbreviation_admitted(&pool, &legacy));
+
+        // 加速救回来的简拼整词都在 Other 桶:桶归属与配额语义不变。
+        let hurried: Vec<CandidateId> = plan
+            .ids()
+            .filter(|id| {
+                pool.get(*id)
+                    .is_some_and(|candidate| candidate.reading.kind == ReadingKind::Abbreviation)
+            })
+            .collect();
+        for id in &hurried {
+            assert_eq!(plan.bucket_of(*id), Some(Bucket::Other));
+            let record = traced.ledger().record(*id).expect("入选必须有账");
+            assert!(record.is_admitted());
+        }
+        assert_ne!(
+            without_acceleration(plan.clone()),
+            legacy,
+            "加速分支确实改变了准入顺序"
+        );
+        assert!(
+            traced
+                .ledger()
+                .rejected_count_of(AdmissionRejectReason::CandidateCap)
+                > 0,
+            "候选上限是这批被拒的真实原因"
+        );
+    }
+
+    /// 简拼组合留在自己的保护桶:组合桶的 H 只影响组合桶自己的名额。
+    #[test]
+    fn abbreviation_acceleration_keeps_compositions_in_their_own_bucket() {
+        let mut candidates = Vec::new();
+        let mut score = 1_000.0;
+        for index in 0..4 {
+            let mut candidate = Candidate::new(format!("混合{index}"), Source::Dictionary);
+            candidate.legacy_score = score;
+            candidate.coverage =
+                InputCoverage::whole(candidate.text.len(), candidate.text.len(), 2);
+            candidate.reading.kind = ReadingKind::MixedPinyin;
+            candidates.push(candidate);
+            score -= 1.0;
+        }
+        for text in [
+            "事故责任",
+            "责任单位",
+            "事故处理",
+            "处理单位",
+            "单位责任",
+            "责任事故",
+            "故事单位",
+            "位单任责",
+            "任责事故",
+            "故单责任",
+            "单故事责",
+            "责事故单",
+        ]
+        .iter()
+        {
+            let mut candidate = Candidate::new(*text, Source::Composition);
+            candidate.legacy_score = score;
+            mark_abbreviation_whole(&mut candidate);
+            mark_composition(&mut candidate);
+            assert_eq!(
+                protection_of(&candidate),
+                Some(Bucket::Composition),
+                "组合整串的第一保护证据是组合"
+            );
+            candidates.push(candidate);
+            score -= 1.0;
+        }
+        let mut prefix_score = 500.0;
+        for index in 0..20 {
+            let mut candidate = Candidate::new(format!("精确前缀{index}"), Source::Dictionary);
+            candidate.legacy_score = prefix_score;
+            mark_exact(&mut candidate);
+            candidates.push(candidate);
+            prefix_score -= 1.0;
+        }
+        let pool = pool_of(candidates, 45);
+        let budget = narrow_budget(12);
+        let config = AdmissionConfig::default();
+
+        let legacy = legacy_plan(&pool, &scores(&pool), &budget, config);
+        let traced = admit_traced(&pool, &scores(&pool), &budget);
+        let plan = traced.plan();
+        assert_eq!(traced.ledger().verify(plan), Ok(()));
+        let report = plan.acceleration();
+        assert!(report.triggered, "12 条简拼组合加 4 条混合整串就是竞争证据");
+        assert_eq!(report.h_pool, 12, "H 队列按桶分队,组合只在自己桶里");
+        assert_eq!(report.h_admitted, 3);
+        assert!(
+            plan.count(Bucket::Composition) > legacy.count(Bucket::Composition),
+            "组合桶拿到更多名额"
+        );
+        for entry in plan.entries() {
+            let candidate = pool.get(entry.id).expect("计划里的候选仍在池内");
+            if candidate.reading.kind == ReadingKind::Abbreviation {
+                assert_eq!(plan.bucket_of(entry.id), Some(Bucket::Composition));
+            }
+        }
+        assert!(
+            traced.ledger().quota_used(Bucket::Composition) <= COMPOSITION_QUOTA,
+            "桶配额没有被加速绕过"
+        );
+    }
+
+    /// 同形不同消费:两条候选各有自己的 H 游标,各自只尝试一次。
+    #[test]
+    fn identical_text_with_different_consumption_gets_one_acceleration_try_each() {
+        let mut candidates = Vec::new();
+        let mut score = 1_000.0;
+        for index in 0..4 {
+            let mut candidate = Candidate::new(format!("混合{index}"), Source::Dictionary);
+            candidate.legacy_score = score;
+            candidate.coverage =
+                InputCoverage::whole(candidate.text.len(), candidate.text.len(), 2);
+            candidate.reading.kind = ReadingKind::MixedPinyin;
+            candidates.push(candidate);
+            score -= 1.0;
+        }
+        for (offset, raw_end) in [(0usize, 9usize), (1, 12)] {
+            let mut candidate = Candidate::new("对事故", Source::Dictionary);
+            candidate.legacy_score = score - offset as f64;
+            candidate.coverage = InputCoverage::whole(raw_end, raw_end, 3);
+            candidate.reading.kind = ReadingKind::Abbreviation;
+            candidates.push(candidate);
+        }
+        score -= 2.0;
+        for index in 0..10 {
+            let mut candidate = Candidate::new(format!("简拼{index}"), Source::Dictionary);
+            candidate.legacy_score = score;
+            mark_abbreviation_whole(&mut candidate);
+            candidates.push(candidate);
+            score -= 1.0;
+        }
+        let mut prefix_score = 500.0;
+        for index in 0..20 {
+            let mut candidate = Candidate::new(format!("精确前缀{index}"), Source::Dictionary);
+            candidate.legacy_score = prefix_score;
+            mark_exact(&mut candidate);
+            candidates.push(candidate);
+            prefix_score -= 1.0;
+        }
+        let pool = pool_of(candidates, 46);
+        let twins = [CandidateId(4), CandidateId(5)];
+
+        let budget = narrow_budget(12);
+        let traced = admit_traced(&pool, &scores(&pool), &budget);
+        let plan = traced.plan();
+        assert_eq!(traced.ledger().verify(plan), Ok(()));
+        assert_eq!(plan.acceleration().h_pool, 12, "同文异消费是两条 H 项");
+        for id in &twins {
+            let record = traced.ledger().record(*id).expect("每条候选一条账");
+            assert!(record.is_admitted(), "两条同形候选都能入选");
+            assert_eq!(
+                plan.entries()
+                    .iter()
+                    .filter(|entry| entry.id == *id)
+                    .count(),
+                1,
+                "同一 ID 只占一个槽位"
+            );
+        }
+        let first = traced.ledger().record(twins[0]).unwrap();
+        let second = traced.ledger().record(twins[1]).unwrap();
+        assert_eq!(first.identity.text, second.identity.text);
+        assert_ne!(
+            first.identity.consumption_span(),
+            second.identity.consumption_span(),
+            "消费跨度不同,身份不同"
+        );
+        assert_eq!(
+            traced
+                .ledger()
+                .rejected_count_of(AdmissionRejectReason::Duplicate),
+            0,
+            "每个候选只尝试一次,没有重复尝试"
+        );
+    }
+
+    /// 窄 Trie:H 队首装不下只跳过自己,轮转继续回填,账目仍守恒。
+    #[test]
+    fn narrow_trie_skips_the_accelerated_head_and_keeps_backfilling() {
+        let pool = frame(
+            FrameSpec {
+                abbreviation: 12,
+                mixed: 4,
+                exact_prefixes: 20,
+                plain_prefixes: 10,
+                long: true,
+                ..FrameSpec::default()
+            },
+            47,
+        );
+        let budget = ScoreBudget {
+            max_candidates: 12,
+            max_trie_nodes: 8,
+            ..ScoreBudget::UNLIMITED
+        };
+        let traced = admit_traced(&pool, &scores(&pool), &budget);
+        let plan = traced.plan();
+        assert_eq!(traced.ledger().verify(plan), Ok(()));
+        let report = plan.acceleration();
+        assert!(report.triggered);
+        assert_eq!(report.h_pool, 12);
+        assert_eq!(report.h_admitted, 0, "长简拼整串一条也装不进窄 Trie");
+        assert!(plan.trie_nodes() <= 8, "Trie 预算没被突破");
+        assert!(plan.truncated(), "装不下的候选标出截断");
+        assert!(plan.len() >= 2, "H 失败后旧轮转至少保住领先段与第一条回填");
+        let mut trie_rejections = 0usize;
+        for entry in plan.entries() {
+            assert_ne!(
+                pool.get(entry.id).map(|candidate| candidate.reading.kind),
+                Some(ReadingKind::Abbreviation),
+                "长简拼整串一条也不该进来"
+            );
+        }
+        for record in traced.ledger().records() {
+            if record.reject_reason() == Some(AdmissionRejectReason::TrieBudget) {
+                trie_rejections += 1;
+            }
+        }
+        assert!(trie_rejections >= 12, "12 条简拼整串各自因窄 Trie 被拒");
+    }
+
+    /// 池空与「触发了但没有 H」两条边界:都不改变计划,也不留下半截状态。
+    #[test]
+    fn empty_pool_and_an_h_less_trigger_keep_the_plan_intact() {
+        let empty = CandidatePool::new(crate::PoolRevision(48));
+        let traced = admit_traced(&empty, &[], &narrow_budget(12));
+        assert_eq!(traced.ledger().verify(traced.plan()), Ok(()));
+        assert!(traced.plan().is_empty());
+        assert_eq!(traced.plan().acceleration(), AccelerationReport::default());
+
+        // 触发证据成立,但每条简拼整串都是弱读:没有 H,回填走普通轮转。
+        let pool = frame(
+            FrameSpec {
+                abbreviation: 12,
+                mixed: 4,
+                exact_prefixes: 20,
+                weaker: true,
+                ..FrameSpec::default()
+            },
+            49,
+        );
+        let budget = narrow_budget(12);
+        let config = AdmissionConfig::default();
+        let plan = admit_with(&pool, &scores(&pool), &budget, config);
+        let report = plan.acceleration();
+        assert!(report.triggered, "触发只看读法类型,不看弱读");
+        assert_eq!(report.h_pool, 0, "弱读不进 H 队列");
+        assert_eq!(report.h_admitted, 0);
+        assert_eq!(
+            without_acceleration(plan.clone()),
+            legacy_plan(&pool, &scores(&pool), &budget, config),
+            "没有 H 时逐位回填旧轮转"
+        );
+
+        // 桶全空(池装得下,领先段收完全部):轮转一段都不跑。
+        let roomy = admit_with(&pool, &scores(&pool), &narrow_budget(64), config);
+        assert!(!roomy.acceleration().triggered);
+        assert_eq!(roomy.len(), pool.len());
+        assert_eq!(roomy.count(Bucket::BaseRank), pool.len());
+    }
+
+    /// 取消:加速段与旧轮转段都能在下一个检查点停下,账目仍逐候选守恒。
+    #[test]
+    fn cancellation_inside_the_accelerated_rotation_stays_balanced() {
+        let pool = frame(
+            FrameSpec {
+                abbreviation: 12,
+                mixed: 4,
+                exact_prefixes: 20,
+                plain_prefixes: 10,
+                ..FrameSpec::default()
+            },
+            50,
+        );
+        let budget = narrow_budget(12);
+        let config = AdmissionConfig::default();
+        let complete = admit_with(&pool, &scores(&pool), &budget, config);
+        let mut cancelled_any = false;
+        let mut cancelled_with_head = false;
+        for limit in 1..60usize {
+            let mut probes = 0usize;
+            let mut halt = || {
+                probes += 1;
+                if probes > limit {
+                    AdmissionHalt::Cancelled
+                } else {
+                    AdmissionHalt::Continue
+                }
+            };
+            let traced = admit_with_traced(
+                &pool,
+                &scores(&pool),
+                &budget,
+                config,
+                TraceOptions::none().with_halt(&mut halt),
+            );
+            let plan = traced.plan();
+            let ledger = traced.ledger();
+            assert_eq!(ledger.verify(plan), Ok(()), "取消后账目仍守恒");
+            assert_eq!(
+                ledger.admitted_count() + ledger.rejected_count(),
+                pool.len(),
+                "入池 = 入选 + 显式拒因"
+            );
+            assert!(plan.acceleration().h_admitted <= plan.acceleration().h_cap);
+            assert!(plan.len() <= config.max_candidates);
+            if plan.is_cancelled() {
+                cancelled_any = true;
+                assert_eq!(ledger.stop(), PlanStop::Cancelled);
+                assert!(
+                    ledger.rejected_count_of(AdmissionRejectReason::Cancelled) > 0,
+                    "未尝试的候选记取消,不是静默丢弃"
+                );
+                if plan.acceleration().h_admitted > 0 {
+                    cancelled_with_head = true;
+                }
+            } else {
+                assert_eq!(plan, &complete, "没有取消探针时计划不变");
+            }
+        }
+        assert!(cancelled_any, "至少有一个检查点真的触发了取消");
+        assert!(
+            cancelled_with_head,
+            "至少有一个检查点是在 H 加速成功之后才取消的"
+        );
+    }
+
+    /// 非触发帧与旧路逐位一致:顺序、Trie 节点、截断与取消位全部相同。
+    #[test]
+    fn non_triggered_frames_are_bit_identical_to_the_legacy_plan() {
+        let tight = [
+            ScoreBudget::UNLIMITED,
+            narrow_budget(32),
+            narrow_budget(12),
+            ScoreBudget {
+                max_candidates: 20,
+                max_trie_nodes: 8,
+                ..ScoreBudget::UNLIMITED
+            },
+        ];
+        let roomy = [ScoreBudget::UNLIMITED, narrow_budget(64)];
+        let default = AdmissionConfig::default();
+        let conservative = AdmissionConfig {
+            leading_percent: 50,
+            ..AdmissionConfig::default()
+        };
+        let cases: Vec<(CandidatePool, AdmissionConfig, Vec<ScoreBudget>)> = vec![
+            // 池装得下:没有取舍,也没有触发。
+            (
+                frame(
+                    FrameSpec {
+                        abbreviation: 12,
+                        mixed: 4,
+                        ..FrameSpec::default()
+                    },
+                    51,
+                ),
+                default,
+                roomy.to_vec(),
+            ),
+            // 窗口只有 3 条,不到下限。
+            (
+                frame(
+                    FrameSpec {
+                        abbreviation: 3,
+                        plain_prefixes: 20,
+                        ..FrameSpec::default()
+                    },
+                    52,
+                ),
+                default,
+                tight.to_vec(),
+            ),
+            // 简拼只占一半。
+            (
+                frame(
+                    FrameSpec {
+                        abbreviation: 3,
+                        mixed: 3,
+                        plain_prefixes: 20,
+                        ..FrameSpec::default()
+                    },
+                    53,
+                ),
+                default,
+                tight.to_vec(),
+            ),
+            // 窗口里有精确中文整串。
+            (
+                frame(
+                    FrameSpec {
+                        abbreviation: 6,
+                        mixed: 1,
+                        exact_whole: 1,
+                        exact_prefixes: 20,
+                        ..FrameSpec::default()
+                    },
+                    54,
+                ),
+                default,
+                tight.to_vec(),
+            ),
+            // 显式自定义保守配置:证据够也不开分支。
+            (
+                frame(
+                    FrameSpec {
+                        abbreviation: 12,
+                        mixed: 4,
+                        exact_prefixes: 20,
+                        ..FrameSpec::default()
+                    },
+                    55,
+                ),
+                conservative,
+                tight.to_vec(),
+            ),
+        ];
+        for (pool, config, budgets) in cases {
+            for budget in budgets {
+                let plan = admit_with(&pool, &scores(&pool), &budget, config);
+                let reference = legacy_plan(&pool, &scores(&pool), &budget, config);
+                assert_eq!(plan, reference, "非触发帧必须与旧路逐位一致");
+                assert_eq!(plan.acceleration(), AccelerationReport::default());
+                assert_eq!(plan.trie_nodes(), reference.trie_nodes());
+                assert_eq!(plan.truncated(), reference.truncated());
+                assert_eq!(plan.deferred(), reference.deferred());
+                let traced =
+                    admit_with_traced(&pool, &scores(&pool), &budget, config, TraceOptions::none());
+                assert_eq!(traced.ledger().verify(traced.plan()), Ok(()));
+                assert_eq!(traced.plan(), &plan, "追踪不改变计划");
+                assert_eq!(traced.ledger().records().len(), pool.len(), "账目覆盖整池");
+            }
+        }
     }
 }

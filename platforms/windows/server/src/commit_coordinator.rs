@@ -7,8 +7,11 @@
 //!   与 `ordinal`;同一批出站片段共享一个单调递增的 `batch_id`。
 //! * TSF 只在真实编辑会话结束后回 [`lueying_protocol::CommitAckBatch`];
 //!   Server 校验会话、实例世代、焦点代次与批次号后才动共享词库。
-//! * `Applied` / `AppliedPartial` 才晋升学习;失败、取消、模糊、过期与旧实例
-//!   全部丢弃,`SharedUser` 保持零变化。重复/乱序 ACK 幂等。
+//! * 只有 `Applied` 才推进确认账与确认事件;`AppliedPartial` 一律不晋升。
+//!   生产模式(`DeferredAckExplicitOnly`)下任何 ACK 都不改共享词库:
+//!   `Applied` 只产生一条 confirmed intent,显式动作仅提高事件证据等级。
+//!   失败、取消、模糊、过期与旧实例全部丢弃,`SharedUser` 始终零变化。
+//!   重复/乱序 ACK 幂等。
 //! * `EndCompositionFailed` 暂不晋升:批次留在待重验队列,等下一次带
 //!   `Applied` 的确认或超时清理。
 //! * v3/v4 旧客户端没有写回证明:提交照常上屏,但待确认意图在应答发出后
@@ -218,12 +221,17 @@ impl NeuralBindings {
 /// 一次 ACK 的处理计数。只含数字,可以安全写进日志。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct AckTotals {
-    /// 首次确认并执行了学习增量的片段数。
+    /// 首次确认并推进确认账的片段数(生产模式不改共享词库)。
     pub applied: usize,
     /// 丢弃(失败/取消/模糊/过期)的片段数。
     pub discarded: usize,
     /// 正文已写入但收组句失败,留待重验的片段数。
     pub reverify: usize,
+    /// `AppliedPartial` 证明不足、暂不晋升学习的片段数。
+    ///
+    /// 部分写回不能证明完整意图已落地,一律不学:它们进重验队列,
+    /// 只有后续随另一批到达的完整 `Applied` 才能完成确认。
+    pub partial_unproven: usize,
     /// 未知批次、旧实例、重复 ID 等被忽略的条目数。
     pub ignored: usize,
 }
@@ -258,8 +266,8 @@ pub struct CommitCoordinator {
     batches: VecDeque<Batch>,
     /// 因失败/丢弃/过期/撤回而不得再产生神经记忆的提交身份。
     revoked: Vec<CommitId>,
-    /// 首次确认并真正执行了学习增量的提交及其证据级别。调用方取走后用于
-    /// 构造长期记忆事件;只保留身份、学习键/词面与增量,不在这里落盘。
+    /// 首次确认的提交及其证据级别。生产模式不把学习增量写进共享词库,
+    /// 但确认事件仍只交付一次;调用方据此构造长期记忆事件。
     confirmed: Vec<ConfirmedCommit>,
     /// 已确认提交身份的有界墓碑:重复/迟到的确认重放不得重复计数。
     confirmed_ids: VecDeque<CommitId>,
@@ -313,8 +321,8 @@ impl CommitCoordinator {
 
     /// 取走本次 ACK 首次确认的提交及其证据级别。
     ///
-    /// 只有真正执行了学习增量、且没有被随后撤回的提交才会在这里出现;
-    /// 取走即清空,重复调用不会重复计数。
+    /// 只有首次确认、且没有被随后撤回的提交才会在这里出现;取走即清空,
+    /// 重复调用不会重复计数。生产模式下确认事件不修改共享词库。
     pub fn take_confirmed_learning(&mut self) -> Vec<ConfirmedCommit> {
         std::mem::take(&mut self.confirmed)
     }
@@ -378,8 +386,13 @@ impl CommitCoordinator {
     ///
     /// v3/v4 也走延迟模式:它们不会回 ACK,待确认意图在应答发出后立即作废,
     /// 基础输入与旧词库读取不受影响,但不会产生新的长期自动学习。
+    /// 生产入口:延迟到宿主写回证明之后确认,且**不向共享词库学习**。
+    ///
+    /// ACK 只推进确认账、锚点与一条 confirmed intent;用户显式动作(点选/
+    /// 回车/英文确认)只提高事件证据等级,默认首选、自动落定、分段造词也
+    /// 不写共享词频。共享 manual 只能由显式管理维护写入。
     pub fn defer_learning(engine: &mut Engine) {
-        engine.set_commit_execution_mode(CommitExecutionMode::DeferredAck);
+        engine.set_commit_execution_mode(CommitExecutionMode::DeferredAckExplicitOnly);
     }
 
     /// 出站应答绑定:为每个能精确匹配的片段填真实身份,并登记一个批次。
@@ -542,7 +555,7 @@ impl CommitCoordinator {
                 continue;
             }
             match proof {
-                WireWriteProof::Applied | WireWriteProof::AppliedPartial => {
+                WireWriteProof::Applied => {
                     // ACK 会移除待确认意图;先留下这一份身份/学习增量,只有
                     // 真正执行了学习才交给长期记忆接入层。
                     let intent = engine.pending_commit(id).cloned();
@@ -565,6 +578,14 @@ impl CommitCoordinator {
                         }
                         totals.ignored += 1;
                     }
+                }
+                WireWriteProof::AppliedPartial => {
+                    // 部分写回不能证明「完整意图已写入」:粒度不明、消费区间
+                    // 不明、文字是否全部落地也不明。这里绝不与 `Applied`
+                    // 走同一学习分支:暂不晋升,留在重验队列里等完整证明。
+                    // 已发生的模糊部分一律不学,宁可少学也不误学。
+                    reverify.push(id);
+                    totals.partial_unproven += 1;
                 }
                 WireWriteProof::EndCompositionFailed => {
                     // 正文可能已写入,但收组句失败:保留细分状态,等重验。
@@ -714,6 +735,14 @@ mod tests {
     const SESSION: u64 = 42;
     const INCARNATION: u64 = 7;
 
+    /// 来源账本是进程级的内容寻址表:同一进程里的测试共享它。凡是会
+    /// 断言"明文导出内容"的用例都必须串行,避免别的用例的自动证据串进来。
+    static EXPORT_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn export_serial() -> std::sync::MutexGuard<'static, ()> {
+        EXPORT_SERIAL.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     fn engine() -> Engine {
         Engine::new(Arc::new(Dictionary::builtin()), Config::default())
     }
@@ -840,8 +869,13 @@ mod tests {
     }
 
     #[test]
-    fn a_normal_ack_applies_learning_exactly_once() {
-        let (mut engine, mut coordinator) = setup();
+    fn a_normal_ack_confirms_exactly_once_without_touching_shared_learning() {
+        let _serial = export_serial();
+        let shared = std::sync::Arc::new(std::sync::RwLock::new(lueying_core::UserDict::new()));
+        let mut engine = Engine::new(Arc::new(Dictionary::builtin()), Config::default())
+            .with_user(std::sync::Arc::clone(&shared));
+        CommitCoordinator::defer_learning(&mut engine);
+        let mut coordinator = CommitCoordinator::new(SESSION, INCARNATION, 5);
         type_into(&mut engine, "ni");
         let index = engine
             .candidates_detailed()
@@ -849,6 +883,9 @@ mod tests {
             .position(|cand| cand.text == "你")
             .expect("候选");
         let (expected, revision) = (pick_text(&engine, index), snapshot(&engine));
+        let before_revision = shared.read().unwrap().revision();
+        let before_bytes = shared.read().unwrap().export();
+        assert!(before_bytes.is_empty());
         let reply = bound_reply(&mut engine, &mut coordinator, "", index);
         assert_eq!(reply.commits, std::slice::from_ref(&expected));
         assert_eq!(reply.commit_parts.len(), 1);
@@ -861,22 +898,32 @@ mod tests {
         let commit_id = commit_id(reply.commit_parts[0].commit_id);
         let totals =
             coordinator.acknowledge(&mut engine, &ack(&reply, WireWriteProof::Applied), 0, NOW);
-        assert_eq!(totals.applied, 1);
-        assert_ne!(snapshot(&engine), revision, "确认后学习生效");
-        let confirmed = coordinator.take_confirmed_commits();
-        assert_eq!(confirmed.len(), 1);
-        assert_eq!(confirmed[0].commit_id, commit_id);
+        assert_eq!(totals.applied, 1, "确认账只推进一次");
+        // 生产模式:确认事件照常,共享 manual 零变化。
+        assert_eq!(snapshot(&engine), revision, "ACK 不得修改共享词频");
+        {
+            let dict = shared.read().unwrap();
+            assert_eq!(dict.revision(), before_revision, "共享词库修订号不得变化");
+            assert_eq!(dict.export(), before_bytes, "共享 manual 字节不得变化");
+        }
+        let confirmed = coordinator.take_confirmed_learning();
+        assert_eq!(confirmed.len(), 1, "强确认事件恰一");
+        assert_eq!(confirmed[0].intent.commit_id, commit_id);
+        assert_eq!(confirmed[0].grade, ConfirmationGrade::ExplicitPick);
+        assert!(confirmed[0].grade.is_strong());
         assert!(
-            coordinator.take_confirmed_commits().is_empty(),
+            coordinator.take_confirmed_learning().is_empty(),
             "取走后不得重复交给长期记忆"
         );
 
-        // 重复 ACK 幂等:批次已经消费,不重复学习。
+        // 重复 ACK 幂等:批次已经消费,不重复确认。
         let after = snapshot(&engine);
         let replay =
             coordinator.acknowledge(&mut engine, &ack(&reply, WireWriteProof::Applied), 0, NOW);
         assert_eq!(replay.applied, 0);
         assert_eq!(snapshot(&engine), after);
+        assert!(coordinator.take_confirmed_learning().is_empty());
+        assert_eq!(shared.read().unwrap().revision(), before_revision);
     }
 
     #[test]
@@ -910,6 +957,7 @@ mod tests {
 
     #[test]
     fn end_composition_failed_waits_for_reverification_instead_of_learning() {
+        let _serial = export_serial();
         let (mut engine, mut coordinator) = setup();
         type_into(&mut engine, "ni");
         let index = engine
@@ -929,12 +977,17 @@ mod tests {
         assert_eq!(snapshot(&engine), before, "收组句失败时暂不晋升");
         assert_eq!(coordinator.awaiting_reverify(), 1);
 
-        // 重新验证带 Applied:同一 batch_id 仍可完成确认。
+        // 重新验证带 Applied:同一 batch_id 仍可完成确认;共享词库零变化。
         let totals =
             coordinator.acknowledge(&mut engine, &ack(&reply, WireWriteProof::Applied), 0, NOW);
         assert_eq!(totals.applied, 1);
         assert_eq!(coordinator.awaiting_reverify(), 0);
-        assert_ne!(snapshot(&engine), before);
+        assert_eq!(snapshot(&engine), before, "生产 ACK 不写共享词库");
+        assert_eq!(
+            coordinator.take_confirmed_learning().len(),
+            1,
+            "强确认事件恰一"
+        );
     }
 
     #[test]
@@ -1249,6 +1302,7 @@ mod tests {
     }
     #[test]
     fn explicit_pick_is_strong_and_default_top1_is_weak() {
+        let _serial = export_serial();
         // 主动点选:强证据。
         let (mut engine, mut coordinator) = setup();
         type_into(&mut engine, "ni");
@@ -1299,6 +1353,159 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_write_proof_never_promotes_learning_until_a_full_ack_arrives() {
+        let _serial = export_serial();
+        let (mut engine, mut coordinator) = setup();
+        type_into(&mut engine, "ni");
+        let index = engine
+            .candidates_detailed()
+            .iter()
+            .position(|cand| cand.text == "你")
+            .expect("候选");
+        let reply = bound_reply(&mut engine, &mut coordinator, "", index);
+        let before = snapshot(&engine);
+
+        // 部分写回:证明不了完整意图,绝不与 Applied 走同一学习分支。
+        let totals = coordinator.acknowledge(
+            &mut engine,
+            &ack(&reply, WireWriteProof::AppliedPartial),
+            0,
+            NOW,
+        );
+        assert_eq!(totals.applied, 0, "部分写回不得晋升学习");
+        assert_eq!(totals.partial_unproven, 1);
+        assert_eq!(totals.discarded, 0, "部分写回不等于失败:批次留待重验");
+        assert_eq!(snapshot(&engine), before, "模糊部分一律不学");
+        assert!(coordinator.take_confirmed_learning().is_empty());
+        assert_eq!(coordinator.awaiting_reverify(), 1);
+
+        // 同一批次后续拿到完整 Applied 才完成确认;共享词库仍零变化。
+        let totals =
+            coordinator.acknowledge(&mut engine, &ack(&reply, WireWriteProof::Applied), 0, NOW);
+        assert_eq!(totals.applied, 1);
+        assert_eq!(totals.partial_unproven, 0);
+        assert_eq!(coordinator.awaiting_reverify(), 0);
+        assert_eq!(snapshot(&engine), before, "生产 ACK 不写共享词库");
+        assert_eq!(
+            coordinator.take_confirmed_learning().len(),
+            1,
+            "强确认事件恰一"
+        );
+    }
+
+    #[test]
+    fn production_mode_confirms_without_touching_shared_learning() {
+        let _serial = export_serial();
+        use std::sync::{Arc as StdArc, RwLock};
+
+        let user = StdArc::new(RwLock::new(lueying_core::UserDict::new()));
+        let mut engine = Engine::new(StdArc::new(Dictionary::builtin()), Config::default())
+            .with_user(StdArc::clone(&user));
+        CommitCoordinator::defer_learning(&mut engine);
+        let mut coordinator = CommitCoordinator::new(SESSION, INCARNATION, 5);
+        let before_revision = user.read().unwrap().revision();
+
+        // 默认首选(空格上屏)是自动证据:只产生确认事件,不写共享词频。
+        type_into(&mut engine, "ni");
+        let events = engine.process(Key::Space);
+        let commits: Vec<String> = events
+            .iter()
+            .filter_map(|event| match event {
+                lueying_core::Event::Commit(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut reply = Reply {
+            commits,
+            ..Reply::default()
+        };
+        coordinator.bind_reply(&mut engine, 0, &mut reply, NOW);
+        assert_eq!(
+            coordinator
+                .acknowledge(&mut engine, &ack(&reply, WireWriteProof::Applied), 0, NOW)
+                .applied,
+            1
+        );
+        {
+            let dict = user.read().unwrap_or_else(|p| p.into_inner());
+            assert_eq!(dict.revision(), before_revision, "自动首选不得写共享词库");
+            assert!(dict.export().is_empty(), "明文导出必须零字节");
+            assert!(
+                dict.export_everything().is_empty(),
+                "生产模式不向共享词库应用任何输入衍生增量"
+            );
+            assert_eq!(dict.origin_summary().auto, 0, "共享词库不登记自动来源");
+        }
+        let auto = coordinator.take_confirmed_learning();
+        assert_eq!(auto.len(), 1);
+        assert_eq!(auto[0].grade, ConfirmationGrade::DefaultTop1);
+        assert!(!auto[0].grade.is_strong());
+
+        // 显式点选只提高事件证据等级:共享 manual 仍零变化。
+        type_into(&mut engine, "ni");
+        let index = engine
+            .candidates_detailed()
+            .iter()
+            .position(|cand| cand.text == "你")
+            .expect("候选");
+        let reply = bound_reply(&mut engine, &mut coordinator, "", index);
+        assert_eq!(
+            coordinator
+                .acknowledge(&mut engine, &ack(&reply, WireWriteProof::Applied), 0, NOW)
+                .applied,
+            1
+        );
+        let explicit = coordinator.take_confirmed_learning();
+        assert_eq!(explicit.len(), 1, "强确认事件恰一");
+        assert_eq!(explicit[0].grade, ConfirmationGrade::ExplicitPick);
+        assert!(explicit[0].grade.is_strong());
+        let dict = user.read().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(dict.revision(), before_revision, "显式选词不得写共享词库");
+        assert!(dict.export().is_empty(), "共享 manual 保持零字节");
+    }
+
+    #[test]
+    fn production_withdrawal_leaves_manual_bytes_and_revision_unchanged() {
+        let _serial = export_serial();
+        use std::sync::{Arc as StdArc, RwLock};
+
+        let user = StdArc::new(RwLock::new(lueying_core::UserDict::new()));
+        // 显式管理维护写入的 manual:撤回不能动它。
+        user.write().unwrap().learn("ni", "你");
+        let mut engine = Engine::new(StdArc::new(Dictionary::builtin()), Config::default())
+            .with_user(StdArc::clone(&user));
+        CommitCoordinator::defer_learning(&mut engine);
+        let mut coordinator = CommitCoordinator::new(SESSION, INCARNATION, 5);
+        let (before_revision, before_bytes) = {
+            let dict = user.read().unwrap();
+            (dict.revision(), dict.export())
+        };
+
+        type_into(&mut engine, "ni");
+        let index = engine
+            .candidates_detailed()
+            .iter()
+            .position(|cand| cand.text == "你")
+            .expect("候选");
+        let reply = bound_reply(&mut engine, &mut coordinator, "", index);
+        let id = commit_id(reply.commit_parts[0].commit_id);
+        assert_eq!(
+            coordinator
+                .acknowledge(&mut engine, &ack(&reply, WireWriteProof::Applied), 0, NOW)
+                .applied,
+            1
+        );
+        assert!(
+            engine
+                .withdraw_commit(id, WithdrawCause::HostUndo)
+                .is_some_and(|transition| transition.state == CommitState::Revoked)
+        );
+        let dict = user.read().unwrap();
+        assert_eq!(dict.revision(), before_revision, "撤回不得推进 revision");
+        assert_eq!(dict.export(), before_bytes, "撤回不得改 manual 字节");
+    }
+
+    #[test]
     fn duplicate_confirmed_retry_is_never_delivered_twice() {
         let (mut engine, mut coordinator) = setup();
         type_into(&mut engine, "ni");
@@ -1344,5 +1551,4 @@ mod tests {
         assert!(coordinator.take_confirmed_learning().is_empty());
         assert_eq!(coordinator.take_revocations(), vec![id]);
     }
-
 }

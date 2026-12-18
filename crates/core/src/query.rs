@@ -198,6 +198,55 @@ impl Candidate {
         }
     }
 
+    /// 只读事件用的动作分类:文本/命令/英文/快捷/模块固定项。
+    ///
+    /// 只读字段,不改变候选本身;`action` 命令 id 原样带出,供物化事件记录。
+    pub(crate) fn event_action(&self) -> (crate::trace::EventAction, Option<String>) {
+        use crate::trace::EventAction;
+        if self.action.is_some() {
+            (EventAction::Command, self.action.clone())
+        } else if self.verbatim_english {
+            (EventAction::VerbatimEnglish, None)
+        } else if self.quick {
+            (EventAction::Quick, None)
+        } else if self.source.is_some_and(|source| {
+            matches!(
+                source,
+                lueying_ranking::Source::CustomPhrase
+                    | lueying_ranking::Source::Emoji
+                    | lueying_ranking::Source::Address
+                    | lueying_ranking::Source::Prediction
+                    | lueying_ranking::Source::CodeTable
+            )
+        }) {
+            (EventAction::Module, None)
+        } else {
+            (EventAction::Text, None)
+        }
+    }
+
+    /// 物化事件携带的完整动作:分类、命令 id、快捷/英文/模块位、禁用学习
+    /// 标记、学习空间与学习键。只读,不改变候选。
+    pub(crate) fn event_action_detail(&self) -> crate::trace::EventActionDetail {
+        use crate::trace::EventActionDetail;
+        let (kind, action_id) = self.event_action();
+        EventActionDetail {
+            kind,
+            action_id,
+            quick: self.quick,
+            verbatim_english: self.verbatim_english,
+            module: kind == crate::trace::EventAction::Module,
+            no_learn: self.no_learn,
+            learn_policy: crate::candidate_pool::learn_policy_of(self),
+            learn_key: self.learn_key.clone(),
+        }
+    }
+
+    /// 只读事件用的显示文本字数(饱和到 `u16::MAX`)。
+    pub(crate) fn event_text_chars(&self) -> u16 {
+        u16::try_from(self.text.chars().count()).unwrap_or(u16::MAX)
+    }
+
     /// 覆盖整个输入的固定快捷候选:不学习、不参与重排,顺序由插入位置决定。
     pub fn quick(raw_len: usize, text: impl Into<String>, score: f64) -> Self {
         let mut cand = Self::whole(raw_len, text, score);

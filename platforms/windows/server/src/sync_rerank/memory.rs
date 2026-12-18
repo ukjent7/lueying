@@ -5,7 +5,7 @@
 //! 只做两件事:把摘要转成神经缓存事件,以及在改选/降级/撤回时按
 //! [`NeuralBindings`] 精确撤回同一条事件。
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use lueying_core::{CommitSummary, Engine, Event};
 use lueying_memory::event::CommitId;
@@ -44,21 +44,42 @@ pub(crate) struct Confirmation {
     word: String,
     key: String,
     weight: f32,
+    /// 产生这条摘要时个人记忆的可见代。记录前必须再核一次:撤回/删除已经
+    /// 推进了可见代的话,这条短期加分立即作废。
+    visible_generation: u64,
+    /// 与会话共享的可见代令牌。工作队列是异步的:即使摘要已经排到队里,
+    /// 处理时也必须按当前代核验,绝不能让旧代的 Record 落到新代缓存。
+    generation_token: Arc<AtomicU64>,
 }
 
 impl Confirmation {
     /// 从 Core 的只读提交摘要构造;没有摘要就没有绑定。
-    fn of(summary: &CommitSummary) -> Option<Self> {
+    fn of(
+        summary: &CommitSummary,
+        visible_generation: u64,
+        generation_token: Arc<AtomicU64>,
+    ) -> Option<Self> {
         Some(Self {
             context: summary.left_context.clone(),
             word: summary.canonical_text.clone(),
             key: normalize_key(summary.learning_key.as_deref()?),
             weight: summary.weight(),
+            visible_generation,
+            generation_token,
         })
     }
 
     pub(super) fn record(self, rerank: &mut Rerank, id: u64, now: Instant) {
+        // 同代核验放在真正落缓存之前:旧代摘要即使已经出队,也绝不生效。
+        if !self.is_current() {
+            return;
+        }
         rerank.record_neural_commit(id, &self.context, &self.word, &self.key, now, self.weight);
+    }
+
+    /// 摘要是否仍属于当前可见代。
+    fn is_current(&self) -> bool {
+        self.generation_token.load(Ordering::Acquire) == self.visible_generation
     }
 }
 
@@ -73,6 +94,10 @@ pub(super) fn normalize_key(raw: &str) -> String {
     raw.to_ascii_lowercase()
 }
 
+/// 会话内已记录、尚未撤回的神经事件上限。超过就丢最老的(它早就不在
+/// 短期窗口里了,后续撤回幂等)。
+const MAX_TRACKED_EVENTS: usize = 16;
+
 pub(crate) struct SessionMemory {
     lease: Lease,
     wake: mpsc::SyncSender<()>,
@@ -82,6 +107,12 @@ pub(crate) struct SessionMemory {
     last: Option<(u64, Recorded, Instant)>,
     /// `CommitId` ↔ 神经事件号;撤回词库时同步撤回神经记忆。
     bindings: NeuralBindings,
+    /// 已观察到的个人记忆可见代。推进即表示撤回/删除已经发生。
+    visible_generation: u64,
+    /// 与已发送摘要共享的代次令牌。旧代 Record 在处理时据此作废。
+    generation_token: Arc<AtomicU64>,
+    /// 已发送、可能还在缓存里的神经事件号(有界)。
+    tracked: std::collections::VecDeque<u64>,
 }
 
 impl SessionMemory {
@@ -98,6 +129,34 @@ impl SessionMemory {
             next_id: 0,
             last: None,
             bindings: NeuralBindings::new(),
+            visible_generation: 0,
+            generation_token: Arc::new(AtomicU64::new(0)),
+            tracked: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// 同步核验可见代:撤回/删除推进了代次就立即撤回本会话的全部神经事件。
+    ///
+    /// 神经缓存与词库/记忆必须同代失效。这里不看后台落盘、也不等下一次
+    /// 重建:代次一变,旧加分立刻作废,后续确认也不能再进旧代缓存。
+    fn observe_visible_generation(&mut self, engine: &Engine) {
+        let generation = engine.memory_visible_generation();
+        let withdrawn = engine.memory_visible_withdrawn();
+        if generation == self.visible_generation
+            && !withdrawn
+            && self.generation_token.load(Ordering::Acquire) == generation
+        {
+            return;
+        }
+        self.visible_generation = generation;
+        // 先推进共享令牌再撤旧事件:之后才出队的旧代 Record 会在记录前
+        // 自行核代失败,不会在撤回消息之后再渗回来。
+        self.generation_token.store(generation, Ordering::Release);
+        self.last = None;
+        self.bindings.clear();
+        let tracked: Vec<u64> = self.tracked.drain(..).collect();
+        for id in tracked {
+            self.send(MemoryEvent::Withdraw(id));
         }
     }
 
@@ -109,6 +168,7 @@ impl SessionMemory {
     pub(crate) fn reset(&mut self) {
         self.last = None;
         self.bindings.clear();
+        self.tracked.clear();
         if let Some(domain) = self.domain.take() {
             domain.0.store(false, Ordering::Release);
             let _ = self.wake.try_send(());
@@ -149,6 +209,9 @@ impl SessionMemory {
         if self.domain.is_none() {
             return;
         }
+        // 任何确认之前先核代:撤回后的旧摘要不能再进缓存。
+        self.observe_visible_generation(engine);
+        let visible_generation = self.visible_generation;
         let Some(Event::Commit(text)) = events.first() else {
             if events
                 .iter()
@@ -165,7 +228,11 @@ impl SessionMemory {
             self.last = None;
             return;
         };
-        let Some(confirmation) = Confirmation::of(&summary) else {
+        let Some(confirmation) = Confirmation::of(
+            &summary,
+            visible_generation,
+            Arc::clone(&self.generation_token),
+        ) else {
             self.last = None;
             return;
         };
@@ -186,6 +253,11 @@ impl SessionMemory {
             key: confirmation.key.clone(),
             context: confirmation.context.clone(),
         };
+        // 记录与撤回同代:发送前再核一次,代次在两次读取之间推进就放弃。
+        if confirmation.visible_generation != engine.memory_visible_generation() {
+            self.last = None;
+            return;
+        }
         if self.send(MemoryEvent::Record(id, confirmation, now)) && events.len() == 1 {
             if let Some(commit_id) = engine.last_commit_id() {
                 // 只有唯一上屏片段且学习真的生效时才绑定,避免把神经事件
@@ -193,6 +265,10 @@ impl SessionMemory {
                 self.bindings.bind(commit_id, id);
             }
             self.last = Some((id, recorded, now));
+            self.tracked.push_back(id);
+            while self.tracked.len() > MAX_TRACKED_EVENTS {
+                self.tracked.pop_front();
+            }
         } else {
             self.last = None;
         }
@@ -201,6 +277,7 @@ impl SessionMemory {
     pub(crate) fn withdraw_last(&mut self) {
         if let Some((id, _, _)) = self.last.take() {
             self.bindings.forget_event(id);
+            self.tracked.retain(|tracked| *tracked != id);
             self.send(MemoryEvent::Withdraw(id));
         }
     }
@@ -454,5 +531,76 @@ mod tests {
         assert!(!Arc::ptr_eq(&first.domain, &public.domain));
         send(Request::CompositionTerminated { session });
         assert!(!public.domain.live());
+    }
+
+    /// PKG-17:神经缓存必须与个人记忆同代失效。
+    ///
+    /// 撤回/删除在调用线程同步推进可见代;下一次确认之前必须先把本会话已经
+    /// 记进缓存的短期事件全部撤回,绝不留在旧代里继续加分。
+    #[test]
+    fn a_visible_generation_advance_withdraws_every_tracked_neural_event() {
+        let (wake, _wake_rx) = mpsc::sync_channel(1);
+        let (tx, events) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let mut memory = SessionMemory::new(Lease::new(1, 1), wake, tx);
+        memory.open();
+        let (dict, bad) = Dictionary::from_text("你\t1000\tni\n");
+        assert_eq!(bad, 0);
+        let mut engine = Engine::new(Arc::new(dict), lueying_core::Config::default());
+        assert_eq!(engine.memory_visible_generation(), 0);
+
+        // 模拟两批已发送的短期事件。
+        let token = Arc::clone(&memory.generation_token);
+        for id in 1..=2u64 {
+            let confirmation = Confirmation {
+                context: "这是".into(),
+                word: "你".into(),
+                key: "ni".into(),
+                weight: 1.0,
+                visible_generation: 0,
+                generation_token: Arc::clone(&token),
+            };
+            assert!(confirmation.is_current());
+            assert!(memory.send(MemoryEvent::Record(id, confirmation, Instant::now())));
+            memory.tracked.push_back(id);
+        }
+
+        // 删除/撤回同步推进可见代。
+        assert_eq!(engine.withdraw_memory_visible(7), 7);
+        assert!(engine.memory_visible_withdrawn());
+        memory.confirm(&engine, &[]);
+        assert_eq!(memory.visible_generation, 7);
+        assert!(memory.tracked.is_empty());
+        let mut withdrawn = Vec::new();
+        while let Ok(message) = events.try_recv() {
+            match message.event {
+                MemoryEvent::Withdraw(id) => withdrawn.push(id),
+                MemoryEvent::Record(..) => panic!("撤回后不得再记录"),
+            }
+        }
+        assert_eq!(withdrawn, [1, 2], "同代失效必须撤回全部已跟踪事件");
+
+        // 旧代摘要绝不能再进缓存:令牌已经推进,记录前核代必然失败。
+        let stale = Confirmation {
+            context: "这是".into(),
+            word: "你".into(),
+            key: "ni".into(),
+            weight: 1.0,
+            visible_generation: 0,
+            generation_token: Arc::clone(&token),
+        };
+        assert_ne!(stale.visible_generation, engine.memory_visible_generation());
+        assert!(!stale.is_current(), "旧代令牌必须已经失效");
+        assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+        // 重置/换特权后新建的摘要重新属于新代,旧令牌不被复用。
+        let fresh = Confirmation {
+            context: "这是".into(),
+            word: "你".into(),
+            key: "ni".into(),
+            weight: 1.0,
+            visible_generation: 7,
+            generation_token: token,
+        };
+        assert!(fresh.is_current());
     }
 }

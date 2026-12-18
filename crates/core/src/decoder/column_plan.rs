@@ -57,6 +57,31 @@ pub(super) struct ColumnPlan {
     pub(super) previous_pair_seeds: Vec<PairSeed>,
 }
 
+/// 一个 [`ColumnPlan`] 的规模快照(只读诊断)。
+///
+/// 全部数值都从已经建好的表里直接数出来:建表时不为诊断多记一次账,产品构建里
+/// 这个结构和它的两个入口都不编译,热路径一条指令都没多。
+// 只有单元测试会引用它;`perf-metrics` 基准构建里保留但不调用。
+#[allow(dead_code)]
+#[cfg(any(test, feature = "perf-metrics"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PlanStats {
+    /// 原始尾历史条数,与 `Column::tails` 一一对应。
+    pub(super) tails: usize,
+    /// 局部状态闭包大小,含固定在首位的 [`ROOT`]。
+    pub(super) active_states: usize,
+    /// 尾历史映射到的不同预测状态数:矩阵里真正用到的行数(状态去重后)。
+    pub(super) predicted_states: usize,
+    /// 不同左搭配后缀计划的个数。
+    pub(super) suffix_plans: usize,
+    /// 不同左搭配后缀 seed 的个数:左项规模。
+    pub(super) left_seeds: usize,
+    /// 不同上一词的个数,含下标 0 的首词占位:右项规模。
+    pub(super) previous_seeds: usize,
+    /// 句首尾历史条数:这些尾历史不查左搭配。
+    pub(super) clause_start_tails: usize,
+}
+
 impl ColumnPlan {
     /// 由每条尾历史建立局部闭包,并预哈希左搭配后缀与上一词词对。
     ///
@@ -179,6 +204,104 @@ impl ColumnPlan {
             previous_pair_seeds: previous,
         })
     }
+
+    /// 只读诊断:状态去重数与左右项规模。
+    ///
+    /// 从建好的表数出来,不改任何字段,也不在热循环里被调用。
+    // 只有单元测试会引用它;`perf-metrics` 基准构建里保留但不调用。
+    #[allow(dead_code)]
+    #[cfg(any(test, feature = "perf-metrics"))]
+    pub(super) fn stats(&self) -> PlanStats {
+        let mut used = vec![false; self.active_states.len()];
+        let mut predicted_states = 0;
+        let mut clause_start_tails = 0;
+        for ids in &self.tail_ids {
+            let slot = &mut used[usize::from(ids.char_state)];
+            if !*slot {
+                *slot = true;
+                predicted_states += 1;
+            }
+            if self.suffixes[usize::from(ids.suffix)].clause_start {
+                clause_start_tails += 1;
+            }
+        }
+        PlanStats {
+            tails: self.tail_ids.len(),
+            active_states: self.active_states.len(),
+            predicted_states,
+            suffix_plans: self.suffixes.len(),
+            left_seeds: self.left_seed_values.len(),
+            previous_seeds: self.previous_pair_seeds.len(),
+            clause_start_tails,
+        }
+    }
+
+    /// 只读校验钩子:所有下标都在表内、ROOT 在首位、种子表按内容去重。
+    ///
+    /// 成功时一并返回 [`Self::stats`];失败时给出第一条不符的说明。只在诊断构建里
+    /// 存在,产品构建里整个函数不编译。
+    // 只有单元测试会引用它;`perf-metrics` 基准构建里保留但不调用。
+    #[allow(dead_code)]
+    #[cfg(any(test, feature = "perf-metrics"))]
+    pub(super) fn verify(&self) -> Result<PlanStats, &'static str> {
+        let states = self.active_states.len();
+        if self.active_states.first() != Some(&ROOT) {
+            return Err("ROOT 必须是 active_states[0]");
+        }
+        if self.state_fail.len() != states || self.state_backoff_q.len() != states {
+            return Err("fail/backoff 必须与 active_states 等长");
+        }
+        if self.state_fail[0] != 0 || self.state_backoff_q[0] != 0 {
+            return Err("ROOT 的回退必须指向自己且权重为零");
+        }
+        if self.state_fail.iter().any(|&fail| usize::from(fail) >= states) {
+            return Err("fail 下标越界");
+        }
+        if self.previous_pair_seeds.first() != Some(&PairSeed::EMPTY) {
+            return Err("下标 0 必须是首词占位");
+        }
+        for plan in &self.suffixes {
+            let len = usize::from(plan.len);
+            if len > plan.ids.len() {
+                return Err("后缀计划长度越界");
+            }
+            if plan.clause_start != (len == 0) {
+                return Err("句首标记必须与空后缀一致");
+            }
+            if plan.ids[..len]
+                .iter()
+                .any(|&id| usize::from(id) >= self.left_seed_values.len())
+            {
+                return Err("后缀 seed 下标越界");
+            }
+        }
+        for ids in &self.tail_ids {
+            if usize::from(ids.char_state) >= states {
+                return Err("预测状态下标越界");
+            }
+            if usize::from(ids.suffix) >= self.suffixes.len() {
+                return Err("后缀计划下标越界");
+            }
+            if usize::from(ids.last) >= self.previous_pair_seeds.len() {
+                return Err("上一词下标越界");
+            }
+        }
+        if !all_distinct(&self.left_seed_values) || !all_distinct(&self.previous_pair_seeds) {
+            return Err("种子表必须按内容去重");
+        }
+        Ok(self.stats())
+    }
+}
+
+/// 表内是否两两不同。只给诊断校验用:表最多束宽量级,平方比较足够。
+// 只有单元测试会引用它;`perf-metrics` 基准构建里保留但不调用。
+#[allow(dead_code)]
+#[cfg(any(test, feature = "perf-metrics"))]
+fn all_distinct<T: PartialEq>(items: &[T]) -> bool {
+    items
+        .iter()
+        .enumerate()
+        .all(|(at, item)| !items[..at].contains(item))
 }
 
 /// 把后缀 seed 放进去重表,返回局部下标。局部编号用 `u16`,超出即放弃批量路径。

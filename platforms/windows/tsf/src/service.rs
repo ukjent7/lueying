@@ -5,6 +5,7 @@
 use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use lueying_protocol::{Reply, Request};
 use windows::Win32::Foundation::FALSE;
@@ -24,6 +25,13 @@ use crate::attr;
 use crate::client::Client;
 use crate::edit;
 use crate::log;
+use crate::privacy::ProbePrivacy;
+use crate::writeback::{
+    AckQueue, ActionTableVerdict, AnchorVerdict, BatchGate, CallbackClock, CallbackKind,
+    CallbackTicket, CommitLedger, LocalView, PageDecision, PageIdentity, PageSeal, Receipt,
+    ReplyVerdict, ReplyView, Resolution, UncertainBook, WriteAnchor, validate_action_table,
+    validate_anchor, verify_reply,
+};
 use lueying_win_keys::{self as keys, KeyTap};
 
 /// 保留键 Ctrl+.：切换中文标点。GUID 只在本 DLL 内解释,取值稳定即可。
@@ -80,9 +88,46 @@ pub(crate) struct Shared {
     pub ui_host_draws: Cell<bool>,
     /// 候选 UI 元素的快照,与 Server 应答同步。
     pub ui_snapshot: RefCell<crate::ui_element::Snapshot>,
-    /// 编辑会话结束后待发送的写回证明。只在离开编辑锁后异步发送,
+    /// 编辑会话结束后待发送的写回证明。只在离开编辑锁后入有界异步队列,
     /// 绝不在 `DoEditSession` 内同步往返 Server。
-    pub pending_acks: RefCell<Vec<lueying_protocol::CommitAckBatch>>,
+    pub pending_acks: RefCell<AckQueue>,
+    /// 统一封页代:首个键回包与轮询 `Sync` 共用同一份身份与代次。
+    pub seal: RefCell<PageSeal>,
+    /// 提交三态账本:写回前只登记 `Pending`,编辑会话真正完成才晋升。
+    pub ledger: RefCell<CommitLedger>,
+    /// 最近一次按键请求已完整写出但没有拿到应答:已消费待核实,
+    /// 禁止本地透传同一键(防重复输入),用下一轮 `Sync` 对齐文档。
+    pub consumed_unverified: std::cell::Cell<bool>,
+    /// 最近一次已知的 Server 会话实例代 / 焦点代(0 = 未知)。
+    pub wire_incarnation: std::cell::Cell<u64>,
+    pub wire_focus_epoch: std::cell::Cell<u64>,
+    /// 本地连接代:每建一条新连接递增。旧连接的回包不得落地。
+    pub connection_epoch: Cell<u64>,
+    /// 当前回调链的绝对截止(首个相关回调建立)。
+    pub clock: RefCell<Option<CallbackClock>>,
+    /// 最近一次出站票与序号;应用阶段据此验票。
+    pub last_ticket: RefCell<Option<(CallbackTicket, u64)>>,
+    /// 已核实过的最大请求序号;迟到的旧序号一律拒绝。
+    pub last_seq: Cell<u64>,
+    /// 当前输入范围的隐私三态;未知一律不读正文、不写文档。
+    pub privacy: Cell<ProbePrivacy>,
+    /// Uncertain 待核本:按原 seq 查回执,无证据计失败。
+    pub uncertain: RefCell<UncertainBook>,
+    /// 按键回调重入闸;只在同一 STA 线程读写。
+    pub reentry: RefCell<crate::writeback::ReentryGate>,
+}
+
+/// 一批提交的写前计划。`token` 只有真正可以写时才给;
+/// `reject_ack` 是必须同步回给 Server 的旧证明。
+#[derive(Default)]
+pub(crate) struct CommitPlan {
+    pub(crate) token: Option<u64>,
+    pub(crate) write_commit: bool,
+    pub(crate) reject_ack: Option<lueying_protocol::CommitAckBatch>,
+    pub(crate) reason: &'static str,
+    pub(crate) learning_blocked: bool,
+    /// 这批提交是否已由账本/拒页处理完毕,编辑会话不得再补一条证明。
+    pub(crate) settled: bool,
 }
 
 mod keysink;
@@ -108,6 +153,384 @@ impl Shared {
         self.caret_delivered.set(None);
         self.context_transitory.set(false);
         self.probing.set(false);
+    }
+
+    /// 记下应答里的会话实例代/焦点代,返回当前实例代。
+    /// 实例代只增不减;同一实例内焦点代只增不减。旧代应答由此可判。
+    pub(crate) fn note_instance(&self, reply: &Reply) -> u64 {
+        if let Some(batch) = reply.commit_batch {
+            if batch.incarnation > self.wire_incarnation.get() {
+                self.wire_incarnation.set(batch.incarnation);
+                self.wire_focus_epoch.set(batch.focus_epoch);
+            } else if batch.incarnation == self.wire_incarnation.get() {
+                self.wire_focus_epoch
+                    .set(self.wire_focus_epoch.get().max(batch.focus_epoch));
+            }
+        }
+        self.wire_incarnation.get()
+    }
+
+    /// 首个相关回调建立绝对截止;同一输入代次内的 Key→Settle 复用一张票。
+    pub(crate) fn begin_callback(&self, kind: CallbackKind, budget_ms: u64) -> CallbackTicket {
+        let now = crate::client::now_ms();
+        let epoch = self.context_epoch.get();
+        let revision = self.revision.get();
+        let mut clock = self.clock.borrow_mut();
+        // 只有按键链路(Key→Settle)复用;轮询/模式/焦点每次回调都是新链,
+        // 否则 300ms 后所有轮询都会撞上已过期的旧截止。
+        let reusable = matches!(kind, CallbackKind::Key | CallbackKind::Settle)
+            && clock
+                .as_ref()
+                .is_some_and(|current| current.reusable(kind, now, epoch, revision));
+        if !reusable {
+            *clock = Some(CallbackClock::begin(kind, now, epoch, revision, budget_ms));
+        }
+        let mut ticket = clock
+            .as_mut()
+            .expect("截止刚建立")
+            .ticket(now, budget_ms);
+        ticket.connection = self.connection_epoch.get();
+        ticket
+    }
+
+    /// 重连:连接代递增,旧连接的所有封页/回包作废。
+    pub(crate) fn note_new_connection(&self) {
+        self.connection_epoch
+            .set(self.connection_epoch.get().wrapping_add(1));
+        self.seal.borrow_mut().clear();
+        self.last_seq.set(0);
+        self.last_ticket.borrow_mut().take();
+    }
+
+    /// 当前连接是否已通过 v6/对端身份授权。
+    pub(crate) fn authorized(&self, client: &SharedClient) -> bool {
+        client
+            .try_borrow()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .as_ref()
+                    .map(|connection| connection.authorization().permits_outbound())
+            })
+            .unwrap_or(false)
+    }
+
+    /// 本地视角:连接/实例/焦点/文档/隐私。
+    pub(crate) fn local_view(&self, authorized: bool) -> LocalView {
+        let document = self
+            .last_context
+            .borrow()
+            .as_ref()
+            .map(|context| context.as_raw() as usize);
+        LocalView {
+            connection: self.connection_epoch.get(),
+            instance: self.wire_incarnation.get(),
+            focus_epoch: self.wire_focus_epoch.get(),
+            input_epoch: self.context_epoch.get(),
+            document,
+            document_alive: document.is_some(),
+            authorized,
+            privacy: self.privacy.get().wire(),
+        }
+    }
+
+    /// 统一验票。任何 `Shared` 变更之前必须先过这里。
+    pub(crate) fn verify_reply(
+        &self,
+        ticket: &CallbackTicket,
+        seq: u64,
+        client: &SharedClient,
+        reply: &Reply,
+        action: ActionTableVerdict,
+    ) -> ReplyVerdict {
+        let authorized = self.authorized(client);
+        self.verify_reply_authorized(ticket, seq, authorized, reply, action)
+    }
+
+    /// 编辑锁内/已持有客户端借用时用显式授权位验票。
+    pub(crate) fn verify_reply_authorized(
+        &self,
+        ticket: &CallbackTicket,
+        seq: u64,
+        authorized: bool,
+        reply: &Reply,
+        action: ActionTableVerdict,
+    ) -> ReplyVerdict {
+        let local = self.local_view(authorized);
+        let view = ReplyView::from_reply(reply, self.wire_incarnation.get());
+        verify_reply(ticket, seq, self.last_seq.get(), &local, &view, action)
+    }
+
+    /// 记录本次出站票与应答序号;被拒的应答也推进序号上界,避免重放。
+    pub(crate) fn note_ticket(&self, ticket: CallbackTicket, seq: u64) {
+        if seq > self.last_seq.get() {
+            self.last_seq.set(seq);
+        }
+        *self.last_ticket.borrow_mut() = Some((ticket, seq));
+    }
+
+    /// 取最近一张出站票;应用阶段验票用。
+    pub(crate) fn take_ticket(&self) -> Option<(CallbackTicket, u64)> {
+        *self.last_ticket.borrow()
+    }
+
+    /// 进入按键回调。同一线程重入返回 false;守卫在 drop 时归还。
+    pub(crate) fn key_enter(&self) -> bool {
+        self.reentry.borrow_mut().enter()
+    }
+
+    pub(crate) fn key_leave(&self) {
+        self.reentry.borrow_mut().leave();
+    }
+
+    /// 记一笔 Uncertain:原 seq 留给下一轮 Sync 核实,绝不猜测重打。
+    pub(crate) fn note_uncertain(&self, seq: u64, kind: CallbackKind) {
+        let document = self
+            .last_context
+            .borrow()
+            .as_ref()
+            .map(|context| context.as_raw() as usize)
+            .unwrap_or(0);
+        self.uncertain.borrow_mut().note(
+            seq,
+            self.wire_incarnation.get(),
+            self.wire_focus_epoch.get(),
+            document,
+            kind,
+        );
+        self.consumed_unverified.set(true);
+        log(&format!(
+            "请求已写出未核实 seq={seq} 种类={kind:?} 阻断={}:留待 Sync 核实",
+            self.uncertain.borrow().blocking()
+        ));
+    }
+
+    /// 按原 seq 查同一内存回执。只有确认未应用且原文档仍活才补交一次。
+    /// 返回需要补交的 Sync 序号(仅 Sync 可无正文重放)。
+    pub(crate) fn resolve_uncertain(&self, client: &mut Client) -> Vec<u64> {
+        let open = self.uncertain.borrow().open();
+        if open.is_empty() {
+            return Vec::new();
+        }
+        let document_alive = self.last_context.borrow().is_some();
+        let instance = self.wire_incarnation.get();
+        let focus_epoch = self.wire_focus_epoch.get();
+        let mut resubmit = Vec::new();
+        let current_document = self
+            .last_context
+            .borrow()
+            .as_ref()
+            .map(|context| context.as_raw() as usize)
+            .unwrap_or(0);
+        for (seq, kind, _attempts, document) in open {
+            // 原文档已切换:回执再完整也不能据此补交或报成功。
+            let document_alive = document_alive && document != 0 && document == current_document;
+            let receipt = match client.take_envelope(seq) {
+                Some(envelope) if envelope.reply.is_some() => Receipt::Applied,
+                Some(envelope)
+                    if envelope.frame_bytes > 0
+                        && envelope.written_bytes == envelope.frame_bytes =>
+                {
+                    Receipt::SubmittedUnknown
+                }
+                Some(_) => Receipt::NotApplied { document_alive },
+                None => Receipt::Missing,
+            };
+            let resolution = self.uncertain.borrow_mut().settle(
+                seq,
+                receipt,
+                instance,
+                focus_epoch,
+                document_alive,
+            );
+            match resolution {
+                Resolution::Confirmed => log(&format!("待核 seq={seq} 服务端确认已应用:不学习")),
+                Resolution::Resubmitted => {
+                    if kind == CallbackKind::Sync {
+                        // Sync 没有正文,可安全补交一次;Key 无法重建,只留失败。
+                        resubmit.push(seq);
+                    } else {
+                        self.uncertain
+                            .borrow_mut()
+                            .unresolve(seq, "非 Sync 无法补交");
+                        log(&format!("待核 seq={seq} 种类={kind:?} 无法补交:计失败"));
+                    }
+                }
+                Resolution::Unresolved(reason) => log(&format!(
+                    "待核 seq={seq} 无证据 reason={reason}:计失败,阻断透传"
+                )),
+                Resolution::AlreadySettled => {}
+            }
+        }
+        resubmit
+    }
+
+    /// 焦点/文档切换:旧文档的未决请求一律计入失败分母。
+    pub(crate) fn abandon_uncertain(&self) {
+        let abandoned = self.uncertain.borrow_mut().abandon("文档切换");
+        if abandoned > 0 {
+            log(&format!("{abandoned} 个未决请求计入失败"));
+        }
+    }
+
+    /// 取走「已消费待核实」标记。按键线程据此吃掉该键而不是本地透传。
+    pub(crate) fn take_consumed_unverified(&self) -> bool {
+        self.consumed_unverified.replace(false)
+    }
+
+    /// 把一批写回证明放进有界异步队列。队满顶掉的最老批次按「不学」处理。
+    pub(crate) fn queue_ack(&self, ack: Option<lueying_protocol::CommitAckBatch>) -> bool {
+        let Some(ack) = ack else {
+            return false;
+        };
+        let result = self
+            .pending_acks
+            .borrow_mut()
+            .enqueue(ack, crate::client::now_ms());
+        if result.evicted > 0 {
+            log(&format!(
+                "ACK 队列已满,丢弃 {} 批(不学),累计 {}",
+                result.evicted,
+                self.pending_acks.borrow().dropped_total()
+            ));
+        }
+        result.queued
+    }
+
+    /// 写前登记一批提交:先核会话实例/焦点代/文档锚点/写入范围/批次号,
+    /// 返回是否允许写文档与可用的账本 token。真正的权威校验在编辑会话里
+    /// 用同一账本再核一次。
+    pub(crate) fn plan_commit(
+        &self,
+        reply: &Reply,
+        commit: &str,
+        context: &ITfContext,
+        allow_stale_context: bool,
+        page: PageDecision,
+    ) -> CommitPlan {
+        let mut plan = CommitPlan {
+            write_commit: true,
+            ..CommitPlan::default()
+        };
+        // 页代裁决最先:Stale/Reorder 连 v3/v4 的无批次正文也不能写。
+        let page_rejected = matches!(page, PageDecision::Stale | PageDecision::Reorder);
+        if page_rejected {
+            plan.write_commit = false;
+            plan.learning_blocked = true;
+            plan.settled = true;
+            plan.reason = "页代已拒";
+            return plan;
+        }
+        let Some(meta) = reply.commit_batch else {
+            // v3/v4 应答没有批次身份:照常上屏,不存在学习路径。
+            return plan;
+        };
+        let Some(observed) = self.ledger.borrow_mut().observe(
+            Some(meta),
+            &reply.commit_parts,
+            commit,
+            self.session,
+            crate::client::now_ms(),
+        ) else {
+            // 有批次但没有任何可确认片段:页代已过则只上屏不学习。
+            if matches!(page, PageDecision::Duplicate) {
+                plan.write_commit = false;
+                plan.settled = true;
+                plan.reason = "重复页无可核实片段";
+            }
+            return plan;
+        };
+        plan.reason = observed.reason;
+        // Duplicate 只允许核实已登记的原批,不接纳这一页新签发的批次。
+        let duplicate_with_new_batch =
+            matches!(page, PageDecision::Duplicate) && observed.gate == BatchGate::New;
+        if duplicate_with_new_batch {
+            // 同页重复不允许新签发的批次落地;回一次 Stale,旧批仍只核原批。
+            plan.write_commit = false;
+            plan.learning_blocked = true;
+            plan.settled = true;
+            plan.reason = "重复页携新批";
+            plan.reject_ack = match observed.token {
+                Some(token) => self
+                    .ledger
+                    .borrow_mut()
+                    .reject(token, crate::writeback::WriteExecution::Stale),
+                None => observed.ack,
+            };
+            return plan;
+        }
+        match observed.gate {
+            BatchGate::New | BatchGate::Retry => {
+                plan.token = observed.token;
+            }
+            BatchGate::AlreadyApplied | BatchGate::InFlight => {
+                // 同批次已经写过/正在写:绝不再写第二遍,也不再补证明。
+                plan.write_commit = false;
+                plan.settled = true;
+            }
+            BatchGate::Rejected => {
+                // 范围不一致时正文仍是用户提交,可以上屏但不学习;
+                // 旧实例/旧文档/已判旧的批次则连正文都不写。
+                plan.write_commit = observed.text_safe;
+                plan.learning_blocked = true;
+                plan.reject_ack = observed.ack;
+                plan.settled = true;
+            }
+        }
+        if !plan.write_commit {
+            return plan;
+        }
+        let expected_utf16: u32 = reply
+            .commit_parts
+            .iter()
+            .map(|part| part.utf16_len)
+            .fold(0u32, |acc, len| acc.saturating_add(len));
+        let anchor = WriteAnchor {
+            session: self.session,
+            batch_session: meta.session,
+            incarnation: self.wire_incarnation.get(),
+            batch_incarnation: meta.incarnation,
+            known_incarnation: self.wire_incarnation.get(),
+            focus_epoch: self.wire_focus_epoch.get(),
+            batch_focus_epoch: meta.focus_epoch,
+            context: context.as_raw() as usize,
+            live_context: self
+                .last_context
+                .borrow()
+                .as_ref()
+                .map(|current| current.as_raw() as usize),
+            allow_stale_context,
+            expected_utf16,
+            actual_utf16: commit.encode_utf16().count().try_into().unwrap_or(u32::MAX),
+        };
+        match validate_anchor(&anchor) {
+            AnchorVerdict::Ready => {}
+            AnchorVerdict::RangeMismatch => {
+                // 范围对不上:可以上屏,但绝不学习。
+                plan.learning_blocked = true;
+                plan.settled = true;
+                if let Some(token) = plan.token.take() {
+                    plan.reject_ack = self
+                        .ledger
+                        .borrow_mut()
+                        .reject(token, crate::writeback::WriteExecution::Ambiguous);
+                }
+            }
+            AnchorVerdict::Stale(reason) => {
+                // 旧文档/旧实例:不写正文,回旧证明。
+                plan.write_commit = false;
+                plan.learning_blocked = true;
+                plan.settled = true;
+                plan.reason = reason;
+                if let Some(token) = plan.token.take() {
+                    plan.reject_ack = self
+                        .ledger
+                        .borrow_mut()
+                        .reject(token, crate::writeback::WriteExecution::Stale);
+                }
+            }
+        }
+        plan
     }
 
     /// 领一个同代次内单调递增的采集序号。
@@ -264,7 +687,19 @@ impl TextServiceState {
                 caret_anchor: RefCell::new(Default::default()),
                 caret_delivered: Cell::new(None),
                 ui_snapshot: RefCell::new(crate::ui_element::Snapshot::default()),
-                pending_acks: RefCell::new(Vec::new()),
+                pending_acks: RefCell::new(AckQueue::default()),
+                seal: RefCell::new(PageSeal::default()),
+                ledger: RefCell::new(CommitLedger::new()),
+                consumed_unverified: std::cell::Cell::new(false),
+                wire_incarnation: std::cell::Cell::new(0),
+                wire_focus_epoch: std::cell::Cell::new(0),
+                connection_epoch: Cell::new(1),
+                clock: RefCell::new(None),
+                last_ticket: RefCell::new(None),
+                last_seq: Cell::new(0),
+                privacy: Cell::new(ProbePrivacy::Unknown),
+                uncertain: RefCell::new(UncertainBook::default()),
+                reentry: RefCell::new(crate::writeback::ReentryGate::default()),
             }),
             tap: KeyTap::new(),
             pending: RefCell::new(None),
@@ -310,31 +745,157 @@ impl TextServiceState {
         self.shared.set_fullwidth(reply.fullwidth);
     }
 
+    /// 统一验票:回包必须先过这里,之后才允许改 `Shared`。
+    fn verify_reply_now(&self, reply: &Reply) -> ReplyVerdict {
+        let action = validate_action_table(reply);
+        match self.shared.take_ticket() {
+            Some((ticket, seq)) => {
+                let verdict = self
+                    .shared
+                    .verify_reply(&ticket, seq, &self.client, reply, action);
+                if matches!(verdict, ReplyVerdict::Reject(_)) {
+                    log(&format!(
+                        "回包验票拒绝 seq={seq} reason={} 提交段={}",
+                        verdict.reason(),
+                        crate::logfmt::commit_count(&reply.commits)
+                    ));
+                }
+                verdict
+            }
+            None => ReplyVerdict::Reject(crate::writeback::RejectScope::all("缺少出站票")),
+        }
+    }
+
     /// 记下这个键待应用的应答;OnKeyDown 按虚拟键取回后写进文档。
-    fn remember(&self, context: &ITfContext, reply: Reply, vk: u32, consume_only: bool) {
+    /// 返回 false 表示验票未过,调用方不得消费这个键。
+    fn remember(
+        &self,
+        context: &ITfContext,
+        reply: Reply,
+        vk: u32,
+        consume_only: bool,
+    ) -> bool {
+        let verdict = self.verify_reply_now(&reply);
+        if !verdict.allows_global() {
+            return false;
+        }
         *self.shared.last_context.borrow_mut() = Some(context.clone());
+        // 只消费不改文档的动作(Shift+Space 切全角)没有后续编辑会话,
+        // 在这里就把这一页并进统一封页代,轮询必须把它当重复页。
+        if consume_only {
+            let incarnation = self.shared.note_instance(&reply);
+            let identity = PageIdentity::from_reply(
+                &reply,
+                self.shared.session,
+                incarnation,
+                self.client_id.get(),
+                self.shared.revision.get(),
+            );
+            self.shared.seal.borrow_mut().observe(identity);
+        }
         *self.pending.borrow_mut() = Some(Pending {
             context: context.clone(),
             reply,
             vk,
             consume_only,
         });
+        true
+    }
+
+    /// 首个键回包封页:先统一验票,再改 `Shared`;与轮询 `Sync` 共用封页代。
+    /// 返回验票结论与页代裁决;被拒时绝不推进实例/修订。
+    fn seal_reply(&self, reply: &Reply) -> (ReplyVerdict, PageDecision) {
+        let action = validate_action_table(reply);
+        let Some((ticket, seq)) = self.shared.take_ticket() else {
+            return (
+                ReplyVerdict::Reject(crate::writeback::RejectScope::all("缺少出站票")),
+                PageDecision::Stale,
+            );
+        };
+        let verdict = self
+            .shared
+            .verify_reply(&ticket, seq, &self.client, reply, action);
+        if let ReplyVerdict::Reject(scope) = verdict {
+            log(&format!(
+                "回包未通过统一验票 seq={seq} reason={} 提交段={}",
+                scope.reason,
+                crate::logfmt::commit_count(&reply.commits)
+            ));
+            return (verdict, PageDecision::Stale);
+        }
+        let incarnation = self.shared.note_instance(reply);
+        // 新按键让任何在途的停顿写回失效,也天然开启一个输入代次。
+        self.shared.touch();
+        let identity = PageIdentity::from_reply(
+            reply,
+            self.shared.session,
+            incarnation,
+            self.client_id.get(),
+            self.shared.revision.get(),
+        );
+        let decision = self.shared.seal.borrow_mut().observe(identity);
+        (verdict, decision)
     }
 
     /// 把应答写进文档(异步编辑会话,会话里量光标报给 Server 摆候选窗)。
     fn apply(&self, context: &ITfContext, reply: &Reply, key: Option<u32>) {
-        // 编辑会话之外先发掉上一批写回证明,再排新的写回。
+        // 编辑会话之外先把上一批写回证明搬进有界异步队列(纯内存,不往返)。
         crate::client::flush_commit_acks(&self.shared, &self.client);
-        crate::ui_element::sync(&self.shared, &self.client, reply);
-        // 新按键让任何在途的停顿写回失效。
-        self.shared.touch();
-        self.adopt_mode(reply);
-        // 没有文档改动且当前没有组句(例如纯模式切换):不要再排一个空编辑会话,
-        // 它会与紧接着的组句写回竞争,延迟执行时把新组句结束掉。
-        if reply.commits.is_empty() && reply.preedit.is_empty() && !self.shared.composing() {
-            return;
+        let (verdict, decision) = self.seal_reply(reply);
+        let verdict = verdict.with_page(
+            decision,
+            self.shared.seal.borrow().sealed_batch(),
+        );
+        if verdict.allows_global() {
+            self.adopt_mode(reply);
+        }
+        if decision.applied() && verdict.commits_allowed() {
+            crate::ui_element::sync(&self.shared, &self.client, reply);
+        } else {
+            // 首个键回包也可能落后于已封页;候选不落地,提交另由账本裁定。
+            log(&format!(
+                "键回包未通过封页 code={} 验票={} 提交段={}",
+                decision.reason(),
+                verdict.reason(),
+                crate::logfmt::commit_count(&reply.commits)
+            ));
         }
         let commit: String = reply.commits.concat();
+        let page = if verdict.commits_allowed() {
+            decision
+        } else {
+            PageDecision::Stale
+        };
+        let plan = self
+            .shared
+            .plan_commit(reply, &commit, context, false, page);
+        if !plan.write_commit {
+            log(&format!(
+                "提交未写文档 reason={} 段数={}",
+                plan.reason,
+                crate::logfmt::commit_parts(Some(&commit))
+            ));
+        }
+        let _ = self.shared.queue_ack(plan.reject_ack);
+        if plan.learning_blocked {
+            // 只上屏不学习:范围不一致或旧实例/旧文档。
+            log(&format!("本批提交不学习 reason={}", plan.reason));
+        }
+        // 没有文档改动且当前没有组句(例如纯模式切换):不要再排一个空编辑会话,
+        // 它会与紧接着的组句写回竞争,延迟执行时把新组句结束掉。
+        if commit.is_empty() && reply.preedit.is_empty() && !self.shared.composing() {
+            return;
+        }
+        let write_commit = plan.write_commit && !commit.is_empty();
+        // Stale/Reorder/Duplicate 不得写回内联文本;只有新封页才允许。
+        let preedit = if decision.applied() && verdict.preedit_allowed() {
+            reply.preedit.clone()
+        } else {
+            String::new()
+        };
+        if !write_commit && preedit.is_empty() {
+            return;
+        }
         if let Err(error) = edit::request_update(
             context,
             self.client_id.get(),
@@ -342,13 +903,15 @@ impl TextServiceState {
             self.shared.clone(),
             self.client.clone(),
             edit::Write {
-                commit: (!commit.is_empty()).then_some(commit),
+                commit: write_commit.then_some(commit),
                 parts: reply.commit_parts.clone(),
                 batch: reply.commit_batch,
-                preedit: reply.preedit.clone(),
+                preedit,
                 key,
                 guard: None,
                 allow_stale: false,
+                token: plan.token,
+                ack_settled: plan.settled,
             },
         ) {
             log(&format!("编辑会话请求失败: {error}"));
@@ -358,9 +921,37 @@ impl TextServiceState {
     /// 失焦落定:应答可能在新输入框的按键之后才执行,只上屏、不改新组句。
     fn apply_stale(&self, context: &ITfContext, reply: &Reply) {
         crate::client::flush_commit_acks(&self.shared, &self.client);
-        self.adopt_mode(reply);
+        let (verdict, decision) = self.seal_reply(reply);
+        let verdict = verdict.with_page(
+            decision,
+            self.shared.seal.borrow().sealed_batch(),
+        );
+        if verdict.allows_global() {
+            self.adopt_mode(reply);
+        }
+        if !verdict.commits_allowed() {
+            log(&format!(
+                "失焦落定未通过验票 reason={} 提交段={}",
+                verdict.reason(),
+                crate::logfmt::commit_count(&reply.commits)
+            ));
+            return;
+        }
         let commit = reply.commits.concat();
         if commit.is_empty() {
+            return;
+        }
+        let page = if verdict.commits_allowed() {
+            decision
+        } else {
+            PageDecision::Stale
+        };
+        let plan = self
+            .shared
+            .plan_commit(reply, &commit, context, true, page);
+        let _ = self.shared.queue_ack(plan.reject_ack);
+        if !plan.write_commit {
+            log(&format!("失焦落定按旧证据丢弃 reason={}", plan.reason));
             return;
         }
         if let Err(error) = edit::request_update(
@@ -377,6 +968,8 @@ impl TextServiceState {
                 key: None,
                 guard: None,
                 allow_stale: true,
+                token: plan.token,
+                ack_settled: plan.settled,
             },
         ) {
             log(&format!("失焦落定请求失败: {error}"));
@@ -414,8 +1007,53 @@ impl Drop for TextServiceState {
     }
 }
 
+/// 回调类别与预算。首个相关回调据此建立绝对截止。
+fn callback_budget(req: &Request) -> (CallbackKind, u64) {
+    match req {
+        Request::Key { .. } | Request::ToggleFullwidth { .. } | Request::ToggleMode { .. } => {
+            (CallbackKind::Key, crate::writeback::KEY_CALLBACK_BUDGET_MS)
+        }
+        Request::Sync { .. } => (CallbackKind::Sync, crate::writeback::SYNC_CALLBACK_BUDGET_MS),
+        Request::Context { .. } => (
+            CallbackKind::Context,
+            crate::writeback::CONTROL_CALLBACK_BUDGET_MS,
+        ),
+        Request::Focus { .. } => (
+            CallbackKind::Focus,
+            crate::writeback::CONTROL_CALLBACK_BUDGET_MS,
+        ),
+        Request::SetMode { .. }
+        | Request::SetFullwidth { .. }
+        | Request::CompositionTerminated { .. }
+        | Request::Caret { .. } => (
+            CallbackKind::Mode,
+            crate::writeback::CONTROL_CALLBACK_BUDGET_MS,
+        ),
+        _ => (
+            CallbackKind::Control,
+            crate::writeback::CONTROL_CALLBACK_BUDGET_MS,
+        ),
+    }
+}
+
 /// 懒连接 + Hello;语言栏按钮也走这条路,连接状态与会话号只有一份。
+///
+/// 首个相关回调先建立绝对截止,本次请求与同一输入意图内的失焦落定共用它;
+/// 回包带出站票(连接/实例/序号),应用阶段必须先过统一验票再改 `Shared`。
 pub(crate) fn request_with(client: &SharedClient, shared: &Shared, req: Request) -> Option<Reply> {
+    // 每次请求前清掉上一次的「已消费待核实」标记;只有本次失败才重新置位。
+    shared.consumed_unverified.set(false);
+    // 只有真正由本键触发的请求才需要「已消费待核实」保护。
+    let carries_key = matches!(
+        &req,
+        Request::Key { .. }
+            | Request::ToggleFullwidth { .. }
+            | Request::ToggleMode { .. }
+            | Request::SetMode { .. }
+            | Request::SetFullwidth { .. }
+    );
+    let (kind, budget) = callback_budget(&req);
+    let ticket = shared.begin_callback(kind, budget);
     // Hello 的应答带全局中/英状态;先放开连接锁再写 compartment,
     // 因为 SetValue 可能同步回调 OnChange,回调里还要借同一个客户端。
     let hello_chinese = {
@@ -432,6 +1070,8 @@ pub(crate) fn request_with(client: &SharedClient, shared: &Shared, req: Request)
                 // 下一次请求会把旧帧当成自己的回复。
                 if hello.is_some() {
                     *guard = Some(new_client);
+                    // 新连接:连接代递增,旧封页与旧序号一律作废。
+                    shared.note_new_connection();
                 }
                 hello.map(|reply| (reply.chinese, reply.fullwidth))
             } else {
@@ -447,23 +1087,77 @@ pub(crate) fn request_with(client: &SharedClient, shared: &Shared, req: Request)
     }
     let mut guard = client.borrow_mut();
     let connection = guard.as_mut()?;
-    let reply = connection.round_trip(&req);
-    if reply.is_none() {
-        // 断线:丢弃连接,下键重新尝试;已连上过说明 Server 可能刚崩,
-        // 清掉拉起节流,让下一次连接立刻重启它。
-        *guard = None;
-        crate::client::note_disconnect();
+    // 首次连接/重连可能发生在本次请求内:票据必须带新的连接代。
+    let mut ticket = ticket;
+    ticket.connection = shared.connection_epoch.get();
+    let remaining = ticket.remaining_ms(crate::client::now_ms()).max(1);
+    let deadline = Instant::now() + Duration::from_millis(remaining);
+    // 键/模式/焦点请求都在编辑锁之外;ACK 已由 R18I 后台泵独立发送。
+    match connection.request_until(&req, deadline) {
+        crate::client::Outcome::Reply { seq, reply } => {
+            shared.note_ticket(ticket, seq);
+            Some(reply)
+        }
+        crate::client::Outcome::NotSubmitted => {
+            // 明确未提交:绝不阻断本地透传,连接保留。
+            None
+        }
+        crate::client::Outcome::Uncertain { seq } => {
+            // 已越过提交边界但拿不到完整应答:吃掉该键,按原 seq 留待核实。
+            *guard = None;
+            crate::client::note_disconnect();
+            shared.note_uncertain(seq, kind);
+            if carries_key {
+                log("按键已写出但应答未核实:吃掉该键,禁止本地重打");
+            }
+            None
+        }
     }
-    reply
 }
 
 /// 用最近一次按键的上下文写回应答(语言栏、系统模式切换走这条路)。
+///
+/// 回包先验连接/实例/序号/意图/页代/动作全表/隐私/焦点代,通过后才改
+/// `Shared`;Stale/Reorder 同时拒 UI、preedit 与同批新提交。
 pub(crate) fn apply_reply(shared: &Rc<Shared>, client: &SharedClient, reply: &Reply) {
     crate::client::flush_commit_acks(shared, client);
-    crate::ui_element::sync(shared, client, reply);
-    shared.touch();
-    shared.set_chinese(reply.chinese);
-    shared.set_fullwidth(reply.fullwidth);
+    let action = validate_action_table(reply);
+    let (verdict, decision) = match shared.take_ticket() {
+        Some((ticket, seq)) => {
+            let verdict = shared.verify_reply(&ticket, seq, client, reply, action);
+            if let ReplyVerdict::Reject(scope) = verdict {
+                log(&format!(
+                    "模式回包未通过验票 seq={seq} reason={} 提交段={}",
+                    scope.reason,
+                    crate::logfmt::commit_count(&reply.commits)
+                ));
+                (verdict, PageDecision::Stale)
+            } else {
+                let incarnation = shared.note_instance(reply);
+                shared.touch();
+                let decision = shared.seal.borrow_mut().observe(PageIdentity::from_reply(
+                    reply,
+                    shared.session,
+                    incarnation,
+                    shared.tid.get(),
+                    shared.revision.get(),
+                ));
+                (verdict, decision)
+            }
+        }
+        None => (
+            ReplyVerdict::Reject(crate::writeback::RejectScope::all("缺少出站票")),
+            PageDecision::Stale,
+        ),
+    };
+    let verdict = verdict.with_page(decision, shared.seal.borrow().sealed_batch());
+    if verdict.allows_global() {
+        shared.set_chinese(reply.chinese);
+        shared.set_fullwidth(reply.fullwidth);
+    }
+    if decision.applied() && verdict.commits_allowed() {
+        crate::ui_element::sync(shared, client, reply);
+    }
     let commit = reply.commits.concat();
     if commit.is_empty() && reply.preedit.is_empty() && !shared.composing() {
         return;
@@ -471,6 +1165,25 @@ pub(crate) fn apply_reply(shared: &Rc<Shared>, client: &SharedClient, reply: &Re
     let Some(context) = shared.last_context.borrow().clone() else {
         return;
     };
+    let page = if verdict.commits_allowed() {
+        decision
+    } else {
+        PageDecision::Stale
+    };
+    let plan = shared.plan_commit(reply, &commit, &context, false, page);
+    let _ = shared.queue_ack(plan.reject_ack);
+    if plan.learning_blocked {
+        log(&format!("模式切换提交不学习 reason={}", plan.reason));
+    }
+    let write_commit = plan.write_commit && !commit.is_empty();
+    let preedit = if decision.applied() && verdict.preedit_allowed() {
+        reply.preedit.clone()
+    } else {
+        String::new()
+    };
+    if !write_commit && preedit.is_empty() {
+        return;
+    }
     if let Err(error) = edit::request_update(
         &context,
         shared.tid.get(),
@@ -478,13 +1191,15 @@ pub(crate) fn apply_reply(shared: &Rc<Shared>, client: &SharedClient, reply: &Re
         shared.clone(),
         Rc::clone(client),
         edit::Write {
-            commit: (!commit.is_empty()).then_some(commit),
+            commit: write_commit.then_some(commit),
             parts: reply.commit_parts.clone(),
             batch: reply.commit_batch,
-            preedit: reply.preedit.clone(),
+            preedit,
             key: None,
             guard: None,
             allow_stale: false,
+            token: plan.token,
+            ack_settled: plan.settled,
         },
     ) {
         log(&format!("模式切换写文档失败: {error}"));
@@ -542,6 +1257,10 @@ impl TextServiceState {
         }
         self.shared.touch();
         self.shared.bump_context_epoch();
+        // 焦点切换:旧文档的未决请求一律计入失败分母,封页与隐私重新开始。
+        self.shared.abandon_uncertain();
+        self.shared.seal.borrow_mut().clear();
+        self.shared.privacy.set(ProbePrivacy::Unknown);
         self.pending.borrow_mut().take();
         // Caps Lock 可能在别的窗口打开/关闭;拿到焦点时让语言栏重新取图标。
         self.shared.refresh_langbar();
@@ -550,8 +1269,23 @@ impl TextServiceState {
             focused,
         }) {
             if focused {
-                self.shared.set_chinese(reply.chinese);
-                self.shared.set_fullwidth(reply.fullwidth);
+                // Focus 应答也走统一验票;只有通过才同步全局模式。
+                let action = validate_action_table(&reply);
+                let verdict = match self.shared.take_ticket() {
+                    Some((ticket, seq)) => self
+                        .shared
+                        .verify_reply(&ticket, seq, &self.client, &reply, action),
+                    None => {
+                        ReplyVerdict::Reject(crate::writeback::RejectScope::all("缺少出站票"))
+                    }
+                };
+                if verdict.allows_global() {
+                    self.shared.note_instance(&reply);
+                    self.shared.set_chinese(reply.chinese);
+                    self.shared.set_fullwidth(reply.fullwidth);
+                } else {
+                    log(&format!("Focus 应答未通过验票 reason={}", verdict.reason()));
+                }
             } else if let Some(context) = self.shared.last_context.borrow().clone() {
                 self.apply_stale(&context, &reply);
             } else {
@@ -687,8 +1421,16 @@ impl TextServiceState {
                         *self.shared.last_context.borrow_mut() = Some(context.clone());
                         self.apply(context, &reply, Some(vk));
                     } else {
-                        self.shared.set_chinese(reply.chinese);
-                        self.shared.set_fullwidth(reply.fullwidth);
+                        let verdict = self.verify_reply_now(&reply);
+                        if verdict.allows_global() {
+                            self.shared.set_chinese(reply.chinese);
+                            self.shared.set_fullwidth(reply.fullwidth);
+                        } else {
+                            log(&format!(
+                                "SetMode 应答未通过验票 reason={}",
+                                verdict.reason()
+                            ));
+                        }
                     }
                 }
                 // 已经是英文时 SetMode 不改变 chinese,但图标要从「英」变成「A」。
@@ -784,10 +1526,18 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
             *state.shared.thread_mgr.borrow_mut() = None;
             state.client_id.set(0);
             if let Some(mut client) = state.client.borrow_mut().take() {
-                let _ = client.round_trip(&Request::Goodbye {
+                // 停用不在编辑锁内:把已入队的写回证明随 Goodbye 一起送出,
+                // 避免连接关闭时把刚完成的提交证明丢掉。
+                let _ = client.round_trip_with_acks(&Request::Goodbye {
                     session: state.shared.session,
                 });
             }
+            let (applied, rejected) = state.shared.ledger.borrow().counters();
+            let (resolved, unresolved, resubmitted, dropped) =
+                state.shared.uncertain.borrow().counters();
+            log(&format!(
+                "停用:提交账本 applied={applied} rejected={rejected} 待核 resolved={resolved} unresolved={unresolved} resubmitted={resubmitted} dropped={dropped}"
+            ));
             log("停用");
             Ok(())
         })

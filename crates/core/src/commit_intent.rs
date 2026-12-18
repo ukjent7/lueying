@@ -30,7 +30,7 @@ use crate::user::{RecentPick, UserDict};
 /// (`MISPICK_SECS`),不新增调参。过期提交在 `acknowledge` 时直接丢弃。
 pub(crate) const PENDING_COMMIT_TTL_SECS: u64 = crate::user::MISPICK_SECS;
 
-/// 学习动作在什么时机生效。
+/// 学习动作在什么时机生效,以及自动证据落在哪一层。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum CommitExecutionMode {
     /// 默认兼容模式:提交即确认、即学习,不等宿主写回证明。
@@ -38,6 +38,45 @@ pub enum CommitExecutionMode {
     Immediate,
     /// 事务确认模式:只有 `acknowledge_commit` 成功后才应用学习增量。
     DeferredAck,
+    /// 生产模式:延迟到宿主写回证明之后学习,并**按来源分层**。
+    ///
+    /// 用户显式动作(点选、回车、英文确认)进入显式手工词库;
+    /// 引擎自动落定/默认首选/分段造词只作为可撤销的自动证据进入内存投影,
+    /// 由 [`EntrySource::Auto`] 标记,永不出现在明文导出里。
+    /// 与 [`Self::DeferredAck`] 的区别只在这里:时机相同,来源不同。
+    DeferredAckExplicitOnly,
+}
+
+/// 学习证据的来源。
+///
+/// 明文导出边界(`user.tsv`)只允许 [`Self::Manual`]:自动证据与来源不明的
+/// 旧档案一律被 [`crate::UserDict::export`] 硬过滤,即使外层调用导出也拿不到
+/// 一个字节的自动学习记录。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum EntrySource {
+    /// 用户显式维护/显式确认的词条。
+    #[default]
+    Manual,
+    /// 引擎自动确认的弱证据:只在内存投影里生效,可撤销、不导出。
+    Auto,
+    /// 来源不明的旧档案:只读隔离,等用户显式迁移。
+    Legacy,
+}
+
+impl EntrySource {
+    /// 是否允许出现在明文导出里。只有显式手工来源可以。
+    pub const fn is_exportable(self) -> bool {
+        matches!(self, Self::Manual)
+    }
+
+    /// 诊断用固定文本;不含任何正文。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Auto => "auto",
+            Self::Legacy => "legacy",
+        }
+    }
 }
 
 /// 一条可延迟执行的学习动作。
@@ -104,7 +143,7 @@ pub struct RecentPickRecord {
 }
 
 impl RecentPickRecord {
-    fn to_pick(&self) -> RecentPick {
+    pub(crate) fn to_pick(&self) -> RecentPick {
         RecentPick {
             word: self.word.clone(),
             display: self.display.clone(),
@@ -315,6 +354,39 @@ pub struct CommitIntent {
 }
 
 impl CommitIntent {
+    /// 这次提交是否来自用户的显式动作(而不是引擎自动落定)。
+    ///
+    /// 同时要求意图证明与候选选择都指向显式动作:自动落定的标点/长度上限/
+    /// 失焦提交即使带着内部选择,也不能冒充用户手工确认。
+    pub fn explicit_evidence(&self) -> bool {
+        self.intent_proof.is_explicit()
+            && self
+                .selection
+                .as_ref()
+                .is_none_or(|selection| selection.explicit)
+    }
+
+    /// 这次提交的学习证据来源。
+    ///
+    /// * [`CommitExecutionMode::DeferredAckExplicitOnly`]:显式动作 → 手工词库,
+    ///   其余 → 可撤销自动证据;
+    /// * 兼容模式(Immediate/DeferredAck):保持旧行为,统一按手工来源处理,
+    ///   让旧调用方与既有回放逐比特一致。
+    pub fn learning_source(&self, mode: CommitExecutionMode) -> EntrySource {
+        match mode {
+            CommitExecutionMode::Immediate | CommitExecutionMode::DeferredAck => {
+                EntrySource::Manual
+            }
+            CommitExecutionMode::DeferredAckExplicitOnly => {
+                if self.explicit_evidence() {
+                    EntrySource::Manual
+                } else {
+                    EntrySource::Auto
+                }
+            }
+        }
+    }
+
     /// 转成事务账本所需的元数据。
     pub fn ledger_spec(&self, prepared_at: u64, expires_at: Option<u64>) -> CommitSpec {
         CommitSpec {
@@ -330,30 +402,34 @@ impl CommitIntent {
 
 /// 按序执行一份学习增量。结果与逐条直接调用旧 `user_learn` 相同。
 pub fn apply_learning_delta(user: &mut UserDict, delta: &LearningDelta) {
+    apply_learning_delta_with_source(user, delta, EntrySource::Manual);
+}
+
+/// 按来源执行一份学习增量。
+///
+/// 执行顺序与 [`apply_learning_delta`] 逐条一致,`source` 只决定这份证据在
+/// 导出边界上的可见性:每执行一条动作后把**执行后的状态**登记进来源账本,
+/// 自动来源因此永远不会出现在明文 `user.tsv` 里;之后任何显式写入推进了
+/// 该词条的计数,账本自动失效,导出恢复。
+///
+/// 这是自动确认事件进入共享词库的唯一入口,`commit_coordinator` /
+/// `commit_intent` / `commit_context` 都走这里,不再直接调用旧 `user_learn`。
+pub fn apply_learning_delta_with_source(
+    user: &mut UserDict,
+    delta: &LearningDelta,
+    source: EntrySource,
+) {
     for action in delta.actions() {
-        match action {
-            LearningAction::Learn { key, word } => user.learn(key, word),
-            LearningAction::LearnFragment { key, word, scope } => {
-                user.learn_fragment_scoped(key, word, *scope);
-            }
-            LearningAction::LearnEnglish { word } => user.learn_english(word),
-            LearningAction::LearnLiteral { key, action } => user.learn_literal(key, action),
-            LearningAction::Skip { key, word } => user.skip(key, word),
-            LearningAction::Mispick { key, word } => user.mispick(key, word),
-            LearningAction::Correction { key, word } => user.correction(key, word),
-            LearningAction::LearnGroups { mask, scope } => {
-                user.learn_groups_scoped(*mask, *scope);
-            }
-            LearningAction::LearnTransitions { previous, words } => {
-                user.learn_transitions(previous.as_deref(), words);
-            }
-            LearningAction::LearnRaw { typed, word, scope } => {
-                user.learn_raw_scoped(typed, word, *scope);
-            }
-            LearningAction::RememberPick { scheme, pick } => {
-                user.remember_pick(scheme, &pick.typed, pick.to_pick());
-            }
+        if source.is_exportable() {
+            // 显式写入让手工证据优先:同一事实的自动/旧档案标记立即失效。
+            user.clear_action_origin(action);
+        } else if !user.origin_admits(action) {
+            // 自动证据进共享词库前必须先能登记来源:账本满额时宁可少学一条,
+            // 也不能留下会被明文导出的无来源记录。
+            continue;
         }
+        user.learn_action(action);
+        user.mark_action_origin(action, source);
     }
 }
 
@@ -629,7 +705,7 @@ impl Engine {
                     self.apply_intent_learning(&intent);
                 }
             }
-            CommitExecutionMode::DeferredAck => {
+            CommitExecutionMode::DeferredAck | CommitExecutionMode::DeferredAckExplicitOnly => {
                 self.unbound_output_commits.push(intent.commit_id);
                 self.pending_commits.push(intent);
             }

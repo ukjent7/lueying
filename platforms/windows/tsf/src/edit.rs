@@ -26,9 +26,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::TextServices::{
     INSERT_TEXT_AT_SELECTION_FLAGS, ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl,
     ITfContext, ITfContextComposition, ITfContextView, ITfEditSession, ITfEditSession_Impl,
-    ITfInsertAtSelection, ITfRange, TF_AE_END, TF_ANCHOR_END, TF_ANCHOR_START, TF_E_DISCONNECTED,
-    TF_ES_READ, TF_ES_READWRITE, TF_IAS_QUERYONLY, TF_SELECTION, TF_SELECTIONSTYLE,
-    TF_SS_TRANSITORY,
+    ITfInsertAtSelection, ITfRange, TF_AE_END, TF_ANCHOR_END, TF_ANCHOR_START, TF_DEFAULT_SELECTION,
+    TF_E_DISCONNECTED, TF_ES_READ, TF_ES_READWRITE, TF_IAS_QUERYONLY, TF_SELECTION,
+    TF_SELECTIONSTYLE, TF_SS_TRANSITORY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GUITHREADINFO, GetAncestor, GetClientRect, GetForegroundWindow, GetGUIThreadInfo,
@@ -43,7 +43,10 @@ use crate::attr;
 use crate::client::Client;
 use crate::log;
 use crate::service::Shared;
-use crate::writeback::WriteExecution;
+use crate::writeback::{
+    AnchorVerdict, Claim, EditCapture, EditLive, PartOrder, WriteAnchor, WriteExecution,
+    validate_anchor, verify_edit,
+};
 use caret::anchor::Cause;
 
 type SharedClient = Rc<RefCell<Option<Client>>>;
@@ -62,6 +65,10 @@ pub(crate) struct Write {
     pub(crate) guard: Option<Guard>,
     /// 失焦落定:允许写回已经切走的旧输入框,只上屏、不再碰新输入框的组句。
     pub(crate) allow_stale: bool,
+    /// 提交账本 token。只有登记为可写时才有,编辑会话据此保证恰一次写入。
+    pub(crate) token: Option<u64>,
+    /// 写前计划已经把这批提交处理完(判旧/在途/已写回):不得再补证明。
+    pub(crate) ack_settled: bool,
 }
 
 /// 停顿轮询写回的过期条件:发出后输入没变,文档里仍是那份内联文本。
@@ -82,6 +89,8 @@ struct UpdateSessionState {
     shared: Rc<Shared>,
     client: SharedClient,
     write: Write,
+    /// 编辑发起时捕获的文档/组句/修订/片段顺序。
+    capture: EditCapture,
 }
 
 impl ITfEditSession_Impl for UpdateSession_Impl {
@@ -90,6 +99,78 @@ impl ITfEditSession_Impl for UpdateSession_Impl {
             // 编辑会话只在内存里记录写回结果;CommitAck 必须离开编辑锁后由
             // 轮询/下一请求统一发送,禁止在这里同步往返 Server。
             let execution = Cell::new(None::<WriteExecution>);
+            // 编辑发起时捕获的文档/组句/修订/片段顺序先重验:锚点、范围、
+            // 完整拼接与顺序任何一项对不上都不写。只有确定零写才允许同批重试。
+            let live = live_edit_facts(&state.shared, &state.context, ec, &state.capture);
+            let verdict = verify_edit(
+                &state.capture,
+                &live,
+                &state.write.parts,
+                state.write.commit.as_deref(),
+            );
+            if verdict.rejected() {
+                log(&format!(
+                    "编辑会话重验拒绝 reason={} commit段={} preedit字={}",
+                    verdict.reason,
+                    crate::logfmt::commit_parts(state.write.commit.as_deref()),
+                    crate::logfmt::preedit_chars(&state.write.preedit)
+                ));
+                if let Some(execution) = verdict.execution {
+                    if state.write.token.is_some() {
+                        reject_token(&state.shared, state.write.token, execution);
+                    } else {
+                        settle_ack(&state.shared, &state.write, Some(execution));
+                    }
+                }
+                return Ok(());
+            }
+            let preedit_text = if verdict.write_preedit {
+                state.write.preedit.clone()
+            } else {
+                String::new()
+            };
+            if state.write.commit.is_none() && preedit_text.is_empty() {
+                // 只落在内联文本,但重验判定不应再写:确定零写,直接收尾。
+                settle_ack(&state.shared, &state.write, Some(WriteExecution::Stale));
+                return Ok(());
+            }
+            // 写前门:同批次已写过/已判旧/已回收的 token 绝不再写第二遍。
+            // 这一裁决在编辑会话内做,TSF 串行化保证两个会话不会同时通过。
+            if let Some(token) = state.write.token {
+                match state.shared.ledger.borrow().claim(token) {
+                    Claim::Ready => {}
+                    Claim::AlreadyApplied => {
+                        log(&format!(
+                            "提交账本跳过重复写回 reason=already-applied 段数={}",
+                            crate::writeback::assigned_count(&state.write.parts)
+                        ));
+                        return Ok(());
+                    }
+                    Claim::Rejected => {
+                        log("提交账本跳过旧批次写回 reason=rejected");
+                        return Ok(());
+                    }
+                    Claim::Unknown => {
+                        log("提交账本 token 已回收,保守跳过写回");
+                        return Ok(());
+                    }
+                }
+                // 权威锚点校验:会话实例代、焦点代、文档锚点、写入范围、批次号。
+                let verdict = anchor_verdict(&state.shared, &state.write, &state.context);
+                match verdict {
+                    AnchorVerdict::Ready => {}
+                    AnchorVerdict::Stale(reason) => {
+                        log(&format!("写回前锚点已失效 reason={reason}"));
+                        reject_token(&state.shared, state.write.token, WriteExecution::Stale);
+                        return Ok(());
+                    }
+                    AnchorVerdict::RangeMismatch => {
+                        // 范围对不上:正文可以照常上屏,但绝不学习。
+                        log("写回范围与片段不一致:只上屏不学习");
+                        reject_token(&state.shared, state.write.token, WriteExecution::Ambiguous);
+                    }
+                }
+            }
             // 同一线程里换输入框后,两个上下文的编辑会话执行顺序没有保证;
             // 旧输入框的写回不能落到新输入框的组句/光标状态上。
             let current = is_write_context(&state.shared, &state.context);
@@ -153,9 +234,13 @@ impl ITfEditSession_Impl for UpdateSession_Impl {
                 }
                 // commit 会结束并清空旧组句;之后即使 preedit 字符串相同,
                 // 也是一份全新的组合,必须算 Edit 而不是布局同步。
-                let preedit_changed = !state.write.preedit.is_empty()
-                    && shared_preedit_differs(&state.shared, &state.write.preedit);
-                let preedit_result = if state.write.preedit.is_empty() {
+                let preedit_changed = !preedit_text.is_empty()
+                    && shared_preedit_differs(&state.shared, &preedit_text);
+                let skip_preedit =
+                    !verdict.write_preedit && state.write.commit.is_some();
+                let preedit_result = if skip_preedit {
+                    Ok(())
+                } else if preedit_text.is_empty() {
                     end_composition(&state.shared, ec)
                 } else {
                     update_preedit(
@@ -164,7 +249,7 @@ impl ITfEditSession_Impl for UpdateSession_Impl {
                         state.session,
                         &state.context,
                         ec,
-                        &state.write.preedit,
+                        &preedit_text,
                     )
                 };
                 if let Err(error) = preedit_result {
@@ -198,7 +283,7 @@ impl ITfEditSession_Impl for UpdateSession_Impl {
                     "编辑会话完成{key} commit段={} 确认段={} preedit字={}",
                     crate::logfmt::commit_parts(state.write.commit.as_deref()),
                     crate::writeback::assigned_count(&state.write.parts),
-                    crate::logfmt::preedit_chars(&state.write.preedit)
+                    crate::logfmt::preedit_chars(&preedit_text)
                 ));
                 Ok(())
             }));
@@ -239,13 +324,176 @@ fn commit_execution(result: &Result<TextCommit>) -> WriteExecution {
     }
 }
 
-/// 把编辑会话的结果收进共享队列;真正的 ACK 在离开编辑锁后发送。
+/// 写回前锚点事实:与纯校验器共用同一份输入,避免生产/测试两套判断。
+fn anchor_verdict(shared: &Shared, write: &Write, context: &ITfContext) -> AnchorVerdict {
+    let Some(meta) = write.batch else {
+        return AnchorVerdict::Ready;
+    };
+    let commit = write.commit.as_deref().unwrap_or("");
+    let expected_utf16 = write
+        .parts
+        .iter()
+        .map(|part| part.utf16_len)
+        .fold(0u32, |acc, len| acc.saturating_add(len));
+    let anchor = WriteAnchor {
+        session: shared.session,
+        batch_session: meta.session,
+        incarnation: shared.wire_incarnation.get(),
+        batch_incarnation: meta.incarnation,
+        known_incarnation: shared.wire_incarnation.get(),
+        focus_epoch: shared.wire_focus_epoch.get(),
+        batch_focus_epoch: meta.focus_epoch,
+        context: context.as_raw() as usize,
+        live_context: shared
+            .last_context
+            .borrow()
+            .as_ref()
+            .map(|current| current.as_raw() as usize),
+        allow_stale_context: write.allow_stale,
+        expected_utf16,
+        actual_utf16: commit.encode_utf16().count().try_into().unwrap_or(u32::MAX),
+    };
+    validate_anchor(&anchor)
+}
+
+/// 编辑发起时捕获:目标文档、组句身份/内联文本、本地修订与片段顺序。
+/// 只读共享状态,不申请编辑锁,不触发任何 I/O。
+fn capture_write(shared: &Shared, write: &Write, context: &ITfContext) -> EditCapture {
+    let composition = shared
+        .composition
+        .borrow()
+        .as_ref()
+        .map(|composition| composition.as_raw() as usize);
+    let composition_context = shared
+        .composition_context
+        .borrow()
+        .as_ref()
+        .map(|context| context.as_raw() as usize);
+    EditCapture {
+        document: context.as_raw() as usize,
+        context_epoch: shared.context_epoch.get(),
+        revision: shared.revision.get(),
+        composition,
+        composition_context,
+        preedit: shared.preedit.borrow().clone(),
+        commit_utf16: write
+            .commit
+            .as_deref()
+            .and_then(|text| u32::try_from(text.encode_utf16().count()).ok())
+            .unwrap_or(0),
+        parts: PartOrder::capture(&write.parts),
+        allow_stale: write.allow_stale,
+    }
+}
+
+/// 会话内重新观察现场。组句正文只读捕获时的长度,不多读宿主文本。
+fn live_edit_facts(
+    shared: &Shared,
+    context: &ITfContext,
+    ec: u32,
+    capture: &EditCapture,
+) -> EditLive {
+    let composition = shared
+        .composition
+        .borrow()
+        .as_ref()
+        .map(|composition| composition.as_raw() as usize);
+    let composition_context = shared
+        .composition_context
+        .borrow()
+        .as_ref()
+        .map(|context| context.as_raw() as usize);
+    let composition_text_ok = if capture.composition.is_some() && composition.is_some() {
+        composition_text_matches(shared, ec, &capture.preedit)
+    } else {
+        None
+    };
+    let selection_empty = if capture.composition.is_none() {
+        selection_empty(context, ec)
+    } else {
+        None
+    };
+    EditLive {
+        document: context.as_raw() as usize,
+        context_epoch: shared.context_epoch.get(),
+        revision: shared.revision.get(),
+        composition,
+        composition_context,
+        composition_text_ok,
+        selection_empty,
+        document_is_current: is_write_context(shared, context),
+    }
+}
+
+/// 组句范围文本是否仍等于捕获时的内联文本。读取失败返回 `None`。
+fn composition_text_matches(shared: &Shared, ec: u32, expected: &str) -> Option<bool> {
+    let composition = shared.composition.borrow().clone()?;
+    let range = unsafe { composition.GetRange().ok()? };
+    let capacity = expected.encode_utf16().count().max(1);
+    let mut buf = vec![0u16; capacity];
+    let mut count = 0u32;
+    unsafe { range.GetText(ec, 0, &mut buf, &mut count).ok()? };
+    let count = (count as usize).min(buf.len());
+    let text = String::from_utf16_lossy(&buf[..count]);
+    Some(text == expected)
+}
+
+/// 插入路径下选区是否仍为空(折叠光标)。读取失败返回 `None`(不写)。
+fn selection_empty(context: &ITfContext, ec: u32) -> Option<bool> {
+    let mut selection = [TF_SELECTION::default()];
+    let mut fetched = 0u32;
+    unsafe {
+        context
+            .GetSelection(ec, TF_DEFAULT_SELECTION, &mut selection, &mut fetched)
+            .ok()?;
+    }
+    if fetched == 0 {
+        return None;
+    }
+    let range = unsafe { ManuallyDrop::take(&mut selection[0].range) }?;
+    unsafe { range.IsEmpty(ec) }
+        .ok()
+        .map(|empty| empty.as_bool())
+}
+
+/// 把 token 判旧并回旧证明。返回是否真的排入了证明。
+fn reject_token(shared: &Shared, token: Option<u64>, execution: WriteExecution) -> bool {
+    let Some(token) = token else {
+        return false;
+    };
+    let ack = shared.ledger.borrow_mut().reject(token, execution);
+    shared.queue_ack(ack)
+}
+
+/// 把编辑会话的结果收进账本;只有编辑会话真正完成写回后才会晋升 `Applied`。
+/// 真正的 ACK 在离开编辑锁后由有界异步队列发送。
 fn settle_ack(shared: &Shared, write: &Write, execution: Option<WriteExecution>) {
     let Some(execution) = execution else {
         return;
     };
-    if let Some(batch) = crate::writeback::ack_batch(write.batch, &write.parts, execution) {
-        shared.pending_acks.borrow_mut().push(batch);
+    if write.ack_settled {
+        return;
+    }
+    // 未写正文时绝不发出 Applied 证明:只有内联文本变化的那次执行没有提交片段。
+    if write.commit.is_none()
+        && execution.text_written()
+        && !write.parts.is_empty()
+    {
+        log("拒绝未写先确认:执行没有提交正文却带片段");
+        return;
+    }
+    if let Some(token) = write.token {
+        let ack = shared.ledger.borrow_mut().complete(token, execution);
+        let _ = shared.queue_ack(ack);
+        return;
+    }
+    // 没有账本 token 的旧路径(v3/v4 无批次身份):保留逐段映射,防止丢证明。
+    if write.batch.is_some() {
+        let _ = shared.queue_ack(crate::writeback::ack_batch(
+            write.batch,
+            &write.parts,
+            execution,
+        ));
     }
 }
 
@@ -258,10 +506,14 @@ pub(crate) fn request_update(
     client: SharedClient,
     write: Write,
 ) -> Result<()> {
-    // 请求本身失败时还没有执行任何物理写入;保留片段身份,交给调用方
-    // 在离开编辑锁后发 ACK。
+    // 请求本身失败时还没有执行任何物理写入;凭证交给账本记成可重试/已取消,
+    // 绝不记成 `Applied`。证明离开编辑锁后由有界异步队列发送。
     let failure_parts = write.parts.clone();
     let failure_batch = write.batch;
+    let failure_token = write.token;
+    let failure_settled = write.ack_settled;
+    // 发起时捕获:目标文档、组句身份/内联文本、本地修订、片段顺序。
+    let capture = capture_write(&shared, &write, context);
     let edit: ITfEditSession = UpdateSession {
         state: ApartmentState::new(UpdateSessionState {
             context: context.clone(),
@@ -269,6 +521,7 @@ pub(crate) fn request_update(
             shared: Rc::clone(&shared),
             client,
             write,
+            capture,
         }),
     }
     .into();
@@ -276,12 +529,26 @@ pub(crate) fn request_update(
         Ok(hr) => match hr.ok() {
             Ok(()) => Ok(()),
             Err(error) => {
-                record_request_failure(&shared, &failure_parts, failure_batch, &error);
+                record_request_failure(
+                    &shared,
+                    failure_token,
+                    failure_settled,
+                    &failure_parts,
+                    failure_batch,
+                    &error,
+                );
                 Err(error)
             }
         },
         Err(error) => {
-            record_request_failure(&shared, &failure_parts, failure_batch, &error);
+            record_request_failure(
+                &shared,
+                failure_token,
+                failure_settled,
+                &failure_parts,
+                failure_batch,
+                &error,
+            );
             Err(error)
         }
     }
@@ -289,17 +556,27 @@ pub(crate) fn request_update(
 
 fn record_request_failure(
     shared: &Shared,
+    token: Option<u64>,
+    settled: bool,
     parts: &[CommitPart],
     batch: Option<CommitBatchMeta>,
     error: &Error,
 ) {
+    if settled {
+        return;
+    }
     let execution = if error.code() == TF_E_DISCONNECTED {
         WriteExecution::Cancelled
     } else {
         WriteExecution::Failed
     };
+    if let Some(token) = token {
+        let ack = shared.ledger.borrow_mut().complete(token, execution);
+        let _ = shared.queue_ack(ack);
+        return;
+    }
     if let Some(batch) = crate::writeback::ack_batch(batch, parts, execution) {
-        shared.pending_acks.borrow_mut().push(batch);
+        let _ = shared.queue_ack(Some(batch));
     }
 }
 

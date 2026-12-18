@@ -5,6 +5,8 @@
 //! | 事实 | 归属 |
 //! |---|---|
 //! | 身份、来源、展示文本 | 本模块 `Candidate` 顶层字段 |
+//! | 池序(加入顺序) | [`PoolOrder`] |
+//! | 精确身份快照(含消费跨度) | [`CandidateIdentity`] |
 //! | 吃掉多少输入、是否整串 | [`InputCoverage`] |
 //! | 怎么读出来的 | [`Reading`] |
 //! | 切词与逐音节区间 | [`Split`] |
@@ -41,6 +43,26 @@ impl CandidateId {
 /// 候选池版本。每次候选集合变化必须换一个版本。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub struct PoolRevision(pub u64);
+
+/// 候选在所属池版本里的加入顺序(池序)。
+///
+/// 与 [`CandidateId`] 同源:取号即定序。单独命名是因为只读账目要按池序排序
+/// 与核对,而 `CandidateId` 回答的是「是哪一条」。池版本之外没有意义;尚未
+/// 入池的候选([`CandidateId::UNASSIGNED`])也没有池序,账目不会记录它们。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, PartialOrd, Ord)]
+pub struct PoolOrder(pub u32);
+
+impl PoolOrder {
+    /// 候选的池序。
+    pub fn of(candidate: &Candidate) -> Self {
+        Self(candidate.id.0)
+    }
+
+    /// 作为切片下标使用。
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
 
 /// 跨语言的最小身份分类。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -398,6 +420,70 @@ impl Candidate {
     }
 }
 
+/// 一条候选的精确身份快照:文本、来源、语言、读法与消费跨度。
+///
+/// 身份按**召回事实**区分,不按文本合并:同一文本吃满输入与只吃前缀是两个
+/// 不同候选,`coverage` 不同即身份不同。逐音节区间仍归 [`Split`],不复制到
+/// 身份里——每个事实只有一个归属。
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct CandidateIdentity {
+    /// 池内身份。
+    pub id: CandidateId,
+    /// 池序(加入顺序)。
+    pub pool_order: PoolOrder,
+    /// 展示文本。
+    pub text: String,
+    /// 召回来源。
+    pub source: Source,
+    /// 语言分类。
+    pub language: Language,
+    /// 消费跨度:吃完哪些输入、还剩多少。
+    pub coverage: InputCoverage,
+    /// 读法类型;读法细节(代价、模糊组)仍在 [`Reading`] 里。
+    pub reading: ReadingKind,
+    /// 读法改动处数(模糊/手误)。
+    pub reading_edits: u16,
+}
+
+impl CandidateIdentity {
+    /// 从池内候选取只读身份快照。
+    pub fn of(candidate: &Candidate) -> Self {
+        Self {
+            id: candidate.id,
+            pool_order: PoolOrder::of(candidate),
+            text: candidate.text.clone(),
+            source: candidate.source,
+            language: candidate.language,
+            coverage: candidate.coverage,
+            reading: candidate.reading.kind,
+            reading_edits: candidate.reading.edits,
+        }
+    }
+
+    /// 消费跨度:`(raw_end, query_end, consumed_units, remaining_raw)`。
+    pub fn consumption_span(&self) -> (usize, usize, usize, usize) {
+        (
+            self.coverage.raw_end,
+            self.coverage.query_end,
+            self.coverage.consumed_units,
+            self.coverage.remaining_raw,
+        )
+    }
+
+    /// 是否与另一身份是同一次召回(文本、来源、语言、读法、消费跨度全同)。
+    ///
+    /// 池内同一 ID 只出现一次,这个方法回答的是「跨池/跨帧的两条记录是不是
+    /// 同一个候选」;文本相同但消费跨度不同一律返回 `false`。
+    pub fn same_occurrence(&self, other: &Self) -> bool {
+        self.text == other.text
+            && self.source == other.source
+            && self.language == other.language
+            && self.coverage == other.coverage
+            && self.reading == other.reading
+            && self.reading_edits == other.reading_edits
+    }
+}
+
 /// 一个候选在当前池版本内的引用。跨版本解析必须失败。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct CandidateRef {
@@ -526,5 +612,42 @@ mod tests {
         let candidate = Candidate::new("你好", Source::Dictionary);
         assert_eq!(candidate.language_evidence, LanguageEvidence::default());
         assert_eq!(candidate.merged_paths, 0);
+    }
+
+    /// 同一文本、不同消费跨度是两个身份;池序与 `CandidateId` 同源。
+    #[test]
+    fn identity_keeps_same_text_with_different_spans_apart() {
+        let mut whole = Candidate::new("好", Source::Dictionary);
+        whole.coverage = InputCoverage::whole(6, 6, 2);
+        let mut prefix = Candidate::new("好", Source::Dictionary);
+        prefix.coverage = InputCoverage {
+            kind: Coverage::Prefix,
+            raw_end: 3,
+            query_end: 3,
+            consumed_units: 1,
+            remaining_raw: 3,
+        };
+        let mut pool = CandidatePool::new(crate::PoolRevision(3));
+        let whole_id = pool.insert(whole).id();
+        let prefix_id = pool.insert(prefix).id();
+
+        let whole_identity = CandidateIdentity::of(pool.get(whole_id).unwrap());
+        let prefix_identity = CandidateIdentity::of(pool.get(prefix_id).unwrap());
+        assert_eq!(whole_identity.text, prefix_identity.text);
+        assert_ne!(whole_identity, prefix_identity, "同文异消费不是同一身份");
+        assert_ne!(
+            whole_identity.consumption_span(),
+            prefix_identity.consumption_span()
+        );
+        assert!(!whole_identity.same_occurrence(&prefix_identity));
+        assert!(
+            whole_identity.same_occurrence(&CandidateIdentity::of(pool.get(whole_id).unwrap()))
+        );
+        assert_eq!(
+            whole_identity.pool_order,
+            PoolOrder::of(pool.get(whole_id).unwrap())
+        );
+        assert_eq!(whole_identity.pool_order.index(), whole_id.index());
+        assert_eq!(prefix_identity.pool_order.index(), prefix_id.index());
     }
 }

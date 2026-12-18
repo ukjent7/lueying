@@ -1133,6 +1133,28 @@ impl PartialEq for HeapHead<'_> {
 
 impl Eq for HeapHead<'_> {}
 
+/// 一次查词桶扫描的覆盖范围(只读诊断用)。
+///
+/// [`Dictionary3::lookup`] 本身不按条数截断候选:桶扫描覆盖到的记录都会被逐条
+/// 复核。这里把「扫了多少条记录」与「有没有上限截断」摊开给诊断方看;生产查询
+/// 路径不读它,也不为它多做任何工作。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScanStats {
+    /// 桶扫描覆盖的记录数。
+    pub scanned: u32,
+    /// 生效的结果上限;0 表示不截断。
+    pub cap: u32,
+    /// 查询达到结果上限,答案可能不完整。
+    pub cap_hit: bool,
+}
+
+impl ScanStats {
+    /// 扫描给出了完整答案。
+    pub fn complete(&self) -> bool {
+        !self.cap_hit
+    }
+}
+
 impl Dictionary3 {
     /// 从二进制字节建立视图。魔数或结构不符返回 None。
     ///
@@ -1738,6 +1760,29 @@ impl Dictionary3 {
     /// 单元素 `Vec`,在每键数百次调用的热路径上是纯开销。
     fn bucket_scan(&self, len: usize, first: Unit<'_>, second: Option<Unit<'_>>) -> Buckets {
         self.v4_scan(len, first, second)
+    }
+
+    /// 只统计 [`Self::lookup`] 会扫过的记录,不构造匹配。
+    ///
+    /// 诊断专用:桶选择与 [`Self::lookup`] 完全同源,因此 `scanned` 就是那次查询
+    /// 会逐条复核的记录数。查询本身没有结果上限,所以 `cap` 恒为 0、`cap_hit` 恒为
+    /// 假;这两个字段留着,是为了让事件里的完整性判断与老格式的访问上限同形。
+    pub fn scan_stats(&self, units: &[Unit<'_>]) -> ScanStats {
+        if units.is_empty() || units.len() > MAX_SYL {
+            return ScanStats::default();
+        }
+        let buckets = self.bucket_scan(units.len(), units[0], units.get(1).copied());
+        let mut scanned = 0u64;
+        for bucket in buckets.iter() {
+            scanned += self
+                .bucket_end(bucket)
+                .saturating_sub(self.bucket_start(bucket)) as u64;
+        }
+        ScanStats {
+            scanned: u32::try_from(scanned).unwrap_or(u32::MAX),
+            cap: 0,
+            cap_hit: false,
+        }
     }
 
     /// 一串单元能读成哪些词,按词频降序。
@@ -2625,6 +2670,30 @@ mod tests {
         assert_eq!(hits[0].freq, 20);
         // 词频总和按输入记录求和(10 + 20),与 PYD2 同口径;不是按去重后的词形算 20。
         assert_eq!(d.total_weight(), 30);
+    }
+
+    #[test]
+    fn scan_stats_reports_the_records_lookup_walks() {
+        let d = dict();
+        let units = [Unit::full("ni"), Unit::full("hao")];
+        let stats = d.scan_stats(&units);
+        assert_eq!(stats.cap, 0, "查词本身没有结果上限");
+        assert!(!stats.cap_hit);
+        assert!(stats.complete());
+        let found = d.lookup(&units);
+        assert!(!found.is_empty());
+        assert!(
+            stats.scanned as usize >= found.len(),
+            "扫过的记录必须覆盖全部命中"
+        );
+        // 超出词长上限的单元串既不查也不截断。
+        let overlong: Vec<Unit<'_>> = (0..=MAX_SYL).map(|_| Unit::full("ni")).collect();
+        assert_eq!(d.scan_stats(&overlong), ScanStats::default());
+        assert!(d.lookup(&overlong).is_empty());
+        // 查不到词的单元串:没有桶,也没有谎报截断。
+        let missing = d.scan_stats(&[Unit::full("zzz")]);
+        assert_eq!(missing.scanned, 0);
+        assert!(missing.complete());
     }
 
     #[test]

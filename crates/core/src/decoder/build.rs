@@ -1,10 +1,134 @@
 //! 解码主循环与候选排序:从 `decoder` 的网格/束状态产出最终候选。
 
 use super::*;
-use crate::trace::{TraceStage, Tracer};
+use crate::trace::{
+    EventKind, EventReason, EventSource, EventStateKey, RootNodeEvent, TraceStage, Tracer,
+};
 
 const FIRST_PAGE: usize = 5;
 const COMPLETION_CAP: usize = 332;
+
+/// 根/节点访问事件的只读参数。只在事件作用域打开时构造。
+pub(super) struct RootNodeSpec<'a> {
+    pub(super) raw_start: usize,
+    pub(super) raw_end: usize,
+    pub(super) word: &'a str,
+    pub(super) syllable: &'a str,
+    pub(super) source: EventSource,
+    pub(super) score: f64,
+    pub(super) visit: u32,
+    pub(super) order: u32,
+    pub(super) cap: u16,
+    pub(super) rank_before_cap: u32,
+    pub(super) rank_after_cap: Option<u32>,
+    pub(super) budget_exhausted_at: Option<u32>,
+    pub(super) kept: bool,
+    pub(super) reject: Option<EventReason>,
+}
+
+/// 22a 零成本硬门:事件作用域是否打开。
+///
+/// 只读一次 `Option`;`begin_frame` 未调用时返回假,下游不构造闭包、不分配。
+#[inline]
+pub(super) fn trace_events_open(trace: &Option<&mut Tracer>) -> bool {
+    trace.as_ref().is_some_and(|tracer| {
+        tracer
+            .event_buffer()
+            .is_some_and(|buffer| !buffer.is_closed())
+    })
+}
+
+/// 记录一条根/节点访问的只读事件。
+///
+/// `lazy_root` 保证闭包只在事件作用域打开时执行;未打开时这里只有一次
+/// `Option` 判断和一次 `wire_stage`,不产生任何分配。
+pub(super) fn record_root_node(trace: &mut Option<&mut Tracer>, spec: &RootNodeSpec<'_>) {
+    let Some(tracer) = trace.as_deref_mut() else {
+        return;
+    };
+    tracer.wire_stage(EventKind::Root);
+    if !tracer
+        .event_buffer()
+        .is_some_and(|buffer| !buffer.is_closed())
+    {
+        return;
+    }
+    tracer.lazy_root(|frame| {
+        let mut key = EventStateKey::new(frame, spec.raw_start, spec.raw_end, spec.syllable);
+        key.consume_end = spec.raw_end;
+        key.word = spec.order;
+        key.source = spec.source;
+        key.variant = u16::try_from(spec.order.saturating_sub(1)).unwrap_or(u16::MAX);
+        key.score_bits = spec.score.to_bits();
+        key.order = spec.visit;
+        let detail = if spec.kept {
+            format!(
+                "word={} kept at visit {} rank {} of the {}-node cap",
+                spec.word, spec.visit, spec.rank_before_cap, spec.cap
+            )
+        } else {
+            match spec.reject {
+                Some(EventReason::NodeCap) => format!(
+                    "word={} rejected by the {}-node cap at rank {} (visit {})",
+                    spec.word, spec.cap, spec.rank_before_cap, spec.visit
+                ),
+                Some(EventReason::EnumerationBudget) => format!(
+                    "word={} rejected: root walker exhausted the 4096 visit budget at visit {}",
+                    spec.word, spec.visit
+                ),
+                _ => format!(
+                    "word={} rejected at rank {} of the {}-node cap",
+                    spec.word, spec.rank_before_cap, spec.cap
+                ),
+            }
+        };
+        RootNodeEvent {
+            key,
+            root: spec.raw_start,
+            end: spec.raw_end,
+            visit: spec.visit,
+            budget_exhausted_at: spec.budget_exhausted_at,
+            cap: Some(spec.cap),
+            rank_before_cap: Some(spec.rank_before_cap),
+            rank_after_cap: spec.rank_after_cap,
+            kept: spec.kept,
+            reject: spec.reject,
+            detail,
+        }
+    });
+}
+
+/// 记录 4096 访问预算耗尽的位置。`visit` 是同一 root 内的 1-based 访问名次。
+pub(super) fn record_root_budget(
+    trace: &mut Option<&mut Tracer>,
+    root: usize,
+    end: usize,
+    visit: u32,
+) {
+    let Some(tracer) = trace.as_deref_mut() else {
+        return;
+    };
+    tracer.wire_stage(EventKind::Root);
+    if !tracer
+        .event_buffer()
+        .is_some_and(|buffer| !buffer.is_closed())
+    {
+        return;
+    }
+    tracer.lazy_root(|frame| RootNodeEvent {
+        key: EventStateKey::new(frame, root, end, ""),
+        root,
+        end,
+        visit,
+        budget_exhausted_at: Some(visit),
+        cap: None,
+        rank_before_cap: None,
+        rank_after_cap: None,
+        kept: false,
+        reject: Some(EventReason::EnumerationBudget),
+        detail: format!("root {root}: 4096 visit budget exhausted at visit {visit}"),
+    });
+}
 
 /// 从开头词节点构造前缀候选;字段口径与整句候选一致,只是 `full` 看是否吃完。
 fn word_candidate(
@@ -184,8 +308,18 @@ pub(crate) fn decode(args: BuildArgs<'_>) -> Built {
     let bound = chart_before
         .reusable_bound(raw, &finish, bounds)
         .min(input_end);
-    let mut reuse = if truncated_before { 0 } else { bound };
+    // 事件作用域打开时整串重建:复用列没有本帧的 `state_id`/父链元数据,根遍历
+    // 也不能跳过。关闭时走 22d 的根级切片。
+    let events_open = trace_events_open(&trace);
+    // 内部列从哪个终点起要看:事件开启与上一轮预算耗尽时从 0 逐列验证(旧串可能
+    // 影响任意前缀的节点),其余情况从最早可能变化的脏根终点起 —— `bound` 之前的
+    // 位置本来就证明没变,不必再比。
+    let mut rebuild_from = if truncated_before || events_open { 0 } else { bound };
     let mut rebuilt_columns = 0usize;
+    if let Some(tracer) = trace.as_deref_mut() {
+        // 根事件入口已接线:本帧没有节点事件时报告是 WiredZero,而不是未接线。
+        tracer.wire_stage(EventKind::Root);
+    }
     // 末列快照:整串、右文、完成性与音节边界全部相同就复用末列与前缀词节点。
     // 追踪开启时仍走完整路径,保证追踪数据不缺失。取出的快照在本轮末尾放回。
     let mut cached_last = None;
@@ -200,13 +334,19 @@ pub(crate) fn decode(args: BuildArgs<'_>) -> Built {
         }
     }
     let cache_hit = cached_last.is_some();
-    let mut reenumerated = false;
+    // 测试与摘要:切片路径下整根跳过、整根重跑、截断重跑的根数。
+    #[cfg(test)]
+    let mut sliced_roots = (0usize, 0usize, 0usize);
+    // 22d:取消「预算耗尽就整图二次重枚举」。根级切片让每一根各自有效,预算耗尽
+    // 只会让被截断的那几根下键整根重跑,不再需要第二遍整图枚举。
+    let mut sliced_rows: Option<Vec<Option<Vec<Arc<Node>>>>> = None;
     let (mut found, truncated) = if cache_hit {
         (Vec::new(), false)
-    } else {
+    } else if events_open {
+        // 事件开启仍全冷:根遍历一步不省,根/节点事件顺序与截断事实完全不变。
         let started = perf::Phase::start();
         let stage = perf::Phase::start();
-        let (mut found, mut truncated) = enumerate(
+        let (found, truncated) = enumerate(
             &mut lexicon,
             user,
             edges,
@@ -214,33 +354,40 @@ pub(crate) fn decode(args: BuildArgs<'_>) -> Built {
             &finish,
             bounds,
             variant,
-            reuse,
+            0,
             &mut charts.chart(variant).roots,
+            trace.as_deref_mut(),
         );
         stage.done_stage(perf::STAGE_WORD_GRAPH_ENUM);
         started.done(perf::ENUMERATE);
-        if truncated && reuse > 0 {
-            // 预算耗尽时整串结果依赖全部词节点:整串重算,与不复用前缀的结果一致。
-            // 第二轮传 `first_end = 0`:`reuse > 0` 不成立,root 跳过整体禁用。
-            reuse = 0;
-            reenumerated = true;
-            let started = perf::Phase::start();
-            let stage = perf::Phase::start();
-            (found, truncated) = enumerate(
-                &mut lexicon,
-                user,
-                edges,
-                raw,
-                &finish,
-                bounds,
-                variant,
-                0,
-                &mut charts.chart(variant).roots,
-            );
-            stage.done_stage(perf::STAGE_WORD_GRAPH_ENUM);
-            started.done(perf::ENUMERATE);
-        }
         (found, truncated)
+    } else {
+        let started = perf::Phase::start();
+        let stage = perf::Phase::start();
+        let sliced = enumerate_sliced(
+            &mut lexicon,
+            user,
+            edges,
+            raw,
+            &finish,
+            bounds,
+            variant,
+            bound,
+            rebuild_from,
+            &mut charts.chart(variant).roots,
+            ROOT_SLICE_BUDGET,
+        );
+        stage.done_stage(perf::STAGE_WORD_GRAPH_ENUM);
+        started.done(perf::ENUMERATE);
+        if !truncated_before {
+            rebuild_from = rebuild_from.min(sliced.dirty_from);
+        }
+        #[cfg(test)]
+        {
+            sliced_roots = (sliced.reused_slices, sliced.dirty_roots, sliced.cut_roots);
+        }
+        sliced_rows = Some(sliced.rows);
+        (Vec::new(), sliced.truncated)
     };
     let language = Language(gram);
     let before = History::new(gram, context, "", None);
@@ -270,21 +417,45 @@ pub(crate) fn decode(args: BuildArgs<'_>) -> Built {
     cand_stage.done_stage(perf::STAGE_CANDIDATE_CONSTRUCTION);
     charts.lexicon_cache = lexicon.into_cache();
     let chart = charts.chart(variant);
+    #[cfg(test)]
+    {
+        chart.sliced_reused_roots += sliced_roots.0 as u64;
+        chart.sliced_ran_roots += sliced_roots.1 as u64;
+        chart.sliced_cut_roots += sliced_roots.2 as u64;
+    }
 
     // Trailing separators carry no syllable. Score the last speaking column
     // as final and never put a right-conditioned column into the cache.
     let n = input_end;
 
-    // 本次整串从 0 重枚举(上次截断或本轮预算耗尽):旧内部列只有逐节点完全相同
-    // 才沿用,只有建列被跳过,枚举、预算与结果都不变。命中末列快照时整份保留。
+    // 22d:内部列按「节点逐项相同 + 源列代际 + 直通代际 + 束宽」复用,否则从首个
+    // 不一致处重建;重建的列换新代际。命中末列快照时整份保留。
     let mut columns = std::mem::take(&mut chart.columns);
     if !cache_hit {
         // 安全上界内的第 0 列只依赖同一变体的上文与 gram,可以直接保留。
         columns.truncate(bound);
     }
     if columns.is_empty() {
-        columns.push(Column::start(context, gram));
+        chart.next_generation += 1;
+        let mut column = Column::start(context, gram);
+        column.generation = chart.next_generation;
+        columns.push(column);
     }
+    if events_open {
+        // 0 号列是本帧所有父链的根:重发初始事件;其余列在下面逐列重建,
+        // 先清掉可能来自上一帧/上一按键的身份元数据。
+        super::emit_initial_column(&mut columns[0], &mut trace);
+        for column in columns.iter_mut().skip(1) {
+            column.origins.clear();
+            column.state_ids.clear();
+        }
+    }
+    // 本轮原样沿用的列数:安全上界内没重看的列(不含重建/验证的部分)。
+    let kept_columns = if cache_hit {
+        bound
+    } else {
+        rebuild_from.min(columns.len())
+    };
     let input = Input {
         raw,
         context,
@@ -294,24 +465,50 @@ pub(crate) fn decode(args: BuildArgs<'_>) -> Built {
         right_plan: language::RightPlan::new(right, gram.and_then(Gram::conditional)),
     };
     let mut verified = 0usize;
-    for (end, slot) in found.iter_mut().enumerate().take(n).skip(reuse.max(1)) {
-        let started = perf::Phase::start();
-        let stage = perf::Phase::start();
-        let nodes = cap_nodes(std::mem::take(slot), false, NODE_CAP, end, &mut trace);
-        started.done(perf::CAP_NODES);
-        stage.done_stage(perf::STAGE_WORD_GRAPH_ENUM);
-        // `cap_nodes` 与 trace 都只做一次:比对用的就是照常截断后的新节点。
-        if end < columns.len() && same_nodes(&nodes, &columns[end].nodes) {
-            verified += 1;
-            continue;
+    if !cache_hit {
+        for end in rebuild_from.max(1)..n {
+            let started = perf::Phase::start();
+            let stage = perf::Phase::start();
+            // 切片路径的节点已经按根做过两级 cap;全冷路径照旧在这里截断一次
+            // (trace 事件顺序不变)。
+            let nodes = match sliced_rows.as_mut() {
+                Some(rows) => rows[end].take().unwrap_or_default(),
+                None => {
+                    cap_nodes(std::mem::take(&mut found[end]), false, NODE_CAP, end, &mut trace)
+                }
+            };
+            started.done(perf::CAP_NODES);
+            stage.done_stage(perf::STAGE_WORD_GRAPH_ENUM);
+            let stamp = ColumnStamp::of(end, &nodes, &columns, raw, BEAM);
+            // 四项全部相同才沿用:节点逐项相同(切片复用时是同一批 Arc)、源列代际、
+            // 隔音符直通代际、束宽。
+            if end < columns.len()
+                && columns[end].stamp == stamp
+                && same_nodes(&nodes, &columns[end].nodes)
+            {
+                verified += 1;
+                continue;
+            }
+            // 首个不一致(或超出安全上界):该列及其后不再有旧列可比,用新节点重建,
+            // 并给它一个全新的代际。
+            columns.truncate(end);
+            let mut column = build_column_traced(
+                end,
+                nodes,
+                &columns,
+                &input,
+                BEAM,
+                false,
+                &mut scratch,
+                &mut trace,
+            );
+            rebuilt_columns += 1;
+            chart.next_generation += 1;
+            column.generation = chart.next_generation;
+            columns.push(column);
         }
-        // 首个不一致(或超出安全上界):该列及其后不再有旧列可比,用新节点重建。
-        columns.truncate(end);
-        let column = build_column(end, nodes, &columns, &input, BEAM, false, &mut scratch);
-        rebuilt_columns += 1;
-        columns.push(column);
     }
-    let reused_columns = reuse + verified;
+    let reused_columns = kept_columns + verified;
     // 前缀列命中/未命中按最终实际复用计:本轮重枚举作废的初始 `reuse` 不计入。
     perf::count(
         if reused_columns > 0 {
@@ -326,19 +523,26 @@ pub(crate) fn decode(args: BuildArgs<'_>) -> Built {
         (snapshot.column, Some(snapshot.prefix_words))
     } else {
         let stage = perf::Phase::start();
-        let last_nodes = cap_nodes(std::mem::take(&mut found[n]), true, NODE_CAP, n, &mut trace);
+        // 末列每次重算,只有完全同键的末列快照才跳得过它。
+        let last_nodes = match sliced_rows.as_mut() {
+            Some(rows) => rows[n].take().unwrap_or_default(),
+            None => cap_nodes(std::mem::take(&mut found[n]), true, NODE_CAP, n, &mut trace),
+        };
         started.done(perf::CAP_NODES);
         stage.done_stage(perf::STAGE_WORD_GRAPH_ENUM);
-        let column = build_column(
+        let mut column = build_column_traced(
             n,
             last_nodes,
             &columns,
             &input,
-            BEAM_LAST,
+            FINAL_BEAM_WIDTH,
             true,
             &mut scratch,
+            &mut trace,
         );
         rebuilt_columns += 1;
+        chart.next_generation += 1;
+        column.generation = chart.next_generation;
         (column, None)
     };
     if let Some(t) = trace.as_mut() {
@@ -662,7 +866,7 @@ pub(crate) fn decode(args: BuildArgs<'_>) -> Built {
     chart.finish = finish;
     chart.bounds = bounds.clone();
     chart.truncated = truncated;
-    chart.valid_columns = if cache_hit { reuse } else { columns.len() };
+    chart.valid_columns = if cache_hit { bound } else { columns.len() };
     #[cfg(test)]
     {
         chart.verified_columns += verified as u64;
@@ -673,7 +877,7 @@ pub(crate) fn decode(args: BuildArgs<'_>) -> Built {
     perf::work_decode(
         reused_columns,
         rebuilt_columns,
-        reenumerated,
+        false,
         cache_hit,
         input_end > 0 && !cache_hit,
     );

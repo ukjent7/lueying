@@ -74,6 +74,7 @@ use lueying_dict::Dictionary;
 pub use lueying_dict::Fuzzy;
 use lueying_dict::gram::Gram;
 
+pub use channel::edge_events;
 pub use commit_intent::{
     CommitExecutionMode, CommitIntent, CommitSummary, LearningAction, LearningDelta,
     RecentPickRecord, apply_learning_delta,
@@ -96,7 +97,13 @@ pub use state::{
     ContextUpdate, ContextUpdateMode, LearningMode, MemoryAccess, MemoryPolicyInput, PrivacyMode,
     PrivacyState,
 };
-pub use trace::{LossReason, TraceStage};
+pub use trace::{
+    ChannelLookupEvent, ChannelUnit, ColumnBeamEvent, EVENT_LIMIT, EVENT_PAYLOAD_LIMIT,
+    EventAccess, EventAction, EventActionDetail, EventBuffer, EventIntegrity, EventKind,
+    EventReason, EventSink, EventSource, EventStage, EventStateKey, EventSummary, EventValue,
+    GainBreakdown, LookupSpec, LossReason, MaterializePublishEvent, PlanSlot, ReadEvent,
+    RootNodeEvent, StageCompletion, StageWiring, TraceStage,
+};
 pub use types::{Action, CivilTime, Composition, Config, Event, Key, Mode, NextWord, Script};
 pub use user::UserDict;
 #[cfg(any(test, feature = "sim-clock"))]

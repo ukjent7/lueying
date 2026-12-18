@@ -1,6 +1,7 @@
 //! TSF DLL 与 Server 进程间的协议。传输为命名管道上的长度前缀 postcard 帧
 //! (4 字节小端长度 + 编码体,请求-应答串行);帧上限与坏对端防护见 [`MAX_FRAME`]。
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,12 @@ pub mod v4;
 pub mod version;
 
 /// 当前协议版本。管道名与上下文元信息都带版本号。
+///
+/// v6 是独立线协议,不改这个常量,也不改 v5 的管道名与结构;
+/// 见 [`V6_PROTOCOL_VERSION`]、[`PIPE_NAME_V6`] 与 [`V6Request`]。
 pub const PROTOCOL_VERSION: u32 = 5;
+/// 独立 v6 线协议版本号。只有显式使用 v6 入口的调用方才会看到它。
+pub const V6_PROTOCOL_VERSION: u32 = 6;
 /// 过渡期兼容的 v4 协议版本。
 pub const V4_PROTOCOL_VERSION: u32 = 4;
 /// 过渡期兼容的 v3 协议版本。
@@ -26,6 +32,8 @@ pub const PIPE_NAME: &str = r"\\.\pipe\lueying-v5";
 pub const PIPE_NAME_V4: &str = r"\\.\pipe\lueying-v4";
 /// v3 兼容监听器使用的旧管道名。新 DLL 只连 v5,不会把 v5 数据写进这里。
 pub const PIPE_NAME_V3: &str = r"\\.\pipe\lueying-v3";
+/// 独立 v6 管道名。v5 与 v6 的帧结构完全不同,不共享监听器。
+pub const PIPE_NAME_V6: &str = r"\\.\pipe\lueying-v6";
 
 /// 带每用户、每会话后缀的 v5 管道名:用户名哈希 + 登录会话号入名。
 ///
@@ -67,6 +75,11 @@ pub fn pipe_name_for_suffix(suffix: &str) -> String {
     pipe_name_for(base_with_suffix(PIPE_NAME, suffix))
 }
 
+/// v6 独立监听器的管道名。后缀规则与 v5 完全一致。
+pub fn pipe_name_v6() -> String {
+    pipe_name_with(PIPE_NAME_V6)
+}
+
 /// 显式给出测试后缀的 v4 管道名。
 pub fn pipe_name_v4_for_suffix(suffix: &str) -> String {
     pipe_name_for(base_with_suffix(PIPE_NAME_V4, suffix))
@@ -75,6 +88,11 @@ pub fn pipe_name_v4_for_suffix(suffix: &str) -> String {
 /// 显式给出测试后缀的 v3 管道名。
 pub fn pipe_name_v3_for_suffix(suffix: &str) -> String {
     pipe_name_for(base_with_suffix(PIPE_NAME_V3, suffix))
+}
+
+/// 显式给出测试后缀的 v6 管道名。
+pub fn pipe_name_v6_for_suffix(suffix: &str) -> String {
+    pipe_name_for(base_with_suffix(PIPE_NAME_V6, suffix))
 }
 
 fn base_with_suffix(base: &str, suffix: &str) -> String {
@@ -408,6 +426,1662 @@ impl ContextPayload {
     }
 }
 
+/// 一条连接/会话被服务端授予的能力位。
+///
+/// 基础输入与个人读写、管理是**彼此独立**的授权:低完整性宿主、
+/// AppContainer 与旧协议客户端只能拿到 [`Self::BASIC_INPUT`],不能借
+/// 「能打字」推出「能读写个人证据」或「能管理」。[`Self::MANAGE`] 只在
+/// 连接身份、映像名与安装目录都通过校验后由服务端单独加上,不由版本协商
+/// 自动授予。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct CapabilitySet {
+    bits: u32,
+}
+
+impl CapabilitySet {
+    /// 空集。默认值就是空集,fail-closed。
+    pub const NONE: Self = Self { bits: 0 };
+    /// 安全基础打字:按键、组合、光标与中性应答。
+    pub const BASIC_INPUT: Self = Self { bits: 1 << 0 };
+    /// 读取个人证据:宿主正文、个人词库与长期记忆快照。
+    pub const PERSONAL_READ: Self = Self { bits: 1 << 1 };
+    /// 写入个人证据:学习、候选确认与长期记忆入队。
+    pub const PERSONAL_WRITE: Self = Self { bits: 1 << 2 };
+    /// 改配置、词库与服务生命周期。
+    pub const MANAGE: Self = Self { bits: 1 << 3 };
+    /// 服务进程内部(UI 线程、单测)的完全信任位。**不发给管道对端**。
+    pub const SERVER_INTERNAL: Self = Self {
+        bits: Self::BASIC_INPUT.bits
+            | Self::PERSONAL_READ.bits
+            | Self::PERSONAL_WRITE.bits
+            | Self::MANAGE.bits,
+    };
+
+    /// 原始位;serde 与诊断用。
+    pub const fn bits(self) -> u32 {
+        self.bits
+    }
+
+    /// 从原始位构造;未定义的位一律拒绝,不能悄悄降成已知子集。
+    pub const fn from_bits(bits: u32) -> Option<Self> {
+        if bits & !Self::SERVER_INTERNAL.bits == 0 {
+            Some(Self { bits })
+        } else {
+            None
+        }
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.bits == 0
+    }
+
+    /// `self` 是否包含 `required` 的全部位。
+    pub const fn contains(self, required: Self) -> bool {
+        self.bits & required.bits == required.bits
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self {
+            bits: self.bits | other.bits,
+        }
+    }
+
+    pub const fn intersection(self, other: Self) -> Self {
+        Self {
+            bits: self.bits & other.bits,
+        }
+    }
+
+    pub const fn without(self, other: Self) -> Self {
+        Self {
+            bits: self.bits & !other.bits,
+        }
+    }
+
+    pub const fn intersects(self, other: Self) -> bool {
+        self.bits & other.bits != 0
+    }
+}
+
+/// 服务端签发的连接/会话票据。
+///
+/// 票据只由服务端在已验证的连接上签发并保存在会话里;客户端报文不携带它,
+/// 因此不存在客户端自签、升级能力位的入口。所有字段都是单调代次或当前
+/// 请求/页面身份:旧代、旧连接、旧隐私代次与旧动作版本不能借票据复活。
+///
+/// 旧协议版本(v3/v4)协商时 [`ConnectionTicket::issued_for_wire`] 会把
+/// 能力位压到 [`CapabilitySet::BASIC_INPUT`],不授予学习与管理权限。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct ConnectionTicket {
+    /// 会话号。
+    pub session_id: u64,
+    /// 会话实例代次;重连换新号后旧票据立即失效。
+    pub instance_gen: u64,
+    /// 会话内单调请求序号;重放或跨代续用会失败。
+    pub request_seq: u64,
+    /// 当前候选页号(仅作身份记录;翻页允许回退)。
+    pub page_id: u64,
+    /// 动作/发布版本;必须单调不退。
+    pub action_version: u64,
+    /// 隐私代次;必须单调不退。
+    pub privacy_gen: u64,
+    /// 本次连接实际获授的能力位。
+    pub capability_mask: CapabilitySet,
+}
+
+/// 票据校验失败原因;每一种都对应一个 fail-closed 分支。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum TicketRejection {
+    /// 票据从未签发(会话号或实例代次为 0)。
+    Unissued,
+    /// 会话号不一致。
+    SessionMismatch,
+    /// 实例代次不一致:旧连接/重连前的票据。
+    InstanceMismatch,
+    /// 请求序号不是上一条的严格后继:重放、跳号或跨代合并。
+    RequestSequence,
+    /// 动作版本回退:旧页不得借旧票据落动作。
+    ActionVersionStale,
+    /// 隐私代次回退。
+    PrivacyGenerationStale,
+    /// 实时能力位超出已签发票据:存在提权。
+    CapabilityEscalation,
+    /// 本次请求所需能力不在实时能力位里。
+    CapabilityMissing,
+}
+
+impl TicketRejection {
+    /// 写日志用人话;不携带任何正文。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unissued => "票据未签发",
+            Self::SessionMismatch => "会话号不一致",
+            Self::InstanceMismatch => "实例代次不一致",
+            Self::RequestSequence => "请求序号不连续",
+            Self::ActionVersionStale => "动作版本回退",
+            Self::PrivacyGenerationStale => "隐私代次回退",
+            Self::CapabilityEscalation => "能力位提权",
+            Self::CapabilityMissing => "所需能力未授权",
+        }
+    }
+}
+
+impl ConnectionTicket {
+    /// 服务端在会话建立时签发一张空序号、空动作版本的票据。
+    pub const fn issue(session_id: u64, instance_gen: u64, capability_mask: CapabilitySet) -> Self {
+        Self {
+            session_id,
+            instance_gen,
+            request_seq: 0,
+            page_id: 0,
+            action_version: 0,
+            privacy_gen: 0,
+            capability_mask,
+        }
+    }
+
+    /// 按线上版本签发:旧协议自动降为仅基础输入。
+    pub fn issued_for_wire(
+        wire_version: u32,
+        session_id: u64,
+        instance_gen: u64,
+        granted: CapabilitySet,
+    ) -> Self {
+        let capability_mask = granted.intersection(version::capability_ceiling(wire_version));
+        Self::issue(session_id, instance_gen, capability_mask)
+    }
+
+    pub const fn is_issued(self) -> bool {
+        self.session_id != 0 && self.instance_gen != 0
+    }
+
+    pub const fn allows(self, required: CapabilitySet) -> bool {
+        self.capability_mask.contains(required)
+    }
+
+    /// 下一条请求的候选票据(尚未提交)。
+    pub const fn next_request(self) -> Self {
+        Self {
+            request_seq: self.request_seq.wrapping_add(1),
+            ..self
+        }
+    }
+
+    pub const fn with_page(mut self, page_id: u64) -> Self {
+        self.page_id = page_id;
+        self
+    }
+
+    pub const fn with_action_version(mut self, action_version: u64) -> Self {
+        self.action_version = action_version;
+        self
+    }
+
+    pub const fn with_privacy_generation(mut self, privacy_gen: u64) -> Self {
+        self.privacy_gen = privacy_gen;
+        self
+    }
+
+    pub const fn with_capabilities(mut self, capability_mask: CapabilitySet) -> Self {
+        self.capability_mask = capability_mask;
+        self
+    }
+
+    /// 校验 `live` 是否是本票据的合法下一跳。
+    ///
+    /// `self` 是会话上次成功受理后保存的票据,`live` 是按当前会话事实构造的
+    /// 候选票据。只有全部单调量、实例与会话身份、能力上限都通过才返回
+    /// `Ok`;调用方在 `Ok` 之后才把 `self` 替换成 `live`。
+    pub fn validate(&self, live: &Self, required: CapabilitySet) -> Result<(), TicketRejection> {
+        if !self.is_issued() || !live.is_issued() {
+            return Err(TicketRejection::Unissued);
+        }
+        if self.session_id != live.session_id {
+            return Err(TicketRejection::SessionMismatch);
+        }
+        if self.instance_gen != live.instance_gen {
+            return Err(TicketRejection::InstanceMismatch);
+        }
+        if live.request_seq != self.request_seq.wrapping_add(1) {
+            return Err(TicketRejection::RequestSequence);
+        }
+        if live.action_version < self.action_version {
+            return Err(TicketRejection::ActionVersionStale);
+        }
+        if live.privacy_gen < self.privacy_gen {
+            return Err(TicketRejection::PrivacyGenerationStale);
+        }
+        // 实时能力只允许收缩,不能借新一次求值放大。
+        if !self.capability_mask.contains(live.capability_mask) {
+            return Err(TicketRejection::CapabilityEscalation);
+        }
+        if !live.capability_mask.contains(required) {
+            return Err(TicketRejection::CapabilityMissing);
+        }
+        Ok(())
+    }
+}
+
+/// v6 应答结果码。
+///
+/// 解码时的默认值是 [`V6Status::Unresolved`],不是 `Accepted`;缺少新票或
+/// 原 Reply 的连接级应答也会被 [`V6Reply::effective_status`] 降为
+/// `Unresolved`,调用方不能把「字段缺失」当成成功。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum V6Status {
+    /// 请求已按 v6 票据与前驱顺序受理。
+    Accepted,
+    /// 能力、版本、意图或证明不匹配。
+    Denied,
+    /// 旧连接、旧实例、旧页或过期核实窗口。
+    Stale,
+    /// 重复的请求序号或重复确认的批次。
+    Duplicate,
+    /// 元数据/动作/批次在原服务端表里找不到。
+    #[default]
+    Unresolved,
+}
+
+impl V6Status {
+    const WIRE_ACCEPTED: u8 = 0xD1;
+    const WIRE_DENIED: u8 = 0xD2;
+    const WIRE_STALE: u8 = 0xD3;
+    const WIRE_DUPLICATE: u8 = 0xD4;
+    const WIRE_UNRESOLVED: u8 = 0xD5;
+
+    pub const fn wire_tag(self) -> u8 {
+        match self {
+            Self::Accepted => Self::WIRE_ACCEPTED,
+            Self::Denied => Self::WIRE_DENIED,
+            Self::Stale => Self::WIRE_STALE,
+            Self::Duplicate => Self::WIRE_DUPLICATE,
+            Self::Unresolved => Self::WIRE_UNRESOLVED,
+        }
+    }
+
+    pub const fn from_wire_tag(tag: u8) -> Option<Self> {
+        match tag {
+            Self::WIRE_ACCEPTED => Some(Self::Accepted),
+            Self::WIRE_DENIED => Some(Self::Denied),
+            Self::WIRE_STALE => Some(Self::Stale),
+            Self::WIRE_DUPLICATE => Some(Self::Duplicate),
+            Self::WIRE_UNRESOLVED => Some(Self::Unresolved),
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for V6Status {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u8(self.wire_tag())
+    }
+}
+
+impl<'de> Deserialize<'de> for V6Status {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let tag = u8::deserialize(deserializer)?;
+        Self::from_wire_tag(tag)
+            .ok_or_else(|| <D::Error as serde::de::Error>::custom("未知的 v6 结果码"))
+    }
+}
+
+/// v6 动作种类。序号固定,新种类只能追加。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum V6ActionKind {
+    /// 上屏提交片段。
+    Commit,
+    /// 候选点选。
+    Pick,
+    /// 候选置顶。
+    Pin,
+    /// 候选降权。
+    Demote,
+    /// 翻页/滚轮翻页。
+    Page,
+    /// 高亮移动。
+    Navigate,
+    /// 原样落定。
+    Finalize,
+    /// 其他会话控制动作。
+    Other,
+}
+
+/// 动作消耗/计量单位。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum V6ConsumeUnit {
+    /// UTF-8 字节。
+    Byte,
+    /// UTF-16 码元。
+    Utf16,
+    /// Unicode 标量。
+    Scalar,
+    /// 字素簇(宿主显示单位)。
+    Grapheme,
+}
+
+/// 服务端保留的动作表条目。
+///
+/// 服务端保存整张同页表,`resolve` 逐字段比较并把字节范围回查原文;
+/// 不以哈希代替正文比较。
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct ActionId {
+    /// 本页显示顺序中的 0 基序号。
+    pub page_ordinal: u32,
+    /// 动作种类。
+    pub kind: V6ActionKind,
+    /// 原始字节起点(闭)。
+    pub byte_start: u64,
+    /// 原始字节终点(开)。
+    pub byte_end: u64,
+    /// 消耗/计量单位。
+    pub unit: V6ConsumeUnit,
+    /// 动作之后剩余量。
+    pub remaining: u32,
+    /// 精确文本;不允许用哈希替代。
+    pub text: String,
+}
+
+impl ActionId {
+    /// 从原始字节构造并核对范围与精确文本。
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_source(
+        page_ordinal: u32,
+        kind: V6ActionKind,
+        source: &[u8],
+        byte_start: usize,
+        byte_end: usize,
+        unit: V6ConsumeUnit,
+        remaining: u32,
+        text: impl Into<String>,
+    ) -> Result<Self, V6Rejection> {
+        let text = text.into();
+        if byte_end < byte_start || byte_end > source.len() {
+            return Err(V6Rejection::ActionOverflow);
+        }
+        if source.get(byte_start..byte_end) != Some(text.as_bytes()) {
+            return Err(V6Rejection::ActionMismatch);
+        }
+        Ok(Self {
+            page_ordinal,
+            kind,
+            byte_start: u64::try_from(byte_start).map_err(|_| V6Rejection::ActionOverflow)?,
+            byte_end: u64::try_from(byte_end).map_err(|_| V6Rejection::ActionOverflow)?,
+            unit,
+            remaining,
+            text,
+        })
+    }
+
+    /// 在原文里复核这条动作的字节范围与精确文本。
+    pub fn validate_against(&self, source: &[u8]) -> Result<(), V6Rejection> {
+        let start = usize::try_from(self.byte_start).map_err(|_| V6Rejection::ActionOverflow)?;
+        let end = usize::try_from(self.byte_end).map_err(|_| V6Rejection::ActionOverflow)?;
+        if end < start || end > source.len() {
+            return Err(V6Rejection::ActionOverflow);
+        }
+        if source.get(start..end) != Some(self.text.as_bytes()) {
+            return Err(V6Rejection::ActionMismatch);
+        }
+        Ok(())
+    }
+}
+
+/// 同一页的完整动作表。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct V6PageTable {
+    page_id: u64,
+    generation: u64,
+    source: Vec<u8>,
+    actions: Vec<ActionId>,
+}
+
+impl V6PageTable {
+    /// 从原 Reply 的规范编码建立完整动作表。
+    ///
+    /// 候选文本按显示顺序在前,提交片段在后;每条都记录原始字节范围与
+    /// 精确文本。编码超限或文本不在原文里会失败,不会发布半张表。
+    pub fn build(page_id: u64, generation: u64, reply: &Reply) -> Result<Self, V6Rejection> {
+        let frame = encode(reply).map_err(|_| V6Rejection::PageTooLarge)?;
+        let source = frame.get(4..).ok_or(V6Rejection::MissingMetadata)?.to_vec();
+        let mut actions = Vec::new();
+        let mut next_ordinal = 0u32;
+        for text in &reply.candidates {
+            let start = find_text(&source, text.as_bytes()).ok_or(V6Rejection::MissingAction)?;
+            let end = start
+                .checked_add(text.len())
+                .ok_or(V6Rejection::ActionOverflow)?;
+            let remaining = u32::try_from(text.encode_utf16().count())
+                .map_err(|_| V6Rejection::ActionOverflow)?;
+            actions.push(ActionId::from_source(
+                next_ordinal,
+                V6ActionKind::Pick,
+                &source,
+                start,
+                end,
+                V6ConsumeUnit::Utf16,
+                remaining,
+                text.clone(),
+            )?);
+            next_ordinal = next_ordinal
+                .checked_add(1)
+                .ok_or(V6Rejection::ActionOverflow)?;
+        }
+        for part in &reply.commit_parts {
+            let start =
+                find_text(&source, part.text.as_bytes()).ok_or(V6Rejection::MissingAction)?;
+            let end = start
+                .checked_add(part.text.len())
+                .ok_or(V6Rejection::ActionOverflow)?;
+            actions.push(ActionId::from_source(
+                next_ordinal,
+                V6ActionKind::Commit,
+                &source,
+                start,
+                end,
+                V6ConsumeUnit::Utf16,
+                part.utf16_len,
+                part.text.clone(),
+            )?);
+            next_ordinal = next_ordinal
+                .checked_add(1)
+                .ok_or(V6Rejection::ActionOverflow)?;
+        }
+        Ok(Self {
+            page_id,
+            generation,
+            source,
+            actions,
+        })
+    }
+
+    pub const fn page_id(&self) -> u64 {
+        self.page_id
+    }
+
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn source(&self) -> &[u8] {
+        &self.source
+    }
+
+    pub fn actions(&self) -> &[ActionId] {
+        &self.actions
+    }
+
+    /// 逐字段核对动作并回查原文;未知序号返回 `MissingAction`。
+    pub fn resolve(&self, action: &ActionId) -> Result<&ActionId, V6Rejection> {
+        let found = self
+            .actions
+            .get(action.page_ordinal as usize)
+            .ok_or(V6Rejection::MissingAction)?;
+        if found != action {
+            return Err(V6Rejection::ActionMismatch);
+        }
+        found.validate_against(&self.source)?;
+        Ok(found)
+    }
+
+    /// 按页内槽位解析候选动作。
+    pub fn resolve_slot(&self, slot: usize) -> Result<&ActionId, V6Rejection> {
+        let ordinal = u32::try_from(slot).map_err(|_| V6Rejection::ActionOverflow)?;
+        let found = self
+            .actions
+            .iter()
+            .find(|action| action.kind == V6ActionKind::Pick && action.page_ordinal == ordinal)
+            .ok_or(V6Rejection::MissingAction)?;
+        self.resolve(found)
+    }
+
+    /// 按全局候选序号解析当前页动作。
+    pub fn resolve_index(&self, index: usize) -> Result<&ActionId, V6Rejection> {
+        self.resolve_slot(index)
+    }
+}
+
+fn find_text(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// 删除回执。只含状态、代、水位与等级;没有正文,也没有客户端上报入口。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct V6DeletionReceipt {
+    pub status: V6DeletionStatus,
+    pub generation: u64,
+    pub watermark: u64,
+    pub level: V6DeletionLevel,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum V6DeletionStatus {
+    /// 尚未收到删除请求/尚未执行。
+    #[default]
+    NotDeployed,
+    /// 已登记,等待水位。
+    Pending,
+    /// 已执行到水位。
+    Applied,
+    /// 服务端拒绝执行。
+    Rejected,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum V6DeletionLevel {
+    /// 无删除。
+    #[default]
+    None,
+    /// 逻辑删除:不再读取/学习,但物理文件可能仍在。
+    Logical,
+    /// 物理删除并覆盖。
+    Physical,
+}
+
+impl V6DeletionReceipt {
+    pub const fn is_empty(self) -> bool {
+        matches!(self.status, V6DeletionStatus::NotDeployed)
+    }
+}
+
+/// 服务端签发的 v6 票据。
+///
+/// 明确带 `connection_id` 与全部单调代次;字段顺序固定为
+/// 连接/会话/实例、请求序号、输入与页、动作版本、焦点/锚点/上下文/
+/// 隐私/可见/策略代次,最后是能力位。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct V6Ticket {
+    pub connection_id: u64,
+    pub session_id: u64,
+    pub instance_gen: u64,
+    pub request_seq: u64,
+    pub input_gen: u64,
+    pub page_id: u64,
+    pub action_version: u64,
+    pub focus_epoch: u64,
+    pub anchor_gen: u64,
+    pub context_gen: u64,
+    pub privacy_gen: u64,
+    pub visible_gen: u64,
+    pub policy_gen: u64,
+    pub capability_mask: CapabilitySet,
+}
+
+impl V6Ticket {
+    /// 服务端在确认连接身份后签发的首张票。
+    pub const fn issue(
+        connection_id: u64,
+        session_id: u64,
+        instance_gen: u64,
+        capability_mask: CapabilitySet,
+    ) -> Self {
+        Self {
+            connection_id,
+            session_id,
+            instance_gen,
+            request_seq: 0,
+            input_gen: 0,
+            page_id: 0,
+            action_version: 0,
+            focus_epoch: 0,
+            anchor_gen: 0,
+            context_gen: 0,
+            privacy_gen: 0,
+            visible_gen: 0,
+            policy_gen: 0,
+            capability_mask,
+        }
+    }
+
+    /// 按显式白名单签发;未知版本返回 `None`。
+    pub const fn issued_for_wire(
+        wire_version: u32,
+        connection_id: u64,
+        session_id: u64,
+        instance_gen: u64,
+        requested: CapabilitySet,
+    ) -> Option<Self> {
+        match version::negotiate_v6(wire_version) {
+            Ok(ceiling) => Some(Self::issue(
+                connection_id,
+                session_id,
+                instance_gen,
+                requested.intersection(ceiling),
+            )),
+            Err(_) => None,
+        }
+    }
+
+    pub const fn is_issued(self) -> bool {
+        self.connection_id != 0 && self.session_id != 0 && self.instance_gen != 0
+    }
+
+    pub const fn allows(self, required: CapabilitySet) -> bool {
+        self.capability_mask.contains(required)
+    }
+
+    /// 构造下一张票;序号必须严格相邻,溢出返回 `None`。
+    pub const fn checked_next(self, next_seq: u64) -> Option<Self> {
+        match self.request_seq.checked_add(1) {
+            Some(expected) if expected == next_seq => Some(Self {
+                connection_id: self.connection_id,
+                session_id: self.session_id,
+                instance_gen: self.instance_gen,
+                request_seq: next_seq,
+                input_gen: self.input_gen,
+                page_id: self.page_id,
+                action_version: self.action_version,
+                focus_epoch: self.focus_epoch,
+                anchor_gen: self.anchor_gen,
+                context_gen: self.context_gen,
+                privacy_gen: self.privacy_gen,
+                visible_gen: self.visible_gen,
+                policy_gen: self.policy_gen,
+                capability_mask: self.capability_mask,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// v6 请求意图。用于把页代次的签发规则与服务端动作表绑定。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum V6Intent {
+    /// 新按键输入;签发新页与输入代次。
+    Input,
+    /// 停顿同步;不签发新页,不推进输入/可见/动作代次。
+    Sync,
+    /// 上下文采集;推进上下文/锚点代次,不换页。
+    Context,
+    /// 页内动作;必须能解析到服务端保留的动作。
+    Action,
+    /// 显式翻页/滚动;签发新页与动作版本。
+    Page,
+    /// 会话控制(焦点、模式、光标、候选 UI 生命周期);不换页。
+    Control,
+    /// 写回证明。
+    Commit,
+    /// 管理/配置类请求。
+    Manage,
+}
+
+impl V6Intent {
+    /// 从原 Request 推断意图;`Hello` 不能出现在 Dispatch 里。
+    pub fn classify(request: &Request) -> Result<Self, V6Rejection> {
+        match request {
+            Request::Hello { .. } => Err(V6Rejection::InvalidHello),
+            Request::Key { .. } => Ok(Self::Input),
+            Request::Sync { .. } => Ok(Self::Sync),
+            Request::Context { .. } => Ok(Self::Context),
+            Request::Page { .. } | Request::ScrollTo { .. } => Ok(Self::Page),
+            Request::CommitAck(_) => Ok(Self::Commit),
+            Request::ReloadConfig
+            | Request::TogglePunct
+            | Request::ExportUser
+            | Request::ImportUser { .. }
+            | Request::FuzzyStats
+            | Request::Status
+            | Request::Shutdown
+            | Request::Ext { .. } => Ok(Self::Manage),
+            Request::SetMode { .. }
+            | Request::ToggleMode { .. }
+            | Request::ToggleFullwidth { .. }
+            | Request::SetFullwidth { .. }
+            | Request::Focus { .. }
+            | Request::CompositionTerminated { .. }
+            | Request::Caret { .. }
+            | Request::Finalize { .. }
+            | Request::SelectIndex { .. }
+            | Request::UiMode { .. }
+            | Request::Expand { .. }
+            | Request::SetPageSize { .. }
+            | Request::Goodbye { .. } => Ok(Self::Control),
+            _ => Ok(Self::Action),
+        }
+    }
+
+    /// 新输入与明确翻页才签发新的页 ID/动作版本。
+    pub const fn issues_page(self) -> bool {
+        matches!(self, Self::Input | Self::Page)
+    }
+
+    pub const fn requires_action(self) -> bool {
+        matches!(self, Self::Action)
+    }
+}
+
+/// 写回证明的一条逐项记录;不含正文。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct V6CommitProof {
+    pub commit_id: WireCommitId,
+    pub ordinal: u32,
+    pub utf16_len: u32,
+    pub proof: WireWriteProof,
+}
+
+/// 宿主带回的原批次确认;服务端按签发时的原批逐项核对。
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct V6HostAckBatch {
+    pub batch_id: u64,
+    /// 按出站顺序排列,不可重排、不可缺项。
+    pub proofs: Vec<V6CommitProof>,
+}
+
+/// v6 帧魔数。高位置 1,旧版 postcard 枚举判别式无法把它当成合法变体;
+/// v6 解码器也只认这个魔数,因此 v5 帧与 v6 帧不会互相误吃。
+pub const V6_WIRE_MAGIC: u32 = 0x8000_0006;
+
+/// v6 请求外壳。旧 v3/v4/v5 的 [`Request`] 只作为 `Dispatch.body` 的原请求,
+/// 不修改它的字节布局。序列化时额外带 [`V6_WIRE_MAGIC`],与旧帧显式隔离。
+#[derive(Debug)]
+pub enum V6Request {
+    /// 建立 v6 会话;服务端返回自己签发的 [`V6Ticket`]。
+    Hello {
+        session: u64,
+        host: String,
+        requested: CapabilitySet,
+    },
+    /// 携带上一张服务端票、下一请求序号、意图与原 Request。
+    Dispatch {
+        previous: V6Ticket,
+        next_seq: u64,
+        intent: V6Intent,
+        body: Request,
+    },
+    /// 写回证明:原签发票 + 原批次 + 按序证明。
+    HostAck {
+        previous: V6Ticket,
+        next_seq: u64,
+        issued: V6Ticket,
+        batch: V6HostAckBatch,
+    },
+    /// 同一已验宿主的短时只读核实;不恢复旧学习。
+    QueryOutcome {
+        original_connection: u64,
+        instance: u64,
+        seq: u64,
+    },
+}
+
+impl V6Request {
+    pub fn hello(session: u64, host: impl Into<String>, requested: CapabilitySet) -> Self {
+        Self::Hello {
+            session,
+            host: host.into(),
+            requested,
+        }
+    }
+
+    pub fn dispatch(previous: V6Ticket, next_seq: u64, intent: V6Intent, body: Request) -> Self {
+        Self::Dispatch {
+            previous,
+            next_seq,
+            intent,
+            body,
+        }
+    }
+
+    pub fn host_ack(
+        previous: V6Ticket,
+        next_seq: u64,
+        issued: V6Ticket,
+        batch: V6HostAckBatch,
+    ) -> Self {
+        Self::HostAck {
+            previous,
+            next_seq,
+            issued,
+            batch,
+        }
+    }
+
+    pub const fn query_outcome(original_connection: u64, instance: u64, seq: u64) -> Self {
+        Self::QueryOutcome {
+            original_connection,
+            instance,
+            seq,
+        }
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Hello { .. } => "Hello",
+            Self::Dispatch { .. } => "Dispatch",
+            Self::HostAck { .. } => "HostAck",
+            Self::QueryOutcome { .. } => "QueryOutcome",
+        }
+    }
+}
+
+/// 序列化借用的镜像;`Request` 不要求 `Clone`,直接按引用写入。
+#[derive(Serialize)]
+enum V6RequestRef<'a> {
+    Hello {
+        session: &'a u64,
+        host: &'a str,
+        requested: &'a CapabilitySet,
+    },
+    Dispatch {
+        previous: &'a V6Ticket,
+        next_seq: &'a u64,
+        intent: &'a V6Intent,
+        body: &'a Request,
+    },
+    HostAck {
+        previous: &'a V6Ticket,
+        next_seq: &'a u64,
+        issued: &'a V6Ticket,
+        batch: &'a V6HostAckBatch,
+    },
+    QueryOutcome {
+        original_connection: &'a u64,
+        instance: &'a u64,
+        seq: &'a u64,
+    },
+}
+
+impl<'a> From<&'a V6Request> for V6RequestRef<'a> {
+    fn from(request: &'a V6Request) -> Self {
+        match request {
+            V6Request::Hello {
+                session,
+                host,
+                requested,
+            } => Self::Hello {
+                session,
+                host,
+                requested,
+            },
+            V6Request::Dispatch {
+                previous,
+                next_seq,
+                intent,
+                body,
+            } => Self::Dispatch {
+                previous,
+                next_seq,
+                intent,
+                body,
+            },
+            V6Request::HostAck {
+                previous,
+                next_seq,
+                issued,
+                batch,
+            } => Self::HostAck {
+                previous,
+                next_seq,
+                issued,
+                batch,
+            },
+            V6Request::QueryOutcome {
+                original_connection,
+                instance,
+                seq,
+            } => Self::QueryOutcome {
+                original_connection,
+                instance,
+                seq,
+            },
+        }
+    }
+}
+
+/// 反序列化的拥有型镜像。
+#[derive(Deserialize)]
+enum V6RequestWire {
+    Hello {
+        session: u64,
+        host: String,
+        requested: CapabilitySet,
+    },
+    Dispatch {
+        previous: V6Ticket,
+        next_seq: u64,
+        intent: V6Intent,
+        body: Request,
+    },
+    HostAck {
+        previous: V6Ticket,
+        next_seq: u64,
+        issued: V6Ticket,
+        batch: V6HostAckBatch,
+    },
+    QueryOutcome {
+        original_connection: u64,
+        instance: u64,
+        seq: u64,
+    },
+}
+
+impl From<V6RequestWire> for V6Request {
+    fn from(request: V6RequestWire) -> Self {
+        match request {
+            V6RequestWire::Hello {
+                session,
+                host,
+                requested,
+            } => Self::Hello {
+                session,
+                host,
+                requested,
+            },
+            V6RequestWire::Dispatch {
+                previous,
+                next_seq,
+                intent,
+                body,
+            } => Self::Dispatch {
+                previous,
+                next_seq,
+                intent,
+                body,
+            },
+            V6RequestWire::HostAck {
+                previous,
+                next_seq,
+                issued,
+                batch,
+            } => Self::HostAck {
+                previous,
+                next_seq,
+                issued,
+                batch,
+            },
+            V6RequestWire::QueryOutcome {
+                original_connection,
+                instance,
+                seq,
+            } => Self::QueryOutcome {
+                original_connection,
+                instance,
+                seq,
+            },
+        }
+    }
+}
+
+impl Serialize for V6Request {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (V6_WIRE_MAGIC, V6RequestRef::from(self)).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for V6Request {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (magic, wire) = <(u32, V6RequestWire)>::deserialize(deserializer)?;
+        if magic != V6_WIRE_MAGIC {
+            return Err(serde::de::Error::custom("v6 帧魔数/版本不匹配"));
+        }
+        Ok(wire.into())
+    }
+}
+
+/// v6 应答外壳:回显 seq、结果码、新票、原 Reply 与按显示顺序的动作表。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct V6Reply {
+    pub seq: u64,
+    pub status: V6Status,
+    pub ticket: Option<V6Ticket>,
+    pub reply: Option<Reply>,
+    pub actions: Vec<ActionId>,
+    /// 删除回执独立携带;客户端不能上报,只由服务端状态生成。
+    pub deletion: Option<V6DeletionReceipt>,
+}
+
+impl V6Reply {
+    pub fn accepted(seq: u64, ticket: V6Ticket, reply: Reply, actions: Vec<ActionId>) -> Self {
+        Self {
+            seq,
+            status: V6Status::Accepted,
+            ticket: Some(ticket),
+            reply: Some(reply),
+            actions,
+            deletion: None,
+        }
+    }
+
+    pub fn rejected(seq: u64, status: V6Status) -> Self {
+        Self {
+            seq,
+            status,
+            ..Self::default()
+        }
+    }
+
+    /// 结果码的最低可信读法:`Accepted` 但缺票或缺原 Reply 时降为
+    /// `Unresolved`,绝不把缺元数据当成成功。
+    pub fn effective_status(&self) -> V6Status {
+        if self.status == V6Status::Accepted
+            && (self.ticket.is_none_or(|ticket| !ticket.is_issued()) || self.reply.is_none())
+        {
+            V6Status::Unresolved
+        } else {
+            self.status
+        }
+    }
+
+    pub const fn metadata_complete(&self) -> bool {
+        self.ticket.is_some() && self.reply.is_some()
+    }
+}
+
+/// v6 拒绝原因;每一种都映射到固定的结果码。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum V6Rejection {
+    UnknownWireVersion,
+    InvalidHello,
+    UnissuedTicket,
+    ConnectionMismatch,
+    SessionMismatch,
+    InstanceMismatch,
+    StaleTicket,
+    DuplicateSequence,
+    SequenceGap,
+    SequenceOverflow,
+    CounterOverflow,
+    IntentMismatch,
+    CapabilityEscalation,
+    CapabilityMissing,
+    MissingMetadata,
+    MissingAction,
+    ActionMismatch,
+    ActionOverflow,
+    PageTooLarge,
+    UnknownBatch,
+    BatchMismatch,
+    DuplicateBatch,
+    QueryStale,
+    QueryFuture,
+    QueryUnresolved,
+}
+
+impl V6Rejection {
+    pub const fn status(self) -> V6Status {
+        match self {
+            Self::DuplicateSequence | Self::DuplicateBatch => V6Status::Duplicate,
+            Self::ConnectionMismatch
+            | Self::SessionMismatch
+            | Self::InstanceMismatch
+            | Self::StaleTicket
+            | Self::QueryStale => V6Status::Stale,
+            Self::MissingMetadata
+            | Self::MissingAction
+            | Self::UnknownBatch
+            | Self::QueryFuture
+            | Self::QueryUnresolved => V6Status::Unresolved,
+            _ => V6Status::Denied,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnknownWireVersion => "未知线上版本",
+            Self::InvalidHello => "非法 Hello",
+            Self::UnissuedTicket => "票据未签发",
+            Self::ConnectionMismatch => "连接号不一致",
+            Self::SessionMismatch => "会话号不一致",
+            Self::InstanceMismatch => "实例代次不一致",
+            Self::StaleTicket => "票据已过期",
+            Self::DuplicateSequence => "请求序号重复",
+            Self::SequenceGap => "请求序号跳号",
+            Self::SequenceOverflow => "请求序号溢出",
+            Self::CounterOverflow => "并发代次溢出",
+            Self::IntentMismatch => "意图与原请求不一致",
+            Self::CapabilityEscalation => "能力位提权",
+            Self::CapabilityMissing => "所需能力未授权",
+            Self::MissingMetadata => "缺少应答元数据",
+            Self::MissingAction => "动作不在服务端同页表里",
+            Self::ActionMismatch => "动作字段与原文不一致",
+            Self::ActionOverflow => "动作字节范围溢出",
+            Self::PageTooLarge => "页动作表超过帧上限",
+            Self::UnknownBatch => "批次未签发",
+            Self::BatchMismatch => "批次逐项核对失败",
+            Self::DuplicateBatch => "批次重复确认",
+            Self::QueryStale => "只读核实窗口已过",
+            Self::QueryFuture => "只读核实序号尚未发生",
+            Self::QueryUnresolved => "只读核实无法解析",
+        }
+    }
+}
+
+/// 宿主短时只读核实的窗口(请求序号差)。
+///
+/// 只允许核实最近已受理的请求;旧学习状态从不因 QueryOutcome 恢复。
+pub const V6_QUERY_WINDOW: u64 = 8;
+
+/// 服务端保留的原批次:只含身份、顺序与长度,不含正文。
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct V6BatchItem {
+    commit_id: WireCommitId,
+    ordinal: u32,
+    utf16_len: u32,
+}
+
+/// 一个已签发批次的期望值。HostAck 必须逐项与它相同。
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct V6BatchExpectation {
+    batch_id: u64,
+    issued_ticket: V6Ticket,
+    items: Vec<V6BatchItem>,
+}
+
+impl V6BatchExpectation {
+    fn from_reply(ticket: &V6Ticket, reply: &Reply) -> Result<Option<Self>, V6Rejection> {
+        let Some(meta) = reply.commit_batch else {
+            return Ok(None);
+        };
+        if meta.session != ticket.session_id
+            || meta.incarnation != ticket.instance_gen
+            || meta.focus_epoch != ticket.focus_epoch
+            || reply.commit_parts.is_empty()
+        {
+            return Err(V6Rejection::BatchMismatch);
+        }
+        let items = reply
+            .commit_parts
+            .iter()
+            .map(|part| V6BatchItem {
+                commit_id: part.commit_id,
+                ordinal: part.ordinal,
+                utf16_len: part.utf16_len,
+            })
+            .collect();
+        Ok(Some(Self {
+            batch_id: meta.batch_id,
+            issued_ticket: *ticket,
+            items,
+        }))
+    }
+}
+
+fn bump_counter(value: u64) -> Result<u64, V6Rejection> {
+    value.checked_add(1).ok_or(V6Rejection::CounterOverflow)
+}
+
+/// v6 服务端状态机。
+///
+/// 生产入口 [`V6Server::accept`] 先走显式版本白名单,再签发服务端票;
+/// 每次 Dispatch/HostAck 都要求票据、序号、能力、意图与页动作表同时成立。
+#[derive(Debug, Default)]
+pub struct V6Server {
+    wire_version: u32,
+    accepted: bool,
+    connection_id: u64,
+    session_id: u64,
+    instance_gen: u64,
+    last_ticket: Option<V6Ticket>,
+    next_connection: u64,
+    next_page_id: u64,
+    last_privacy: WirePrivacyState,
+    pages: BTreeMap<u64, V6PageTable>,
+    current_page: Option<u64>,
+    batches: BTreeMap<u64, V6BatchExpectation>,
+    acked_batches: BTreeSet<u64>,
+    deletion_status: V6DeletionStatus,
+    deletion_generation: u64,
+    deletion_watermark: u64,
+    deletion_level: V6DeletionLevel,
+}
+
+impl V6Server {
+    /// 建立 v6 会话。失败时不留下可继续使用的票。
+    pub fn accept(
+        &mut self,
+        wire_version: u32,
+        session: u64,
+        host: &str,
+        requested: CapabilitySet,
+    ) -> V6Reply {
+        let Ok(ceiling) = version::negotiate_v6(wire_version) else {
+            self.reset_after_failed_hello(wire_version);
+            return V6Reply::rejected(0, V6Status::Denied);
+        };
+        if session == 0 || host.trim().is_empty() {
+            self.reset_after_failed_hello(wire_version);
+            return V6Reply::rejected(0, V6Status::Denied);
+        }
+        let Some(next_connection) = self.next_connection.checked_add(1) else {
+            self.reset_after_failed_hello(wire_version);
+            return V6Reply::rejected(0, V6Status::Denied);
+        };
+        let Some(next_instance) = self.instance_gen.checked_add(1) else {
+            self.reset_after_failed_hello(wire_version);
+            return V6Reply::rejected(0, V6Status::Denied);
+        };
+        let capability_mask = requested.intersection(ceiling);
+        let ticket = V6Ticket::issue(next_connection, session, next_instance, capability_mask);
+        self.wire_version = wire_version;
+        self.accepted = true;
+        self.connection_id = next_connection;
+        self.session_id = session;
+        self.instance_gen = next_instance;
+        self.next_connection = next_connection;
+        self.last_ticket = Some(ticket);
+        self.next_page_id = 0;
+        self.last_privacy = WirePrivacyState::Unknown;
+        self.pages.clear();
+        self.current_page = None;
+        self.batches.clear();
+        self.acked_batches.clear();
+        self.deletion_status = V6DeletionStatus::NotDeployed;
+        self.deletion_generation = 0;
+        self.deletion_watermark = 0;
+        self.deletion_level = V6DeletionLevel::None;
+        V6Reply::accepted(0, ticket, Reply::default(), Vec::new())
+    }
+
+    fn reset_after_failed_hello(&mut self, wire_version: u32) {
+        self.wire_version = wire_version;
+        self.accepted = false;
+        self.last_ticket = None;
+        self.current_page = None;
+        self.pages.clear();
+        self.batches.clear();
+        self.acked_batches.clear();
+    }
+
+    /// 统一入口。`wire_version` 是管道监听器声明的版本;已受理会话不能
+    /// 被另一个版本的帧续用。
+    pub fn handle(&mut self, wire_version: u32, request: &V6Request, reply: Reply) -> V6Reply {
+        match request {
+            V6Request::Hello {
+                session,
+                host,
+                requested,
+            } => self.accept(wire_version, *session, host, *requested),
+            V6Request::Dispatch {
+                previous,
+                next_seq,
+                intent,
+                body,
+            } => {
+                if let Err(rejection) = self.check_wire_version(wire_version) {
+                    return V6Reply::rejected(*next_seq, rejection.status());
+                }
+                self.dispatch(previous, *next_seq, *intent, body, reply)
+            }
+            V6Request::HostAck {
+                previous,
+                next_seq,
+                issued,
+                batch,
+            } => {
+                if let Err(rejection) = self.check_wire_version(wire_version) {
+                    return V6Reply::rejected(*next_seq, rejection.status());
+                }
+                self.host_ack(previous, *next_seq, issued, batch)
+            }
+            V6Request::QueryOutcome {
+                original_connection,
+                instance,
+                seq,
+            } => {
+                if let Err(rejection) = self.check_wire_version(wire_version) {
+                    return V6Reply::rejected(*seq, rejection.status());
+                }
+                self.query_outcome(*original_connection, *instance, *seq)
+            }
+        }
+    }
+
+    fn check_wire_version(&self, wire_version: u32) -> Result<(), V6Rejection> {
+        if !self.accepted {
+            return Err(V6Rejection::UnissuedTicket);
+        }
+        if wire_version != self.wire_version || !version::is_known_wire_version(wire_version) {
+            return Err(V6Rejection::StaleTicket);
+        }
+        Ok(())
+    }
+
+    fn check_predecessor(
+        &self,
+        previous: &V6Ticket,
+        next_seq: u64,
+    ) -> Result<V6Ticket, V6Rejection> {
+        if !self.accepted {
+            return Err(V6Rejection::UnissuedTicket);
+        }
+        let last = self.last_ticket.ok_or(V6Rejection::UnissuedTicket)?;
+        if !previous.is_issued() {
+            return Err(V6Rejection::UnissuedTicket);
+        }
+        if previous.connection_id != last.connection_id {
+            return Err(V6Rejection::ConnectionMismatch);
+        }
+        if previous.session_id != last.session_id {
+            return Err(V6Rejection::SessionMismatch);
+        }
+        if previous.instance_gen != last.instance_gen {
+            return Err(V6Rejection::InstanceMismatch);
+        }
+        if previous != &last {
+            return Err(if previous.request_seq < last.request_seq {
+                V6Rejection::DuplicateSequence
+            } else {
+                V6Rejection::StaleTicket
+            });
+        }
+        if last.request_seq == u64::MAX {
+            return Err(V6Rejection::SequenceOverflow);
+        }
+        if next_seq == last.request_seq {
+            return Err(V6Rejection::DuplicateSequence);
+        }
+        if next_seq < last.request_seq {
+            return Err(V6Rejection::StaleTicket);
+        }
+        last.checked_next(next_seq).ok_or(V6Rejection::SequenceGap)
+    }
+
+    /// 处理一次页内请求。`reply` 由调用方在服务端引擎求值后传入;
+    /// 协议层只负责元数据、页动作表与批次证明。
+    pub fn dispatch(
+        &mut self,
+        previous: &V6Ticket,
+        next_seq: u64,
+        intent: V6Intent,
+        body: &Request,
+        reply: Reply,
+    ) -> V6Reply {
+        let mut ticket = match self.check_predecessor(previous, next_seq) {
+            Ok(ticket) => ticket,
+            Err(rejection) => return V6Reply::rejected(next_seq, rejection.status()),
+        };
+        let actual_intent = match V6Intent::classify(body) {
+            Ok(intent) => intent,
+            Err(rejection) => return V6Reply::rejected(next_seq, rejection.status()),
+        };
+        if actual_intent != intent {
+            return V6Reply::rejected(next_seq, V6Rejection::IntentMismatch.status());
+        }
+        if let Some(session) = body.session_id()
+            && session != ticket.session_id
+        {
+            return V6Reply::rejected(next_seq, V6Rejection::SessionMismatch.status());
+        }
+        if !ticket.allows(body.required_capabilities()) {
+            return V6Reply::rejected(next_seq, V6Rejection::CapabilityMissing.status());
+        }
+
+        let mut new_page = None;
+        if intent.issues_page() {
+            let page_id = match bump_counter(self.next_page_id) {
+                Ok(page_id) => page_id,
+                Err(rejection) => return V6Reply::rejected(next_seq, rejection.status()),
+            };
+            let action_version = match bump_counter(ticket.action_version) {
+                Ok(version) => version,
+                Err(rejection) => return V6Reply::rejected(next_seq, rejection.status()),
+            };
+            let visible_gen = match bump_counter(ticket.visible_gen) {
+                Ok(generation) => generation,
+                Err(rejection) => return V6Reply::rejected(next_seq, rejection.status()),
+            };
+            let input_gen = if intent == V6Intent::Input {
+                match bump_counter(ticket.input_gen) {
+                    Ok(generation) => generation,
+                    Err(rejection) => return V6Reply::rejected(next_seq, rejection.status()),
+                }
+            } else {
+                ticket.input_gen
+            };
+            let table = match V6PageTable::build(page_id, action_version, &reply) {
+                Ok(table) => table,
+                Err(rejection) => return V6Reply::rejected(next_seq, rejection.status()),
+            };
+            ticket.page_id = page_id;
+            ticket.input_gen = input_gen;
+            ticket.action_version = action_version;
+            ticket.visible_gen = visible_gen;
+            new_page = Some(table);
+        }
+
+        let mut next_privacy = None;
+        match body {
+            Request::Context { payload, .. } => {
+                ticket.context_gen = match bump_counter(ticket.context_gen) {
+                    Ok(generation) => generation,
+                    Err(rejection) => return V6Reply::rejected(next_seq, rejection.status()),
+                };
+                ticket.anchor_gen = match bump_counter(ticket.anchor_gen) {
+                    Ok(generation) => generation,
+                    Err(rejection) => return V6Reply::rejected(next_seq, rejection.status()),
+                };
+                if payload.privacy != self.last_privacy {
+                    ticket.privacy_gen = match bump_counter(ticket.privacy_gen) {
+                        Ok(generation) => generation,
+                        Err(rejection) => return V6Reply::rejected(next_seq, rejection.status()),
+                    };
+                    next_privacy = Some(payload.privacy);
+                }
+            }
+            Request::Focus { focused: true, .. } => {
+                ticket.focus_epoch = match bump_counter(ticket.focus_epoch) {
+                    Ok(epoch) => epoch,
+                    Err(rejection) => return V6Reply::rejected(next_seq, rejection.status()),
+                };
+            }
+            _ => {}
+        }
+        if intent == V6Intent::Manage {
+            ticket.policy_gen = match bump_counter(ticket.policy_gen) {
+                Ok(generation) => generation,
+                Err(rejection) => return V6Reply::rejected(next_seq, rejection.status()),
+            };
+        }
+
+        if intent.requires_action() {
+            let Some(page_id) = self.current_page else {
+                return V6Reply::rejected(next_seq, V6Rejection::MissingAction.status());
+            };
+            let Some(table) = self.pages.get(&page_id) else {
+                return V6Reply::rejected(next_seq, V6Rejection::MissingAction.status());
+            };
+            if let Err(rejection) = validate_action(table, body) {
+                return V6Reply::rejected(next_seq, rejection.status());
+            }
+        }
+
+        let new_batch = match V6BatchExpectation::from_reply(&ticket, &reply) {
+            Ok(batch) => batch,
+            Err(rejection) => return V6Reply::rejected(next_seq, rejection.status()),
+        };
+        if let Some(batch) = &new_batch
+            && self.batches.contains_key(&batch.batch_id)
+        {
+            return V6Reply::rejected(next_seq, V6Rejection::DuplicateBatch.status());
+        }
+
+        // 到这里才提交所有单调状态;任一失败分支都不推进票据。
+        self.last_ticket = Some(ticket);
+        if let Some(table) = new_page {
+            self.next_page_id = ticket.page_id;
+            self.pages.insert(ticket.page_id, table);
+            self.current_page = Some(ticket.page_id);
+        }
+        if let Some(privacy) = next_privacy {
+            self.last_privacy = privacy;
+        }
+        if let Some(batch) = new_batch {
+            self.batches.insert(batch.batch_id, batch);
+        }
+
+        V6Reply::accepted(next_seq, ticket, reply, self.current_actions())
+    }
+
+    /// 写回证明。逐项对照服务端原批;不信任客户端自报的批内容。
+    pub fn host_ack(
+        &mut self,
+        previous: &V6Ticket,
+        next_seq: u64,
+        issued: &V6Ticket,
+        batch: &V6HostAckBatch,
+    ) -> V6Reply {
+        let ticket = match self.check_predecessor(previous, next_seq) {
+            Ok(ticket) => ticket,
+            Err(rejection) => return V6Reply::rejected(next_seq, rejection.status()),
+        };
+        if self.acked_batches.contains(&batch.batch_id) {
+            return V6Reply::rejected(next_seq, V6Rejection::DuplicateBatch.status());
+        }
+        let Some(expected) = self.batches.get(&batch.batch_id) else {
+            return V6Reply::rejected(next_seq, V6Rejection::UnknownBatch.status());
+        };
+        if expected.issued_ticket != *issued {
+            return V6Reply::rejected(next_seq, V6Rejection::StaleTicket.status());
+        }
+        if expected.items.len() != batch.proofs.len() {
+            return V6Reply::rejected(next_seq, V6Rejection::BatchMismatch.status());
+        }
+        let mut seen = BTreeSet::new();
+        for (want, got) in expected.items.iter().zip(&batch.proofs) {
+            if want.commit_id != got.commit_id
+                || want.ordinal != got.ordinal
+                || want.utf16_len != got.utf16_len
+            {
+                return V6Reply::rejected(next_seq, V6Rejection::BatchMismatch.status());
+            }
+            if !seen.insert((got.commit_id.instance, got.commit_id.counter)) {
+                return V6Reply::rejected(next_seq, V6Rejection::BatchMismatch.status());
+            }
+        }
+        self.acked_batches.insert(batch.batch_id);
+        self.last_ticket = Some(ticket);
+        V6Reply::accepted(next_seq, ticket, Reply::default(), self.current_actions())
+    }
+
+    /// 同一已验连接的短时只读核实。`&self` 保证不推进任何代次、
+    /// 不恢复旧学习、不签发新动作。
+    pub fn query_outcome(&self, original_connection: u64, instance: u64, seq: u64) -> V6Reply {
+        if !self.accepted {
+            return V6Reply::rejected(seq, V6Status::Denied);
+        }
+        if original_connection != self.connection_id || instance != self.instance_gen {
+            return V6Reply::rejected(seq, V6Status::Stale);
+        }
+        let Some(last) = self.last_ticket else {
+            return V6Reply::rejected(seq, V6Status::Unresolved);
+        };
+        if seq > last.request_seq {
+            return V6Reply::rejected(seq, V6Status::Unresolved);
+        }
+        if last.request_seq - seq > V6_QUERY_WINDOW {
+            return V6Reply::rejected(seq, V6Status::Stale);
+        }
+        V6Reply::accepted(seq, last, Reply::default(), Vec::new())
+    }
+
+    /// 删除回执只由服务端状态生成。
+    pub const fn deletion_receipt(&self) -> V6DeletionReceipt {
+        V6DeletionReceipt {
+            status: self.deletion_status,
+            generation: self.deletion_generation,
+            watermark: self.deletion_watermark,
+            level: self.deletion_level,
+        }
+    }
+
+    /// 服务端内部登记删除完成,不是线上请求入口。
+    pub fn record_deletion(
+        &mut self,
+        generation: u64,
+        watermark: u64,
+        level: V6DeletionLevel,
+    ) -> V6DeletionReceipt {
+        self.deletion_status = V6DeletionStatus::Applied;
+        self.deletion_generation = generation;
+        self.deletion_watermark = watermark;
+        self.deletion_level = level;
+        self.deletion_receipt()
+    }
+
+    pub const fn wire_version(&self) -> u32 {
+        self.wire_version
+    }
+
+    pub const fn is_accepted(&self) -> bool {
+        self.accepted
+    }
+
+    pub const fn connection_id(&self) -> u64 {
+        self.connection_id
+    }
+
+    pub const fn instance_gen(&self) -> u64 {
+        self.instance_gen
+    }
+
+    pub const fn last_ticket(&self) -> Option<V6Ticket> {
+        self.last_ticket
+    }
+
+    pub fn current_page(&self) -> Option<&V6PageTable> {
+        self.current_page
+            .and_then(|page_id| self.pages.get(&page_id))
+    }
+
+    pub fn page(&self, page_id: u64) -> Option<&V6PageTable> {
+        self.pages.get(&page_id)
+    }
+
+    pub fn actions(&self) -> Vec<ActionId> {
+        self.current_actions()
+    }
+
+    fn current_actions(&self) -> Vec<ActionId> {
+        self.current_page()
+            .map(|page| page.actions().to_vec())
+            .unwrap_or_default()
+    }
+}
+
+fn validate_action(table: &V6PageTable, body: &Request) -> Result<(), V6Rejection> {
+    match body {
+        Request::Pick { slot, .. }
+        | Request::Pin { slot, .. }
+        | Request::Demote { slot, .. }
+        | Request::PickAt { slot, .. }
+        | Request::PinAt { slot, .. }
+        | Request::DemoteAt { slot, .. } => {
+            table.resolve_slot(*slot)?;
+        }
+        Request::PickIndex { index, .. }
+        | Request::PinIndex { gidx: index, .. }
+        | Request::DemoteIndex { gidx: index, .. }
+        | Request::PickIndexAt { index, .. }
+        | Request::PinIndexAt { gidx: index, .. }
+        | Request::DemoteIndexAt { gidx: index, .. } => {
+            table.resolve_index(*index)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// 服务端 v6 票据的短别名。
+pub type Ticket = V6Ticket;
+/// 删除回执的短别名。
+pub type DeletionReceipt = V6DeletionReceipt;
+
+/// v6 独立线协议的命名空间。
+///
+/// 类型同时保留在 crate 根,方便既有调用点按 `lueying_protocol::V6Request`
+/// 直接引用;新代码也可以统一走 [`v6`]。
+pub mod v6 {
+    pub use super::{
+        ActionId, DeletionReceipt, PIPE_NAME_V6, Ticket, V6_PROTOCOL_VERSION, V6_QUERY_WINDOW,
+        V6_WIRE_MAGIC, V6ActionKind, V6CommitProof, V6ConsumeUnit, V6DeletionLevel,
+        V6DeletionReceipt, V6DeletionStatus, V6HostAckBatch, V6Intent, V6PageTable, V6Rejection,
+        V6Reply, V6Request, V6Server, V6Status, V6Ticket, pipe_name_v6, pipe_name_v6_for_suffix,
+    };
+}
+
 /// 提交身份在管道上的稳定无符号表示。
 ///
 /// 与 Core/记忆层的 `CommitId { instance, counter }` 字段一一对应;
@@ -735,6 +2409,77 @@ impl Request {
             | Request::Shutdown
             | Request::Ext { .. } => Privilege::Manage,
             _ => Privilege::Host,
+        }
+    }
+
+    /// 请求在管道层需要的最小硬能力位。
+    ///
+    /// 打字流只要 [`CapabilitySet::BASIC_INPUT`];个人读写与学习单独授权。
+    /// `Key`/`Sync` 等仍可让有授权的会话在会话内部使用个人证据,但受限宿主
+    /// 只拿到基础输入时它们只完成安全打字,不会因此被整条拒绝。
+    pub fn required_capabilities(&self) -> CapabilitySet {
+        match self {
+            Self::ExportUser => CapabilitySet::BASIC_INPUT
+                .union(CapabilitySet::PERSONAL_READ)
+                .union(CapabilitySet::MANAGE),
+            Self::ImportUser { .. } => CapabilitySet::BASIC_INPUT
+                .union(CapabilitySet::PERSONAL_WRITE)
+                .union(CapabilitySet::MANAGE),
+            Self::FuzzyStats => CapabilitySet::BASIC_INPUT
+                .union(CapabilitySet::PERSONAL_READ)
+                .union(CapabilitySet::MANAGE),
+            // 写回证明是学习生效的唯一入口:必须先有个人写入能力。
+            Self::CommitAck(_) => CapabilitySet::BASIC_INPUT.union(CapabilitySet::PERSONAL_WRITE),
+            Self::ReloadConfig | Self::TogglePunct | Self::Shutdown | Self::Ext { .. } => {
+                CapabilitySet::BASIC_INPUT.union(CapabilitySet::MANAGE)
+            }
+            _ => CapabilitySet::BASIC_INPUT,
+        }
+    }
+
+    /// 请求绑定的会话号;连接级管理请求返回 `None`。
+    pub fn session_id(&self) -> Option<u64> {
+        match self {
+            Self::Hello { session, .. }
+            | Self::Key { session, .. }
+            | Self::Sync { session }
+            | Self::Context { session, .. }
+            | Self::SetMode { session, .. }
+            | Self::ToggleMode { session }
+            | Self::ToggleFullwidth { session }
+            | Self::SetFullwidth { session, .. }
+            | Self::Focus { session, .. }
+            | Self::CompositionTerminated { session }
+            | Self::Caret { session, .. }
+            | Self::Pick { session, .. }
+            | Self::Pin { session, .. }
+            | Self::Demote { session, .. }
+            | Self::PickIndex { session, .. }
+            | Self::Finalize { session }
+            | Self::SelectIndex { session, .. }
+            | Self::Page { session, .. }
+            | Self::UiMode { session, .. }
+            | Self::Expand { session }
+            | Self::SetPageSize { session, .. }
+            | Self::Goodbye { session }
+            | Self::ScrollTo { session, .. }
+            | Self::PinIndex { session, .. }
+            | Self::DemoteIndex { session, .. }
+            | Self::PickAt { session, .. }
+            | Self::PinAt { session, .. }
+            | Self::DemoteAt { session, .. }
+            | Self::PickIndexAt { session, .. }
+            | Self::PinIndexAt { session, .. }
+            | Self::DemoteIndexAt { session, .. } => Some(*session),
+            Self::CommitAck(batch) => Some(batch.session),
+            Self::ReloadConfig
+            | Self::TogglePunct
+            | Self::ExportUser
+            | Self::ImportUser { .. }
+            | Self::FuzzyStats
+            | Self::Status
+            | Self::Shutdown
+            | Self::Ext { .. } => None,
         }
     }
 }

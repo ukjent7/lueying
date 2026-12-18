@@ -5,18 +5,25 @@
 //! ```text
 //! <dir>/memory/
 //!   memory.key.dpapi   Windows: DPAPI 封装的 32 字节主密钥 + 库标识
+//!   invocation.budget  按密钥代持久化的调用额度预留账本(独立认证记录,
+//!                      只有库身份、代次、额度与已纳入删除代,无个人正文)
 //!   metadata           认证提交清单(无个人正文)
 //!   snapshot.A
 //!   snapshot.B
 //!   tombstones
+//!   range-quarantine.marker  受同锁/同身份/同刷写保护的隔离标记
 //!   memory.lock        跨会话排他写锁(空文件)
 //! ```
 //!
 //! * 单写者:所有写入都走 `&mut MemoryStore`;进程内也没有后台并发改写。
 //! * 跨会话排他:每次加载/提交都在规范库目录上取 `memory.lock` 的独占锁,
-//!   失锁即拒绝写盘,绝不靠「先 `is_file` 再 `persist`」猜。
-//! * 原子替换:先写同目录独立临时文件并 `sync_all`,再原子改名;随后按长度
-//!   回读校验。临时文件与正式文件里都只有封装后的字节。
+//!   失锁即拒绝写盘,绝不靠「先 `is_file` 再 `persist`」猜。锁从读取当前
+//!   提交代次一直持有到最终提交复核,并在锁内重读代号比较。
+//! * 原子替换:先写同目录独立临时文件并 `sync_all`,再按平台语义原子替换
+//!   (Windows `ReplaceFileW`/`MoveFileExW` + `FlushFileBuffers`;Unix
+//!   `rename` + 目录 `sync_all`,失败绝不吞掉);随后按长度回读校验,并在
+//!   Windows 上做句柄级对象身份/父链稳定性核验。临时文件与正式文件里都
+//!   只有封装后的字节。
 //! * 双槽切换:每次保存写入**非当前槽**,再原子切换认证提交清单;上一份
 //!   完好快照始终保留。
 //! * 崩溃恢复:加载时先验证认证提交清单,再逐槽核对长度与 SHA-256;主槽
@@ -29,7 +36,9 @@
 //!
 //! # 认证信封
 //!
-//! 所有落盘负载都走同一份固定信封(平台无关的线格式):
+//! 快照、墓碑与提交清单等正文/元数据落盘负载走同一份固定信封(平台无关
+//! 的线格式);**调用额度账本不走这个正文 GCM 信封**,它使用独立的版本化
+//! 认证记录(Windows 上用独立熵的 DPAPI),详见下文额度账本说明。
 //!
 //! ```text
 //! magic[8] version:u16 scope:u8 nonce_len:u8 plaintext_len:u32
@@ -41,14 +50,17 @@
 //!
 //! * `store_id`:库随机标识(跨库重放被拒);
 //! * `key_generation`:主密钥代次(换钥后旧密文不可用);
-//! * `artifact_kind`:快照 / 墓碑 / 提交清单(跨用途重放被拒);
+//! * `artifact_kind`:快照 / 墓碑 / 提交清单(跨用途重放被拒;账本不使用
+//!   正文信封,由独立记录绑定库身份与代次);
 //! * `slot_id`:A/B 槽(跨槽重放被拒);
 //! * `commit_generation`:提交代次(配合清单的槽摘要阻断跨代回滚);
-//! * `nonce_counter`:持久化单调的 nonce 使用计数。
+//! * `nonce_counter`:历史字段名;值是**调用额度预留序号**,不是 nonce 值。
 //!
 //! Windows 上认证加密是 CNG `BCryptEncrypt`/`BCryptDecrypt` 的 AES-256-GCM,
-//! 每次 `seal` 用 `BCryptGenRandom` 生成唯一 96-bit nonce,标签长度固定
-//! 128-bit(`BCRYPT_AUTH_TAG_LENGTH` 只按只读范围结构校验,绝不回写)。
+//! 每次 `seal` 都用 `BCryptGenRandom` **独立生成 96-bit 随机 nonce**;本模块
+//! 不承诺、也不实现任何「单调 nonce」或可回滚计数器作 GCM IV 的方案。
+//! 标签长度固定 128-bit(`BCRYPT_AUTH_TAG_LENGTH` 只按只读范围结构校验,
+//! 绝不回写)。
 //! 主密钥由当前用户的 DPAPI(`CryptProtectData`,禁用 UI)封装,密钥文件用
 //! `create-only` 原子创建,并以仅「当前用户 SID + SYSTEM」可访问的受保护
 //! DACL 落盘。
@@ -62,22 +74,35 @@
 //!
 //! 提交顺序严格固定:
 //!
-//! 1. 先落盘并 `sync_all` 单调删除墓碑日志;
-//! 2. 再落盘并 `sync_all` 快照槽;
-//! 3. 最后原子切换并 `sync_all` 认证提交清单。
+//! 1. 先用独立记录耐久发布 `reserved + 3` 账本预留,并在锁内回读复核;
+//! 2. 再落盘并 `sync_all` 单调删除墓碑日志;
+//! 3. 再落盘并 `sync_all` 快照槽;
+//! 4. 原子切换并 `sync_all` 认证提交清单;
+//! 5. 最后把已确认提交代与已纳入删除代写回独立账本。
+//!
+//! 第 1 步在任何正文封装之前完成;失败、崩溃与中断都已计耗,绝不退款。
+//! 三次正文封装正好对应预留的 3 次调用;第 5 步的账本提交标记不消耗正文
+//! 调用。第 5 步之前崩溃时清单可以比账本水位新一代,加载会按「清单 ≥
+//! 已确认水位」安全接受;账本水位/删除代比清单新则只可能是回滚,直接
+//! 隔离并要求换钥。首次建库时先发布已认证零账,再启用生产密钥。
+//! 每次成功写盘只在全部必需刷写与身份核验成功后签发
+//! [`DurabilityAckLevel::PowerLossVerified`];任何必需步骤失败都返回错误,
+//! 绝不签发 [`DurabilityAckLevel::ProcessCrashSafe`] 或
+//! [`DurabilityAckLevel::MemoryOnlyUnverified`] 冒充掉电耐久。
 //!
 //! 只要目录里存在**任何库证据**(认证清单、任一槽、墓碑或旧版元文件;单独
 //! 一份还没配上任何提交的主密钥不算),而认证清单缺失/损坏、墓碑缺失/被
-//! 回滚、或无法证明最新删除高水位下界,
+//! 回滚、额度账本缺失/损坏/回滚,或无法证明最新删除高水位下界,
 //! 立即进入隔离拒暴露且锁定禁写:绝不默认空墓碑,绝不回退到可能含已删词
 //! 的旧槽,绝不用空库覆盖旧库。
 //!
 //! # 明确边界
 //!
-//! 本模块没有目录外可信单调锚。把**整个目录(含 DPAPI 密钥文件)一起**
-//! 离线回滚到更早的一致快照,不是仅靠 AEAD 能识别的攻击;要防它需要
-//! 目录外的单调计数器/可信硬件锚,本文不虚构该能力。跨会话排他锁只保证
-//! 同一时刻只有一个进程提交,不提供跨目录的全局新鲜性。
+//! 本模块没有目录外可信单调锚。调用额度账本、隔离标记与认证清单只能证明**目录内**
+//! 的连续性与中断顺序;把**整个目录(含 DPAPI 密钥文件与额度账本)一起**
+//! 离线回滚到更早的一致快照,不是仅靠 AEAD/本地账本就能识别的攻击;要防
+//! 它需要目录外的单调计数器/可信硬件锚,本文不虚构该能力。跨会话排他锁
+//! 只保证同一时刻只有一个进程提交,不提供跨目录的全局新鲜性。
 //!
 //! 旧版(v1)明文 `metadata` 与 v1 信封不会被静默迁移或覆盖:加载时按
 //! 「证据存在但清单不可认证」隔离,由显式的迁移流程验证、加密并重开对比
@@ -105,11 +130,59 @@ pub const TOMBSTONES_FILE: &str = "tombstones";
 pub const KEY_FILE: &str = "memory.key.dpapi";
 /// 跨会话排他写锁文件名。文件本身为空,只承载 OS 文件锁。
 pub const LOCK_FILE: &str = "memory.lock";
+/// 按密钥代持久化的调用额度预留账本文件名。
+///
+/// 账本只含库标识、密钥代、额度上限、已预留序号、已确认提交代与已纳入
+/// 删除代,不含任何个人正文或密钥字节。每次提交必须在加密封装之前先把它
+/// 耐久落盘。
+pub const BUDGET_FILE: &str = "invocation.budget";
+/// 隔离标记文件名。
+///
+/// 与个人记忆服务使用的 `range-quarantine.marker` 同名:标记只回答
+/// 「上次是否有无法证明的隔离」,不含任何个人正文;读写必须与库文件使用
+/// 同一把跨会话锁、同一库身份与同等级刷写。
+pub const ISOLATION_MARKER_FILE: &str = "range-quarantine.marker";
+/// 隔离标记文件名的兼容别名。
+pub const QUARANTINE_MARKER_FILE: &str = ISOLATION_MARKER_FILE;
 
-const MANIFEST_MAGIC: [u8; 8] = *b"LYMEMMF2";
-const MANIFEST_VERSION: u16 = 2;
+const MANIFEST_MAGIC: [u8; 8] = *b"LYMEMMF3";
+const MANIFEST_VERSION: u16 = 3;
 /// 提交清单密文硬上限:超过它一定是坏文件或攻击。
 const MANIFEST_MAX_BYTES: usize = 4096;
+
+/// 版本化独立额度账本记录魔数。
+///
+/// 这是**账本自己的**版本化记录,不是正文 GCM 信封;Windows 生产路径用
+/// 现有 DPAPI 独立封装,正文 GCM 不参与账本认证。
+pub const BUDGET_MAGIC: [u8; 8] = *b"LYLEDG03";
+/// 独立额度账本记录版本。
+pub const BUDGET_VERSION: u16 = 3;
+/// 额度账本文件硬上限:固定长度的小文件。
+const BUDGET_MAX_BYTES: usize = 4096;
+/// 账本记录在外层独立封装中的魔数。
+const LEDGER_WRAP_MAGIC: [u8; 8] = *b"LYLEDGW3";
+/// 账本外层独立封装版本。
+const LEDGER_WRAP_VERSION: u16 = 3;
+/// 默认独立封装:版本化记录 + SHA-256 完整性标签(无正文 GCM)。
+const LEDGER_KIND_CHECKSUM: u8 = 1;
+/// Windows 独立封装:DPAPI(独立熵)包住版本化记录。
+const LEDGER_KIND_DPAPI: u8 = 2;
+/// 账本外层封装固定头长度。
+const LEDGER_WRAP_HEADER: usize = 8 + 2 + 1 + 1 + 4;
+/// 账本外层封装完整性标签长度。
+const LEDGER_WRAP_TAG: usize = 32;
+/// DPAPI 账本熵:与主密钥文件不同域,密文不可互换。
+#[cfg_attr(not(windows), allow(dead_code))]
+const LEDGER_ENTROPY: &[u8] = b"lueying.personal.memory.ledger.v1";
+
+/// 隔离标记记录魔数。
+const ISOLATION_MARKER_MAGIC: [u8; 8] = *b"LYQMRK03";
+/// 隔离标记记录版本。
+const ISOLATION_MARKER_VERSION: u16 = 3;
+/// 隔离标记硬上限。
+const ISOLATION_MARKER_MAX_BYTES: usize = 4096;
+/// 兼容旧服务写入的固定文本标记(不含身份,只作 legacy 识别)。
+const LEGACY_ISOLATION_MARKER_BODY: &[u8] = b"range-invalidation-quarantined\n";
 
 /// 认证信封魔数。
 pub const ENVELOPE_MAGIC: [u8; 8] = *b"LYSAEAD2";
@@ -124,8 +197,7 @@ pub const ENVELOPE_BINDING_LEN: usize = 64;
 /// 信封固定头(不含绑定上下文与 nonce)。
 const ENVELOPE_HEADER_LEN: usize = 20;
 /// 信封前缀(固定头 + 绑定上下文 + nonce),也是 AAD 的长度。
-const ENVELOPE_PREFIX_LEN: usize =
-    ENVELOPE_HEADER_LEN + ENVELOPE_BINDING_LEN + ENVELOPE_NONCE_LEN;
+const ENVELOPE_PREFIX_LEN: usize = ENVELOPE_HEADER_LEN + ENVELOPE_BINDING_LEN + ENVELOPE_NONCE_LEN;
 /// 单份负载的硬上限:超过它一定是坏文件或攻击,绝不尝试分配。
 const ENVELOPE_MAX_PAYLOAD: usize = 64 * 1024 * 1024;
 /// 单份密文的硬上限(负载上限 + 信封开销)。
@@ -142,22 +214,24 @@ const KEY_LEN: usize = 32;
 #[cfg(windows)]
 const KEY_FILE_MAX_BYTES: usize = 64 * 1024;
 
-/// NIST SP 800-38D 的 `2^32` 上限之前的安全阈值:到这里就锁定并要求换钥。
-/// 取值 `1 << 28`,留出 16 倍余量,且任何重启都不清零。
-const NONCE_BUDGET_LIMIT: u64 = 1 << 28;
-/// 每次进程启动的保护器自检会额外消耗的认证次数(保守计入预算)。
-#[cfg(windows)]
-const SELF_TEST_SEAL_ALLOWANCE: u64 = 8;
-/// 非 Windows 的恒等保护器不做自检,不占预算。
-#[cfg(not(windows))]
-const SELF_TEST_SEAL_ALLOWANCE: u64 = 0;
-/// 一次提交要封装的工件数:墓碑 + 快照 + 清单。
-const SEALS_PER_COMMIT: u64 = 3;
+/// 每个密钥代的默认调用额度上限。
+///
+/// 这是**调用次数**预算,不是 nonce 计数器:NIST SP 800-38D 的 `2^32`
+/// 随机 nonce 碰撞界之前留 16 倍余量。额度在加密封装之前耐久预留,
+/// 失败、中断和进程崩溃都已计耗;到限即锁定并要求换钥。
+pub const INVOCATION_BUDGET_LIMIT: u64 = 1 << 28;
+/// 一次提交要预留的正文认证调用数:墓碑 + 快照 + 清单。
+///
+/// 额度账本使用独立记录/DPAPI 认证,不消耗正文 GCM 调用;提交标记更新
+/// 也不再消耗正文调用。因此每次提交只预留 **3** 次正文封装,并在任何
+/// 正文封装之前把 `reserved + 3` 原子刷写、回读复核。
+pub const INVOCATIONS_PER_COMMIT: u64 = 3;
 
 /// 存储锁存原因:一旦命中,本进程内不再写盘。
 const BLOCK_NONE: u8 = 0;
 const BLOCK_PROTECTION: u8 = 1;
 const BLOCK_EVIDENCE: u8 = 2;
+const BLOCK_BUDGET: u8 = 3;
 
 /// 快照槽位。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -218,14 +292,65 @@ pub enum StoreError {
     Disabled,
     /// 另一个会话持有排他写锁;本次拒绝写盘。
     Locked,
+    /// 调用额度耗尽,或额度账本缺失/损坏/回滚;必须换钥后才能继续写入。
+    ///
+    /// 这不是临时 I/O 错误:本地无法证明剩余额度,因此拒绝一切新封装。
+    KeyRotationRequired,
 }
 
 impl StoreError {
-    /// 是否属于「保护层不可用」。调用方据此暴露清晰的诊断状态。
+    /// 是否属于「保护层不可用或必须换钥」。调用方据此暴露清晰的诊断状态。
     pub const fn is_protection(self) -> bool {
-        matches!(self, Self::Protection)
+        matches!(self, Self::Protection | Self::KeyRotationRequired)
     }
 }
+
+/// 一次成功写盘之后可以诚实签发的耐久 ACK 等级。
+///
+/// 调用方不得把 [`Self::ProcessCrashSafe`] 当成掉电耐久,也不得把
+/// [`Self::MemoryOnlyUnverified`] 当成已落盘。只有所有必需的文件刷写、
+/// 原子替换、Windows 句柄级身份核验与目录刷写都成功时,才签发
+/// [`Self::PowerLossVerified`]。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
+pub enum DurabilityAckLevel {
+    /// 只在内存中,未证明任何持久化。绝不作为 `save` 的成功 ACK。
+    #[default]
+    MemoryOnlyUnverified,
+    /// 文件内容与原子替换已完成并刷写,可承受进程崩溃;但目录项/卷级掉电
+    /// 顺序未被本机证明。
+    ProcessCrashSafe,
+    /// 文件、原子替换、句柄级身份核验与父目录刷写全部成功;本机可签发
+    /// 掉电耐久 ACK。
+    PowerLossVerified,
+}
+
+impl DurabilityAckLevel {
+    /// 是否可承受掉电。
+    pub const fn is_power_loss_verified(self) -> bool {
+        matches!(self, Self::PowerLossVerified)
+    }
+
+    /// 是否至少可承受进程崩溃。
+    pub const fn is_process_crash_safe(self) -> bool {
+        matches!(self, Self::ProcessCrashSafe | Self::PowerLossVerified)
+    }
+}
+
+/// 本地抗回滚边界。
+///
+/// 额度账本、认证清单与双槽能识别目录内的中断、回滚和代次漂移;但把整
+/// 个目录(含密钥与账本)一起离线回滚到更早的一致快照,必须依赖目录外
+/// 可信单调锚。报告结构显式带出这一边界,不虚构本地自证。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LocalRollbackBoundary {
+    /// 整目录一致回滚需要目录外可信单调锚(或可信硬件)才能检测。
+    #[default]
+    WholeDirectoryRollbackRequiresExternalAnchor,
+}
+
+/// 本模块能诚实声明的本地抗回滚边界常量。
+pub const LOCAL_ROLLBACK_BOUNDARY: LocalRollbackBoundary =
+    LocalRollbackBoundary::WholeDirectoryRollbackRequiresExternalAnchor;
 
 impl From<SnapshotError> for StoreError {
     fn from(_: SnapshotError) -> Self {
@@ -245,6 +370,8 @@ pub enum ProtectionScope {
     Tombstones,
     /// 认证提交清单(`metadata`)。
     Manifest,
+    /// 调用额度预留账本(`invocation.budget`)。
+    Budget,
 }
 
 impl ProtectionScope {
@@ -253,6 +380,7 @@ impl ProtectionScope {
             Self::Snapshot => 1,
             Self::Tombstones => 2,
             Self::Manifest => 3,
+            Self::Budget => 4,
         }
     }
 
@@ -261,6 +389,7 @@ impl ProtectionScope {
             1 => Some(Self::Snapshot),
             2 => Some(Self::Tombstones),
             3 => Some(Self::Manifest),
+            4 => Some(Self::Budget),
             _ => None,
         }
     }
@@ -286,7 +415,8 @@ pub struct EnvelopeContext {
     pub key_generation: u64,
     /// 提交代次。
     pub commit_generation: u64,
-    /// 持久化单调的 nonce 使用计数。
+    /// 历史字段名。值是本次认证头绑定的**调用额度预留序号**,不是
+    /// nonce 本身;nonce 每次由 `BCryptGenRandom` 独立随机生成。
     pub nonce_counter: u64,
     /// 工件用途。
     pub scope: ProtectionScope,
@@ -337,13 +467,19 @@ impl EnvelopeContext {
         Ok(Self {
             store_id,
             key_generation: u64::from_le_bytes(
-                binding[16..24].try_into().map_err(|_| StoreError::Protection)?,
+                binding[16..24]
+                    .try_into()
+                    .map_err(|_| StoreError::Protection)?,
             ),
             commit_generation: u64::from_le_bytes(
-                binding[24..32].try_into().map_err(|_| StoreError::Protection)?,
+                binding[24..32]
+                    .try_into()
+                    .map_err(|_| StoreError::Protection)?,
             ),
             nonce_counter: u64::from_le_bytes(
-                binding[32..40].try_into().map_err(|_| StoreError::Protection)?,
+                binding[32..40]
+                    .try_into()
+                    .map_err(|_| StoreError::Protection)?,
             ),
             scope,
             slot,
@@ -388,6 +524,13 @@ pub struct BoundPlaintext {
     /// 上下文是否真的经过认证。默认(测试替身)实现返回 `false`,
     /// 存储层据此跳过只有真实信封才能保证的代次/计数校验。
     pub authenticated: bool,
+}
+
+impl BoundPlaintext {
+    /// 立即擦除明文负载。调用方在解码/拷贝完成后必须调用。
+    pub fn zeroize_payload(&mut self) {
+        zeroize(&mut self.payload);
+    }
 }
 
 /// 负载保护钩子。
@@ -471,6 +614,20 @@ pub trait PayloadProtector: Send + Sync {
     /// 为真时「有库证据却没有密钥」是保护层故障,而不是清单损坏。
     fn key_required(&self) -> bool {
         false
+    }
+
+    /// 独立封装额度账本记录。
+    ///
+    /// **绝不**走正文 GCM 信封:默认实现只加版本化记录外层完整性标签;
+    /// Windows DPAPI 保护器用独立熵的 DPAPI 覆盖它。账本因此不消耗正文
+    /// 调用额度,也不会被快照/墓碑/清单的密钥域混用。
+    fn seal_ledger(&self, record: &[u8]) -> Result<Vec<u8>, StoreError> {
+        ledger_wrap(LEDGER_KIND_CHECKSUM, record)
+    }
+
+    /// 独立解封额度账本记录。
+    fn open_ledger(&self, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+        ledger_unwrap(payload, LEDGER_KIND_CHECKSUM)
     }
 }
 
@@ -618,15 +775,19 @@ fn envelope_open<C: AeadCipher>(
     if payload[11] as usize != ENVELOPE_NONCE_LEN {
         return Err(StoreError::Protection);
     }
-    let plaintext_len =
-        u32::from_le_bytes(payload[12..16].try_into().map_err(|_| StoreError::Protection)?)
-            as usize;
+    let plaintext_len = u32::from_le_bytes(
+        payload[12..16]
+            .try_into()
+            .map_err(|_| StoreError::Protection)?,
+    ) as usize;
     if plaintext_len > ENVELOPE_MAX_PAYLOAD {
         return Err(StoreError::Protection);
     }
-    let binding_len =
-        u16::from_le_bytes(payload[16..18].try_into().map_err(|_| StoreError::Protection)?)
-            as usize;
+    let binding_len = u16::from_le_bytes(
+        payload[16..18]
+            .try_into()
+            .map_err(|_| StoreError::Protection)?,
+    ) as usize;
     if binding_len != ENVELOPE_BINDING_LEN {
         return Err(StoreError::Protection);
     }
@@ -680,6 +841,65 @@ fn envelope_open<C: AeadCipher>(
     })
 }
 
+/// 独立额度账本外层封装:魔数/版本/种类/长度 + 载荷 + SHA-256 完整性标签。
+///
+/// 这只是**账本自己的**记录封装;Windows 生产路径会在里面再套一层独立熵
+/// 的 DPAPI。正文 GCM 信封(`ENVELOPE_MAGIC`)与这里完全无关。
+fn ledger_wrap(kind: u8, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+    if !matches!(kind, LEDGER_KIND_CHECKSUM | LEDGER_KIND_DPAPI) {
+        return Err(StoreError::Protection);
+    }
+    let max_payload = BUDGET_MAX_BYTES
+        .checked_sub(LEDGER_WRAP_HEADER + LEDGER_WRAP_TAG)
+        .ok_or(StoreError::Protection)?;
+    if payload.len() > max_payload {
+        return Err(StoreError::Protection);
+    }
+    let mut out = Vec::with_capacity(LEDGER_WRAP_HEADER + payload.len() + LEDGER_WRAP_TAG);
+    out.extend_from_slice(&LEDGER_WRAP_MAGIC);
+    out.extend_from_slice(&LEDGER_WRAP_VERSION.to_le_bytes());
+    out.push(kind);
+    out.push(0);
+    out.extend_from_slice(
+        &u32::try_from(payload.len())
+            .map_err(|_| StoreError::Protection)?
+            .to_le_bytes(),
+    );
+    out.extend_from_slice(payload);
+    let tag = sha256::digest(&out);
+    out.extend_from_slice(&tag);
+    Ok(out)
+}
+
+fn ledger_unwrap(payload: &[u8], expected_kind: u8) -> Result<Vec<u8>, StoreError> {
+    if payload.len() < LEDGER_WRAP_HEADER + LEDGER_WRAP_TAG
+        || payload[..8] != LEDGER_WRAP_MAGIC
+        || u16::from_le_bytes([payload[8], payload[9]]) != LEDGER_WRAP_VERSION
+        || payload[10] != expected_kind
+        || payload[11] != 0
+    {
+        return Err(StoreError::Decode);
+    }
+    let len =
+        u32::from_le_bytes(payload[12..16].try_into().map_err(|_| StoreError::Decode)?) as usize;
+    let expected_len = LEDGER_WRAP_HEADER
+        .checked_add(len)
+        .and_then(|value| value.checked_add(LEDGER_WRAP_TAG))
+        .ok_or(StoreError::Decode)?;
+    if payload.len() != expected_len || len > BUDGET_MAX_BYTES {
+        return Err(StoreError::Decode);
+    }
+    let tag_start = LEDGER_WRAP_HEADER + len;
+    let expected_tag = sha256::digest(&payload[..tag_start]);
+    let actual_tag: [u8; DIGEST_LEN] = payload[tag_start..]
+        .try_into()
+        .map_err(|_| StoreError::Decode)?;
+    if expected_tag != actual_tag {
+        return Err(StoreError::Decode);
+    }
+    Ok(payload[LEDGER_WRAP_HEADER..tag_start].to_vec())
+}
+
 /// Windows DPAPI + CNG AES-256-GCM 保护器。
 #[cfg(windows)]
 pub use dpapi::DpapiProtector;
@@ -691,14 +911,14 @@ mod dpapi {
 
     use windows::Win32::Foundation::{HLOCAL, LocalFree};
     use windows::Win32::Security::Cryptography::{
-        BCRYPT_AES_ALGORITHM, BCRYPT_ALG_HANDLE, BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO,
-        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION, BCRYPT_AUTH_TAG_LENGTH,
-        BCRYPT_CHAINING_MODE, BCRYPT_CHAIN_MODE_GCM, BCRYPT_FLAGS, BCRYPT_KEY_HANDLE,
+        BCRYPT_AES_ALGORITHM, BCRYPT_ALG_HANDLE, BCRYPT_AUTH_TAG_LENGTH,
+        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO, BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION,
+        BCRYPT_CHAIN_MODE_GCM, BCRYPT_CHAINING_MODE, BCRYPT_FLAGS, BCRYPT_KEY_HANDLE,
         BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
         BCryptCloseAlgorithmProvider, BCryptDecrypt, BCryptDestroyKey, BCryptEncrypt,
-        BCryptGenRandom, BCryptGenerateSymmetricKey, BCryptGetProperty, BCryptOpenAlgorithmProvider,
-        BCryptSetProperty, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
-        CryptUnprotectData,
+        BCryptGenRandom, BCryptGenerateSymmetricKey, BCryptGetProperty,
+        BCryptOpenAlgorithmProvider, BCryptSetProperty, CRYPT_INTEGER_BLOB,
+        CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
     };
     use windows::core::PCWSTR;
 
@@ -796,13 +1016,20 @@ mod dpapi {
             }
         }
 
-        /// 真实加解密自检:合成字节 seal → open 必须一致,篡改 tag 必须被拒。
+        /// 真实加解密自检:使用**完全独立的临时测试密钥**,合成字节
+        /// seal → open 必须一致,篡改 tag/AAD 必须被拒。
+        ///
+        /// 绝不使用生产主密钥,因此不消耗生产密钥代的调用额度,也不
+        /// 依赖任何硬编码的自检预留。
         fn run_self_test(&self) -> Result<(), StoreError> {
-            let (key, binding) = self.ready()?;
-            let cipher = CngAesGcm::new(&key.0)?;
+            let mut temp_key = [0u8; KEY_LEN];
+            sys::random_bytes(&mut temp_key)?;
+            let cipher = CngAesGcm::new(&temp_key);
+            zeroize(&mut temp_key);
+            let cipher = cipher?;
             let ctx = EnvelopeContext {
-                store_id: binding.store_id,
-                key_generation: binding.key_generation,
+                store_id: [0u8; STORE_ID_LEN],
+                key_generation: 0,
                 commit_generation: 1,
                 nonce_counter: 1,
                 scope: ProtectionScope::Manifest,
@@ -810,13 +1037,15 @@ mod dpapi {
             };
             let sealed = envelope_seal(&cipher, &ctx, SELF_TEST_PAYLOAD)?;
             let expectation = EnvelopeExpectation {
-                store_id: Some(binding.store_id),
-                key_generation: Some(binding.key_generation),
+                store_id: None,
+                key_generation: None,
                 scope: ProtectionScope::Manifest,
                 slot: None,
             };
-            let opened = envelope_open(&cipher, &expectation, &sealed)?;
-            if opened.payload != SELF_TEST_PAYLOAD {
+            let mut opened = envelope_open(&cipher, &expectation, &sealed)?;
+            let matches = opened.payload == SELF_TEST_PAYLOAD;
+            opened.zeroize_payload();
+            if !matches {
                 return Err(StoreError::Protection);
             }
             let mut tampered_tag = sealed.clone();
@@ -837,30 +1066,46 @@ mod dpapi {
 
     impl PayloadProtector for DpapiProtector {
         fn seal(&self, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
-            self.seal_bound(&EnvelopeContext::unbound(ProtectionScope::Snapshot), payload)
+            self.seal_bound(
+                &EnvelopeContext::unbound(ProtectionScope::Snapshot),
+                payload,
+            )
         }
 
         fn open(&self, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
-            self.open_bound(&EnvelopeExpectation::scoped(ProtectionScope::Snapshot), payload)
-                .map(|bound| bound.payload)
+            self.open_bound(
+                &EnvelopeExpectation::scoped(ProtectionScope::Snapshot),
+                payload,
+            )
+            .map(|bound| bound.payload)
         }
 
-        fn seal_scoped(&self, scope: ProtectionScope, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+        fn seal_scoped(
+            &self,
+            scope: ProtectionScope,
+            payload: &[u8],
+        ) -> Result<Vec<u8>, StoreError> {
             self.seal_bound(&EnvelopeContext::unbound(scope), payload)
         }
 
-        fn open_scoped(&self, scope: ProtectionScope, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+        fn open_scoped(
+            &self,
+            scope: ProtectionScope,
+            payload: &[u8],
+        ) -> Result<Vec<u8>, StoreError> {
             self.open_bound(&EnvelopeExpectation::scoped(scope), payload)
                 .map(|bound| bound.payload)
         }
 
         fn preflight(&self) -> Result<(), StoreError> {
+            // 先确认生产密钥可读(若存在);全新库没有密钥也不算失败。
             match self.ensure_loaded() {
-                // 密钥还没有创建(全新库):不算失败,但也自检不了。
-                Ok(None) => Ok(()),
-                Ok(Some(_)) => *self.self_test.get_or_init(|| self.run_self_test()),
-                Err(error) => Err(error),
+                Ok(None) | Ok(Some(_)) => {}
+                Err(error) => return Err(error),
             }
+            // 自检始终使用独立临时测试密钥:即使生产密钥尚未创建,也能
+            // 在任何封装之前证明 CNG AES-256-GCM 可用。
+            *self.self_test.get_or_init(|| self.run_self_test())
         }
 
         fn seal_bound(&self, ctx: &EnvelopeContext, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
@@ -946,6 +1191,26 @@ mod dpapi {
         fn key_required(&self) -> bool {
             true
         }
+
+        fn seal_ledger(&self, record: &[u8]) -> Result<Vec<u8>, StoreError> {
+            // 账本绝不走正文 GCM:先形成账本自己的版本化记录,再用
+            // **独立熵**的 DPAPI 覆盖;正文密钥/信封不参与。
+            let mut inner = super::ledger_wrap(super::LEDGER_KIND_CHECKSUM, record)?;
+            let mut protected = dpapi_protect_with_entropy(&inner, super::LEDGER_ENTROPY)?;
+            let result = super::ledger_wrap(super::LEDGER_KIND_DPAPI, &protected);
+            zeroize(&mut inner);
+            zeroize(&mut protected);
+            result
+        }
+
+        fn open_ledger(&self, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+            let mut protected = super::ledger_unwrap(payload, super::LEDGER_KIND_DPAPI)?;
+            let mut inner = dpapi_unprotect_with_entropy(&protected, super::LEDGER_ENTROPY)?;
+            let result = super::ledger_unwrap(&inner, super::LEDGER_KIND_CHECKSUM);
+            zeroize(&mut protected);
+            zeroize(&mut inner);
+            result
+        }
     }
 
     /// 一次操作一个 CNG 句柄:保存是后台低频路径,不为此引入跨线程句柄。
@@ -1006,8 +1271,7 @@ mod dpapi {
             if returned as usize != std::mem::size_of::<AuthTagLengths>() {
                 return Err(StoreError::Protection);
             }
-            let lengths: AuthTagLengths =
-                unsafe { std::ptr::read_unaligned(raw.as_ptr().cast()) };
+            let lengths: AuthTagLengths = unsafe { std::ptr::read_unaligned(raw.as_ptr().cast()) };
             if !tag_length_supported(
                 lengths.dw_min_length,
                 lengths.dw_max_length,
@@ -1236,11 +1500,18 @@ mod dpapi {
     }
 
     fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, StoreError> {
+        dpapi_protect_with_entropy(plain, KEY_ENTROPY)
+    }
+
+    fn dpapi_protect_with_entropy(
+        plain: &[u8],
+        entropy_seed: &[u8],
+    ) -> Result<Vec<u8>, StoreError> {
         if plain.len() > WRAPPED_MAX_BYTES {
             return Err(StoreError::Protection);
         }
         let mut input = plain.to_vec();
-        let mut entropy = KEY_ENTROPY.to_vec();
+        let mut entropy = entropy_seed.to_vec();
         let input_blob = CRYPT_INTEGER_BLOB {
             cbData: u32::try_from(input.len()).map_err(|_| StoreError::Protection)?,
             pbData: input.as_mut_ptr(),
@@ -1269,11 +1540,18 @@ mod dpapi {
     }
 
     fn dpapi_unprotect(blob: &[u8]) -> Result<Vec<u8>, StoreError> {
+        dpapi_unprotect_with_entropy(blob, KEY_ENTROPY)
+    }
+
+    fn dpapi_unprotect_with_entropy(
+        blob: &[u8],
+        entropy_seed: &[u8],
+    ) -> Result<Vec<u8>, StoreError> {
         if blob.is_empty() || blob.len() > WRAPPED_MAX_BYTES {
             return Err(StoreError::Protection);
         }
         let mut input = blob.to_vec();
-        let mut entropy = KEY_ENTROPY.to_vec();
+        let mut entropy = entropy_seed.to_vec();
         let input_blob = CRYPT_INTEGER_BLOB {
             cbData: u32::try_from(input.len()).map_err(|_| StoreError::Protection)?,
             pbData: input.as_mut_ptr(),
@@ -1376,6 +1654,14 @@ pub enum DegradedReason {
     DeletionBaselineMissing,
     /// 认证提交清单缺失/损坏/不可认证,无法证明槽位与删除基线的新鲜性。
     CommitManifestInvalid,
+    /// 调用额度账本缺失/损坏/被回滚,无法证明该密钥代剩余调用额度。
+    ///
+    /// 额度不明时绝不猜测、绝不重置:必须换钥或显式迁移。
+    InvocationBudgetInvalid,
+    /// 调用额度已耗尽,必须换钥后才能继续写入。
+    InvocationBudgetExhausted,
+    /// 隔离标记存在但不可认证/不可读取:只有明确 `NotFound` 才能当作无标记。
+    IsolationMarkerInvalid,
 }
 
 /// 可恢复但不致命的加载说明。
@@ -1400,6 +1686,30 @@ pub struct LoadReport {
     pub recovery: Option<RecoveryReason>,
     pub degraded: Option<DegradedReason>,
     pub tombstones_loaded: bool,
+    /// 磁盘上该密钥代已耐久预留的调用额度序号。
+    pub budget_reserved: u64,
+    /// 该密钥代的调用额度上限。
+    pub budget_limit: u64,
+    /// 库的密钥代(与 `store_generation` 同值,兼容两种命名)。
+    pub key_generation: u64,
+    /// 库代;当前实现与密钥代一致,便于验收按「库代」读取。
+    pub store_generation: u64,
+    /// 已认证清单声明的提交代。
+    pub commit_generation: u64,
+    /// 本次加载状态已经纳入的删除代。
+    pub included_deletion_epoch: u64,
+    /// `included_deletion_epoch` 的兼容别名。
+    pub deletion_epoch: u64,
+    /// 更短的历史命名别名。
+    pub included_epoch: u64,
+    /// 本次加载能诚实证明的耐久等级;加载不可能抬高原始写入等级。
+    pub durability: DurabilityAckLevel,
+    /// `durability` 的兼容别名(可证等级)。
+    pub provable_level: DurabilityAckLevel,
+    /// 磁盘上是否存在有效的隔离标记(只报告,不代替调用方的 fail-closed)。
+    pub isolation_marker: bool,
+    /// 本地抗回滚边界;整目录一致回滚需要外部可信锚。
+    pub rollback_boundary: LocalRollbackBoundary,
 }
 
 /// 一次保存的结果。
@@ -1408,9 +1718,32 @@ pub struct SaveReport {
     pub slot: Slot,
     pub revision: MemoryRevision,
     pub bytes: usize,
+    /// 本次提交实际拿到的耐久 ACK 等级。只有 `PowerLossVerified` 才能
+    /// 被调用方当作掉电耐久;仅进程崩溃安全时为 `ProcessCrashSafe`。
+    pub durability: DurabilityAckLevel,
+    /// 本次提交完成后已预留的调用额度序号(含失败/中断计耗)。
+    pub budget_reserved: u64,
+    /// 该密钥代的调用额度上限。
+    pub budget_limit: u64,
+    /// 库的密钥代(与 `store_generation` 同值)。
+    pub key_generation: u64,
+    /// 库代;当前实现与密钥代一致。
+    pub store_generation: u64,
+    /// 本次提交写入的提交代。
+    pub commit_generation: u64,
+    /// 本次快照已经纳入的删除代(= `save_at` 的入参)。
+    pub included_deletion_epoch: u64,
+    /// `included_deletion_epoch` 的兼容别名。
+    pub deletion_epoch: u64,
+    /// 更短的历史命名别名。
+    pub included_epoch: u64,
+    /// `durability` 的兼容别名(可证等级)。
+    pub provable_level: DurabilityAckLevel,
+    /// 本地抗回滚边界;整目录一致回滚需要外部可信锚。
+    pub rollback_boundary: LocalRollbackBoundary,
 }
 
-/// 一次提交的进程内身份与预算状态。
+/// 一次提交的进程内身份与额度状态。
 #[derive(Clone, Copy, Debug)]
 struct PersistState {
     /// 是否已经知道磁盘上的库身份(加载成功或刚完成首建)。
@@ -1420,9 +1753,13 @@ struct PersistState {
     commit_generation: u64,
     /// 已采纳的删除基线代次(可能比清单新:崩溃在清单切换前)。
     tombstone_generation: u64,
-    nonce_counter: u64,
-    nonce_budget: u64,
-    self_test_allowance: u64,
+    /// 已确认纳入持久快照的删除代;只能单调不减。
+    deletion_epoch: u64,
+    /// 已耐久预留的调用额度序号(历史名 `nonce_counter`)。
+    budget_reserved: u64,
+    budget_limit: u64,
+    /// 测试/诊断用额度覆盖;None 表示沿用持久化账本。
+    budget_limit_override: Option<u64>,
 }
 
 impl PersistState {
@@ -1433,11 +1770,239 @@ impl PersistState {
             key_generation: 0,
             commit_generation: 0,
             tombstone_generation: 0,
-            nonce_counter: 0,
-            nonce_budget: NONCE_BUDGET_LIMIT,
-            self_test_allowance: SELF_TEST_SEAL_ALLOWANCE,
+            deletion_epoch: 0,
+            budget_reserved: 0,
+            budget_limit: INVOCATION_BUDGET_LIMIT,
+            budget_limit_override: None,
         }
     }
+}
+
+/// 测试故障点。生产构建不包含这个枚举。
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum TestFault {
+    #[default]
+    None,
+    /// 额度账本已耐久落盘,但在任何正文封装之前模拟断电。
+    StopAfterBudgetReservation,
+    /// 墓碑已落盘,模拟清单切换前断电。
+    StopAfterTombstoneWrite,
+    /// 墓碑 + 快照已落盘,模拟清单切换前断电。
+    StopAfterSnapshotWrite,
+    /// 清单已落盘,模拟拿到耐久 ACK 之前断电。
+    StopAfterManifestWrite,
+    /// 目录刷写失败:绝不签发耐久 ACK。
+    DirectoryFlushFailure,
+    /// 锁内模拟另一写者绕过锁推进清单代次。
+    DriftAfterBudgetReservation,
+    /// 首次独立账本发布之前停止(尚未写任何账本)。
+    StopBeforeFirstLedgerPublication,
+    /// 首次独立零账发布之后、生产密钥/任何正文之前停止。
+    StopAfterFirstLedgerPublication,
+    /// 预留账本写成功但目录耐久未被证明:必须拒绝正文封装。
+    UnprovenReservationDurability,
+    /// 第一次正文封装之前/之后停止。
+    StopBeforeTombstoneSeal,
+    StopAfterTombstoneSeal,
+    /// 第二次正文封装之前/之后停止。
+    StopBeforeSnapshotSeal,
+    StopAfterSnapshotSeal,
+    /// 第三次正文封装之前/之后停止。
+    StopBeforeManifestSeal,
+    StopAfterManifestSeal,
+    /// 末账(提交标记)写入失败:不返回成功 ACK。
+    FinalLedgerFailure,
+}
+
+#[cfg(test)]
+impl TestFault {
+    const fn fails_directory_sync(self) -> bool {
+        matches!(self, Self::DirectoryFlushFailure)
+    }
+}
+
+/// 按密钥代持久化的调用额度账本。
+///
+/// 账本是**版本化独立认证记录**,放在 `invocation.budget`。Windows 生产
+/// 路径用现有 DPAPI(独立熵)封装,绝不借用墓碑/快照/清单的正文 GCM 信封;
+/// 测试/非 Windows 使用独立版本化记录 + 完整性标签。它只含计数器、代次
+/// 与库绑定,不含个人正文。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct InvocationBudget {
+    store_id: [u8; STORE_ID_LEN],
+    key_generation: u64,
+    limit: u64,
+    reserved: u64,
+    /// 已确认提交的最高代次。预留在提交前写,提交后再写一次水位;
+    /// 两者之间崩溃时清单可以比水位新一代,但绝不允许更旧。
+    committed_generation: u64,
+    /// 已确认纳入快照的删除代。预留阶段保留上一已确认值,末账阶段
+    /// 推进到本次 `included_epoch`;绝不允许回退。
+    deletion_epoch: u64,
+}
+
+impl InvocationBudget {
+    const ENCODED_LEN: usize = 8 + 2 + 2 + STORE_ID_LEN + 5 * 8 + 8;
+
+    fn encode(self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(Self::ENCODED_LEN);
+        bytes.extend_from_slice(&BUDGET_MAGIC);
+        bytes.extend_from_slice(&BUDGET_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&self.store_id);
+        bytes.extend_from_slice(&self.key_generation.to_le_bytes());
+        bytes.extend_from_slice(&self.limit.to_le_bytes());
+        bytes.extend_from_slice(&self.reserved.to_le_bytes());
+        bytes.extend_from_slice(&self.committed_generation.to_le_bytes());
+        bytes.extend_from_slice(&self.deletion_epoch.to_le_bytes());
+        let checksum = snapshot::checksum64(&bytes);
+        bytes.extend_from_slice(&checksum.to_le_bytes());
+        debug_assert_eq!(bytes.len(), Self::ENCODED_LEN);
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, StoreError> {
+        const HEADER: usize = 8 + 2 + 2 + STORE_ID_LEN + 5 * 8;
+        if bytes.len() != HEADER + 8 || bytes[..8] != BUDGET_MAGIC {
+            return Err(StoreError::Decode);
+        }
+        if u16::from_le_bytes([bytes[8], bytes[9]]) != BUDGET_VERSION {
+            return Err(StoreError::Decode);
+        }
+        if u16::from_le_bytes([bytes[10], bytes[11]]) != 0 {
+            return Err(StoreError::Decode);
+        }
+        let stored =
+            u64::from_le_bytes(bytes[HEADER..].try_into().map_err(|_| StoreError::Decode)?);
+        if snapshot::checksum64(&bytes[..HEADER]) != stored {
+            return Err(StoreError::Decode);
+        }
+        let mut store_id = [0u8; STORE_ID_LEN];
+        store_id.copy_from_slice(&bytes[12..12 + STORE_ID_LEN]);
+        let key_generation = u64::from_le_bytes(
+            bytes[12 + STORE_ID_LEN..20 + STORE_ID_LEN]
+                .try_into()
+                .map_err(|_| StoreError::Decode)?,
+        );
+        let limit = u64::from_le_bytes(
+            bytes[20 + STORE_ID_LEN..28 + STORE_ID_LEN]
+                .try_into()
+                .map_err(|_| StoreError::Decode)?,
+        );
+        let reserved = u64::from_le_bytes(
+            bytes[28 + STORE_ID_LEN..36 + STORE_ID_LEN]
+                .try_into()
+                .map_err(|_| StoreError::Decode)?,
+        );
+        let committed_generation = u64::from_le_bytes(
+            bytes[36 + STORE_ID_LEN..44 + STORE_ID_LEN]
+                .try_into()
+                .map_err(|_| StoreError::Decode)?,
+        );
+        let deletion_epoch = u64::from_le_bytes(
+            bytes[44 + STORE_ID_LEN..52 + STORE_ID_LEN]
+                .try_into()
+                .map_err(|_| StoreError::Decode)?,
+        );
+        if store_id.iter().all(|&byte| byte == 0)
+            || key_generation == 0
+            || limit == 0
+            || limit > INVOCATION_BUDGET_LIMIT
+        {
+            return Err(StoreError::Decode);
+        }
+        if reserved > limit || committed_generation > reserved {
+            return Err(StoreError::Decode);
+        }
+        Ok(Self {
+            store_id,
+            key_generation,
+            limit,
+            reserved,
+            committed_generation,
+            deletion_epoch,
+        })
+    }
+}
+
+/// 隔离标记的解析结果。
+///
+/// 新标记绑定库身份与删除代;旧版服务写入固定文本时以 `legacy=true`
+/// 识别,绝不把坏字节或读错当成「无标记」。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IsolationMarker {
+    pub store_id: [u8; STORE_ID_LEN],
+    pub key_generation: u64,
+    pub deletion_epoch: u64,
+    /// 是否为旧服务写入的无身份固定文本。
+    pub legacy: bool,
+}
+
+impl IsolationMarker {
+    /// 当前标记是否绑定了具体库身份。
+    pub const fn is_identity_bound(self) -> bool {
+        !self.legacy && self.key_generation != 0
+    }
+}
+
+fn encode_isolation_marker(marker: IsolationMarker) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(12 + STORE_ID_LEN + 2 * 8 + 8);
+    bytes.extend_from_slice(&ISOLATION_MARKER_MAGIC);
+    bytes.extend_from_slice(&ISOLATION_MARKER_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    bytes.extend_from_slice(&marker.store_id);
+    bytes.extend_from_slice(&marker.key_generation.to_le_bytes());
+    bytes.extend_from_slice(&marker.deletion_epoch.to_le_bytes());
+    let checksum = snapshot::checksum64(&bytes);
+    bytes.extend_from_slice(&checksum.to_le_bytes());
+    bytes
+}
+
+fn decode_isolation_marker(bytes: &[u8]) -> Result<IsolationMarker, StoreError> {
+    if bytes == LEGACY_ISOLATION_MARKER_BODY {
+        return Ok(IsolationMarker {
+            store_id: [0u8; STORE_ID_LEN],
+            key_generation: 0,
+            deletion_epoch: 0,
+            legacy: true,
+        });
+    }
+    const HEADER: usize = 12 + STORE_ID_LEN + 2 * 8;
+    if bytes.len() != HEADER + 8 || bytes[..8] != ISOLATION_MARKER_MAGIC {
+        return Err(StoreError::Decode);
+    }
+    if u16::from_le_bytes([bytes[8], bytes[9]]) != ISOLATION_MARKER_VERSION {
+        return Err(StoreError::Decode);
+    }
+    if u16::from_le_bytes([bytes[10], bytes[11]]) != 0 {
+        return Err(StoreError::Decode);
+    }
+    let stored = u64::from_le_bytes(bytes[HEADER..].try_into().map_err(|_| StoreError::Decode)?);
+    if snapshot::checksum64(&bytes[..HEADER]) != stored {
+        return Err(StoreError::Decode);
+    }
+    let mut store_id = [0u8; STORE_ID_LEN];
+    store_id.copy_from_slice(&bytes[12..12 + STORE_ID_LEN]);
+    let key_generation = u64::from_le_bytes(
+        bytes[12 + STORE_ID_LEN..20 + STORE_ID_LEN]
+            .try_into()
+            .map_err(|_| StoreError::Decode)?,
+    );
+    let deletion_epoch = u64::from_le_bytes(
+        bytes[20 + STORE_ID_LEN..28 + STORE_ID_LEN]
+            .try_into()
+            .map_err(|_| StoreError::Decode)?,
+    );
+    if store_id.iter().all(|&byte| byte == 0) || key_generation == 0 {
+        return Err(StoreError::Decode);
+    }
+    Ok(IsolationMarker {
+        store_id,
+        key_generation,
+        deletion_epoch,
+        legacy: false,
+    })
 }
 
 /// 双槽原子持久化存储。
@@ -1452,8 +2017,11 @@ pub struct MemoryStore {
     blocked: AtomicU8,
     /// 便于诊断「本进程是否已 fail-closed」。
     protection_failed: AtomicBool,
-    /// 库身份、代次与 nonce 预算(跨加载/提交保持一致)。
+    /// 库身份、代次与调用额度(跨加载/提交保持一致)。
     state: Mutex<PersistState>,
+    /// 故障注入只影响测试进程,不进入生产行为。
+    #[cfg(test)]
+    faults: Mutex<TestFault>,
 }
 
 impl std::fmt::Debug for MemoryStore {
@@ -1488,6 +2056,8 @@ impl MemoryStore {
             blocked: AtomicU8::new(BLOCK_NONE),
             protection_failed: AtomicBool::new(false),
             state: Mutex::new(PersistState::fresh()),
+            #[cfg(test)]
+            faults: Mutex::new(TestFault::None),
         }
     }
 
@@ -1510,12 +2080,28 @@ impl MemoryStore {
         store
     }
 
-    /// 仅供测试:把 nonce 预算压到可测范围(同时关掉自检预留)。
+    /// 仅供测试/诊断:把调用额度覆盖到可测范围。
+    ///
+    /// 历史方法名保留以兼容现有调用;它设置的是**调用额度**而不是 nonce。
     #[cfg(any(test, not(windows)))]
     pub fn set_nonce_budget_for_test(&mut self, budget: u64) {
         let mut state = self.persist_state();
-        state.nonce_budget = budget;
-        state.self_test_allowance = 0;
+        state.budget_limit_override = Some(budget);
+    }
+
+    /// 仅供测试/诊断:设置调用额度(语义明确的新名字)。
+    #[cfg(any(test, not(windows)))]
+    pub fn set_invocation_budget_for_test(&mut self, budget: u64) {
+        self.set_nonce_budget_for_test(budget);
+    }
+
+    /// 仅供测试:注入单次故障点。
+    #[cfg(test)]
+    pub(crate) fn set_test_fault(&mut self, fault: TestFault) {
+        *self
+            .faults
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = fault;
     }
 
     /// 存储目录。
@@ -1548,14 +2134,162 @@ impl MemoryStore {
         self.protection_failed.load(Ordering::Acquire)
     }
 
-    /// 已持久化的 nonce 使用计数(诊断/验收用)。
+    /// 已耐久预留的调用额度序号(诊断/验收用)。
+    ///
+    /// 方法名为历史兼容保留。它**不是** nonce 计数器,也不影响 nonce 的
+    /// 生成:每次封装仍然独立取 96-bit 随机 nonce。
     pub fn nonce_counter(&self) -> u64 {
-        self.persist_state().nonce_counter
+        self.persist_state().budget_reserved
+    }
+
+    /// 已耐久预留的调用额度序号。
+    pub fn budget_reserved(&self) -> u64 {
+        self.persist_state().budget_reserved
+    }
+
+    /// 当前密钥代的调用额度上限。
+    pub fn budget_limit(&self) -> u64 {
+        self.persist_state().budget_limit
     }
 
     /// 已持久化的提交代次(诊断/验收用)。
     pub fn commit_generation(&self) -> u64 {
         self.persist_state().commit_generation
+    }
+
+    /// 读取隔离标记。
+    ///
+    /// **只有明确 `NotFound`** 返回 `Ok(false)`;目录占位、坏字节、超长、
+    /// 身份不符或读取失败一律返回错误,绝不把「看不清」当成「无标记」。
+    /// 读操作用与写入相同的跨会话排他锁。
+    pub fn read_isolation_marker(&self) -> Result<bool, StoreError> {
+        Ok(self.read_isolation_marker_record()?.is_some())
+    }
+
+    /// 读取并解析隔离标记记录。
+    pub fn read_isolation_marker_record(&self) -> Result<Option<IsolationMarker>, StoreError> {
+        match fs::symlink_metadata(&self.dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(StoreError::Io),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(StoreError::Io),
+        }
+        let _guard = acquire_write_lock(&self.dir)?;
+        self.read_isolation_marker_locked()
+    }
+
+    /// [`Self::read_isolation_marker`] 的语义化别名。
+    pub fn has_isolation_marker(&self) -> Result<bool, StoreError> {
+        self.read_isolation_marker()
+    }
+
+    /// [`Self::read_isolation_marker`] 的兼容别名。
+    pub fn isolation_marker_present(&self) -> Result<bool, StoreError> {
+        self.read_isolation_marker()
+    }
+
+    /// 写入隔离标记。
+    ///
+    /// 与库文件使用同一把跨会话排他锁、同一库身份(加载后绑定
+    /// `store_id`/`key_generation`)与同等级原子替换 + 目录刷写。未加载时
+    /// 只能写旧服务兼容的固定文本标记;加载后写入带身份与删除代的记录。
+    pub fn write_isolation_marker(&mut self) -> Result<(), StoreError> {
+        let epoch = self.persist_state().deletion_epoch;
+        self.write_isolation_marker_at(epoch)
+    }
+
+    /// 写入绑定指定删除代的隔离标记。
+    pub fn write_isolation_marker_at(&mut self, deletion_epoch: u64) -> Result<(), StoreError> {
+        sys::ensure_dir(&self.dir)?;
+        let _guard = acquire_write_lock(&self.dir)?;
+        let (loaded, store_id, key_generation, durable_epoch) = {
+            let state = self.persist_state();
+            (
+                state.loaded,
+                state.store_id,
+                state.key_generation,
+                state.deletion_epoch,
+            )
+        };
+        let marker = if loaded {
+            IsolationMarker {
+                store_id,
+                key_generation,
+                // 标记也不得把已确认删除水位写回旧值。
+                deletion_epoch: deletion_epoch.max(durable_epoch),
+                legacy: false,
+            }
+        } else {
+            IsolationMarker {
+                store_id: [0u8; STORE_ID_LEN],
+                key_generation: 0,
+                deletion_epoch: 0,
+                legacy: true,
+            }
+        };
+        let bytes = if marker.legacy {
+            LEGACY_ISOLATION_MARKER_BODY.to_vec()
+        } else {
+            encode_isolation_marker(marker)
+        };
+        let ack = write_atomically(&self.dir.join(ISOLATION_MARKER_FILE), &bytes, false)?;
+        if !ack.is_power_loss_verified() {
+            return Err(StoreError::Io);
+        }
+        let observed = self.read_isolation_marker_locked()?;
+        if observed != Some(marker) {
+            return Err(StoreError::Io);
+        }
+        Ok(())
+    }
+
+    /// 清除隔离标记;返回是否真的删除了文件。
+    ///
+    /// 只在明确 `NotFound` 时返回 `Ok(false)`;删除后必须完成目录刷写并
+    /// 回读确认不存在,否则返回错误。
+    pub fn clear_isolation_marker(&mut self) -> Result<bool, StoreError> {
+        match fs::symlink_metadata(&self.dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(StoreError::Io),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err(StoreError::Io),
+        }
+        let _guard = acquire_write_lock(&self.dir)?;
+        // 先按同一身份规则解析;坏标记/跨库标记不得被悄悄删除。
+        if self.read_isolation_marker_locked()?.is_none() {
+            return Ok(false);
+        }
+        remove_file_durably(&self.dir.join(ISOLATION_MARKER_FILE))
+    }
+
+    /// [`Self::read_isolation_marker_record`] 的短别名。
+    pub fn read_marker(&self) -> Result<Option<IsolationMarker>, StoreError> {
+        self.read_isolation_marker_record()
+    }
+
+    /// [`Self::write_isolation_marker`] 的短别名。
+    pub fn write_marker(&mut self) -> Result<(), StoreError> {
+        self.write_isolation_marker()
+    }
+
+    /// [`Self::clear_isolation_marker`] 的短别名。
+    pub fn clear_marker(&mut self) -> Result<bool, StoreError> {
+        self.clear_isolation_marker()
+    }
+
+    /// [`Self::write_isolation_marker`] 的兼容别名。
+    pub fn write_quarantine_marker(&mut self) -> Result<(), StoreError> {
+        self.write_isolation_marker()
+    }
+
+    /// [`Self::read_isolation_marker`] 的兼容别名。
+    pub fn read_quarantine_marker(&self) -> Result<bool, StoreError> {
+        self.read_isolation_marker()
+    }
+
+    /// [`Self::clear_isolation_marker`] 的兼容别名。
+    pub fn clear_quarantine_marker(&mut self) -> Result<bool, StoreError> {
+        self.clear_isolation_marker()
     }
 
     /// 加载并校验双槽。
@@ -1591,18 +2325,87 @@ impl MemoryStore {
             Ok(guard) => guard,
             // 另一个会话正在提交:本次不暴露、不写盘,但也不锁存——下次还能
             // 正常加载。写路径仍然一律拒绝。
-            Err(StoreError::Locked) => return Ok(empty_report(Some(DegradedReason::StorageUnreadable))),
+            Err(StoreError::Locked) => {
+                return Ok(empty_report(Some(DegradedReason::StorageUnreadable)));
+            }
             Err(_) => return Err(LoadFailure::unreadable()),
         };
 
+        // 隔离标记与库文件使用同一把锁。只接受明确 NotFound;坏标记必须
+        // 隔离,绝不能被当成「没有标记」继续暴露/写入。
+        let isolation_marker_record = match self.read_isolation_marker_locked() {
+            Ok(marker) => marker,
+            Err(_) => {
+                return Err(LoadFailure {
+                    degraded: DegradedReason::IsolationMarkerInvalid,
+                    latch: BLOCK_EVIDENCE,
+                });
+            }
+        };
+        let isolation_marker = isolation_marker_record.is_some();
+
         let mut state = self.persist_state();
         if !evidence_present(&self.dir).map_err(|_| LoadFailure::unreadable())? {
+            // 首建中断可能只留下密钥与额度账本。账本不是个人记忆,但仍
+            // 必须在报告里如实带出已预留额度,并拒绝「有已确认提交水位却
+            // 没有清单」的证据缺失。
+            let key_binding = match self.protector.key_binding() {
+                Ok(binding) => binding,
+                Err(_) => return Err(LoadFailure::protection()),
+            };
+            let budget = match self.read_budget(
+                key_binding.map(|binding| binding.store_id),
+                key_binding.map(|binding| binding.key_generation),
+            ) {
+                Ok(Some(budget)) => Some(budget),
+                Ok(None) => None,
+                Err(StoreError::Io) => return Err(LoadFailure::unreadable()),
+                Err(_) => return Err(LoadFailure::budget_invalid()),
+            };
+            // 既有密钥却没有账本:额度不明,只读待换钥,绝不新建零账冒充。
+            if key_binding.is_some() && budget.is_none() {
+                return Err(LoadFailure::budget_invalid());
+            }
+            if let (Some(binding), Some(budget)) = (key_binding, budget) {
+                if budget.store_id != binding.store_id
+                    || budget.key_generation != binding.key_generation
+                {
+                    return Err(LoadFailure::budget_invalid());
+                }
+            }
+            // 无密钥却有已预留额度:生产密钥丢失,绝不当新库重建。
+            if self.protector.key_required()
+                && key_binding.is_none()
+                && budget.is_some_and(|budget| budget.reserved > 0)
+            {
+                return Err(LoadFailure::protection());
+            }
+            if budget.is_some_and(|budget| budget.committed_generation > 0) {
+                return Err(LoadFailure::manifest());
+            }
+            if let Some(budget) = budget {
+                if budget.reserved > budget.limit {
+                    return Err(LoadFailure::budget_invalid());
+                }
+                if budget.reserved == budget.limit {
+                    return Err(LoadFailure::budget_exhausted());
+                }
+            }
+            let limit_override = state.budget_limit_override;
             *state = PersistState {
-                nonce_budget: state.nonce_budget,
-                self_test_allowance: state.self_test_allowance,
+                budget_limit_override: limit_override,
+                budget_reserved: budget.map_or(0, |budget| budget.reserved),
+                budget_limit: budget.map_or(INVOCATION_BUDGET_LIMIT, |budget| budget.limit),
                 ..PersistState::fresh()
             };
-            return Ok(empty_report(None));
+            let mut report = empty_report(None);
+            report.budget_reserved = state.budget_reserved;
+            report.budget_limit = state.budget_limit;
+            report.included_deletion_epoch = budget.map_or(0, |budget| budget.deletion_epoch);
+            report.deletion_epoch = report.included_deletion_epoch;
+            report.included_epoch = report.included_deletion_epoch;
+            report.isolation_marker = isolation_marker;
+            return Ok(report);
         }
 
         // 有证据却没有必需的密钥:保护层故障,绝不当作「清单损坏」。
@@ -1621,6 +2424,18 @@ impl MemoryStore {
             Err(_) => return Err(LoadFailure::manifest()),
         };
 
+        // 隔离标记若绑定身份,必须与清单同库同代;跨库/降代标记是坏标记。
+        if let Some(marker) = isolation_marker_record
+            && !marker.legacy
+            && (marker.store_id != manifest.store_id
+                || marker.key_generation != manifest.key_generation)
+        {
+            return Err(LoadFailure {
+                degraded: DegradedReason::IsolationMarkerInvalid,
+                latch: BLOCK_EVIDENCE,
+            });
+        }
+
         // 密钥必须属于同一个库与同一代。
         match self.protector.key_binding() {
             Ok(Some(binding)) => {
@@ -1634,29 +2449,54 @@ impl MemoryStore {
             Err(_) => return Err(LoadFailure::protection()),
         }
 
+        // 额度账本必须在任何提交之前耐久预留。缺失/损坏/回滚都视为额度
+        // 不明:拒绝写入并要求换钥,绝不重置为「从头开始」。
+        let budget = match self.read_budget(Some(manifest.store_id), Some(manifest.key_generation))
+        {
+            Ok(Some(budget)) => budget,
+            Ok(None) => return Err(LoadFailure::budget_invalid()),
+            Err(StoreError::Io) => return Err(LoadFailure::unreadable()),
+            Err(_) => return Err(LoadFailure::budget_invalid()),
+        };
+        if budget.reserved < manifest.nonce_counter
+            || budget.committed_generation > manifest.commit_generation
+            || budget.deletion_epoch > manifest.deletion_epoch
+        {
+            // 账本比已认证清单旧,或其已确认提交/删除水位比清单新:只能
+            // 是回滚/篡改。
+            return Err(LoadFailure::budget_invalid());
+        }
+        if budget.reserved > budget.limit {
+            return Err(LoadFailure::budget_invalid());
+        }
+        if budget.reserved == budget.limit {
+            return Err(LoadFailure::budget_exhausted());
+        }
+
         let (tombstone, tombstone_generation, mut observed_counter) =
             match self.read_tombstones(&manifest) {
-            Ok(Some(loaded)) => loaded,
-            // 有库证据却没有墓碑:无法证明最新删除高水位下界,隔离。
-            Ok(None) => {
-                return Err(LoadFailure {
-                    degraded: DegradedReason::DeletionBaselineMissing,
-                    latch: BLOCK_EVIDENCE,
-                });
-            }
-            Err(StoreError::Io) => return Err(LoadFailure::unreadable()),
-            Err(_) => {
-                return Err(LoadFailure {
-                    degraded: DegradedReason::TombstonesCorrupt,
-                    latch: BLOCK_EVIDENCE,
-                });
-            }
-        };
+                Ok(Some(loaded)) => loaded,
+                // 有库证据却没有墓碑:无法证明最新删除高水位下界,隔离。
+                Ok(None) => {
+                    return Err(LoadFailure {
+                        degraded: DegradedReason::DeletionBaselineMissing,
+                        latch: BLOCK_EVIDENCE,
+                    });
+                }
+                Err(StoreError::Io) => return Err(LoadFailure::unreadable()),
+                Err(_) => {
+                    return Err(LoadFailure {
+                        degraded: DegradedReason::TombstonesCorrupt,
+                        latch: BLOCK_EVIDENCE,
+                    });
+                }
+            };
 
         let active_file = self.read_slot_file(manifest.active);
         let standby_file = self.read_slot_file(manifest.active.other());
-        // 两个槽绝不可能持有同一份**密封密文**:nonce 唯一且绑定含槽位。
-        // 相同即重放。(恒等测试保护器不产生信封,不能据此判重。)
+        // 两个槽绝不可能持有同一份**密封密文**:每次封装取独立随机
+        // nonce,且认证头绑定槽位;相同即重放。(恒等测试保护器不产生
+        // 信封,不能据此判重。)
         if let (Ok(SlotFile::Bytes(left)), Ok(SlotFile::Bytes(right))) =
             (&active_file, &standby_file)
             && left == right
@@ -1690,6 +2530,12 @@ impl MemoryStore {
             return Err(LoadFailure::manifest());
         }
 
+        // 中断提交可能已经封装备份槽但尚未切换清单:该槽的预留序号必须
+        // 已被额度账本覆盖,否则说明账本被回滚。
+        if budget.reserved < observed_counter {
+            return Err(LoadFailure::budget_invalid());
+        }
+
         let (mut chosen, slot, recovery) = match (active_outcome, standby_outcome) {
             (SlotOutcome::Verified(state), _) => (state, Some(manifest.active), None),
             (_, SlotOutcome::Verified(state)) => (
@@ -1698,7 +2544,7 @@ impl MemoryStore {
                 Some(RecoveryReason::ActiveSlotCorrupt),
             ),
             (SlotOutcome::Unreadable, _) | (_, SlotOutcome::Unreadable) => {
-                return Err(LoadFailure::unreadable())
+                return Err(LoadFailure::unreadable());
             }
             _ => {
                 return Err(LoadFailure {
@@ -1713,16 +2559,60 @@ impl MemoryStore {
         chosen.apply_tombstones();
         let revision = chosen.revision;
 
+        // 锁从读取代次一直持有到这里:提交/加载期间若清单、额度账本或
+        // 墓碑代次发生漂移(绕过锁的写者),立刻拒绝,不暴露旧视图。
+        let rechecked = match self.read_manifest(Some(manifest.store_id)) {
+            Ok(Some(rechecked)) => rechecked,
+            Ok(None) => return Err(LoadFailure::manifest()),
+            Err(StoreError::Io) => return Err(LoadFailure::unreadable()),
+            Err(_) => return Err(LoadFailure::manifest()),
+        };
+        if rechecked.store_id != manifest.store_id
+            || rechecked.key_generation != manifest.key_generation
+            || rechecked.commit_generation != manifest.commit_generation
+            || rechecked.nonce_counter != manifest.nonce_counter
+            || rechecked.deletion_epoch != manifest.deletion_epoch
+            || rechecked.active != manifest.active
+        {
+            return Err(LoadFailure::manifest());
+        }
+        match self.read_budget(Some(manifest.store_id), Some(manifest.key_generation)) {
+            Ok(Some(rechecked_budget))
+                if rechecked_budget.limit == budget.limit
+                    && rechecked_budget.reserved == budget.reserved
+                    && rechecked_budget.committed_generation == budget.committed_generation
+                    && rechecked_budget.deletion_epoch == budget.deletion_epoch => {}
+            Ok(_) => return Err(LoadFailure::budget_invalid()),
+            Err(StoreError::Io) => return Err(LoadFailure::unreadable()),
+            Err(_) => return Err(LoadFailure::budget_invalid()),
+        }
+        match self.read_tombstones(&rechecked) {
+            Ok(Some((_, generation, _))) if generation == tombstone_generation => {}
+            Ok(_) => {
+                return Err(LoadFailure {
+                    degraded: DegradedReason::DeletionBaselineMissing,
+                    latch: BLOCK_EVIDENCE,
+                });
+            }
+            Err(StoreError::Io) => return Err(LoadFailure::unreadable()),
+            Err(_) => {
+                return Err(LoadFailure {
+                    degraded: DegradedReason::TombstonesCorrupt,
+                    latch: BLOCK_EVIDENCE,
+                });
+            }
+        }
+
         state.loaded = true;
         state.store_id = manifest.store_id;
         state.key_generation = manifest.key_generation;
         state.commit_generation = manifest.commit_generation;
         state.tombstone_generation = tombstone_generation;
-        state.nonce_counter = state
-            .nonce_counter
-            .max(manifest.nonce_counter)
-            .max(observed_counter);
-        self.active.store(slot.unwrap_or(manifest.active).code(), Ordering::Release);
+        state.deletion_epoch = manifest.deletion_epoch;
+        state.budget_reserved = budget.reserved.max(observed_counter);
+        state.budget_limit = budget.limit;
+        self.active
+            .store(slot.unwrap_or(manifest.active).code(), Ordering::Release);
         self.revision.store(revision.0, Ordering::Release);
         Ok(LoadReport {
             state: chosen,
@@ -1731,15 +2621,43 @@ impl MemoryStore {
             recovery,
             degraded: None,
             tombstones_loaded: true,
+            budget_reserved: state.budget_reserved,
+            budget_limit: state.budget_limit,
+            key_generation: manifest.key_generation,
+            store_generation: manifest.key_generation,
+            commit_generation: manifest.commit_generation,
+            included_deletion_epoch: manifest.deletion_epoch,
+            deletion_epoch: manifest.deletion_epoch,
+            included_epoch: manifest.deletion_epoch,
+            durability: DurabilityAckLevel::ProcessCrashSafe,
+            provable_level: DurabilityAckLevel::ProcessCrashSafe,
+            isolation_marker,
+            rollback_boundary: LOCAL_ROLLBACK_BOUNDARY,
         })
     }
 
-    /// 原子保存一份状态。
+    /// 原子保存一份状态(兼容旧调用方)。
     ///
-    /// 写入顺序:认证墓碑 → 非当前槽快照 → 认证提交清单。任何一步失败都
-    /// 不会把之前完好的槽位覆盖掉;已锁存为禁写、失锁或检测到陈旧写入时
-    /// 直接失败,绝不落盘。
+    /// 旧 `save` 不携带删除代,因此**绝不重置**已确认水位:它显式沿用
+    /// 内存里已知的 `deletion_epoch`。新调用方应使用
+    /// [`Self::save_at`] 把本次快照实际纳入的删除代钉死。
     pub fn save(&mut self, state: &ConsolidatorState) -> Result<SaveReport, StoreError> {
+        let included_epoch = self.persist_state().deletion_epoch;
+        self.save_at(state, included_epoch)
+    }
+
+    /// 原子保存一份状态,并声明本次快照已纳入的删除代。
+    ///
+    /// 写入顺序:独立额度账本预留 → 认证墓碑 → 非当前槽快照 → 认证提交
+    /// 清单 → 独立账本提交标记。账本在**任何正文加密封装之前**耐久预留
+    /// `reserved + 3`,失败/中断/崩溃都已计耗;任何一步失败都不会把之前
+    /// 完好的槽位覆盖掉,也绝不签发耐久 ACK。已锁存为禁写、失锁或检测到
+    /// 陈旧写入时直接失败,绝不落盘。
+    pub fn save_at(
+        &mut self,
+        state: &ConsolidatorState,
+        included_epoch: u64,
+    ) -> Result<SaveReport, StoreError> {
         if let Some(error) = self.blocked_error() {
             return Err(error);
         }
@@ -1750,6 +2668,15 @@ impl MemoryStore {
         }
         sys::ensure_dir(&self.dir)?;
         let _guard = acquire_write_lock(&self.dir)?;
+
+        #[cfg(test)]
+        let fault = self.take_test_fault();
+        #[cfg(not(test))]
+        let _fault = ();
+        #[cfg(test)]
+        let fail_directory_sync = fault.fails_directory_sync();
+        #[cfg(not(test))]
+        let fail_directory_sync = false;
 
         let mut persist = self.persist_state();
         let previous = if persist.loaded {
@@ -1768,6 +2695,43 @@ impl MemoryStore {
                     return Err(StoreError::Disabled);
                 }
             };
+            // 锁内重读调用额度账本:比内存/清单旧即回滚,超出上限即耗尽。
+            let budget =
+                match self.read_budget(Some(persist.store_id), Some(persist.key_generation)) {
+                    Ok(Some(budget)) => budget,
+                    Ok(None) => {
+                        self.latch(BLOCK_BUDGET);
+                        return Err(StoreError::KeyRotationRequired);
+                    }
+                    Err(StoreError::Io) => {
+                        self.latch(BLOCK_EVIDENCE);
+                        return Err(StoreError::Io);
+                    }
+                    Err(_) => {
+                        self.latch(BLOCK_BUDGET);
+                        return Err(StoreError::KeyRotationRequired);
+                    }
+                };
+            if budget.reserved < manifest.nonce_counter
+                || budget.reserved < persist.budget_reserved
+                || budget.reserved > budget.limit
+                || budget.committed_generation > manifest.commit_generation
+                || budget.deletion_epoch > manifest.deletion_epoch
+            {
+                self.latch(BLOCK_BUDGET);
+                return Err(StoreError::KeyRotationRequired);
+            }
+            if budget.reserved == budget.limit {
+                self.latch(BLOCK_BUDGET);
+                return Err(StoreError::KeyRotationRequired);
+            }
+            if included_epoch < persist.deletion_epoch || included_epoch < manifest.deletion_epoch {
+                // 旧 save / 旧调用方绝不能把已确认删除水位写回旧值。
+                self.latch(BLOCK_EVIDENCE);
+                return Err(StoreError::Disabled);
+            }
+            persist.budget_reserved = budget.reserved;
+            persist.budget_limit = budget.limit;
             // 提交前复核删除基线:磁盘墓碑必须正是本次状态已经采纳的那一代。
             // 否则说明另一会话(或中断的提交)推进过删除,绝不能写出更旧的
             // 墓碑让已删内容复活。
@@ -1786,26 +2750,250 @@ impl MemoryStore {
                 self.latch(BLOCK_EVIDENCE);
                 return Err(StoreError::Disabled);
             }
-            let proposed = random_store_id()?;
-            let binding = self.protector.initialize_key(proposed, 1)?;
+            // 首建中断可能已经留下密钥/额度账本。先确认既有密钥与账本
+            // 是否同库同代:既有密钥缺账、旧不明额度或降代都只能只读待
+            // 换钥,绝不新建零账或空库冒充。
+            let existing_key = match self.protector.key_binding() {
+                Ok(binding) => binding,
+                Err(_) => {
+                    self.latch(BLOCK_PROTECTION);
+                    return Err(StoreError::Protection);
+                }
+            };
+            let existing_budget = match self.read_budget(
+                existing_key.map(|binding| binding.store_id),
+                existing_key.map(|binding| binding.key_generation),
+            ) {
+                Ok(Some(budget)) => Some(budget),
+                Ok(None) => None,
+                Err(StoreError::Io) => {
+                    self.latch(BLOCK_EVIDENCE);
+                    return Err(StoreError::Io);
+                }
+                Err(_) => {
+                    self.latch(BLOCK_BUDGET);
+                    return Err(StoreError::KeyRotationRequired);
+                }
+            };
+            if existing_key.is_some() && existing_budget.is_none() {
+                // 生产密钥已存在却没有已认证账本:绝不补写零账重置额度。
+                self.latch(BLOCK_BUDGET);
+                return Err(StoreError::KeyRotationRequired);
+            }
+            if self.protector.key_required()
+                && existing_key.is_none()
+                && existing_budget.is_some_and(|budget| budget.reserved > 0)
+            {
+                // 账本已有预留却没有生产密钥:密钥丢失,绝不新建密钥冒充。
+                self.latch(BLOCK_PROTECTION);
+                return Err(StoreError::KeyRotationRequired);
+            }
+            if let (Some(binding), Some(budget)) = (existing_key, existing_budget) {
+                if budget.store_id != binding.store_id
+                    || budget.key_generation != binding.key_generation
+                {
+                    self.latch(BLOCK_PROTECTION);
+                    return Err(StoreError::KeyRotationRequired);
+                }
+            }
+            let (proposed, generation) = existing_budget.map_or_else(
+                || Ok::<_, StoreError>((random_store_id()?, 1)),
+                |budget| Ok((budget.store_id, budget.key_generation)),
+            )?;
+            let limit = persist.budget_limit_override.unwrap_or_else(|| {
+                existing_budget.map_or(INVOCATION_BUDGET_LIMIT, |budget| budget.limit)
+            });
+            if limit == 0 || limit > INVOCATION_BUDGET_LIMIT {
+                self.latch(BLOCK_BUDGET);
+                return Err(StoreError::KeyRotationRequired);
+            }
+            // 生产密钥启用之前先发布/复核已认证零账:先账本,后密钥。
+            let zero_budget = match existing_budget {
+                Some(budget) => budget,
+                None => {
+                    #[cfg(test)]
+                    if fault == TestFault::StopBeforeFirstLedgerPublication {
+                        self.latch(BLOCK_EVIDENCE);
+                        return Err(StoreError::Io);
+                    }
+                    let zero = match self.publish_zero_ledger_if_absent(
+                        proposed,
+                        generation,
+                        limit,
+                        fail_directory_sync,
+                    ) {
+                        Ok(zero) => zero,
+                        Err(error) => {
+                            self.latch(if error == StoreError::KeyRotationRequired {
+                                BLOCK_BUDGET
+                            } else {
+                                BLOCK_EVIDENCE
+                            });
+                            return Err(error);
+                        }
+                    };
+                    #[cfg(test)]
+                    if fault == TestFault::StopAfterFirstLedgerPublication {
+                        self.latch(BLOCK_EVIDENCE);
+                        return Err(StoreError::Io);
+                    }
+                    zero
+                }
+            };
+            if zero_budget.committed_generation > 0 {
+                // 没有清单却已有确认提交水位:证据被删/回滚。
+                self.latch(BLOCK_EVIDENCE);
+                return Err(StoreError::Disabled);
+            }
+            if zero_budget.reserved > zero_budget.limit {
+                self.latch(BLOCK_BUDGET);
+                return Err(StoreError::KeyRotationRequired);
+            }
+            if zero_budget.reserved == zero_budget.limit {
+                self.latch(BLOCK_BUDGET);
+                return Err(StoreError::KeyRotationRequired);
+            }
+            // 账本已就位后才允许创建/采纳生产密钥,并再次钉死同库同代。
+            let binding = self.protector.initialize_key(proposed, generation)?;
+            if zero_budget.store_id != binding.store_id
+                || zero_budget.key_generation != binding.key_generation
+            {
+                // 额度账本与主密钥不是同一库/同一代:绝不能覆盖或换钥。
+                self.latch(BLOCK_PROTECTION);
+                return Err(StoreError::KeyRotationRequired);
+            }
             persist.store_id = binding.store_id;
             persist.key_generation = binding.key_generation;
             persist.commit_generation = 0;
             persist.tombstone_generation = 0;
-            persist.nonce_counter = 0;
+            persist.deletion_epoch = zero_budget.deletion_epoch;
+            persist.budget_reserved = zero_budget.reserved;
+            persist.budget_limit = zero_budget.limit;
             persist.loaded = true;
             None
         };
 
-        // nonce 预算:远低于 NIST 2^32 上限前就锁定并要求换钥。
-        let base = persist.nonce_counter;
-        if base
-            .saturating_add(SEALS_PER_COMMIT)
-            .saturating_add(persist.self_test_allowance)
-            > persist.nonce_budget
-        {
-            self.latch(BLOCK_PROTECTION);
-            return Err(StoreError::Protection);
+        // 旧 save / 新 save_at 都不得重置已确认删除水位。
+        if included_epoch < persist.deletion_epoch {
+            self.latch(BLOCK_EVIDENCE);
+            return Err(StoreError::Disabled);
+        }
+        // 调用额度在**任何加密封装之前**耐久预留。额度耗尽或账本不明时
+        // 绝不写盘,并明确要求换钥。
+        // 调用额度上限以已认证账本为准;测试覆盖只在首次发布零账时生效,
+        // 绝不允许在已签名账本之外放宽上限。
+        let limit = persist.budget_limit;
+        if limit == 0 || limit > INVOCATION_BUDGET_LIMIT {
+            self.latch(BLOCK_BUDGET);
+            return Err(StoreError::KeyRotationRequired);
+        }
+        let base = persist.budget_reserved;
+        let reserved = match base.checked_add(INVOCATIONS_PER_COMMIT) {
+            Some(reserved) => reserved,
+            None => {
+                self.latch(BLOCK_BUDGET);
+                return Err(StoreError::KeyRotationRequired);
+            }
+        };
+        if reserved > limit {
+            self.latch(BLOCK_BUDGET);
+            self.protection_failed.store(true, Ordering::Release);
+            return Err(StoreError::KeyRotationRequired);
+        }
+
+        let budget = InvocationBudget {
+            store_id: persist.store_id,
+            key_generation: persist.key_generation,
+            limit,
+            reserved,
+            committed_generation: persist.commit_generation,
+            // 预留阶段只保留上一已确认删除代;只有末账成功后才推进。
+            deletion_epoch: persist.deletion_epoch,
+        };
+        let budget_sealed = match self.seal_budget(&budget) {
+            Ok(sealed) => sealed,
+            Err(error) => return Err(self.note_seal_failure(error)),
+        };
+        let budget_ack = match write_atomically(
+            &self.dir.join(BUDGET_FILE),
+            &budget_sealed,
+            fail_directory_sync,
+        ) {
+            Ok(ack) => ack,
+            Err(error) => {
+                self.latch(BLOCK_EVIDENCE);
+                return Err(error);
+            }
+        };
+        // 预留未证明所需耐久(例如目录不支持刷写,只能证明进程崩溃安全)
+        // 时拒绝生产正文封装;这次预留已计耗,绝不退款。
+        #[cfg(test)]
+        let budget_ack = if fault == TestFault::UnprovenReservationDurability {
+            DurabilityAckLevel::ProcessCrashSafe
+        } else {
+            budget_ack
+        };
+        if !budget_ack.is_power_loss_verified() {
+            persist.budget_reserved = reserved;
+            persist.budget_limit = limit;
+            self.latch(BLOCK_BUDGET);
+            return Err(StoreError::Io);
+        }
+        // 锁内回读并逐字段复核 `reserved + 3`,然后才允许正文封装。
+        if let Err(error) = self.verify_budget_record(&budget) {
+            persist.budget_reserved = reserved;
+            persist.budget_limit = limit;
+            self.latch(BLOCK_BUDGET);
+            return Err(match error {
+                StoreError::Io => StoreError::Io,
+                _ => StoreError::KeyRotationRequired,
+            });
+        }
+        // 预留已落盘:即使后续失败/中断,这次额度也已计耗。
+        persist.budget_reserved = reserved;
+        persist.budget_limit = limit;
+        let mut durability = budget_ack;
+
+        #[cfg(test)]
+        if fault == TestFault::StopAfterBudgetReservation {
+            self.latch(BLOCK_EVIDENCE);
+            return Err(StoreError::Io);
+        }
+
+        // 预留之后、正文封装之前再做一次锁内代次复核:外部绕过锁推进
+        // 清单/账本时立刻拒绝,绝不把本轮封装写进漂移后的库。
+        if let Some(previous_manifest) = previous.as_ref() {
+            let current = match self.read_manifest(Some(persist.store_id)) {
+                Ok(Some(current)) => current,
+                Ok(None) => {
+                    self.latch(BLOCK_EVIDENCE);
+                    return Err(StoreError::Disabled);
+                }
+                Err(StoreError::Io) => return Err(StoreError::Io),
+                Err(_) => {
+                    self.latch(BLOCK_EVIDENCE);
+                    return Err(StoreError::Disabled);
+                }
+            };
+            if current.commit_generation != previous_manifest.commit_generation
+                || current.nonce_counter != previous_manifest.nonce_counter
+            {
+                self.latch(BLOCK_EVIDENCE);
+                return Err(StoreError::Disabled);
+            }
+            match self.read_budget(Some(persist.store_id), Some(persist.key_generation)) {
+                Ok(Some(current_budget))
+                    if current_budget == budget
+                        && current_budget.committed_generation
+                            == previous_manifest.commit_generation => {}
+                _ => {
+                    self.latch(BLOCK_EVIDENCE);
+                    return Err(StoreError::Disabled);
+                }
+            }
+        } else if evidence_present(&self.dir)? {
+            self.latch(BLOCK_EVIDENCE);
+            return Err(StoreError::Disabled);
         }
 
         let commit_generation = persist.commit_generation.saturating_add(1);
@@ -1822,11 +3010,24 @@ impl MemoryStore {
         };
 
         // 先封装、后落盘:封装失败时磁盘上不会有任何半成品。
+        // 每次正文调用前都回读独立账本,证明 `reserved + 3` 已耐久发布。
+        #[cfg(test)]
+        if fault == TestFault::StopBeforeTombstoneSeal {
+            self.latch(BLOCK_EVIDENCE);
+            return Err(StoreError::Io);
+        }
+        if let Err(error) = self.verify_budget_record(&budget) {
+            self.latch(BLOCK_BUDGET);
+            return Err(match error {
+                StoreError::Io => StoreError::Io,
+                _ => StoreError::KeyRotationRequired,
+            });
+        }
         let mut tombstone_plain = snapshot::encode_tombstones(&state.tombstones);
-        let tombstone_sealed = match self
-            .protector
-            .seal_bound(&ctx_base(ProtectionScope::Tombstones, None, base + 1), &tombstone_plain)
-        {
+        let tombstone_sealed = match self.protector.seal_bound(
+            &ctx_base(ProtectionScope::Tombstones, None, base + 1),
+            &tombstone_plain,
+        ) {
             Ok(sealed) => sealed,
             Err(error) => {
                 zeroize(&mut tombstone_plain);
@@ -1834,7 +3035,24 @@ impl MemoryStore {
             }
         };
         zeroize(&mut tombstone_plain);
+        #[cfg(test)]
+        if fault == TestFault::StopAfterTombstoneSeal {
+            self.latch(BLOCK_EVIDENCE);
+            return Err(StoreError::Io);
+        }
 
+        #[cfg(test)]
+        if fault == TestFault::StopBeforeSnapshotSeal {
+            self.latch(BLOCK_EVIDENCE);
+            return Err(StoreError::Io);
+        }
+        if let Err(error) = self.verify_budget_record(&budget) {
+            self.latch(BLOCK_BUDGET);
+            return Err(match error {
+                StoreError::Io => StoreError::Io,
+                _ => StoreError::KeyRotationRequired,
+            });
+        }
         let mut snapshot_plain = snapshot::encode_snapshot(state);
         let snapshot_sealed = match self.protector.seal_bound(
             &ctx_base(ProtectionScope::Snapshot, Some(target), base + 2),
@@ -1847,11 +3065,16 @@ impl MemoryStore {
             }
         };
         zeroize(&mut snapshot_plain);
+        #[cfg(test)]
+        if fault == TestFault::StopAfterSnapshotSeal {
+            self.latch(BLOCK_EVIDENCE);
+            return Err(StoreError::Io);
+        }
 
         let snapshot_len =
             u32::try_from(snapshot_sealed.len()).map_err(|_| StoreError::Protection)?;
-        let tombstone_len = u32::try_from(tombstone_sealed.len())
-            .map_err(|_| StoreError::Protection)?;
+        let tombstone_len =
+            u32::try_from(tombstone_sealed.len()).map_err(|_| StoreError::Protection)?;
         let active_record = SlotRecord {
             present: true,
             slot: target,
@@ -1872,7 +3095,7 @@ impl MemoryStore {
             store_id: persist.store_id,
             key_generation: persist.key_generation,
             commit_generation,
-            nonce_counter: base + 3,
+            nonce_counter: reserved,
             revision: state.revision,
             tombstone_generation: commit_generation,
             tombstone_len,
@@ -1880,12 +3103,25 @@ impl MemoryStore {
             tombstone_high_water: deletion_high_water(&state.tombstones),
             tombstone_revocations: u32::try_from(state.tombstones.revoked_commits().len())
                 .unwrap_or(u32::MAX),
+            deletion_epoch: included_epoch,
             active: target,
             records,
         };
+        #[cfg(test)]
+        if fault == TestFault::StopBeforeManifestSeal {
+            self.latch(BLOCK_EVIDENCE);
+            return Err(StoreError::Io);
+        }
+        if let Err(error) = self.verify_budget_record(&budget) {
+            self.latch(BLOCK_BUDGET);
+            return Err(match error {
+                StoreError::Io => StoreError::Io,
+                _ => StoreError::KeyRotationRequired,
+            });
+        }
         let mut manifest_plain = manifest.encode();
         let manifest_sealed = match self.protector.seal_bound(
-            &ctx_base(ProtectionScope::Manifest, None, base + 3),
+            &ctx_base(ProtectionScope::Manifest, None, reserved),
             &manifest_plain,
         ) {
             Ok(sealed) => sealed,
@@ -1895,17 +3131,143 @@ impl MemoryStore {
             }
         };
         zeroize(&mut manifest_plain);
+        #[cfg(test)]
+        if fault == TestFault::StopAfterManifestSeal {
+            self.latch(BLOCK_EVIDENCE);
+            return Err(StoreError::Io);
+        }
 
         // ① 单调删除墓碑日志。
-        write_atomically(&self.dir.join(TOMBSTONES_FILE), &tombstone_sealed)?;
+        match write_atomically(
+            &self.dir.join(TOMBSTONES_FILE),
+            &tombstone_sealed,
+            fail_directory_sync,
+        ) {
+            Ok(ack) => durability = durability.min(ack),
+            Err(error) => {
+                self.latch(BLOCK_EVIDENCE);
+                return Err(error);
+            }
+        }
+        #[cfg(test)]
+        if fault == TestFault::StopAfterTombstoneWrite {
+            self.latch(BLOCK_EVIDENCE);
+            return Err(StoreError::Io);
+        }
         // ② 非当前槽快照。
-        write_atomically(&self.dir.join(target.file_name()), &snapshot_sealed)?;
+        match write_atomically(
+            &self.dir.join(target.file_name()),
+            &snapshot_sealed,
+            fail_directory_sync,
+        ) {
+            Ok(ack) => durability = durability.min(ack),
+            Err(error) => {
+                self.latch(BLOCK_EVIDENCE);
+                return Err(error);
+            }
+        }
+        #[cfg(test)]
+        if fault == TestFault::StopAfterSnapshotWrite {
+            self.latch(BLOCK_EVIDENCE);
+            return Err(StoreError::Io);
+        }
         // ③ 最后原子切换认证提交清单。
-        write_atomically(&self.dir.join(METADATA_FILE), &manifest_sealed)?;
+        match write_atomically(
+            &self.dir.join(METADATA_FILE),
+            &manifest_sealed,
+            fail_directory_sync,
+        ) {
+            Ok(ack) => durability = durability.min(ack),
+            Err(error) => {
+                self.latch(BLOCK_EVIDENCE);
+                return Err(error);
+            }
+        }
+        #[cfg(test)]
+        if fault == TestFault::StopAfterManifestWrite {
+            self.latch(BLOCK_EVIDENCE);
+            return Err(StoreError::Io);
+        }
+
+        #[cfg(test)]
+        if fault == TestFault::DriftAfterBudgetReservation {
+            // 在清单已写出、提交水位尚未落盘时模拟外部写者绕过锁改清单。
+            self.inject_manifest_drift_for_test()?;
+        }
+
+        // ④ 记录已确认提交水位与已纳入删除代。该写失败时清单可能已经
+        // 切换,但本进程绝不返回成功 ACK;下次加载可按「清单比水位新一代」
+        // 安全恢复。提交标记更新不再消耗正文调用。
+        let committed_budget = InvocationBudget {
+            committed_generation: commit_generation,
+            deletion_epoch: included_epoch,
+            ..budget
+        };
+        #[cfg(test)]
+        if fault == TestFault::FinalLedgerFailure {
+            self.latch(BLOCK_EVIDENCE);
+            return Err(StoreError::Io);
+        }
+        let committed_sealed = match self.seal_budget(&committed_budget) {
+            Ok(sealed) => sealed,
+            Err(error) => return Err(self.note_seal_failure(error)),
+        };
+        match write_atomically(
+            &self.dir.join(BUDGET_FILE),
+            &committed_sealed,
+            fail_directory_sync,
+        ) {
+            Ok(ack) => durability = durability.min(ack),
+            Err(error) => {
+                self.latch(BLOCK_EVIDENCE);
+                return Err(error);
+            }
+        }
+
+        // 提交后锁内最终复核:清单、额度账本、墓碑必须正是本次写入的代次。
+        // 任何漂移都不返回成功 ACK。
+        let check = match self.read_manifest(Some(store_id)) {
+            Ok(Some(check)) => check,
+            Ok(None) => {
+                self.latch(BLOCK_EVIDENCE);
+                return Err(StoreError::Disabled);
+            }
+            Err(StoreError::Io) => return Err(StoreError::Io),
+            Err(_) => {
+                self.latch(BLOCK_EVIDENCE);
+                return Err(StoreError::Disabled);
+            }
+        };
+        if check.store_id != store_id
+            || check.key_generation != key_generation
+            || check.commit_generation != commit_generation
+            || check.nonce_counter != reserved
+            || check.deletion_epoch != included_epoch
+            || check.active != target
+        {
+            self.latch(BLOCK_EVIDENCE);
+            return Err(StoreError::Disabled);
+        }
+        match self.read_budget(Some(store_id), Some(key_generation)) {
+            Ok(Some(check_budget)) if check_budget == committed_budget => {}
+            _ => {
+                self.latch(BLOCK_EVIDENCE);
+                return Err(StoreError::Disabled);
+            }
+        }
+        match self.read_tombstones(&check) {
+            Ok(Some((_, generation, _))) if generation == commit_generation => {}
+            _ => {
+                self.latch(BLOCK_EVIDENCE);
+                return Err(StoreError::Disabled);
+            }
+        }
 
         persist.commit_generation = commit_generation;
         persist.tombstone_generation = commit_generation;
-        persist.nonce_counter = base + 3;
+        persist.deletion_epoch = included_epoch;
+        persist.budget_reserved = reserved;
+        persist.budget_limit = limit;
         drop(persist);
         self.active.store(target.code(), Ordering::Release);
         self.revision.store(state.revision.0, Ordering::Release);
@@ -1914,6 +3276,17 @@ impl MemoryStore {
             slot: target,
             revision: state.revision,
             bytes: snapshot_sealed.len(),
+            durability,
+            budget_reserved: reserved,
+            budget_limit: limit,
+            key_generation,
+            store_generation: key_generation,
+            commit_generation,
+            included_deletion_epoch: included_epoch,
+            deletion_epoch: included_epoch,
+            included_epoch,
+            provable_level: durability,
+            rollback_boundary: LOCAL_ROLLBACK_BOUNDARY,
         })
     }
 
@@ -1930,20 +3303,173 @@ impl MemoryStore {
     }
 
     fn latch(&self, kind: u8) {
-        let _ = self.blocked.compare_exchange(
-            BLOCK_NONE,
-            kind,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        let _ =
+            self.blocked
+                .compare_exchange(BLOCK_NONE, kind, Ordering::AcqRel, Ordering::Acquire);
     }
 
     fn blocked_error(&self) -> Option<StoreError> {
         match self.blocked.load(Ordering::Acquire) {
             BLOCK_PROTECTION => Some(StoreError::Protection),
             BLOCK_EVIDENCE => Some(StoreError::Disabled),
+            BLOCK_BUDGET => Some(StoreError::KeyRotationRequired),
             _ => None,
         }
+    }
+
+    #[cfg(test)]
+    fn take_test_fault(&self) -> TestFault {
+        std::mem::take(
+            &mut *self
+                .faults
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        )
+    }
+
+    /// 用**独立**账本封装写入版本化额度记录。
+    ///
+    /// 绝不调用正文 `seal_bound`:账本不占用三次正文额度,Windows 上由
+    /// DPAPI 独立保护,测试/非 Windows 使用独立版本化完整性记录。
+    fn seal_budget(&self, budget: &InvocationBudget) -> Result<Vec<u8>, StoreError> {
+        let mut plain = budget.encode();
+        let sealed = self.protector.seal_ledger(&plain);
+        zeroize(&mut plain);
+        sealed
+    }
+
+    /// 读取并校验调用额度账本。
+    ///
+    /// 账本没有个人正文;缺失在首建路径由调用方区分,已有库证据时缺失
+    /// 一律视为额度不明。只接受当前的版本化独立记录,旧格式一律拒绝。
+    fn read_budget(
+        &self,
+        expected_store: Option<[u8; STORE_ID_LEN]>,
+        expected_key: Option<u64>,
+    ) -> Result<Option<InvocationBudget>, StoreError> {
+        let bytes = match bounded_read(&self.dir.join(BUDGET_FILE), BUDGET_MAX_BYTES)? {
+            Some(bytes) => bytes,
+            None => return Ok(None),
+        };
+        let mut plain = self.protector.open_ledger(&bytes).map_err(corruption)?;
+        let budget = InvocationBudget::decode(&plain);
+        zeroize(&mut plain);
+        let budget = budget?;
+        if let Some(store) = expected_store
+            && budget.store_id != store
+        {
+            return Err(StoreError::Decode);
+        }
+        if let Some(key) = expected_key
+            && budget.key_generation != key
+        {
+            return Err(StoreError::Decode);
+        }
+        Ok(Some(budget))
+    }
+
+    /// 锁内回读并逐字段比对刚发布的额度预留。
+    ///
+    /// 只有账本确实等于 `reserved + 3` 且身份/上限/已确认代/删除代全部
+    /// 一致时,才允许开始三次正文封装。
+    fn verify_budget_record(&self, expected: &InvocationBudget) -> Result<(), StoreError> {
+        match self.read_budget(Some(expected.store_id), Some(expected.key_generation)) {
+            Ok(Some(actual)) if actual == *expected => Ok(()),
+            Ok(_) => Err(StoreError::Decode),
+            Err(StoreError::Io) => Err(StoreError::Io),
+            Err(_) => Err(StoreError::Decode),
+        }
+    }
+
+    /// 首建密钥前发布/复核已认证零账。
+    ///
+    /// 绝不在没有已认证零账的情况下启用生产密钥;已有账本必须与拟用
+    /// 库身份/密钥代一致,且不能被本函数静默重写。
+    fn publish_zero_ledger_if_absent(
+        &self,
+        store_id: [u8; STORE_ID_LEN],
+        key_generation: u64,
+        limit: u64,
+        fail_directory_sync: bool,
+    ) -> Result<InvocationBudget, StoreError> {
+        match self.read_budget(None, None) {
+            Ok(Some(existing)) => {
+                if existing.store_id != store_id
+                    || existing.key_generation != key_generation
+                    || existing.limit != limit
+                    || existing.reserved != 0
+                    || existing.committed_generation != 0
+                    || existing.deletion_epoch != 0
+                {
+                    return Err(StoreError::KeyRotationRequired);
+                }
+                Ok(existing)
+            }
+            Ok(None) => {
+                let zero = InvocationBudget {
+                    store_id,
+                    key_generation,
+                    limit,
+                    reserved: 0,
+                    committed_generation: 0,
+                    deletion_epoch: 0,
+                };
+                let sealed = self.seal_budget(&zero)?;
+                let ack =
+                    write_atomically(&self.dir.join(BUDGET_FILE), &sealed, fail_directory_sync)?;
+                if !ack.is_power_loss_verified() {
+                    return Err(StoreError::Io);
+                }
+                self.verify_budget_record(&zero)?;
+                Ok(zero)
+            }
+            Err(StoreError::Io) => Err(StoreError::Io),
+            Err(_) => Err(StoreError::KeyRotationRequired),
+        }
+    }
+
+    /// 隔离标记内部读取:调用方必须已持有跨会话排他锁。
+    fn read_isolation_marker_locked(&self) -> Result<Option<IsolationMarker>, StoreError> {
+        let bytes = match bounded_read(
+            &self.dir.join(ISOLATION_MARKER_FILE),
+            ISOLATION_MARKER_MAX_BYTES,
+        )? {
+            Some(bytes) => bytes,
+            None => return Ok(None),
+        };
+        let marker = decode_isolation_marker(&bytes)?;
+        let state = self.persist_state();
+        if state.loaded && !marker.legacy {
+            if marker.store_id != state.store_id || marker.key_generation != state.key_generation {
+                return Err(StoreError::Decode);
+            }
+        }
+        Ok(Some(marker))
+    }
+
+    /// 测试专用:在锁内模拟绕过锁的写者推进清单代次。
+    #[cfg(test)]
+    fn inject_manifest_drift_for_test(&self) -> Result<(), StoreError> {
+        let mut manifest = self.read_manifest(None)?.ok_or(StoreError::Io)?;
+        manifest.commit_generation = manifest.commit_generation.saturating_add(1);
+        manifest.tombstone_generation = manifest.commit_generation;
+        manifest.nonce_counter = manifest
+            .nonce_counter
+            .saturating_add(INVOCATIONS_PER_COMMIT);
+        let mut plain = manifest.encode();
+        let ctx = EnvelopeContext {
+            store_id: manifest.store_id,
+            key_generation: manifest.key_generation,
+            commit_generation: manifest.commit_generation,
+            nonce_counter: manifest.nonce_counter,
+            scope: ProtectionScope::Manifest,
+            slot: None,
+        };
+        let sealed = self.protector.seal_bound(&ctx, &plain);
+        zeroize(&mut plain);
+        let sealed = sealed?;
+        write_atomically(&self.dir.join(METADATA_FILE), &sealed, false)?;
+        Ok(())
     }
 
     fn read_manifest(
@@ -1960,11 +3486,14 @@ impl MemoryStore {
             scope: ProtectionScope::Manifest,
             slot: None,
         };
-        let opened = self
+        let mut opened = self
             .protector
             .open_bound(&expectation, &bytes)
             .map_err(corruption)?;
-        let manifest = Manifest::decode(&opened.payload)?;
+        let manifest = Manifest::decode(&opened.payload);
+        // 序列化解码后立即擦除明文缓冲;认证头上下文已复制成值。
+        opened.zeroize_payload();
+        let manifest = manifest?;
         if opened.authenticated {
             if opened.context.store_id != manifest.store_id {
                 return Err(StoreError::Decode);
@@ -2002,11 +3531,13 @@ impl MemoryStore {
             scope: ProtectionScope::Tombstones,
             slot: None,
         };
-        let opened = self
+        let mut opened = self
             .protector
             .open_bound(&expectation, &bytes)
             .map_err(corruption)?;
-        let generation = if opened.authenticated {
+        let context = opened.context;
+        let authenticated = opened.authenticated;
+        let generation = if authenticated {
             let generation = opened.context.commit_generation;
             if generation < manifest.tombstone_generation {
                 // 删除基线回滚:隔离。
@@ -2023,8 +3554,10 @@ impl MemoryStore {
         {
             return Err(StoreError::Decode);
         }
-        let tombstones =
-            snapshot::decode_tombstones(&opened.payload).map_err(|_| StoreError::Decode)?;
+        let tombstones = snapshot::decode_tombstones(&opened.payload);
+        // 无论解码成败都擦除明文临时缓冲。
+        opened.zeroize_payload();
+        let tombstones = tombstones.map_err(|_| StoreError::Decode)?;
         if matches_manifest
             && (deletion_high_water(&tombstones) != manifest.tombstone_high_water
                 || u32::try_from(tombstones.revoked_commits().len()).unwrap_or(u32::MAX)
@@ -2035,8 +3568,8 @@ impl MemoryStore {
         Ok(Some((
             tombstones,
             generation,
-            if opened.authenticated {
-                opened.context.nonce_counter
+            if authenticated {
+                context.nonce_counter
             } else {
                 0
             },
@@ -2077,7 +3610,7 @@ impl MemoryStore {
         // 先解认证头:绑定含 store_id/key_generation/槽位/代次。解不开就是
         // 该槽损坏,不是全局保护失败——预检已经证明密钥可用。
         let record = manifest.record(slot);
-        let opened = match self.protector.open_bound(&expectation, &bytes) {
+        let mut opened = match self.protector.open_bound(&expectation, &bytes) {
             Ok(opened) => opened,
             Err(_) => {
                 // 清单没声明、又解不开的槽文件:合法的提交中断只会留下
@@ -2090,7 +3623,7 @@ impl MemoryStore {
             }
         };
         if opened.authenticated {
-            // 未切换清单的中断提交也占用了 nonce 预算,必须计入单调计数。
+            // 未切换清单的中断提交也预留过调用额度,必须计入账本高水位。
             *observed_counter = (*observed_counter).max(opened.context.nonce_counter);
         }
         let generation = opened.context.commit_generation;
@@ -2117,8 +3650,9 @@ impl MemoryStore {
         if opened.authenticated && generation != record.commit_generation {
             return Ok(SlotOutcome::Corrupt);
         }
-        let decoded =
-            snapshot::decode_snapshot(&opened.payload).map_err(|_| StoreError::Decode)?;
+        let decoded = snapshot::decode_snapshot(&opened.payload);
+        opened.zeroize_payload();
+        let decoded = decoded.map_err(|_| StoreError::Decode)?;
         let state = decoded.into_state();
         if state.revision != record.revision {
             return Ok(SlotOutcome::Corrupt);
@@ -2169,6 +3703,20 @@ impl LoadFailure {
             latch: BLOCK_EVIDENCE,
         }
     }
+
+    fn budget_invalid() -> Self {
+        Self {
+            degraded: DegradedReason::InvocationBudgetInvalid,
+            latch: BLOCK_BUDGET,
+        }
+    }
+
+    fn budget_exhausted() -> Self {
+        Self {
+            degraded: DegradedReason::InvocationBudgetExhausted,
+            latch: BLOCK_BUDGET,
+        }
+    }
 }
 
 /// 把 AEAD 拒绝折叠成「工件损坏」:预检已证明密钥可用,单文件认证失败
@@ -2188,6 +3736,18 @@ fn empty_report(degraded: Option<DegradedReason>) -> LoadReport {
         recovery: None,
         degraded,
         tombstones_loaded: false,
+        budget_reserved: 0,
+        budget_limit: 0,
+        key_generation: 0,
+        store_generation: 0,
+        commit_generation: 0,
+        included_deletion_epoch: 0,
+        deletion_epoch: 0,
+        included_epoch: 0,
+        durability: DurabilityAckLevel::MemoryOnlyUnverified,
+        provable_level: DurabilityAckLevel::MemoryOnlyUnverified,
+        isolation_marker: false,
+        rollback_boundary: LOCAL_ROLLBACK_BOUNDARY,
     }
 }
 
@@ -2221,6 +3781,7 @@ struct Manifest {
     store_id: [u8; STORE_ID_LEN],
     key_generation: u64,
     commit_generation: u64,
+    /// 历史字段名;值为该代提交的调用额度预留序号(不是 nonce 值)。
     nonce_counter: u64,
     revision: MemoryRevision,
     tombstone_generation: u64,
@@ -2228,6 +3789,8 @@ struct Manifest {
     tombstone_digest: [u8; DIGEST_LEN],
     tombstone_high_water: u64,
     tombstone_revocations: u32,
+    /// 本代快照实际纳入的删除代。
+    deletion_epoch: u64,
     active: Slot,
     records: [SlotRecord; 2],
 }
@@ -2252,6 +3815,7 @@ impl Manifest {
         bytes.extend_from_slice(&self.tombstone_digest);
         bytes.extend_from_slice(&self.tombstone_high_water.to_le_bytes());
         bytes.extend_from_slice(&self.tombstone_revocations.to_le_bytes());
+        bytes.extend_from_slice(&self.deletion_epoch.to_le_bytes());
         bytes.push(self.active.code());
         bytes.push(0);
         for record in &self.records {
@@ -2269,7 +3833,8 @@ impl Manifest {
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, StoreError> {
-        if bytes.len() < 8 + 2 + 2 + 16 + 8 + 8 + 8 + 8 + 8 + 4 + DIGEST_LEN + 8 + 4 + 2 + 2 * 56 + 8
+        if bytes.len()
+            < 8 + 2 + 2 + 16 + 8 + 8 + 8 + 8 + 8 + 4 + DIGEST_LEN + 8 + 4 + 8 + 2 + 2 * 56 + 8
         {
             return Err(StoreError::Decode);
         }
@@ -2305,6 +3870,7 @@ impl Manifest {
         tombstone_digest.copy_from_slice(cursor.take(DIGEST_LEN)?);
         let tombstone_high_water = cursor.u64()?;
         let tombstone_revocations = cursor.u32()?;
+        let deletion_epoch = cursor.u64()?;
         let active = Slot::from_code(cursor.u8()?).ok_or(StoreError::Decode)?;
         if cursor.u8()? != 0 {
             return Err(StoreError::Decode);
@@ -2340,7 +3906,7 @@ impl Manifest {
         if !cursor.is_empty() {
             return Err(StoreError::Decode);
         }
-        if key_generation == 0 || commit_generation == 0 {
+        if store_id.iter().all(|&byte| byte == 0) || key_generation == 0 || commit_generation == 0 {
             return Err(StoreError::Decode);
         }
         if tombstone_generation != commit_generation {
@@ -2360,6 +3926,7 @@ impl Manifest {
             tombstone_digest,
             tombstone_high_water,
             tombstone_revocations,
+            deletion_epoch,
             active,
             records,
         })
@@ -2397,7 +3964,10 @@ impl<'a> Cursor<'a> {
 
     fn take(&mut self, len: usize) -> Result<&'a [u8], StoreError> {
         let end = self.position.checked_add(len).ok_or(StoreError::Decode)?;
-        let slice = self.bytes.get(self.position..end).ok_or(StoreError::Decode)?;
+        let slice = self
+            .bytes
+            .get(self.position..end)
+            .ok_or(StoreError::Decode)?;
         self.position = end;
         Ok(slice)
     }
@@ -2435,28 +4005,139 @@ impl<'a> Cursor<'a> {
 
 const _: () = assert!(SlotRecord::ENCODED_LEN == 56);
 
-/// 用同目录独立临时文件写完、同步,再原子替换目标文件,并按长度回读校验。
+/// 跨平台对象身份:卷/设备标识 + 文件或目录 ID。
 ///
-/// 传进来的是已经封装好的字节;临时文件里不会出现明文记忆。
-fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+/// Windows 取 `FILE_ID_INFO` 的 128-bit FileId 与卷序列号;Unix 取
+/// `dev`/`ino`。只用于同一次操作前后的对象是否仍是同一个,不进入 AAD。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ObjectIdentity {
+    volume: u64,
+    file_id: [u8; 16],
+}
+
+/// 同目录临时工件。Windows 上必须避开 `FILE_FLAG_DELETE_ON_CLOSE`:本模块
+/// 要在关闭句柄后按平台原语显式替换,不能让临时文件在替换前被删除。
+struct TempArtifact {
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl TempArtifact {
+    fn create(dir: &Path) -> Result<Self, StoreError> {
+        let (file, path) = sys::create_temp(dir)?;
+        Ok(Self {
+            path,
+            file: Some(file),
+        })
+    }
+
+    fn identity(&self) -> Result<ObjectIdentity, StoreError> {
+        sys::file_identity(self.file.as_ref().ok_or(StoreError::Io)?)
+    }
+
+    fn write_and_sync(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
+        let file = self.file.as_mut().ok_or(StoreError::Io)?;
+        file.write_all(bytes).map_err(|_| StoreError::Io)?;
+        file.sync_all().map_err(|_| StoreError::Io)
+    }
+
+    fn close(&mut self) {
+        self.file = None;
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.path = PathBuf::new();
+    }
+}
+
+impl Drop for TempArtifact {
+    fn drop(&mut self) {
+        self.file = None;
+        if !self.path.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// 用同目录独立临时文件写完、同步,再按平台语义原子替换,并做句柄级
+/// 对象身份/父链稳定性核验与逐字节回读。
+///
+/// 传进来的是已经封装好的字节;临时文件里不会出现明文记忆。任何必需
+/// 刷写/替换/身份核验失败都返回错误,绝不签发耐久 ACK。
+fn write_atomically(
+    path: &Path,
+    bytes: &[u8],
+    fail_directory_sync: bool,
+) -> Result<DurabilityAckLevel, StoreError> {
     let dir = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|_| StoreError::Io)?;
-    temp.write_all(bytes).map_err(|_| StoreError::Io)?;
-    temp.as_file().sync_all().map_err(|_| StoreError::Io)?;
-    temp.persist(path).map_err(|_| StoreError::Io)?;
-    #[cfg(unix)]
-    if let Ok(handle) = File::open(dir) {
-        let _ = handle.sync_all();
+    let parent_before = sys::parent_chain_identity(dir)?;
+    let mut temp = TempArtifact::create(dir)?;
+    let temp_identity = temp.identity()?;
+    temp.write_and_sync(bytes)?;
+    // 替换前先回读临时文件:内容不一致时绝不覆盖旧工件。
+    verify_on_disk(temp.path(), bytes)?;
+    temp.close();
+    sys::replace_file(temp.path(), path)?;
+    temp.disarm();
+    // Windows 上显式 FlushFileBuffers;Unix 再 sync 一次替换后的目标。
+    sys::flush_file(path)?;
+    sys::verify_replaced(path, temp_identity, dir)?;
+    verify_on_disk(path, bytes)?;
+    if fail_directory_sync {
+        // 目录项未刷写:只能证明文件内容可见,不能签发任何 ACK。
+        return Err(StoreError::Io);
     }
-    verify_on_disk(path, bytes)
+    let level = sys::sync_directory(dir)?;
+    let parent_after = sys::parent_chain_identity(dir)?;
+    if parent_after != parent_before {
+        // 父链在提交过程中漂移:拒绝返回成功。
+        return Err(StoreError::Io);
+    }
+    sys::verify_replaced(path, temp_identity, dir)?;
+    verify_on_disk(path, bytes)?;
+    Ok(level)
+}
+
+/// 删除一个受保护文件,并完成目录刷写与「确实不存在」回读。
+fn remove_file_durably(path: &Path) -> Result<bool, StoreError> {
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent_before = sys::parent_chain_identity(dir)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => return Err(StoreError::Decode),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(StoreError::Io),
+    }
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(StoreError::Io),
+    }
+    let level = sys::sync_directory(dir)?;
+    let parent_after = sys::parent_chain_identity(dir)?;
+    if parent_after != parent_before || !level.is_power_loss_verified() {
+        return Err(StoreError::Io);
+    }
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(true),
+        _ => Err(StoreError::Io),
+    }
 }
 
 /// 回读校验:写入并改名之后,磁盘上的内容必须与刚写的字节完全一致。
 fn verify_on_disk(path: &Path, expected: &[u8]) -> Result<(), StoreError> {
     let file = File::open(path).map_err(|_| StoreError::Io)?;
+    sys::verify_read_handle(path, &file)?;
     let mut buffer = Vec::with_capacity(expected.len());
     let read = file
         .take(expected.len() as u64 + 1)
@@ -2472,6 +4153,11 @@ fn verify_on_disk(path: &Path, expected: &[u8]) -> Result<(), StoreError> {
 ///
 /// 只把**明确的 `NotFound`** 当缺失;权限拒绝/介质错误一律返回错误。
 fn bounded_read(path: &Path, max: usize) -> Result<Option<Vec<u8>>, StoreError> {
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent_before = sys::parent_chain_identity(dir)?;
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -2489,6 +4175,8 @@ fn bounded_read(path: &Path, max: usize) -> Result<Option<Vec<u8>>, StoreError> 
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(StoreError::Io),
     };
+    // 打开后核对句柄最终对象,防止按名检查与读取之间被替换。
+    sys::verify_read_handle(path, &file)?;
     let hint = usize::try_from(meta.len()).map_err(|_| StoreError::Decode)?;
     let mut buffer = Vec::with_capacity(hint);
     let read = file
@@ -2497,6 +4185,10 @@ fn bounded_read(path: &Path, max: usize) -> Result<Option<Vec<u8>>, StoreError> 
         .map_err(|_| StoreError::Io)?;
     if read > max {
         return Err(StoreError::Decode);
+    }
+    let parent_after = sys::parent_chain_identity(dir)?;
+    if parent_after != parent_before {
+        return Err(StoreError::Io);
     }
     Ok(Some(buffer))
 }
@@ -2542,6 +4234,8 @@ fn acquire_write_lock(dir: &Path) -> Result<LockGuard, StoreError> {
         .truncate(false)
         .open(&path)
         .map_err(|_| StoreError::Io)?;
+    // 锁文件也必须按打开句柄核对最终对象/所有者,防止按名替换。
+    sys::verify_read_handle(&path, &file)?;
     match file.try_lock() {
         Ok(()) => Ok(LockGuard { file }),
         Err(std::fs::TryLockError::WouldBlock) => Err(StoreError::Locked),
@@ -2580,10 +4274,10 @@ enum CreateOutcome {
 
 /// 平台文件系统原语。
 mod sys {
-    #[cfg(windows)]
-    pub(super) use windows_impl::*;
     #[cfg(not(windows))]
     pub(super) use portable_impl::*;
+    #[cfg(windows)]
+    pub(super) use windows_impl::*;
 
     #[cfg(windows)]
     mod windows_impl {
@@ -2591,31 +4285,39 @@ mod sys {
         use std::io::Write;
         use std::mem::size_of;
         use std::os::windows::ffi::OsStrExt;
-        use std::os::windows::io::FromRawHandle;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
         use std::path::Path;
 
-        use windows::Win32::Foundation::{ERROR_FILE_EXISTS, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree};
+        use windows::Win32::Foundation::{
+            ERROR_FILE_EXISTS, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, GENERIC_READ,
+            GENERIC_WRITE, HANDLE, HLOCAL, LocalFree,
+        };
         use windows::Win32::Security::Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+            GetNamedSecurityInfoW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
         };
         use windows::Win32::Security::{
             ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
-            DACL_SECURITY_INFORMATION, GetAclInformation, GetAce, GetLengthSid,
-            GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
-            GetTokenInformation, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-            PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED, TOKEN_QUERY,
-            TOKEN_USER, TokenUser,
+            DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetLengthSid,
+            GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetTokenInformation,
+            OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+            PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
         };
         use windows::Win32::Storage::FileSystem::{
-            CreateDirectoryW, CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL,
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_MODE, GetFileAttributesW,
-            INVALID_FILE_ATTRIBUTES,
+            BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW,
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES,
+            FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FILE_TYPE_DISK, FileIdInfo, FlushFileBuffers, GetFileAttributesW,
+            GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
+            GetFinalPathNameByHandleW, GetFullPathNameW, INVALID_FILE_ATTRIBUTES, MOVE_FILE_FLAGS,
+            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING,
+            REPLACEFILE_WRITE_THROUGH, ReplaceFileW, VOLUME_NAME_DOS,
         };
         use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
         use windows::core::PCWSTR;
 
-        use crate::memory_store::{CreateOutcome, StoreError};
+        use crate::memory_store::{CreateOutcome, DurabilityAckLevel, ObjectIdentity, StoreError};
 
         /// `FILE_ALL_ACCESS`:受保护 DACL 里给用户与 SYSTEM 的完整权限。
         const FILE_ALL_ACCESS: u32 = 0x001f_01ff;
@@ -2637,6 +4339,52 @@ mod sys {
             Ok(units)
         }
 
+        /// 在目标目录创建同目录临时文件。
+        ///
+        /// 有意不使用 `FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE`:
+        /// 本模块需要在句柄关闭后显式 `ReplaceFileW`/`MoveFileExW`,临时
+        /// 文件不能在此之前被自动删除。名字用系统 RNG,`CREATE_NEW` 防碰撞。
+        pub(in crate::memory_store) fn create_temp(
+            dir: &Path,
+        ) -> Result<(File, std::path::PathBuf), StoreError> {
+            use std::fmt::Write as _;
+            for _ in 0..32 {
+                let mut random = [0u8; 16];
+                random_bytes(&mut random)?;
+                let mut name = String::from(".lueying-");
+                for byte in random {
+                    let _ = write!(&mut name, "{byte:02x}");
+                }
+                let path = dir.join(name);
+                let units = wide(&path)?;
+                let handle = match unsafe {
+                    CreateFileW(
+                        PCWSTR(units.as_ptr()),
+                        GENERIC_READ.0 | GENERIC_WRITE.0,
+                        FILE_SHARE_MODE(
+                            FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0,
+                        ),
+                        None,
+                        CREATE_NEW,
+                        FILE_ATTRIBUTE_NORMAL,
+                        None,
+                    )
+                } {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        let code = (error.code().0 & 0xffff) as u32;
+                        if code == ERROR_FILE_EXISTS.0 {
+                            continue;
+                        }
+                        return Err(StoreError::Io);
+                    }
+                };
+                let file = unsafe { File::from_raw_handle(handle.0 as _) };
+                return Ok((file, path));
+            }
+            Err(StoreError::Io)
+        }
+
         /// 当前进程实际用户 SID(及其字符串形式)。
         struct CurrentUser {
             sid: Vec<u64>,
@@ -2656,9 +4404,7 @@ mod sys {
             let token = HandleGuard(token);
 
             let mut needed = 0u32;
-            let _ = unsafe {
-                GetTokenInformation(token.0, TokenUser, None, 0, &mut needed)
-            };
+            let _ = unsafe { GetTokenInformation(token.0, TokenUser, None, 0, &mut needed) };
             if needed == 0 || needed as usize > 4096 {
                 return Err(StoreError::Protection);
             }
@@ -2699,8 +4445,7 @@ mod sys {
 
         fn sid_to_string(sid: PSID) -> Result<String, StoreError> {
             let mut out = windows::core::PWSTR::null();
-            unsafe { ConvertSidToStringSidW(sid, &mut out) }
-                .map_err(|_| StoreError::Protection)?;
+            unsafe { ConvertSidToStringSidW(sid, &mut out) }.map_err(|_| StoreError::Protection)?;
             let text = unsafe { out.to_string() }.map_err(|_| StoreError::Protection);
             unsafe {
                 let _ = LocalFree(Some(HLOCAL(out.0.cast())));
@@ -2775,6 +4520,11 @@ mod sys {
             {
                 std::fs::create_dir_all(parent).map_err(|_| StoreError::Io)?;
             }
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(path);
+            let chain_before = parent_chain_identity(parent)?;
             let user = current_user()?;
             let descriptor = security_descriptor(&directory_sddl(&user))?;
             let attributes = security_attributes(&descriptor);
@@ -2789,7 +4539,15 @@ mod sys {
             }
             // 已存在(或刚创建)都重新落一遍受保护 DACL,并核验有效 ACL。
             apply_protected_dacl(path, &user, &descriptor)?;
-            verify_protected(path, &user, true)
+            verify_protected(path, &user, true)?;
+            // 路径检查之后再按打开的句柄核对最终对象、所有者与父链。
+            let handle = open_handle(path, true, false)?;
+            verify_object_handle(handle.0, path, None, Some(&user), true, true)?;
+            let chain_after = parent_chain_identity(parent)?;
+            if chain_after != chain_before {
+                return Err(StoreError::Protection);
+            }
+            Ok(())
         }
 
         /// create-only 原子创建受保护文件:目标已存在时绝不覆盖。
@@ -2824,7 +4582,16 @@ mod sys {
             let written = (|| {
                 let mut file = unsafe { File::from_raw_handle(handle.0 as _) };
                 file.write_all(bytes).map_err(|_| StoreError::Io)?;
-                file.sync_all().map_err(|_| StoreError::Io)
+                file.sync_all().map_err(|_| StoreError::Io)?;
+                // 句柄仍然打开时核对最终对象/所有者,避免按名复核的 TOCTOU。
+                verify_object_handle(
+                    HANDLE(file.as_raw_handle() as _),
+                    path,
+                    None,
+                    Some(&user),
+                    false,
+                    true,
+                )
             })();
             if let Err(error) = written {
                 // 半成品绝不能留下:删除后让下一次启动重新建钥。
@@ -2851,6 +4618,375 @@ mod sys {
             .map_err(|_| StoreError::Protection)
         }
 
+        /// 打开目标并立即用句柄核验,避免「先按名检查、再按名使用」。
+        fn open_handle(
+            path: &Path,
+            directory: bool,
+            write: bool,
+        ) -> Result<HandleGuard, StoreError> {
+            let units = wide(path)?;
+            let mut flags = FILE_FLAG_OPEN_REPARSE_POINT.0;
+            if directory {
+                flags |= FILE_FLAG_BACKUP_SEMANTICS.0;
+            }
+            let mut access = GENERIC_READ.0;
+            if write {
+                access |= GENERIC_WRITE.0;
+            }
+            let share =
+                FILE_SHARE_MODE(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0);
+            let handle = unsafe {
+                CreateFileW(
+                    PCWSTR(units.as_ptr()),
+                    access,
+                    share,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAGS_AND_ATTRIBUTES(flags),
+                    None,
+                )
+            }
+            .map_err(|_| StoreError::Io)?;
+            Ok(HandleGuard(handle))
+        }
+
+        fn object_identity_from_handle(handle: HANDLE) -> Result<ObjectIdentity, StoreError> {
+            let mut info = FILE_ID_INFO::default();
+            unsafe {
+                GetFileInformationByHandleEx(
+                    handle,
+                    FileIdInfo,
+                    (&mut info as *mut FILE_ID_INFO).cast(),
+                    size_of::<FILE_ID_INFO>() as u32,
+                )
+            }
+            .map_err(|_| StoreError::Protection)?;
+            Ok(ObjectIdentity {
+                volume: info.VolumeSerialNumber,
+                file_id: info.FileId.Identifier,
+            })
+        }
+
+        /// 文件句柄身份(临时文件落盘前取,替换后再比对)。
+        pub(in crate::memory_store) fn file_identity(
+            file: &File,
+        ) -> Result<ObjectIdentity, StoreError> {
+            let handle = HANDLE(file.as_raw_handle() as _);
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            unsafe { GetFileInformationByHandle(handle, &mut info) }
+                .map_err(|_| StoreError::Protection)?;
+            if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+                || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+            {
+                return Err(StoreError::Protection);
+            }
+            if unsafe { GetFileType(handle) } != FILE_TYPE_DISK {
+                return Err(StoreError::Protection);
+            }
+            object_identity_from_handle(handle)
+        }
+
+        fn final_path(handle: HANDLE) -> Result<Vec<u16>, StoreError> {
+            let mut buffer = vec![0u16; 512];
+            loop {
+                let len =
+                    unsafe { GetFinalPathNameByHandleW(handle, &mut buffer, VOLUME_NAME_DOS) };
+                if len == 0 {
+                    return Err(StoreError::Protection);
+                }
+                if (len as usize) < buffer.len() {
+                    buffer.truncate(len as usize);
+                    return Ok(strip_verbatim_prefix(buffer));
+                }
+                buffer.resize(len as usize + 1, 0);
+            }
+        }
+
+        fn full_path(path: &Path) -> Result<Vec<u16>, StoreError> {
+            let units = wide(path)?;
+            let mut buffer = vec![0u16; 512];
+            loop {
+                let len =
+                    unsafe { GetFullPathNameW(PCWSTR(units.as_ptr()), Some(&mut buffer), None) };
+                if len == 0 {
+                    return Err(StoreError::Protection);
+                }
+                if (len as usize) < buffer.len() {
+                    buffer.truncate(len as usize);
+                    return Ok(strip_verbatim_prefix(buffer));
+                }
+                buffer.resize(len as usize + 1, 0);
+            }
+        }
+
+        /// `\\?\` / `\\?\UNC\` 前缀归一化;全程 UTF-16,不做有损转换。
+        fn strip_verbatim_prefix(mut path: Vec<u16>) -> Vec<u16> {
+            let verbatim = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+            if path.starts_with(&verbatim) {
+                path.drain(..4);
+                let unc = [b'U' as u16, b'N' as u16, b'C' as u16, b'\\' as u16];
+                if path.starts_with(&unc) {
+                    let rest = path[4..].to_vec();
+                    path = vec![b'\\' as u16, b'\\' as u16];
+                    path.extend_from_slice(&rest);
+                }
+            }
+            path
+        }
+
+        fn path_eq(left: &[u16], right: &[u16]) -> bool {
+            left.len() == right.len()
+                && left.iter().zip(right).all(|(&left, &right)| {
+                    left == right
+                        || (left < 0x80
+                            && right < 0x80
+                            && (left as u8).eq_ignore_ascii_case(&(right as u8)))
+                })
+        }
+
+        /// 句柄级最终对象核验:最终路径、所有者 SID、卷序列号 + 128-bit
+        /// 文件 ID、是否重解析点/目录、以及可选的受保护 DACL。
+        fn verify_object_handle(
+            handle: HANDLE,
+            path: &Path,
+            expected: Option<ObjectIdentity>,
+            user: Option<&CurrentUser>,
+            directory: bool,
+            require_protected_acl: bool,
+        ) -> Result<(), StoreError> {
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            unsafe { GetFileInformationByHandle(handle, &mut info) }
+                .map_err(|_| StoreError::Protection)?;
+            if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                return Err(StoreError::Protection);
+            }
+            let is_directory = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+            if is_directory != directory {
+                return Err(StoreError::Protection);
+            }
+            if !directory && unsafe { GetFileType(handle) } != FILE_TYPE_DISK {
+                return Err(StoreError::Protection);
+            }
+            let identity = object_identity_from_handle(handle)?;
+            if let Some(expected) = expected
+                && expected != identity
+            {
+                return Err(StoreError::Protection);
+            }
+            let actual_path = final_path(handle)?;
+            let expected_path = full_path(path)?;
+            if !path_eq(&actual_path, &expected_path) {
+                return Err(StoreError::Protection);
+            }
+            if let Some(user) = user {
+                let mut owner = PSID::default();
+                let mut dacl: *mut ACL = std::ptr::null_mut();
+                let mut descriptor = PSECURITY_DESCRIPTOR::default();
+                let security_info = if require_protected_acl {
+                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
+                } else {
+                    OWNER_SECURITY_INFORMATION
+                };
+                let status = unsafe {
+                    GetSecurityInfo(
+                        handle,
+                        SE_FILE_OBJECT,
+                        security_info,
+                        Some(&mut owner),
+                        None,
+                        if require_protected_acl {
+                            Some(&mut dacl)
+                        } else {
+                            None
+                        },
+                        None,
+                        Some(&mut descriptor),
+                    )
+                };
+                if status.is_err() || descriptor.0.is_null() || owner.0.is_null() {
+                    return Err(StoreError::Protection);
+                }
+                let descriptor = NamedDescriptor(descriptor);
+                unsafe { windows::Win32::Security::EqualSid(owner, user.psid()) }
+                    .map_err(|_| StoreError::Protection)?;
+                if require_protected_acl {
+                    if dacl.is_null() {
+                        return Err(StoreError::Protection);
+                    }
+                    verify_descriptor(descriptor.0, dacl, user, directory)?;
+                }
+            }
+            Ok(())
+        }
+
+        fn verify_descriptor(
+            descriptor: PSECURITY_DESCRIPTOR,
+            dacl: *mut ACL,
+            user: &CurrentUser,
+            directory: bool,
+        ) -> Result<(), StoreError> {
+            let mut control = 0u16;
+            let mut revision = 0u32;
+            unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) }
+                .map_err(|_| StoreError::Protection)?;
+            if control & SE_DACL_PROTECTED.0 == 0 {
+                return Err(StoreError::Protection);
+            }
+            let mut size = ACL_SIZE_INFORMATION::default();
+            unsafe {
+                GetAclInformation(
+                    dacl,
+                    (&mut size as *mut ACL_SIZE_INFORMATION).cast(),
+                    size_of::<ACL_SIZE_INFORMATION>() as u32,
+                    AclSizeInformation,
+                )
+            }
+            .map_err(|_| StoreError::Protection)?;
+            if size.AceCount != 2 {
+                return Err(StoreError::Protection);
+            }
+            let mut saw_user = false;
+            let mut saw_system = false;
+            for index in 0..size.AceCount {
+                let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
+                unsafe { GetAce(dacl, index, &mut ace) }.map_err(|_| StoreError::Protection)?;
+                if ace.is_null() {
+                    return Err(StoreError::Protection);
+                }
+                let ace = unsafe { &*(ace as *const ACCESS_ALLOWED_ACE) };
+                if ace.Header.AceType != ACCESS_ALLOWED
+                    || ace.Mask & FILE_ALL_ACCESS != FILE_ALL_ACCESS
+                {
+                    return Err(StoreError::Protection);
+                }
+                let inheritable = ace.Header.AceFlags & INHERIT_CHILDREN == INHERIT_CHILDREN;
+                if inheritable != directory {
+                    return Err(StoreError::Protection);
+                }
+                let sid = PSID((&ace.SidStart as *const u32).cast_mut().cast());
+                let text = sid_to_string(sid)?;
+                if text == user.sid_string {
+                    saw_user = true;
+                } else if text == SYSTEM_SID {
+                    saw_system = true;
+                } else {
+                    return Err(StoreError::Protection);
+                }
+            }
+            if !saw_user || !saw_system {
+                return Err(StoreError::Protection);
+            }
+            Ok(())
+        }
+
+        /// 父链(含起点目录)的对象身份快照;任一祖先被替换/重解析即不同。
+        pub(in crate::memory_store) fn parent_chain_identity(
+            path: &Path,
+        ) -> Result<Vec<ObjectIdentity>, StoreError> {
+            let mut chain = Vec::new();
+            let mut current = Some(path);
+            while let Some(dir) = current {
+                if dir.as_os_str().is_empty() {
+                    break;
+                }
+                let handle = open_handle(dir, true, false)?;
+                verify_object_handle(handle.0, dir, None, None, true, false)?;
+                chain.push(object_identity_from_handle(handle.0)?);
+                current = dir.parent();
+            }
+            Ok(chain)
+        }
+
+        /// 按平台语义原子替换:目标存在用 `ReplaceFileW`,不存在用
+        /// `MoveFileExW`;两者都带 write-through 标志,错误绝不吞掉。
+        pub(in crate::memory_store) fn replace_file(
+            temp: &Path,
+            target: &Path,
+        ) -> Result<(), StoreError> {
+            let temp_units = wide(temp)?;
+            let target_units = wide(target)?;
+            let attributes = unsafe { GetFileAttributesW(PCWSTR(target_units.as_ptr())) };
+            if attributes == INVALID_FILE_ATTRIBUTES {
+                let flags = MOVE_FILE_FLAGS(MOVEFILE_REPLACE_EXISTING.0 | MOVEFILE_WRITE_THROUGH.0);
+                unsafe {
+                    MoveFileExW(
+                        PCWSTR(temp_units.as_ptr()),
+                        PCWSTR(target_units.as_ptr()),
+                        flags,
+                    )
+                }
+                .map_err(|_| StoreError::Io)?;
+            } else {
+                if attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                    return Err(StoreError::Protection);
+                }
+                unsafe {
+                    ReplaceFileW(
+                        PCWSTR(target_units.as_ptr()),
+                        PCWSTR(temp_units.as_ptr()),
+                        PCWSTR::null(),
+                        REPLACEFILE_WRITE_THROUGH,
+                        None,
+                        None,
+                    )
+                }
+                .map_err(|_| StoreError::Io)?;
+            }
+            Ok(())
+        }
+
+        /// 替换后显式刷写目标文件句柄。
+        pub(in crate::memory_store) fn flush_file(path: &Path) -> Result<(), StoreError> {
+            let handle = open_handle(path, false, true)?;
+            unsafe { FlushFileBuffers(handle.0) }.map_err(|_| StoreError::Io)
+        }
+
+        /// 替换后核验:目标仍是临时文件那个对象,最终路径/所有者正确。
+        pub(in crate::memory_store) fn verify_replaced(
+            path: &Path,
+            expected: ObjectIdentity,
+            _parent: &Path,
+        ) -> Result<(), StoreError> {
+            let user = current_user()?;
+            let handle = open_handle(path, false, false)?;
+            verify_object_handle(handle.0, path, Some(expected), Some(&user), false, false)
+        }
+
+        /// 读取时核对打开句柄的最终对象、所有者与非重解析。
+        pub(in crate::memory_store) fn verify_read_handle(
+            path: &Path,
+            file: &File,
+        ) -> Result<(), StoreError> {
+            let user = current_user()?;
+            verify_object_handle(
+                HANDLE(file.as_raw_handle() as _),
+                path,
+                None,
+                Some(&user),
+                false,
+                false,
+            )
+        }
+
+        /// 目录项刷写。成功才可签发 `PowerLossVerified`;只有卷明确不支持
+        /// 目录 Flush 时才降为 `ProcessCrashSafe`,其它错误一律失败。
+        pub(in crate::memory_store) fn sync_directory(
+            dir: &Path,
+        ) -> Result<DurabilityAckLevel, StoreError> {
+            let handle = open_handle(dir, true, true)?;
+            match unsafe { FlushFileBuffers(handle.0) } {
+                Ok(()) => Ok(DurabilityAckLevel::PowerLossVerified),
+                Err(error) => {
+                    let code = (error.code().0 & 0xffff) as u32;
+                    if code == ERROR_INVALID_FUNCTION.0 || code == ERROR_NOT_SUPPORTED.0 {
+                        Ok(DurabilityAckLevel::ProcessCrashSafe)
+                    } else {
+                        Err(StoreError::Io)
+                    }
+                }
+            }
+        }
+
         fn verify_not_reparse(units: &[u16]) -> Result<(), StoreError> {
             let attributes = unsafe { GetFileAttributesW(PCWSTR(units.as_ptr())) };
             if attributes == INVALID_FILE_ATTRIBUTES
@@ -2870,12 +5006,7 @@ mod sys {
             let mut present = windows::core::BOOL(0);
             let mut defaulted = windows::core::BOOL(0);
             unsafe {
-                GetSecurityDescriptorDacl(
-                    descriptor.0,
-                    &mut present,
-                    &mut dacl,
-                    &mut defaulted,
-                )
+                GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut dacl, &mut defaulted)
             }
             .map_err(|_| StoreError::Protection)?;
             if !present.as_bool() || dacl.is_null() || defaulted.as_bool() {
@@ -2931,63 +5062,8 @@ mod sys {
             let descriptor = NamedDescriptor(descriptor);
             unsafe { windows::Win32::Security::EqualSid(owner, user.psid()) }
                 .map_err(|_| StoreError::Protection)?;
-
-            let mut control = 0u16;
-            let mut revision = 0u32;
-            unsafe {
-                GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision)
-            }
-            .map_err(|_| StoreError::Protection)?;
-            if control & SE_DACL_PROTECTED.0 == 0 {
-                return Err(StoreError::Protection);
-            }
-
-            let mut size = ACL_SIZE_INFORMATION::default();
-            unsafe {
-                GetAclInformation(
-                    dacl,
-                    (&mut size as *mut ACL_SIZE_INFORMATION).cast(),
-                    size_of::<ACL_SIZE_INFORMATION>() as u32,
-                    AclSizeInformation,
-                )
-            }
-            .map_err(|_| StoreError::Protection)?;
-            if size.AceCount != 2 {
-                return Err(StoreError::Protection);
-            }
-            let mut saw_user = false;
-            let mut saw_system = false;
-            for index in 0..size.AceCount {
-                let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
-                unsafe { GetAce(dacl, index, &mut ace) }.map_err(|_| StoreError::Protection)?;
-                if ace.is_null() {
-                    return Err(StoreError::Protection);
-                }
-                let ace = unsafe { &*(ace as *const ACCESS_ALLOWED_ACE) };
-                if ace.Header.AceType != ACCESS_ALLOWED
-                    || ace.Mask & FILE_ALL_ACCESS != FILE_ALL_ACCESS
-                {
-                    return Err(StoreError::Protection);
-                }
-                // 目录 ACE 必须可继承给子对象;文件 ACE 不得再往下继承。
-                let inheritable = ace.Header.AceFlags & INHERIT_CHILDREN == INHERIT_CHILDREN;
-                if inheritable != directory {
-                    return Err(StoreError::Protection);
-                }
-                let sid = PSID((&ace.SidStart as *const u32).cast_mut().cast());
-                let text = sid_to_string(sid)?;
-                if text == user.sid_string {
-                    saw_user = true;
-                } else if text == SYSTEM_SID {
-                    saw_system = true;
-                } else {
-                    return Err(StoreError::Protection);
-                }
-            }
-            if !saw_user || !saw_system {
-                return Err(StoreError::Protection);
-            }
-            Ok(())
+            // 目录 ACE 必须可继承给子对象;文件 ACE 不得再往下继承。
+            verify_descriptor(descriptor.0, dacl, user, directory)
         }
 
         struct NamedDescriptor(PSECURITY_DESCRIPTOR);
@@ -3007,10 +5083,63 @@ mod sys {
         use std::io::{Read, Write};
         use std::path::Path;
 
-        use crate::memory_store::{CreateOutcome, StoreError};
+        use crate::memory_store::{CreateOutcome, DurabilityAckLevel, ObjectIdentity, StoreError};
+
+        fn identity_from_metadata(meta: &std::fs::Metadata) -> Result<ObjectIdentity, StoreError> {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                Ok(ObjectIdentity {
+                    volume: meta.dev(),
+                    file_id: (meta.ino() as u128).to_le_bytes(),
+                })
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = meta;
+                Err(StoreError::Protection)
+            }
+        }
 
         pub(in crate::memory_store) fn ensure_dir(path: &Path) -> Result<(), StoreError> {
-            std::fs::create_dir_all(path).map_err(|_| StoreError::Io)
+            std::fs::create_dir_all(path).map_err(|_| StoreError::Io)?;
+            let meta = std::fs::symlink_metadata(path).map_err(|_| StoreError::Io)?;
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                return Err(StoreError::Protection);
+            }
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(path);
+            parent_chain_identity(parent).map(|_| ())
+        }
+
+        pub(in crate::memory_store) fn create_temp(
+            dir: &Path,
+        ) -> Result<(File, std::path::PathBuf), StoreError> {
+            for _ in 0..32 {
+                let mut random = [0u8; 16];
+                random_bytes(&mut random)?;
+                let mut name = String::from(".lueying-");
+                for byte in random {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut name, "{byte:02x}");
+                }
+                let path = dir.join(name);
+                let mut options = OpenOptions::new();
+                options.read(true).write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                match options.open(&path) {
+                    Ok(file) => return Ok((file, path)),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(_) => return Err(StoreError::Io),
+                }
+            }
+            Err(StoreError::Io)
         }
 
         #[allow(dead_code)]
@@ -3030,9 +5159,96 @@ mod sys {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                    .map_err(|_| StoreError::Io)?;
             }
             Ok(CreateOutcome::Created)
+        }
+
+        pub(in crate::memory_store) fn file_identity(
+            file: &File,
+        ) -> Result<ObjectIdentity, StoreError> {
+            let meta = file.metadata().map_err(|_| StoreError::Io)?;
+            if !meta.is_file() {
+                return Err(StoreError::Protection);
+            }
+            identity_from_metadata(&meta)
+        }
+
+        /// 父链(含起点目录)的对象身份快照。任何祖先被替换或变成符号
+        /// 链接都会让快照不同。
+        pub(in crate::memory_store) fn parent_chain_identity(
+            path: &Path,
+        ) -> Result<Vec<ObjectIdentity>, StoreError> {
+            let mut chain = Vec::new();
+            let mut current = Some(path);
+            while let Some(dir) = current {
+                if dir.as_os_str().is_empty() {
+                    break;
+                }
+                let meta = std::fs::symlink_metadata(dir).map_err(|_| StoreError::Io)?;
+                if !meta.is_dir() || meta.file_type().is_symlink() {
+                    return Err(StoreError::Protection);
+                }
+                chain.push(identity_from_metadata(&meta)?);
+                current = dir.parent();
+            }
+            Ok(chain)
+        }
+
+        pub(in crate::memory_store) fn replace_file(
+            temp: &Path,
+            target: &Path,
+        ) -> Result<(), StoreError> {
+            std::fs::rename(temp, target).map_err(|_| StoreError::Io)
+        }
+
+        pub(in crate::memory_store) fn flush_file(path: &Path) -> Result<(), StoreError> {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .map_err(|_| StoreError::Io)?;
+            file.sync_all().map_err(|_| StoreError::Io)
+        }
+
+        pub(in crate::memory_store) fn verify_replaced(
+            path: &Path,
+            expected: ObjectIdentity,
+            _parent: &Path,
+        ) -> Result<(), StoreError> {
+            let meta = std::fs::symlink_metadata(path).map_err(|_| StoreError::Io)?;
+            if !meta.is_file() || meta.file_type().is_symlink() {
+                return Err(StoreError::Protection);
+            }
+            if identity_from_metadata(&meta)? != expected {
+                return Err(StoreError::Protection);
+            }
+            Ok(())
+        }
+
+        pub(in crate::memory_store) fn verify_read_handle(
+            path: &Path,
+            file: &File,
+        ) -> Result<(), StoreError> {
+            let by_name = std::fs::symlink_metadata(path).map_err(|_| StoreError::Io)?;
+            if !by_name.is_file() || by_name.file_type().is_symlink() {
+                return Err(StoreError::Protection);
+            }
+            let by_handle = file.metadata().map_err(|_| StoreError::Io)?;
+            if identity_from_metadata(&by_name)? != identity_from_metadata(&by_handle)? {
+                return Err(StoreError::Protection);
+            }
+            Ok(())
+        }
+
+        /// Unix 必须严格同步目录;失败绝不忽略,也绝不签发耐久 ACK。
+        pub(in crate::memory_store) fn sync_directory(
+            dir: &Path,
+        ) -> Result<DurabilityAckLevel, StoreError> {
+            let file = File::open(dir).map_err(|_| StoreError::Io)?;
+            file.sync_all().map_err(|_| StoreError::Io)?;
+            Ok(DurabilityAckLevel::PowerLossVerified)
         }
 
         pub(in crate::memory_store) fn random_bytes(dst: &mut [u8]) -> Result<(), StoreError> {
@@ -3236,7 +5452,8 @@ pub(crate) mod test_support {
         })
     }
 
-    /// 固定密钥的确定性测试原语;nonce 由进程内计数器生成。
+    /// 固定密钥的确定性测试原语;测试序号只用于避免同明文同密文,
+    /// 不提供任何密码学随机性,也不是生产 nonce 方案。
     pub(crate) struct TestAead {
         key: [u8; 32],
         counter: AtomicU64,
@@ -3502,11 +5719,244 @@ mod tests {
             .collect()
     }
 
+    /// 测试专用:用当前保护器重写一份合法的额度账本。
+    fn rewrite_budget_for_test(
+        store: &MemoryStore,
+        reserved: u64,
+        committed_generation: u64,
+        limit: u64,
+    ) {
+        let manifest = store.read_manifest(None).unwrap().unwrap();
+        let budget = InvocationBudget {
+            store_id: manifest.store_id,
+            key_generation: manifest.key_generation,
+            limit,
+            reserved,
+            committed_generation,
+            deletion_epoch: manifest.deletion_epoch,
+        };
+        let sealed = store.seal_budget(&budget).unwrap();
+        write_atomically(&store.dir().join(BUDGET_FILE), &sealed, false).unwrap();
+    }
+
+    fn ledger_for_test(store: &MemoryStore) -> InvocationBudget {
+        let bytes = fs::read(store.dir().join(BUDGET_FILE)).unwrap();
+        assert_eq!(&bytes[..8], &LEDGER_WRAP_MAGIC, "账本必须是独立封装");
+        assert_ne!(&bytes[..8], &ENVELOPE_MAGIC, "账本不得是正文 GCM 信封");
+        let plain = store.protector.open_ledger(&bytes).unwrap();
+        InvocationBudget::decode(&plain).unwrap()
+    }
+
+    /// 计数保护器:每次正文 `seal_bound` 之前都必须能从磁盘读到充足额度。
+    struct CountingProtector {
+        inner: EnvelopeProtector<super::test_support::TestAead>,
+        dir: PathBuf,
+        observed: Arc<std::sync::Mutex<Vec<InvocationBudget>>>,
+        calls: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl CountingProtector {
+        fn new(
+            dir: PathBuf,
+            key: u8,
+        ) -> (
+            Self,
+            Arc<std::sync::Mutex<Vec<InvocationBudget>>>,
+            Arc<std::sync::atomic::AtomicU64>,
+        ) {
+            let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            (
+                Self {
+                    inner: envelope(key),
+                    dir,
+                    observed: Arc::clone(&observed),
+                    calls: Arc::clone(&calls),
+                },
+                observed,
+                calls,
+            )
+        }
+
+        fn observe_before_body(&self) {
+            let bytes = fs::read(self.dir.join(BUDGET_FILE)).expect("正文封装前必须已存在额度账本");
+            let plain = self
+                .inner
+                .open_ledger(&bytes)
+                .expect("正文封装前额度账本必须可认证");
+            let budget = InvocationBudget::decode(&plain).expect("正文封装前额度账本必须可解码");
+            assert!(
+                budget.reserved <= budget.limit,
+                "正文封装前额度必须充足: reserved={} limit={}",
+                budget.reserved,
+                budget.limit
+            );
+            self.observed
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(budget);
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    impl PayloadProtector for CountingProtector {
+        fn seal(&self, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+            self.inner.seal(payload)
+        }
+
+        fn open(&self, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+            self.inner.open(payload)
+        }
+
+        fn seal_scoped(
+            &self,
+            scope: ProtectionScope,
+            payload: &[u8],
+        ) -> Result<Vec<u8>, StoreError> {
+            self.inner.seal_scoped(scope, payload)
+        }
+
+        fn open_scoped(
+            &self,
+            scope: ProtectionScope,
+            payload: &[u8],
+        ) -> Result<Vec<u8>, StoreError> {
+            self.inner.open_scoped(scope, payload)
+        }
+
+        fn seal_bound(&self, ctx: &EnvelopeContext, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+            self.observe_before_body();
+            self.inner.seal_bound(ctx, payload)
+        }
+
+        fn open_bound(
+            &self,
+            expected: &EnvelopeExpectation,
+            payload: &[u8],
+        ) -> Result<BoundPlaintext, StoreError> {
+            self.inner.open_bound(expected, payload)
+        }
+
+        fn seal_ledger(&self, record: &[u8]) -> Result<Vec<u8>, StoreError> {
+            // 独立账本封装不计入正文调用。
+            self.inner.seal_ledger(record)
+        }
+
+        fn open_ledger(&self, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+            self.inner.open_ledger(payload)
+        }
+
+        fn preflight(&self) -> Result<(), StoreError> {
+            self.inner.preflight()
+        }
+    }
+
+    /// 模拟「必须有一份生产密钥」的保护器:密钥绑定可在线丢失。
+    struct KeyLossProtector {
+        inner: EnvelopeProtector<super::test_support::TestAead>,
+        binding: Arc<std::sync::Mutex<Option<KeyBinding>>>,
+    }
+
+    impl KeyLossProtector {
+        fn new(key: u8, binding: Arc<std::sync::Mutex<Option<KeyBinding>>>) -> Self {
+            Self {
+                inner: envelope(key),
+                binding,
+            }
+        }
+
+        fn binding(&self) -> Option<KeyBinding> {
+            *self
+                .binding
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+        }
+    }
+
+    impl PayloadProtector for KeyLossProtector {
+        fn seal(&self, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+            self.inner.seal(payload)
+        }
+
+        fn open(&self, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+            self.inner.open(payload)
+        }
+
+        fn seal_scoped(
+            &self,
+            scope: ProtectionScope,
+            payload: &[u8],
+        ) -> Result<Vec<u8>, StoreError> {
+            self.inner.seal_scoped(scope, payload)
+        }
+
+        fn open_scoped(
+            &self,
+            scope: ProtectionScope,
+            payload: &[u8],
+        ) -> Result<Vec<u8>, StoreError> {
+            self.inner.open_scoped(scope, payload)
+        }
+
+        fn seal_bound(&self, ctx: &EnvelopeContext, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+            self.inner.seal_bound(ctx, payload)
+        }
+
+        fn open_bound(
+            &self,
+            expected: &EnvelopeExpectation,
+            payload: &[u8],
+        ) -> Result<BoundPlaintext, StoreError> {
+            self.inner.open_bound(expected, payload)
+        }
+
+        fn seal_ledger(&self, record: &[u8]) -> Result<Vec<u8>, StoreError> {
+            self.inner.seal_ledger(record)
+        }
+
+        fn open_ledger(&self, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+            self.inner.open_ledger(payload)
+        }
+
+        fn initialize_key(
+            &self,
+            store_id: [u8; STORE_ID_LEN],
+            key_generation: u64,
+        ) -> Result<KeyBinding, StoreError> {
+            if let Some(binding) = self.binding() {
+                return Ok(binding);
+            }
+            let proposed = KeyBinding {
+                store_id,
+                key_generation: key_generation.max(1),
+            };
+            *self
+                .binding
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(proposed);
+            Ok(proposed)
+        }
+
+        fn key_binding(&self) -> Result<Option<KeyBinding>, StoreError> {
+            Ok(self.binding())
+        }
+
+        fn key_required(&self) -> bool {
+            true
+        }
+
+        fn preflight(&self) -> Result<(), StoreError> {
+            self.inner.preflight()
+        }
+    }
+
     fn assert_no_plaintext(dir: &Path) {
         let sentinel = SENTINEL.as_bytes();
         for (path, bytes) in all_files(dir) {
             assert!(
-                !bytes.windows(sentinel.len()).any(|window| window == sentinel),
+                !bytes
+                    .windows(sentinel.len())
+                    .any(|window| window == sentinel),
                 "明文标记出现在 {}",
                 path.display()
             );
@@ -3521,7 +5971,7 @@ mod tests {
                 path.display()
             );
             assert!(
-                !bytes.windows(8).any(|window| window == b"LYMEMMF2"),
+                !bytes.windows(8).any(|window| window == b"LYMEMMF3"),
                 "清单明文魔数出现在 {}",
                 path.display()
             );
@@ -3617,7 +6067,8 @@ mod tests {
         assert!(
             matches!(
                 report.degraded,
-                Some(DegradedReason::StorageUnreadable) | Some(DegradedReason::BothSnapshotsCorrupt)
+                Some(DegradedReason::StorageUnreadable)
+                    | Some(DegradedReason::BothSnapshotsCorrupt)
             ),
             "不可读快照绝不能被当成空库: {:?}",
             report.degraded
@@ -3718,10 +6169,7 @@ mod tests {
         let before = all_files(store.dir());
 
         let report = store.load();
-        assert_eq!(
-            report.degraded,
-            Some(DegradedReason::CommitManifestInvalid)
-        );
+        assert_eq!(report.degraded, Some(DegradedReason::CommitManifestInvalid));
         assert!(report.state.events.is_empty());
         assert!(store.is_blocked());
         assert_eq!(store.save(&first), Err(StoreError::Disabled));
@@ -3742,10 +6190,7 @@ mod tests {
         fs::write(&path, &bytes).unwrap();
 
         let report = store.load();
-        assert_eq!(
-            report.degraded,
-            Some(DegradedReason::CommitManifestInvalid)
-        );
+        assert_eq!(report.degraded, Some(DegradedReason::CommitManifestInvalid));
         assert!(store.is_blocked());
     }
 
@@ -3822,10 +6267,8 @@ mod tests {
     #[test]
     fn only_sealed_bytes_and_expected_files_reach_the_disk() {
         let dir = tempfile::tempdir().unwrap();
-        let mut store = MemoryStore::with_protector(
-            dir.path().join("memory"),
-            Box::new(XorProtector(0x5a)),
-        );
+        let mut store =
+            MemoryStore::with_protector(dir.path().join("memory"), Box::new(XorProtector(0x5a)));
         let (_, state) = state_with_word("你");
         store.save(&state).unwrap();
 
@@ -3833,6 +6276,7 @@ mod tests {
         assert_eq!(
             names_in(store.dir()),
             [
+                BUDGET_FILE.to_owned(),
                 LOCK_FILE.to_owned(),
                 METADATA_FILE.to_owned(),
                 SNAPSHOT_B_FILE.to_owned(),
@@ -3863,6 +6307,7 @@ mod tests {
         for name in names_in(store.dir()) {
             assert!(
                 [
+                    BUDGET_FILE,
                     METADATA_FILE,
                     SNAPSHOT_A_FILE,
                     SNAPSHOT_B_FILE,
@@ -3987,7 +6432,9 @@ mod tests {
         let mut foreign_generation = sealed.clone();
         foreign_generation[ENVELOPE_HEADER_LEN + 24] ^= 0x01;
         assert_eq!(
-            protector.open_bound(&expectation, &foreign_generation).err(),
+            protector
+                .open_bound(&expectation, &foreign_generation)
+                .err(),
             Some(StoreError::Protection)
         );
 
@@ -4215,34 +6662,632 @@ mod tests {
         )
         .unwrap();
         let report = store.load();
-        assert_eq!(
-            report.degraded,
-            Some(DegradedReason::CommitManifestInvalid)
-        );
+        assert_eq!(report.degraded, Some(DegradedReason::CommitManifestInvalid));
         assert!(store.is_blocked());
     }
 
     #[test]
-    fn nonce_counter_accumulates_across_restart_and_blocks_at_budget() {
+    fn invocation_budget_reserves_before_sealing_and_blocks_at_limit() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = store_in(&dir);
-        store.set_nonce_budget_for_test(5);
+        // 一次提交预留 3 次;上限 4 允许首提交,第二次预留 6 即耗尽。
+        store.set_nonce_budget_for_test(4);
         let (_, first) = state_with_word("你");
-        store.save(&first).unwrap();
-        assert_eq!(store.nonce_counter(), SEALS_PER_COMMIT);
+        let saved = store.save(&first).unwrap();
+        assert_eq!(saved.budget_reserved, INVOCATIONS_PER_COMMIT);
+        assert_eq!(store.nonce_counter(), INVOCATIONS_PER_COMMIT);
         assert_eq!(store.commit_generation(), 1);
 
         let mut second = first.clone();
         second.revision = first.revision.next();
-        assert_eq!(store.save(&second), Err(StoreError::Protection));
+        assert_eq!(
+            store.save(&second),
+            Err(StoreError::KeyRotationRequired),
+            "额度在封装前预留;不足一次提交必须换钥而不是少算"
+        );
         assert!(store.is_blocked());
 
-        // 计数器跨重启累积,绝不重启清零。
+        // 预留序号跨重启累积,绝不重启清零。
         let fresh = store_in(&dir);
         assert_eq!(fresh.load().degraded, None);
-        assert_eq!(fresh.nonce_counter(), SEALS_PER_COMMIT);
+        assert_eq!(fresh.nonce_counter(), INVOCATIONS_PER_COMMIT);
         assert_eq!(fresh.commit_generation(), 1);
-        assert_eq!(fresh.commit_generation(), 1);
+    }
+
+    #[test]
+    fn budget_is_reserved_before_sealing_and_interrupted_commits_still_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = sealed_store(&dir, 0x61);
+        let (_, first) = state_with_word(SENTINEL);
+        store.set_test_fault(TestFault::StopAfterBudgetReservation);
+        assert_eq!(store.save(&first), Err(StoreError::Io));
+
+        // 额度预留已落盘,但正文墓碑/快照/清单一个都没有。
+        assert!(store.dir().join(BUDGET_FILE).is_file());
+        assert!(!store.dir().join(TOMBSTONES_FILE).exists());
+        assert!(!store.dir().join(METADATA_FILE).exists());
+        assert!(!store.dir().join(SNAPSHOT_A_FILE).exists());
+        assert!(!store.dir().join(SNAPSHOT_B_FILE).exists());
+        assert_no_plaintext(store.dir());
+
+        let mut fresh = sealed_store(&dir, 0x61);
+        let report = fresh.load();
+        assert_eq!(report.degraded, None);
+        assert_eq!(report.budget_reserved, INVOCATIONS_PER_COMMIT);
+        assert!(report.state.events.is_empty());
+
+        // 下一次提交从已计耗的额度继续,而不是把中断当成没发生。
+        let saved = fresh.save(&first).unwrap();
+        assert!(saved.durability.is_power_loss_verified());
+        assert_eq!(saved.budget_reserved, 2 * INVOCATIONS_PER_COMMIT);
+        assert_no_plaintext(fresh.dir());
+    }
+
+    #[test]
+    fn budget_corruption_or_rollback_requires_key_rotation_and_never_writes() {
+        for mode in 0..4 {
+            let dir = tempfile::tempdir().unwrap();
+            let key = 0x62 + mode as u8;
+            let mut store = sealed_store(&dir, key);
+            let (_, first) = state_with_word("你");
+            store.save(&first).unwrap();
+            let old_budget = fs::read(store.dir().join(BUDGET_FILE)).unwrap();
+            let mut second = first.clone();
+            second.revision = first.revision.next();
+            store.save(&second).unwrap();
+
+            let budget_path = store.dir().join(BUDGET_FILE);
+            match mode {
+                0 => fs::remove_file(&budget_path).unwrap(),
+                1 => fs::write(&budget_path, b"not a ledger").unwrap(),
+                2 => {
+                    let mut bytes = fs::read(&budget_path).unwrap();
+                    let last = bytes.len() - 1;
+                    bytes[last] ^= 0x80;
+                    fs::write(&budget_path, bytes).unwrap();
+                }
+                _ => fs::write(&budget_path, &old_budget).unwrap(),
+            }
+            let before = all_files(store.dir());
+            let mut fresh = sealed_store(&dir, key);
+            let report = fresh.load();
+            assert_eq!(
+                report.degraded,
+                Some(DegradedReason::InvocationBudgetInvalid),
+                "mode {mode} 额度损坏/回滚必须隔离"
+            );
+            assert!(report.state.events.is_empty());
+            assert!(fresh.is_blocked());
+            assert_eq!(
+                fresh.save(&second),
+                Err(StoreError::KeyRotationRequired),
+                "mode {mode} 必须明确要求换钥"
+            );
+            assert_eq!(all_files(store.dir()), before, "mode {mode} 绝不能被改写");
+        }
+    }
+
+    #[test]
+    fn budget_exhaustion_refuses_before_any_new_seal_and_reports_clearly() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = sealed_store(&dir, 0x63);
+        store.set_nonce_budget_for_test(INVOCATIONS_PER_COMMIT);
+        let (_, first) = state_with_word("保留");
+        let saved = store.save(&first).unwrap();
+        assert_eq!(saved.budget_reserved, INVOCATIONS_PER_COMMIT);
+        let before = all_files(store.dir());
+
+        let mut second = first.clone();
+        second.revision = first.revision.next();
+        assert_eq!(
+            store.save(&second),
+            Err(StoreError::KeyRotationRequired),
+            "额度耗尽必须在封装前拒绝"
+        );
+        assert_eq!(all_files(store.dir()), before, "耗尽时绝不写任何新工件");
+        assert!(store.is_blocked());
+
+        let mut fresh = sealed_store(&dir, 0x63);
+        let report = fresh.load();
+        assert_eq!(
+            report.degraded,
+            Some(DegradedReason::InvocationBudgetExhausted)
+        );
+        assert!(fresh.is_blocked());
+        assert!(fresh.save(&second).is_err());
+    }
+
+    #[test]
+    fn directory_flush_failure_never_issues_an_ack_and_recovers_without_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = sealed_store(&dir, 0x64);
+        let (_, first) = state_with_word(SENTINEL);
+        store.set_test_fault(TestFault::DirectoryFlushFailure);
+        assert!(store.save(&first).is_err(), "目录刷写失败不能返回成功 ACK");
+        assert!(store.is_blocked());
+        assert!(!store.dir().join(METADATA_FILE).exists());
+        assert_no_plaintext(store.dir());
+
+        // 零账发布阶段的目录刷写失败不产生正文预留;恢复后第一次提交
+        // 只从零账继续预留 3 次,绝不因失败退化成更多额度。
+        let mut fresh = sealed_store(&dir, 0x64);
+        assert_eq!(fresh.load().degraded, None);
+        let saved = fresh.save(&first).unwrap();
+        assert!(saved.durability.is_power_loss_verified());
+        assert_eq!(saved.budget_reserved, INVOCATIONS_PER_COMMIT);
+        assert_no_plaintext(fresh.dir());
+    }
+
+    #[test]
+    fn ledger_is_independent_versioned_record_and_reports_generations() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = sealed_store(&dir, 0x67);
+        let (_, first) = state_with_word("保留");
+        let saved = store.save_at(&first, 7).unwrap();
+        assert_eq!(saved.included_deletion_epoch, 7);
+        assert_eq!(saved.included_epoch, 7);
+        assert_eq!(saved.commit_generation, 1);
+        assert_eq!(saved.key_generation, 1);
+        assert_eq!(saved.store_generation, 1);
+        assert!(saved.durability.is_power_loss_verified());
+
+        // 账本是版本化独立记录:外层魔数不是正文 GCM 信封。
+        let bytes = fs::read(store.dir().join(BUDGET_FILE)).unwrap();
+        assert_eq!(&bytes[..8], &LEDGER_WRAP_MAGIC);
+        assert_ne!(&bytes[..8], &ENVELOPE_MAGIC);
+        let ledger = ledger_for_test(&store);
+        assert_eq!(ledger.reserved, INVOCATIONS_PER_COMMIT);
+        assert_eq!(ledger.committed_generation, 1);
+        assert_eq!(ledger.deletion_epoch, 7);
+
+        let loaded = store.load();
+        assert_eq!(loaded.degraded, None);
+        assert_eq!(loaded.included_deletion_epoch, 7);
+        assert_eq!(loaded.included_epoch, 7);
+        assert_eq!(loaded.commit_generation, 1);
+        assert_eq!(loaded.key_generation, 1);
+        assert_eq!(loaded.store_generation, 1);
+        assert_eq!(loaded.durability, DurabilityAckLevel::ProcessCrashSafe);
+        assert!(!loaded.isolation_marker);
+
+        // 旧 save 适配器绝不重置已确认删除水位。
+        let mut second = first.clone();
+        second.revision = first.revision.next();
+        let saved = store.save(&second).unwrap();
+        assert_eq!(saved.included_deletion_epoch, 7);
+        assert_eq!(saved.commit_generation, 2);
+        assert_eq!(ledger_for_test(&store).deletion_epoch, 7);
+
+        // 显式回退删除代必须拒绝。
+        let mut third = second.clone();
+        third.revision = second.revision.next();
+        assert_eq!(store.save_at(&third, 6), Err(StoreError::Disabled));
+        assert!(store.is_blocked());
+    }
+
+    #[test]
+    fn interrupted_reservation_never_commits_the_new_deletion_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = sealed_store(&dir, 0x6f);
+        let (_, first) = state_with_word("保留");
+        store.save_at(&first, 2).unwrap();
+        let mut second = first.clone();
+        second.revision = first.revision.next();
+        store.set_test_fault(TestFault::StopAfterBudgetReservation);
+        assert_eq!(store.save_at(&second, 9), Err(StoreError::Io));
+
+        // 预留账本只记上一已确认删除代;新删除代必须等清单与末账都成功。
+        let ledger = ledger_for_test(&store);
+        assert_eq!(ledger.reserved, 2 * INVOCATIONS_PER_COMMIT);
+        assert_eq!(ledger.committed_generation, 1);
+        assert_eq!(ledger.deletion_epoch, 2);
+        let mut fresh = sealed_store(&dir, 0x6f);
+        let report = fresh.load();
+        assert_eq!(report.degraded, None);
+        assert_eq!(report.commit_generation, 1);
+        assert_eq!(report.included_deletion_epoch, 2);
+        let mut next = report.state.clone();
+        next.revision = report.revision.next();
+        let saved = fresh.save_at(&next, 9).unwrap();
+        assert_eq!(saved.included_deletion_epoch, 9);
+        assert_eq!(saved.commit_generation, 2);
+        assert_eq!(ledger_for_test(&fresh).deletion_epoch, 9);
+    }
+
+    #[test]
+    fn counting_protector_sees_durable_three_invocation_lease_before_each_body_seal() {
+        let dir = tempfile::tempdir().unwrap();
+        let memory = dir.path().join("memory");
+        let (protector, observed, calls) = CountingProtector::new(memory.clone(), 0x68);
+        let mut store = MemoryStore::with_protector(memory, Box::new(protector));
+        store.set_nonce_budget_for_test(12);
+        let (_, first) = state_with_word("保留");
+        store.save(&first).unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Acquire), 3);
+        {
+            let seen = observed.lock().unwrap();
+            assert_eq!(seen.len(), 3);
+            for budget in seen.iter() {
+                assert_eq!(budget.reserved, INVOCATIONS_PER_COMMIT);
+                assert_eq!(budget.limit, 12);
+                assert!(budget.reserved <= budget.limit);
+            }
+        }
+
+        let mut second = first.clone();
+        second.revision = first.revision.next();
+        store.save(&second).unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Acquire), 6);
+        {
+            let seen = observed.lock().unwrap();
+            assert_eq!(seen.len(), 6);
+            for budget in seen[3..].iter() {
+                assert_eq!(budget.reserved, 2 * INVOCATIONS_PER_COMMIT);
+                assert_eq!(budget.limit, 12);
+            }
+        }
+    }
+
+    #[test]
+    fn first_ledger_publication_boundaries_recover_without_key_or_body() {
+        for (fault, ledger_should_exist) in [
+            (TestFault::StopBeforeFirstLedgerPublication, false),
+            (TestFault::StopAfterFirstLedgerPublication, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = sealed_store(&dir, 0x69);
+            let (_, first) = state_with_word("保留");
+            store.set_test_fault(fault);
+            assert!(store.save(&first).is_err(), "{fault:?} 必须无 ACK");
+            assert!(!store.dir().join(METADATA_FILE).exists());
+            assert!(!store.dir().join(TOMBSTONES_FILE).exists());
+            assert!(!store.dir().join(SNAPSHOT_A_FILE).exists());
+            assert!(!store.dir().join(SNAPSHOT_B_FILE).exists());
+            if ledger_should_exist {
+                let ledger = ledger_for_test(&store);
+                assert_eq!(ledger.reserved, 0);
+                assert_eq!(ledger.committed_generation, 0);
+                assert_eq!(ledger.deletion_epoch, 0);
+            } else {
+                assert!(!store.dir().join(BUDGET_FILE).exists());
+            }
+
+            let mut fresh = sealed_store(&dir, 0x69);
+            let report = fresh.load();
+            assert_eq!(report.degraded, None);
+            assert_eq!(report.budget_reserved, 0);
+            let saved = fresh.save(&first).unwrap();
+            assert_eq!(saved.budget_reserved, INVOCATIONS_PER_COMMIT);
+            assert_no_plaintext(fresh.dir());
+        }
+    }
+
+    #[test]
+    fn final_ledger_failure_and_unproven_reservation_durability_fail_closed() {
+        // 末账失败:清单可能已切换,但绝不返回成功 ACK;恢复后继续计耗。
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = sealed_store(&dir, 0x6a);
+        store.set_nonce_budget_for_test(12);
+        let (_, first) = state_with_word("保留");
+        store.save(&first).unwrap();
+        let mut second = first.clone();
+        second.revision = first.revision.next();
+        store.set_test_fault(TestFault::FinalLedgerFailure);
+        assert_eq!(store.save(&second), Err(StoreError::Io));
+        let mut fresh = sealed_store(&dir, 0x6a);
+        let report = fresh.load();
+        assert_eq!(report.degraded, None);
+        assert_eq!(report.commit_generation, 2);
+        assert_eq!(report.included_deletion_epoch, 0);
+        let mut recovered = report.state.clone();
+        recovered.revision = report.revision.next();
+        let saved = fresh.save(&recovered).unwrap();
+        assert_eq!(saved.budget_reserved, 3 * INVOCATIONS_PER_COMMIT);
+
+        // 预留耐久未证明(目录不支持刷写):拒绝正文封装,预留计耗不退款。
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = sealed_store(&dir, 0x6b);
+        store.set_nonce_budget_for_test(12);
+        store.set_test_fault(TestFault::UnprovenReservationDurability);
+        assert_eq!(store.save(&first), Err(StoreError::Io));
+        assert!(store.is_blocked());
+        assert!(!store.dir().join(METADATA_FILE).exists());
+        assert!(!store.dir().join(TOMBSTONES_FILE).exists());
+        let ledger = ledger_for_test(&store);
+        assert_eq!(ledger.reserved, INVOCATIONS_PER_COMMIT);
+        let recovered = ledger.reserved;
+        let mut fresh = sealed_store(&dir, 0x6b);
+        let report = fresh.load();
+        assert_eq!(report.degraded, None);
+        assert_eq!(report.budget_reserved, recovered);
+        let saved = fresh.save(&first).unwrap();
+        assert_eq!(saved.budget_reserved, recovered + INVOCATIONS_PER_COMMIT);
+        assert_no_plaintext(fresh.dir());
+    }
+
+    #[test]
+    fn isolation_marker_is_bound_locked_and_bad_marker_isolates() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = sealed_store(&dir, 0x6c);
+        let (_, first) = state_with_word("保留");
+        store.save(&first).unwrap();
+        assert!(!store.read_isolation_marker().unwrap());
+        store.write_isolation_marker_at(5).unwrap();
+        assert!(store.read_isolation_marker().unwrap());
+        let marker = store.read_isolation_marker_record().unwrap().unwrap();
+        assert!(!marker.legacy);
+        assert!(marker.is_identity_bound());
+        assert_eq!(marker.key_generation, 1);
+        assert_eq!(marker.deletion_epoch, 5);
+
+        // 坏标记不是「无标记」:加载必须隔离,且不得暴露或覆盖旧库。
+        let path = store.dir().join(ISOLATION_MARKER_FILE);
+        let bytes = fs::read(&path).unwrap();
+        let mut tampered = bytes.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x80;
+        fs::write(&path, &tampered).unwrap();
+        let bad = sealed_store(&dir, 0x6c);
+        let report = bad.load();
+        assert_eq!(
+            report.degraded,
+            Some(DegradedReason::IsolationMarkerInvalid)
+        );
+        assert!(report.state.events.is_empty());
+        assert!(bad.is_blocked());
+
+        // 删除坏标记后,新实例可以恢复并继续保存(失败隔离,不空库重建)。
+        fs::remove_file(&path).unwrap();
+        let mut recovered = sealed_store(&dir, 0x6c);
+        let report = recovered.load();
+        assert_eq!(report.degraded, None);
+        assert!(!report.isolation_marker);
+        let mut next = report.state.clone();
+        next.revision = report.revision.next();
+        recovered.save(&next).unwrap();
+
+        // 旧服务写入的固定文本仍可识别;清除后明确 NotFound 才为无标记。
+        fs::write(&path, LEGACY_ISOLATION_MARKER_BODY).unwrap();
+        assert!(recovered.read_isolation_marker().unwrap());
+        assert!(recovered.clear_isolation_marker().unwrap());
+        assert!(!recovered.read_isolation_marker().unwrap());
+        assert!(!recovered.clear_isolation_marker().unwrap());
+
+        // 目录占位是坏标记,不是无标记。
+        fs::create_dir(&path).unwrap();
+        assert_eq!(recovered.read_isolation_marker(), Err(StoreError::Decode));
+        fs::remove_dir(&path).unwrap();
+    }
+
+    #[test]
+    fn lost_key_and_old_or_downgraded_ledger_are_read_only_until_rekey() {
+        let dir = tempfile::tempdir().unwrap();
+        let binding = Arc::new(std::sync::Mutex::new(None));
+        let mut store = MemoryStore::with_protector(
+            dir.path().join("memory"),
+            Box::new(KeyLossProtector::new(0x6d, Arc::clone(&binding))),
+        );
+        let (_, first) = state_with_word("保留");
+        store.save_at(&first, 3).unwrap();
+        let before = all_files(store.dir());
+        let ledger = ledger_for_test(&store);
+
+        // 生产密钥丢失:有证据也必须保护层故障,绝不新建密钥/空库覆盖。
+        *binding.lock().unwrap() = None;
+        let lost = MemoryStore::with_protector(
+            dir.path().join("memory"),
+            Box::new(KeyLossProtector::new(0x6d, Arc::clone(&binding))),
+        );
+        let report = lost.load();
+        assert_eq!(report.degraded, Some(DegradedReason::ProtectionUnavailable));
+        assert!(report.state.events.is_empty());
+        assert!(lost.is_blocked());
+        assert_eq!(all_files(lost.dir()), before, "密钥丢失时不得改写任何证据");
+
+        // 恢复密钥但删除账本:既有密钥缺账,只读待换钥。
+        *binding.lock().unwrap() = Some(KeyBinding {
+            store_id: ledger.store_id,
+            key_generation: ledger.key_generation,
+        });
+        fs::remove_file(store.dir().join(BUDGET_FILE)).unwrap();
+        let mut missing = MemoryStore::with_protector(
+            dir.path().join("memory"),
+            Box::new(KeyLossProtector::new(0x6d, Arc::clone(&binding))),
+        );
+        let report = missing.load();
+        assert_eq!(
+            report.degraded,
+            Some(DegradedReason::InvocationBudgetInvalid)
+        );
+        assert!(missing.is_blocked());
+        assert!(missing.save(&first).is_err());
+        assert!(
+            !missing.dir().join(BUDGET_FILE).exists(),
+            "缺账不得补写零账"
+        );
+
+        // 旧不明额度格式:一律拒绝,绝不猜测或重置。
+        fs::write(
+            store.dir().join(BUDGET_FILE),
+            b"LYBUDG02\x02\x00\x00\x00old-unknown-ledger",
+        )
+        .unwrap();
+        let mut old = MemoryStore::with_protector(
+            dir.path().join("memory"),
+            Box::new(KeyLossProtector::new(0x6d, Arc::clone(&binding))),
+        );
+        assert_eq!(
+            old.load().degraded,
+            Some(DegradedReason::InvocationBudgetInvalid)
+        );
+        assert!(old.save(&first).is_err());
+        assert_no_plaintext(store.dir());
+    }
+
+    #[test]
+    fn budget_path_that_is_a_directory_is_unsupported_and_isolated() {
+        let dir = tempfile::tempdir().unwrap();
+        let memory = dir.path().join("memory");
+        fs::create_dir_all(&memory).unwrap();
+        fs::create_dir(memory.join(BUDGET_FILE)).unwrap();
+        let mut store = MemoryStore::with_protector(memory, Box::new(envelope(0x6e)));
+        let (_, first) = state_with_word("保留");
+        assert!(store.save(&first).is_err());
+        assert!(store.is_blocked());
+        assert!(!store.dir().join(METADATA_FILE).exists());
+        assert!(!store.dir().join(TOMBSTONES_FILE).exists());
+        let mut fresh = sealed_store(&dir, 0x6e);
+        let report = fresh.load();
+        assert_eq!(
+            report.degraded,
+            Some(DegradedReason::InvocationBudgetInvalid)
+        );
+        assert!(fresh.save(&first).is_err());
+    }
+
+    #[test]
+    fn in_lock_generation_drift_is_rejected_before_any_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = sealed_store(&dir, 0x65);
+        let mut consolidator = Consolidator::new();
+        consolidator.enqueue_stable(word_event(1, "保留"));
+        consolidator.enqueue_stable(word_event(2, "待删"));
+        consolidator.step(MAX_STABLE_QUEUE);
+        store.save(&consolidator.export_state()).unwrap();
+        consolidator.enqueue_control(ControlCommand::DeleteWord {
+            scope: lueying_memory::event::MemoryScope::Global,
+            word: "待删".to_owned(),
+        });
+        consolidator.step(MAX_STABLE_QUEUE);
+        store.save(&consolidator.export_state()).unwrap();
+
+        consolidator.enqueue_stable(word_event(3, "新"));
+        consolidator.step(MAX_STABLE_QUEUE);
+        let third = consolidator.export_state();
+        store.set_test_fault(TestFault::DriftAfterBudgetReservation);
+        assert_eq!(
+            store.save(&third),
+            Err(StoreError::Disabled),
+            "锁内代漂移必须立刻拒绝提交"
+        );
+        assert!(store.is_blocked());
+
+        let mut fresh = sealed_store(&dir, 0x65);
+        let report = fresh.load();
+        if let Some(reason) = report.degraded {
+            assert!(matches!(
+                reason,
+                DegradedReason::CommitManifestInvalid
+                    | DegradedReason::TombstonesCorrupt
+                    | DegradedReason::BothSnapshotsCorrupt
+                    | DegradedReason::DeletionBaselineMissing
+                    | DegradedReason::InvocationBudgetInvalid
+            ));
+            assert!(fresh.is_blocked());
+        } else {
+            assert!(
+                !words(&report, "ni").iter().any(|word| word == "待删"),
+                "代漂移后的恢复绝不能复活已删词"
+            );
+            let mut next = report.state.clone();
+            next.revision = report.revision.next();
+            fresh.save(&next).unwrap();
+        }
+    }
+
+    #[test]
+    fn power_loss_after_each_durable_step_recovers_without_resurrection() {
+        let faults = [
+            TestFault::StopAfterBudgetReservation,
+            TestFault::StopAfterTombstoneWrite,
+            TestFault::StopAfterSnapshotWrite,
+            TestFault::StopAfterManifestWrite,
+        ];
+        for (index, fault) in faults.into_iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let key = 0x70 + index as u8;
+            let mut store = sealed_store(&dir, key);
+            store.set_nonce_budget_for_test(32);
+            let mut consolidator = Consolidator::new();
+            consolidator.enqueue_stable(word_event(1, "保留"));
+            consolidator.enqueue_stable(word_event(2, "待删"));
+            consolidator.step(MAX_STABLE_QUEUE);
+            store.save(&consolidator.export_state()).unwrap();
+            consolidator.enqueue_control(ControlCommand::DeleteWord {
+                scope: lueying_memory::event::MemoryScope::Global,
+                word: "待删".to_owned(),
+            });
+            consolidator.step(MAX_STABLE_QUEUE);
+            store.save(&consolidator.export_state()).unwrap();
+            consolidator.enqueue_stable(word_event(3, "新"));
+            consolidator.step(MAX_STABLE_QUEUE);
+            let third = consolidator.export_state();
+
+            store.set_test_fault(fault);
+            assert!(store.save(&third).is_err(), "{fault:?} 必须无 ACK");
+            let mut fresh = sealed_store(&dir, key);
+            let report = fresh.load();
+            if report.degraded.is_some() {
+                assert!(fresh.is_blocked(), "{fault:?} 降级必须锁写");
+                assert!(report.state.events.is_empty(), "{fault:?} 降级不得暴露");
+            } else {
+                assert!(
+                    !words(&report, "ni").iter().any(|word| word == "待删"),
+                    "{fault:?} 恢复后复活了已删词"
+                );
+                let mut next = report.state.clone();
+                next.revision = report.revision.next();
+                fresh.save(&next).unwrap();
+                let again = fresh.load();
+                assert_eq!(again.degraded, None);
+                assert!(!words(&again, "ni").iter().any(|word| word == "待删"));
+            }
+            assert_no_plaintext(dir.path());
+        }
+    }
+
+    #[test]
+    fn source_has_no_monotonic_nonce_claim_and_errors_never_carry_payload() {
+        let source = include_str!("memory_store.rs");
+        let forbidden = ["持久化", "单调的", " nonce"];
+        assert!(!source.contains(&forbidden.concat()));
+        assert!(!source.contains(&["self_test", "_allowance"].concat()));
+        assert!(!source.contains(&["SELF_TEST_SEAL", "_ALLOWANCE"].concat()));
+        assert!(source.contains("BCryptGenRandom"));
+        assert!(source.contains("INVOCATION_BUDGET_LIMIT"));
+        assert!(source.contains("DurabilityAckLevel"));
+
+        for error in [
+            StoreError::Io,
+            StoreError::Protection,
+            StoreError::Decode,
+            StoreError::NoStore,
+            StoreError::Disabled,
+            StoreError::Locked,
+            StoreError::KeyRotationRequired,
+        ] {
+            assert!(!format!("{error:?}").contains(SENTINEL));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = sealed_store(&dir, 0x7f);
+        assert!(!format!("{store:?}").contains(SENTINEL));
+    }
+
+    #[test]
+    fn durability_ack_levels_are_explicit_and_never_claim_more_than_proven() {
+        assert!(!DurabilityAckLevel::MemoryOnlyUnverified.is_process_crash_safe());
+        assert!(!DurabilityAckLevel::MemoryOnlyUnverified.is_power_loss_verified());
+        assert!(DurabilityAckLevel::ProcessCrashSafe.is_process_crash_safe());
+        assert!(!DurabilityAckLevel::ProcessCrashSafe.is_power_loss_verified());
+        assert!(DurabilityAckLevel::PowerLossVerified.is_process_crash_safe());
+        assert!(DurabilityAckLevel::PowerLossVerified.is_power_loss_verified());
+        assert!(DurabilityAckLevel::MemoryOnlyUnverified < DurabilityAckLevel::ProcessCrashSafe);
+        assert!(DurabilityAckLevel::ProcessCrashSafe < DurabilityAckLevel::PowerLossVerified);
+        assert_eq!(
+            LocalRollbackBoundary::default(),
+            LOCAL_ROLLBACK_BOUNDARY,
+            "报告结构必须诚实带出本地抗回滚边界"
+        );
     }
 
     #[test]
@@ -4259,10 +7304,7 @@ mod tests {
 
         fail.store(true, Ordering::Release);
         let report = store.load();
-        assert_eq!(
-            report.degraded,
-            Some(DegradedReason::ProtectionUnavailable)
-        );
+        assert_eq!(report.degraded, Some(DegradedReason::ProtectionUnavailable));
         assert!(report.state.events.is_empty());
         assert!(store.protection_failed());
         assert!(store.is_blocked());
@@ -4343,6 +7385,281 @@ mod tests {
         fn below(&mut self, bound: u64) -> u64 {
             self.next() % bound.max(1)
         }
+    }
+
+    /// 额度/耐久专项 1,000 轮随机故障:额度耗尽、额度损坏、额度回滚、
+    /// 目录刷写失败、锁内代漂移、缺墓碑、旧槽回放、提交各阶段断电。
+    ///
+    /// 每轮都先持久确认一次删除,再注入故障;断言 0 复活、0 坏库覆盖、
+    /// 0 伪耐久 ACK、0 明文泄漏。
+    #[test]
+    fn budget_and_durability_fault_matrix_1000_rounds() {
+        const ROUNDS: usize = 1000;
+        const MODES: u64 = 12;
+        let mut rng = Rng::new(0x16_b0d9_2026_1216);
+        let mut seen = [0usize; MODES as usize];
+
+        for round in 0..ROUNDS {
+            let dir = tempfile::tempdir().unwrap();
+            let key = (round as u8).wrapping_mul(17).wrapping_add(3);
+            let mut store = sealed_store(&dir, key);
+            store.set_nonce_budget_for_test(64);
+
+            let mut consolidator = Consolidator::new();
+            consolidator.enqueue_stable(word_event(1, "保留"));
+            consolidator.enqueue_stable(word_event(2, "待删"));
+            consolidator.step(MAX_STABLE_QUEUE);
+            let first = consolidator.export_state();
+            let first_save = store.save(&first).unwrap();
+            let old_slot = fs::read(store.dir().join(first_save.slot.file_name())).unwrap();
+            let old_budget = fs::read(store.dir().join(BUDGET_FILE)).unwrap();
+
+            consolidator.enqueue_control(ControlCommand::DeleteWord {
+                scope: lueying_memory::event::MemoryScope::Global,
+                word: "待删".to_owned(),
+            });
+            consolidator.step(MAX_STABLE_QUEUE);
+            store.save(&consolidator.export_state()).unwrap();
+
+            consolidator.enqueue_stable(word_event(3, "新"));
+            consolidator.step(MAX_STABLE_QUEUE);
+            let third = consolidator.export_state();
+
+            let mode = rng.below(MODES);
+            seen[mode as usize] += 1;
+            match mode {
+                0 => {
+                    // 额度损坏:删除 / 明文垃圾 / 翻转标签。
+                    let path = store.dir().join(BUDGET_FILE);
+                    match rng.below(3) {
+                        0 => fs::remove_file(&path).unwrap(),
+                        1 => fs::write(&path, b"broken budget").unwrap(),
+                        _ => {
+                            let mut bytes = fs::read(&path).unwrap();
+                            let last = bytes.len() - 1;
+                            bytes[last] ^= 0x80;
+                            fs::write(&path, bytes).unwrap();
+                        }
+                    }
+                    let mut fresh = sealed_store(&dir, key);
+                    let report = fresh.load();
+                    assert_eq!(
+                        report.degraded,
+                        Some(DegradedReason::InvocationBudgetInvalid)
+                    );
+                    assert!(report.state.events.is_empty());
+                    assert!(fresh.is_blocked());
+                    assert!(fresh.save(&third).is_err());
+                }
+                1 => {
+                    // 额度回滚:清单已到第 3 代,账本退回第 1 代。
+                    store.save(&third).unwrap();
+                    fs::write(store.dir().join(BUDGET_FILE), &old_budget).unwrap();
+                    let fresh = sealed_store(&dir, key);
+                    let report = fresh.load();
+                    assert_eq!(
+                        report.degraded,
+                        Some(DegradedReason::InvocationBudgetInvalid)
+                    );
+                    assert!(fresh.is_blocked());
+                }
+                2 => {
+                    // 额度耗尽:把上限压到当前已预留值。
+                    let current = store.read_budget(None, None).unwrap().unwrap();
+                    rewrite_budget_for_test(
+                        &store,
+                        current.reserved,
+                        current.committed_generation,
+                        current.reserved,
+                    );
+                    let mut fresh = sealed_store(&dir, key);
+                    let report = fresh.load();
+                    assert_eq!(
+                        report.degraded,
+                        Some(DegradedReason::InvocationBudgetExhausted)
+                    );
+                    assert!(fresh.is_blocked());
+                    assert!(fresh.save(&third).is_err());
+                }
+                3 => {
+                    // 目录刷写失败:预留在刷写步骤失败,绝不能返回 ACK。
+                    store.set_test_fault(TestFault::DirectoryFlushFailure);
+                    assert!(store.save(&third).is_err());
+                    assert!(store.is_blocked());
+                    let mut fresh = sealed_store(&dir, key);
+                    let report = fresh.load();
+                    assert_eq!(report.degraded, None);
+                    assert!(!words(&report, "ni").iter().any(|word| word == "待删"));
+                    fresh.save(&third).unwrap();
+                    assert_eq!(fresh.load().degraded, None);
+                }
+                4 => {
+                    // 锁内代漂移:另一写者绕过锁推进清单,本进程必须拒绝 ACK。
+                    store.set_test_fault(TestFault::DriftAfterBudgetReservation);
+                    assert!(store.save(&third).is_err());
+                    assert!(store.is_blocked());
+                    let mut fresh = sealed_store(&dir, key);
+                    let report = fresh.load();
+                    if let Some(_reason) = report.degraded {
+                        assert!(fresh.is_blocked());
+                        assert!(report.state.events.is_empty());
+                    } else {
+                        assert!(!words(&report, "ni").iter().any(|word| word == "待删"));
+                        let mut next = report.state.clone();
+                        next.revision = report.revision.next();
+                        fresh.save(&next).unwrap();
+                    }
+                }
+                5 => {
+                    // 缺墓碑:有库证据却没有删除基线,隔离且不补写。
+                    fs::remove_file(store.dir().join(TOMBSTONES_FILE)).unwrap();
+                    let fresh = sealed_store(&dir, key);
+                    let report = fresh.load();
+                    assert_eq!(
+                        report.degraded,
+                        Some(DegradedReason::DeletionBaselineMissing)
+                    );
+                    assert!(!fresh.dir().join(TOMBSTONES_FILE).exists());
+                    assert!(fresh.is_blocked());
+                }
+                6 => {
+                    // 旧槽回放:把第 1 代槽密文搬进第 3 代主槽。
+                    let third_save = store.save(&third).unwrap();
+                    fs::write(store.dir().join(third_save.slot.file_name()), &old_slot).unwrap();
+                    let mut fresh = sealed_store(&dir, key);
+                    let report = fresh.load();
+                    if report.degraded.is_some() {
+                        assert!(fresh.is_blocked());
+                        assert!(report.state.events.is_empty());
+                    } else {
+                        assert!(!words(&report, "ni").iter().any(|word| word == "待删"));
+                        let mut next = report.state.clone();
+                        next.revision = report.revision.next();
+                        fresh.save(&next).unwrap();
+                    }
+                }
+                7 => {
+                    // 提交的四个阶段断电:额度预留后、墓碑后、快照后、清单后。
+                    let fault = [
+                        TestFault::StopAfterBudgetReservation,
+                        TestFault::StopAfterTombstoneWrite,
+                        TestFault::StopAfterSnapshotWrite,
+                        TestFault::StopAfterManifestWrite,
+                    ][rng.below(4) as usize];
+                    store.set_test_fault(fault);
+                    assert!(store.save(&third).is_err(), "{fault:?} 绝不能返回 ACK");
+                    let mut fresh = sealed_store(&dir, key);
+                    let report = fresh.load();
+                    if report.degraded.is_some() {
+                        assert!(fresh.is_blocked());
+                        assert!(report.state.events.is_empty());
+                    } else {
+                        assert!(!words(&report, "ni").iter().any(|word| word == "待删"));
+                        let mut next = report.state.clone();
+                        next.revision = report.revision.next();
+                        fresh.save(&next).unwrap();
+                        let again = fresh.load();
+                        assert_eq!(again.degraded, None);
+                        assert!(!words(&again, "ni").iter().any(|word| word == "待删"));
+                    }
+                }
+                8 => {
+                    // 坏隔离标记:必须隔离,绝不当作无标记;删除后可恢复保存。
+                    store.save(&third).unwrap();
+                    store.write_isolation_marker_at(8).unwrap();
+                    let marker = store.dir().join(ISOLATION_MARKER_FILE);
+                    let mut marker_bytes = fs::read(&marker).unwrap();
+                    let last = marker_bytes.len() - 1;
+                    marker_bytes[last] ^= 0x80;
+                    fs::write(&marker, marker_bytes).unwrap();
+                    let fresh = sealed_store(&dir, key);
+                    let report = fresh.load();
+                    assert_eq!(
+                        report.degraded,
+                        Some(DegradedReason::IsolationMarkerInvalid)
+                    );
+                    assert!(fresh.is_blocked());
+                    assert!(report.state.events.is_empty());
+                    fs::remove_file(&marker).unwrap();
+                    let mut recovered = sealed_store(&dir, key);
+                    let report = recovered.load();
+                    assert_eq!(report.degraded, None);
+                    assert!(!words(&report, "ni").iter().any(|word| word == "待删"));
+                    let mut next = report.state.clone();
+                    next.revision = report.revision.next();
+                    recovered.save(&next).unwrap();
+                    assert_eq!(recovered.load().degraded, None);
+                }
+                9 => {
+                    // 末账失败:绝不返回 ACK;清单已切换时按清单恢复并再保存。
+                    store.set_test_fault(TestFault::FinalLedgerFailure);
+                    assert!(store.save(&third).is_err());
+                    let mut fresh = sealed_store(&dir, key);
+                    let report = fresh.load();
+                    assert_eq!(report.degraded, None);
+                    assert!(report.commit_generation >= 3);
+                    assert!(!words(&report, "ni").iter().any(|word| word == "待删"));
+                    let mut next = report.state.clone();
+                    next.revision = report.revision.next();
+                    fresh.save(&next).unwrap();
+                    assert_eq!(fresh.load().degraded, None);
+                }
+                10 => {
+                    // 三次正文封装的前/后硬停:都不得返回 ACK,也不得复活。
+                    let fault = [
+                        TestFault::StopBeforeTombstoneSeal,
+                        TestFault::StopAfterTombstoneSeal,
+                        TestFault::StopBeforeSnapshotSeal,
+                        TestFault::StopAfterSnapshotSeal,
+                        TestFault::StopBeforeManifestSeal,
+                        TestFault::StopAfterManifestSeal,
+                    ][rng.below(6) as usize];
+                    store.set_test_fault(fault);
+                    assert!(store.save(&third).is_err(), "{fault:?} 绝不能返回 ACK");
+                    let mut fresh = sealed_store(&dir, key);
+                    let report = fresh.load();
+                    if report.degraded.is_some() {
+                        assert!(fresh.is_blocked());
+                        assert!(report.state.events.is_empty());
+                    } else {
+                        assert!(!words(&report, "ni").iter().any(|word| word == "待删"));
+                        let mut next = report.state.clone();
+                        next.revision = report.revision.next();
+                        fresh.save(&next).unwrap();
+                        let again = fresh.load();
+                        assert_eq!(again.degraded, None);
+                        assert!(!words(&again, "ni").iter().any(|word| word == "待删"));
+                    }
+                }
+                _ => {
+                    // 首次独立零账发布前/后硬停:无正文、可恢复、再保存。
+                    let first_dir = tempfile::tempdir().unwrap();
+                    let mut first_store = sealed_store(&first_dir, key);
+                    let fault = if rng.below(2) == 0 {
+                        TestFault::StopBeforeFirstLedgerPublication
+                    } else {
+                        TestFault::StopAfterFirstLedgerPublication
+                    };
+                    first_store.set_test_fault(fault);
+                    assert!(first_store.save(&first).is_err());
+                    assert!(!first_store.dir().join(METADATA_FILE).exists());
+                    assert!(!first_store.dir().join(TOMBSTONES_FILE).exists());
+                    assert!(!first_store.dir().join(SNAPSHOT_A_FILE).exists());
+                    assert!(!first_store.dir().join(SNAPSHOT_B_FILE).exists());
+                    let mut fresh = sealed_store(&first_dir, key);
+                    assert_eq!(fresh.load().degraded, None);
+                    fresh.save(&first).unwrap();
+                    assert_no_plaintext(first_dir.path());
+                }
+            }
+            assert_no_plaintext(dir.path());
+        }
+
+        assert!(
+            seen.iter().all(|&count| count > 0),
+            "1,000 轮必须覆盖全部专项故障模式: {seen:?}"
+        );
+        eprintln!("额度/耐久故障矩阵 1000 轮覆盖: {seen:?}");
     }
 
     /// 每轮随机叠加 1..=3 个故障,断言:
@@ -4504,10 +7821,7 @@ mod tests {
                         kinds
                     );
                     assert!(store.is_blocked(), "round {round} 降级必须锁写");
-                    assert!(
-                        store.save(&second).is_err(),
-                        "round {round} 降级后仍能写盘"
-                    );
+                    assert!(store.save(&second).is_err(), "round {round} 降级后仍能写盘");
                     assert_eq!(
                         all_files(store.dir()),
                         before,
@@ -4591,8 +7905,15 @@ mod tests {
         });
         consolidator.step(MAX_STABLE_QUEUE);
         store.save(&consolidator.export_state()).unwrap();
-        // 清单退回切换前:墓碑与快照已经是第 2 代。
+        // 清单与额度账本水位退回切换前:墓碑与快照已经是第 2 代。
         fs::write(store.dir().join(METADATA_FILE), &manifest_generation_1).unwrap();
+        let current_budget = store.read_budget(None, None).unwrap().unwrap();
+        rewrite_budget_for_test(
+            &store,
+            current_budget.reserved,
+            /* committed_generation */ 1,
+            current_budget.limit,
+        );
 
         let mut recovered = sealed_store(&dir, 0x52);
         let report = recovered.load();
@@ -4624,6 +7945,7 @@ mod tests {
         consolidator.step(MAX_STABLE_QUEUE);
         first.save(&consolidator.export_state()).unwrap();
         let manifest_generation_1 = fs::read(first.dir().join(METADATA_FILE)).unwrap();
+        let budget_before_second = fs::read(first.dir().join(BUDGET_FILE)).unwrap();
         assert_eq!(first.load().degraded, None);
 
         // 另一会话完成了一次「墓碑已落盘、清单尚未切换」的提交。
@@ -4636,6 +7958,7 @@ mod tests {
         second.load();
         second.save(&consolidator.export_state()).unwrap();
         fs::write(first.dir().join(METADATA_FILE), &manifest_generation_1).unwrap();
+        fs::write(first.dir().join(BUDGET_FILE), &budget_before_second).unwrap();
 
         // 第一会话的删除基线已经过期:绝不能写出更旧的墓碑让已删词复活。
         assert_eq!(
@@ -4751,20 +8074,13 @@ mod tests {
         fs::remove_file(path.join(KEY_FILE)).unwrap();
         let mut fresh = MemoryStore::new(path.clone());
         let report = fresh.load();
-        assert_eq!(
-            report.degraded,
-            Some(DegradedReason::ProtectionUnavailable)
-        );
+        assert_eq!(report.degraded, Some(DegradedReason::ProtectionUnavailable));
         assert!(report.state.events.is_empty());
         assert!(!path.join(KEY_FILE).exists(), "缺失密钥时绝不自动重建");
         assert!(fresh.is_blocked());
         assert_eq!(fresh.save(&state), Err(StoreError::Protection));
         let after: Vec<(PathBuf, Vec<u8>)> = all_files(&path);
-        assert_eq!(
-            after.len(),
-            before.len() - 1,
-            "旧库证据绝不能被覆盖或清空"
-        );
+        assert_eq!(after.len(), before.len() - 1, "旧库证据绝不能被覆盖或清空");
         for (path, bytes) in &after {
             if path.file_name().and_then(|name| name.to_str()) == Some(KEY_FILE) {
                 panic!("缺失密钥时绝不重建");
@@ -4795,10 +8111,7 @@ mod tests {
 
         let fresh = MemoryStore::new(path.clone());
         let report = fresh.load();
-        assert_eq!(
-            report.degraded,
-            Some(DegradedReason::ProtectionUnavailable)
-        );
+        assert_eq!(report.degraded, Some(DegradedReason::ProtectionUnavailable));
         assert!(fresh.is_blocked());
     }
 }

@@ -260,6 +260,12 @@ pub(crate) fn is_english_word(word: &str) -> bool {
 
 #[derive(Default)]
 pub struct UserDict {
+    /// 本实例的来源账本。
+    ///
+    /// 来源只属于这一个词库实例:两次加载、两个会话各自看见自己的手动/
+    /// 自动/隔离记录,不会互相过滤或互相解锁。没有登记来源的事实默认
+    /// **不可导出**;新建实例的直接写入是显式管理维护,导入时会补登记。
+    origin: user_io::OriginIndex,
     /// 学习键 → 词条。
     words: HashMap<String, Vec<WordEntry>>,
     /// 首字母变体(见 [`variants`]) → 学习键。查询按单元的首字母直接命中,不扫描。
