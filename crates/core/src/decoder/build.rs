@@ -314,7 +314,11 @@ pub(crate) fn decode(args: BuildArgs<'_>) -> Built {
     // 内部列从哪个终点起要看:事件开启与上一轮预算耗尽时从 0 逐列验证(旧串可能
     // 影响任意前缀的节点),其余情况从最早可能变化的脏根终点起 —— `bound` 之前的
     // 位置本来就证明没变,不必再比。
-    let mut rebuild_from = if truncated_before || events_open { 0 } else { bound };
+    let mut rebuild_from = if truncated_before || events_open {
+        0
+    } else {
+        bound
+    };
     let mut rebuilt_columns = 0usize;
     if let Some(tracer) = trace.as_deref_mut() {
         // 根事件入口已接线:本帧没有节点事件时报告是 WiredZero,而不是未接线。
@@ -415,7 +419,6 @@ pub(crate) fn decode(args: BuildArgs<'_>) -> Built {
     );
     detail.done_detail(perf::DETAIL_CAND_LITERAL_SINGLE);
     cand_stage.done_stage(perf::STAGE_CANDIDATE_CONSTRUCTION);
-    charts.lexicon_cache = lexicon.into_cache();
     let chart = charts.chart(variant);
     #[cfg(test)]
     {
@@ -471,14 +474,21 @@ pub(crate) fn decode(args: BuildArgs<'_>) -> Built {
             let stage = perf::Phase::start();
             // 切片路径的节点已经按根做过两级 cap;全冷路径照旧在这里截断一次
             // (trace 事件顺序不变)。
-            let nodes = match sliced_rows.as_mut() {
+            let mut nodes = match sliced_rows.as_mut() {
                 Some(rows) => rows[end].take().unwrap_or_default(),
-                None => {
-                    cap_nodes(std::mem::take(&mut found[end]), false, NODE_CAP, end, &mut trace)
-                }
+                None => cap_nodes(
+                    std::mem::take(&mut found[end]),
+                    false,
+                    NODE_CAP,
+                    end,
+                    &mut trace,
+                ),
             };
             started.done(perf::CAP_NODES);
             stage.done_stage(perf::STAGE_WORD_GRAPH_ENUM);
+            if frontier::enabled() && !variant.complete {
+                frontier::reserve(&mut nodes, &columns, edges, &mut lexicon, &input, false);
+            }
             let stamp = ColumnStamp::of(end, &nodes, &columns, raw, BEAM);
             // 四项全部相同才沿用:节点逐项相同(切片复用时是同一批 Arc)、源列代际、
             // 隔音符直通代际、束宽。
@@ -524,12 +534,15 @@ pub(crate) fn decode(args: BuildArgs<'_>) -> Built {
     } else {
         let stage = perf::Phase::start();
         // 末列每次重算,只有完全同键的末列快照才跳得过它。
-        let last_nodes = match sliced_rows.as_mut() {
+        let mut last_nodes = match sliced_rows.as_mut() {
             Some(rows) => rows[n].take().unwrap_or_default(),
             None => cap_nodes(std::mem::take(&mut found[n]), true, NODE_CAP, n, &mut trace),
         };
         started.done(perf::CAP_NODES);
         stage.done_stage(perf::STAGE_WORD_GRAPH_ENUM);
+        if frontier::enabled() && !variant.complete {
+            frontier::reserve(&mut last_nodes, &columns, edges, &mut lexicon, &input, true);
+        }
         let mut column = build_column_traced(
             n,
             last_nodes,
@@ -873,6 +886,7 @@ pub(crate) fn decode(args: BuildArgs<'_>) -> Built {
     }
     chart.columns = columns;
     charts.scratch = scratch;
+    charts.lexicon_cache = lexicon.into_cache();
     detail.done_detail(perf::DETAIL_CAND_CACHE_STORE);
     perf::work_decode(
         reused_columns,

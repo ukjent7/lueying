@@ -73,6 +73,7 @@ const MAX_WORD_EDITS: usize = 3;
 /// 整串字节阈值。旧版用它把整图切成 strict(1/1)与 loose(3/2)两个 `Variant`;现在
 /// 只留作 `build` 侧的诊断标签,不再参与变体键,也不切换每词上限。
 const LONG_INPUT_BYTES: usize = 30;
+mod frontier;
 mod language;
 use language::{Gain, History, Language};
 mod batch;
@@ -110,6 +111,7 @@ const ROOT_SLICE_BUDGET: usize = 1 << 20;
 const HITS_KEPT: usize = 1 << 14;
 
 /// 词图节点:一个词覆盖 `[start, end)` 这段原始输入。
+#[derive(Clone)]
 struct Node {
     start: usize,
     word: Arc<str>,
@@ -3251,6 +3253,25 @@ mod tests {
             corrected,
             abbrev_multi: false,
         }
+    }
+
+    #[test]
+    fn frontier_repeats_only_touch_abbreviated_local_nodes() {
+        let make = |word: &str| {
+            let mut n = test_node(0, word, word.chars().count(), false, -14.);
+            n.trusted = true;
+            Arc::get_mut(&mut n.reading).unwrap().fully_spelled = false;
+            Arc::new(n)
+        };
+        let root = make("花园");
+        let mut full = make("花园");
+        Arc::get_mut(&mut Arc::get_mut(&mut full).unwrap().reading)
+            .unwrap().fully_spelled = true;
+        let mut local = vec![root.clone(), full, make("花"), make("园花")];
+        frontier::apply_repeats(&mut local, "花园，花园");
+        assert_eq!(root.lexical, -14.);
+        assert_eq!(local[0].lexical, -4.);
+        assert!(local[1..].iter().all(|n| n.lexical == -14.));
     }
 
     fn source_column() -> Column {
