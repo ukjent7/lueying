@@ -140,8 +140,8 @@ fn slot_r(p: &Prepared, end: usize, exact: bool, edit: bool) -> &[f32; 2] {
 }
 
 #[inline(always)]
-fn slot_qual_kc(p: &Prepared, end: usize) -> [f32; 128] {
-    *slot_f32(&slot_bytes(p, end)[(96 + 8) * 4..SLOT_BYTES])
+fn slot_qual_kc(p: &Prepared, end: usize) -> &[f32; 128] {
+    slot_f32(&slot_bytes(p, end)[(96 + 8) * 4..SLOT_BYTES])
 }
 
 #[inline(always)]
@@ -500,16 +500,23 @@ impl<'a> NeuralBrain<'a> {
         let r2 = slot_r(p, end, false, true);
         let r3 = slot_r(p, end, true, true);
         let rs = [r0, r1, r2, r3];
-        // Tiny open-addressed stack cache for candidate scores in this column.
-        let mut cache = [(u16::MAX, 0f32); 512];
+        // Candidate ids are the stable vocabulary index used by the model.
+        // Indexing the complete bounded vocabulary removes collision retries
+        // from wide columns and makes every token score exactly once.
+        const VOCAB_SIZE: usize = 8128;
+        let mut cache = [f32::NAN; VOCAB_SIZE];
         let mut score_id = |id: usize| -> f32 {
-            let slot = id & 511;
-            let key = id as u16;
-            if cache[slot].0 == key {
-                cache[slot].1
+            if id >= VOCAB_SIZE {
+                // Keep a forward-compatible model from turning a schema
+                // mismatch into an out-of-bounds panic. Such ids are rare and
+                // intentionally bypass the bounded cache.
+                return n.score(&q, id);
+            }
+            if cache[id].is_finite() {
+                cache[id]
             } else {
                 let s = n.score(&q, id);
-                cache[slot] = (key, s);
+                cache[id] = s;
                 s
             }
         };
