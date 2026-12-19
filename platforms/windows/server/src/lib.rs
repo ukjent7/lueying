@@ -54,3 +54,4 @@ pub mod theme;
 
 pub mod v1_profile;
 pub mod v1_shadow;
+pub mod v1_switch;

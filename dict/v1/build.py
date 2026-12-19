@@ -268,6 +268,7 @@ def metadata(out):
         + rd
         + dump(sources())
         + Path("dict/v1/schema").read_bytes()
+        + Path("dict/v1/punctuation.txt").read_bytes()
         + Path(__file__).read_bytes()
     )[:16]
     return tokens, gen, td, rd

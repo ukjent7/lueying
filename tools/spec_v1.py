@@ -333,6 +333,28 @@ def audit(report, config, dest):
 def main():
     if len(sys.argv) >= 3:
         task = "-".join(sys.argv[1:3])
+        import spec_v1_stage5
+        if " ".join(sys.argv[1:3]) in spec_v1_stage5.TASKS:
+            return spec_v1_stage5.main()
+        if task == "profile-migrate-check":
+            import spec_v1_stage4
+            return spec_v1_stage4.main()
+        if task == "gates-run" and set(sys.argv[3:]) & {"G4_profile", "G5", "G6", "G7"}:
+            requested = sys.argv[3:]
+            earlier = [g for g in requested if g not in {"G4_profile", "G5", "G6", "G7"}]
+            codes = []
+            if earlier:
+                codes.append(subprocess.call([sys.executable, __file__, "gates", "run", *earlier]))
+            personal = [g for g in requested if g in {"G4_profile", "G5"}]
+            if personal:
+                import spec_v1_stage4
+                codes.append(spec_v1_stage4.main(["gates", "run", *personal]))
+            if "G6" in requested:
+                spec_v1_stage5.main(["g6", "calibrated-latency"])
+            if set(requested) & {"G6", "G7"}:
+                print("Incomplete Windows device or release evidence")
+                codes.append(2)
+            return 1 if 1 in codes else max(codes)
         import spec_v1_stage1
         if task in spec_v1_stage1.TASKS:
             return spec_v1_stage1.main()

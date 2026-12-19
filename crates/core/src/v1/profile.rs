@@ -647,6 +647,7 @@ pub trait ProfileView {
 /// Immutable indexed snapshot backing an authorized [`ProfileSnapshot`].
 #[derive(Clone, Debug)]
 struct SnapshotData {
+    compact: BTreeMap<(ProfileScope, String), BTreeSet<String>>,
     scoring: ScoringParams,
     /// Manual records partitioned by `(scope, canonical_key)`.
     manual_by_key: BTreeMap<(ProfileScope, String), Vec<ManualRecord>>,
@@ -930,6 +931,30 @@ impl std::fmt::Debug for ProfileSnapshot {
 }
 
 impl ProfileSnapshot {
+    pub(super) fn exact_keys(&self, raw: &str) -> BTreeSet<String> {
+        let mut keys = BTreeSet::new();
+        let Some(data) = &self.data else { return keys };
+        let lower = raw.to_ascii_lowercase();
+        for scope in SnapshotData::visible_scopes(self.scope) {
+            if let Some(found) = data.compact.get(&(scope, lower.replace('\'', ""))) {
+                keys.extend(
+                    found
+                        .iter()
+                        .filter(|k| !lower.contains('\'') || **k == lower)
+                        .cloned(),
+                );
+            }
+        }
+        keys
+    }
+    pub(super) fn exact_hits(&self, key: &str, now: u64) -> Vec<ProfileHit> {
+        let Some(data) = &self.data else {
+            return vec![];
+        };
+        let mut hits = data.collect_hits_for_exact_key(self.scope, key, false, now);
+        hits.extend(data.collect_hits_for_exact_key(self.scope, key, true, now));
+        hits
+    }
     /// Construct a strictly empty snapshot with no backing data or index handle.
     pub fn empty(
         scope: ProfileScope,
@@ -1243,6 +1268,7 @@ impl ProfileWriter {
         let mut tombstones = DeletionTombstones::default();
         tombstones.watermark = stamp.deletion;
         let cached_data = Arc::new(SnapshotData {
+            compact: Default::default(),
             scoring,
             manual_by_key: BTreeMap::new(),
             auto_by_reading: BTreeMap::new(),
@@ -2118,7 +2144,19 @@ impl ProfileWriter {
                     .push(fact.clone());
             }
         }
+        let mut compact: BTreeMap<_, BTreeSet<String>> = BTreeMap::new();
+        for (scope, key) in manual_by_key
+            .keys()
+            .chain(auto_by_reading.keys())
+            .chain(auto_by_latin.keys())
+        {
+            compact
+                .entry((*scope, key.replace('\'', "")))
+                .or_default()
+                .insert(key.clone());
+        }
         self.cached_data = Arc::new(SnapshotData {
+            compact,
             scoring: self.scoring,
             manual_by_key,
             auto_by_reading,

@@ -48,6 +48,7 @@ pub struct ParentEdge {
     pub edge: Edge,
 }
 pub struct Terminal {
+    pub text:TextId,
     pub bucket: BucketId,
     pub complete: bool,
     pub continuable: bool,

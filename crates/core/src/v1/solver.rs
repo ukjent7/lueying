@@ -234,6 +234,34 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                             (Reverse(self.brain.stat().score(0, token(c))), c, a.syl)
                         });
                     }
+                    if !self.brain.statistical_only() && row.len() > 16 && !exhaustive {
+                        let span = RawRange::new(raw, i, j).unwrap();
+                        let mut proposals: Vec<_> = row
+                            .iter()
+                            .map(|&(c, a)| Edge {
+                                span,
+                                label: Label::Emit(PieceId(token(c) as u64)),
+                                kind: a.kind,
+                                cost,
+                                evidence: evidence(span, q.stamp.scope, Tier::Regular, 1, None),
+                                legal_cuts: vec![span.end()],
+                            })
+                            .collect();
+                        self.brain.propose(p, span, &mut proposals);
+                        let mut order = HashMap::new();
+                        for (idx, e) in proposals.iter().enumerate() {
+                            if let Label::Emit(PieceId(t)) = e.label {
+                                order.entry(t).or_insert(idx);
+                            }
+                        }
+                        // Retain half the hot list independently of learned priority.
+                        row[8..].sort_by_key(|(c, _)| {
+                            order
+                                .get(&(token(*c) as u64))
+                                .copied()
+                                .unwrap_or(usize::MAX)
+                        });
+                    }
                     for (c, a) in row
                         .into_iter()
                         .take(if exhaustive { usize::MAX } else { 512 })
@@ -449,9 +477,6 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             if let Some(code) = self.opt.codes.get(&c) {
                 path.aux = aux_step(path.aux, aux, code)
             }
-            if e.source == 3 && i > 0 {
-                continue;
-            }
             let edge = Edge {
                 span,
                 label: Label::Emit(PieceId(token(c) as u64)),
@@ -522,6 +547,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         self.brain.finish_batch(
             p,
             &[Terminal {
+                text: a.display.clone(),
                 state: path.h,
                 cut,
                 bucket,
@@ -924,7 +950,146 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         }
         actions
     }
+    /// Snapshot is borrowed for this solve only. Personal edges bypass beam
+    /// truncation but use the ordinary scoring, classification and slot path.
+    pub fn solve_snapshot<'q>(
+        &self,
+        mut q: Query<'q>,
+        snap: &'q profile::ProfileSnapshot,
+        now: u64,
+    ) -> Draft {
+        use profile::ProfileView as _;
+        q.profile = snap.contract_view();
+        if !q.grant.personal
+            || q.profile.permission_epoch != q.grant.epoch
+            || snap.deletion_watermark() != q.stamp.deletion
+            || !q.profile.index.is_some_and(|i| i.id == q.stamp.profile)
+        {
+            q.profile.index = None;
+            self.clear();
+            return self.run(&q, false, false, true);
+        }
+        self.run_inner(&q, true, false, true, Some((snap, now)))
+    }
+    fn personal(
+        &self,
+        q: &Query,
+        snap: &profile::ProfileSnapshot,
+        now: u64,
+        actions: &mut Vec<Action>,
+    ) {
+        use profile::{AutoFactKind, ManualKind, ProfileView as _};
+        if q.scheme.0 != 0 || q.raw.contains('`') {
+            return;
+        }
+        let end = match q.goal {
+            Goal::Compose => q.raw.len(),
+            Goal::ToCut(k) => k.byte(),
+            _ => return,
+        };
+        let Some(raw) = q.raw.get(..end) else { return };
+        let mut seen = std::collections::HashSet::new();
+        let mut prepared = None;
+        for key in snap.exact_keys(raw) {
+            let manual = snap.lookup_manual(&key);
+            // Layout-specific records need their own verified key transducer.
+            if manual.iter().any(|m| m.layout.is_some()) {
+                continue;
+            }
+            for m in &manual {
+                if matches!(m.kind, ManualKind::Demote { .. })
+                    && seen.insert((m.canonical_text.clone(), false))
+                {
+                    let delta = snap
+                        .score_candidate(&key, &m.canonical_text, now)
+                        .demotion_penalty;
+                    for a in actions.iter_mut().filter(|a| {
+                        a.cut().is_some_and(|c| c.byte() == end)
+                            && a.display.as_ref() == m.canonical_text
+                    }) {
+                        a.score += (256. * delta).round() as i64;
+                    }
+                }
+            }
+            for hit in snap.exact_hits(&key, now) {
+                let text = hit.canonical_text;
+                let explicit = hit.score.pin_order.is_some() || hit.score.manual_binding;
+                let english = text.is_ascii() && text.eq_ignore_ascii_case(raw);
+                if hit.auto_kind == Some(AutoFactKind::Alias) && !explicit {
+                    continue;
+                }
+                let mut ids = Vec::new();
+                if !explicit && !english {
+                    let mut chars = text.chars();
+                    if !key.split('\'').all(|s| {
+                        let Some(c) = chars.next() else { return false };
+                        let Some(sound) = self.lex.spell.get(s).and_then(|row| {
+                            row.iter().find(|x| {
+                                x.cost == 0
+                                    && self.lex.chars.get(&x.syl).is_some_and(|cs| cs.contains(&c))
+                            })
+                        }) else {
+                            return false;
+                        };
+                        ids.push(sound.syl);
+                        true
+                    }) || chars.next().is_some()
+                    {
+                        continue;
+                    }
+                }
+                if !seen.insert((text.clone(), true)) && !explicit {
+                    continue;
+                }
+                let p =
+                    prepared.get_or_insert_with(|| self.brain.prepare(q, &mut EncodeCache(vec![])));
+                let edge = ArcEdge {
+                    start: 0,
+                    end,
+                    text,
+                    ids,
+                    cost: 0,
+                    kind: ChannelKind::Exact,
+                    source: if explicit {
+                        4
+                    } else if english {
+                        3
+                    } else {
+                        2
+                    },
+                    pin: hit.score.pin_order,
+                };
+                let parent = Path {
+                    h: initial(p),
+                    ..Default::default()
+                };
+                if let Some(mut path) = self.extend(q, p, &parent, &edge, "") {
+                    // Personal phrases have their own calibration bucket. Only an
+                    // exact pin/binding carries Tier::Manual and bypasses the gate.
+                    path.source = 4;
+                    path.g += (hit.score.net_score * 256.).round() as i64;
+                    let mut a = self.finish(q, p, &path, end, end == q.raw.len());
+                    a.flags.automatic = false;
+                    a.learn.fill(LearnPolicy::None);
+                    if explicit {
+                        actions.retain(|old| old.effect != a.effect);
+                    }
+                    actions.push(a);
+                }
+            }
+        }
+    }
     fn run(&self, q: &Query, reuse: bool, reference: bool, gate: bool) -> Draft {
+        self.run_inner(q, reuse, reference, gate, None)
+    }
+    fn run_inner(
+        &self,
+        q: &Query,
+        reuse: bool,
+        reference: bool,
+        gate: bool,
+        snapshot: Option<(&profile::ProfileSnapshot, u64)>,
+    ) -> Draft {
         if !valid(q) {
             self.clear();
             return empty(q);
@@ -1038,6 +1203,9 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 && self.opt.bindings.is_empty();
             self.search(q, raw, aux, reuse && aux.is_empty(), reference, short_only)
         };
+        if let Some((snap, now)) = snapshot {
+            self.personal(q, snap, now, &mut actions)
+        }
         let mut page = action::project_inner(stamp, actions.drain(..), &self.limits, gate);
         if !distinct.is_empty()
             && page.first_len == 5

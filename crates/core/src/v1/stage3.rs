@@ -577,11 +577,19 @@ fn hot() {
     let dir = std::path::PathBuf::from(std::env::var_os("V1_ASSETS").unwrap());
     let b = fs::read(dir.join("base.lyb")).unwrap();
     let l = fs::read(dir.join("language.lym")).unwrap();
-    let e = CandidateEngine::new(
-        Lexicon::load(&b).unwrap(),
-        StatBrain::load(&l).unwrap(),
-        Default::default(),
-    );
+    let (lex, mut brain) = paired(&b, &l, [0; 32]).unwrap();
+    let calibrated = std::env::var_os("V1_LATENCY_TABLE").is_some();
+    if calibrated {
+        let table = fs::read(dir.join("latency.lyc")).unwrap();
+        brain.calibration = Calibration::parse(
+            &table,
+            calibration::sha(&table),
+            table[8..40].try_into().unwrap(),
+        )
+        .unwrap();
+    }
+    let e = CandidateEngine::new(lex, brain, Default::default());
+    let long = std::cell::Cell::new(0usize);
     let a = assets();
     let tasks: Vec<_> = include_str!("../../../../dicts/eval-clean-extra.tsv")
         .lines()
@@ -599,21 +607,233 @@ fn hot() {
                 let start = Instant::now();
                 let p = e.offline(&q, true, true);
                 times.push(start.elapsed().as_nanos() as u64);
+                long.set(
+                    long.get()
+                        + p.first_window()
+                            .iter()
+                            .filter(|a| a.quality.route == Route::Pass)
+                            .count(),
+                );
                 std::hint::black_box(p);
             }
         }
     };
     replay(&mut vec![]);
+    long.set(0);
     let mut times = vec![];
     let start = usage().0;
-    for _ in 0..3 {
+    for _ in 0..if std::env::var_os("V1_SAMPLES").is_some() {
+        8
+    } else {
+        3
+    } {
         replay(&mut times);
     }
     let (cpu, rss) = usage();
     times.sort_unstable();
     let pct = |p: usize| times[(times.len() * p).div_ceil(100) - 1];
+    assert_eq!(long.get() > 0, calibrated);
+    if let Some(file) = std::env::var_os("V1_SAMPLES") {
+        fs::write(file, serde_json::to_vec(&times).unwrap()).unwrap();
+    }
     metric(
         "hot",
-        json!({"keys":times.len(),"p50_ns":pct(50),"p95_ns":pct(95),"p99_ns":pct(99),"cpu_ns":(cpu-start)/times.len() as u64,"rss":rss}),
+        json!({"calibrated":calibrated,"passes":long.get(),"keys":times.len(),"p50_ns":pct(50),"p95_ns":pct(95),"p99_ns":pct(99),"cpu_ns":(cpu-start)/times.len() as u64,"rss":rss}),
     );
+}
+
+#[test]
+#[ignore = "requires GPU-kit artifacts"]
+fn stage5_bundle() {
+    use brain_neural::{Bundle, NeuralBrain};
+    use calibration::sha;
+    let dir = std::path::PathBuf::from(std::env::var_os("V1_ASSETS").unwrap());
+    let read = |name: &str| fs::read(dir.join(name)).unwrap();
+    let model = read("out/shared_brain.lyn1");
+    let table = read("out/calibration_table.bin");
+    let section28 = read("out/section28_probe.bin");
+    let probes: Vec<brain_neural::Probe> = serde_json::from_slice(&read("probes.json")).unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&read("out/brain_manifest.json")).unwrap();
+    let digest = |s: &str| {
+        let h = manifest["digests"][s].as_str().unwrap();
+        std::array::from_fn(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap())
+    };
+    let b = Bundle {
+        model: &model,
+        table: &table,
+        section28: &section28,
+        vocab: &read("vocab.bin"),
+        probes: &probes,
+        model_sha: digest("shared_brain_lyn1_sha256"),
+        probe_sha: digest("section28_probe_sha256"),
+        table_sha: sha(&table),
+        calibration: digest("calibration_sha256"),
+    };
+    let cal = Calibration::parse(&table, b.table_sha, b.calibration).unwrap();
+    assert!(!cal.thresholds().is_empty());
+    let key = cal.thresholds()[0].bucket;
+    let mut baseline = stat();
+    baseline.calibration = cal;
+    let assets = assets();
+    let q = query("nihao", &assets);
+    let terminal = Terminal {
+        text: "你好".into(),
+        bucket: key,
+        complete: true,
+        continuable: true,
+        state: StateRef(0),
+        cut: q.cursor,
+    };
+    let mut f = Finish {
+        terminal: 0,
+        estimate: None,
+        reason: Reason::Missing,
+    };
+    let mut cache = EncodeCache(vec![]);
+    baseline.finish_batch(
+        &baseline.prepare(&q, &mut cache),
+        std::slice::from_ref(&terminal),
+        std::slice::from_mut(&mut f),
+    );
+    assert!(f.estimate.is_some_and(|e| e.good_bp() < 9500));
+    f.estimate = None;
+    let net = NeuralBrain::load_bundle(baseline, b)
+        .map_err(|e| e.0)
+        .unwrap();
+    net.finish_batch(
+        &net.prepare(&q, &mut cache),
+        &[terminal],
+        std::slice::from_mut(&mut f),
+    );
+    assert!(f.estimate.is_some_and(|e| e.calibration == b.calibration));
+    let e = CandidateEngine::new(
+        Lexicon::small(&[("ni", "你"), ("hao", "好")]),
+        net,
+        Settings::default(),
+    );
+    let p = e.offline(&q, false, true);
+    assert!(p.items().iter().any(|x| &*x.display == "你好"));
+    for i in [0, 24, 32, 64, 96, 128 + 56, model.len() - 4] {
+        let mut bad = model.clone();
+        bad[i] ^= 128;
+        if i == model.len() - 4 {
+            bad[i..].copy_from_slice(&f32::NAN.to_le_bytes())
+        }
+        let (_, fallback) = NeuralBrain::load_bundle(
+            stat(),
+            Bundle {
+                model: &bad,
+                model_sha: sha(&bad),
+                ..b
+            },
+        )
+        .err()
+        .unwrap();
+        assert!(fallback.calibration.validated.is_empty());
+    }
+    assert!(
+        NeuralBrain::load_bundle(
+            stat(),
+            Bundle {
+                model_sha: [0; 32],
+                ..b
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        NeuralBrain::load_bundle(
+            stat(),
+            Bundle {
+                section28: &[],
+                ..b
+            }
+        )
+        .is_err()
+    );
+    println!(
+        "LYN1 golden=4 edge=36 quality=12 LYC1 buckets={} solver=你好",
+        (table.len() - 60) / 20
+    );
+}
+#[test]
+fn stage5_profile() {
+    use profile::{
+        LanguageTag, ManualKind, ManualRecord, PrivacyState, ProfileScope, ProfileWriter,
+    };
+    let a = assets();
+    let mut q = query("aaa", &a);
+    q.grant.personal = true;
+    q.stamp.grant = q.grant;
+    let mut writer = ProfileWriter::new(&q.stamp);
+    let mut add = |key: &str, text: &str, kind: ManualKind| {
+        writer
+            .upsert_manual(ManualRecord {
+                canonical_key: key.into(),
+                canonical_text: text.into(),
+                language: if text.is_ascii() {
+                    LanguageTag::English
+                } else {
+                    LanguageTag::Chinese
+                },
+                layout: None,
+                scope: ProfileScope::Global,
+                kind,
+                stable_order: 0,
+                deletion_epoch: Epoch(0),
+            })
+            .unwrap();
+    };
+    add("a'a'a", "甲乙丙", ManualKind::Pin { order: 1 });
+    add("aaa", "手工绑定", ManualKind::Binding);
+    add("aaa", "垃圾垃圾", ManualKind::Phrase);
+    add("a'a'a", "甲甲甲", ManualKind::Phrase);
+    add("a", "甲", ManualKind::Demote { strength: 65535 });
+    add("a'ba", "甲吧", ManualKind::Phrase);
+    add("xy", "Xy", ManualKind::Phrase);
+    q.stamp.profile_revision = writer.revision();
+    let e = CandidateEngine::new(
+        Lexicon::small(&[("a", "甲乙"), ("ba", "吧")]),
+        stat(),
+        Default::default(),
+    );
+    for privacy in [
+        PrivacyState::Unknown,
+        PrivacyState::Private,
+        PrivacyState::Normal,
+    ] {
+        let mut query = q.clone();
+        if privacy == PrivacyState::Normal {
+            query.grant.personal = false;
+            query.stamp.grant = query.grant
+        }
+        let snap = writer.project(ProfileScope::Global, query.grant, privacy);
+        let page = e.solve_snapshot(query, &snap, 0);
+        assert!(page.items().iter().all(|x| visible(&x.display) <= 2));
+    }
+    assert_eq!(writer.storage_probes(), 0);
+    let snap = writer.project(ProfileScope::Global, q.grant, PrivacyState::Normal);
+    let page = e.solve_snapshot(q.clone(), &snap, 0);
+    assert_eq!(&*page.first_window()[0].display, "甲乙丙");
+    assert!(page.first_window().iter().any(|x| &*x.display == "手工绑定"
+        && x.quality.route == Route::Explicit
+        && !x.flags.automatic));
+    assert!(
+        page.items()
+            .iter()
+            .all(|x| visible(&x.display) <= 2 || x.quality.route == Route::Explicit)
+    );
+    for (raw, text) in [("xY", "Xy"), ("aba", "甲吧"), ("a", "乙")] {
+        let mut sub = query(raw, &a);
+        sub.grant = q.grant;
+        sub.stamp.grant = q.grant;
+        sub.stamp.profile_revision = writer.revision();
+        let page = e.solve_snapshot(sub, &snap, 0);
+        assert!(page.first_window().iter().any(|x| &*x.display == text));
+        if raw == "a" {
+            assert_eq!(&*page.items()[0].display, "乙");
+            assert_eq!(page.items()[0].score - page.items()[1].score, 1024)
+        }
+    }
 }

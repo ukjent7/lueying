@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 pub struct Calibration {
     pub digest: Digest,
     pub validated: BTreeMap<BucketId, [u32; 3]>,
+    pub(super) bounds: BTreeMap<BucketId, (u16, u16)>,
+    pub(super) params: [f32; 4],
 }
 impl Calibration {
     pub fn thresholds(&self) -> Vec<Threshold> {
@@ -16,8 +18,8 @@ impl Calibration {
             .map(|&bucket| Threshold {
                 bucket,
                 calibration: self.digest,
-                min_good: 9500,
-                max_junk: 100,
+                min_good: self.bounds.get(&bucket).map_or(9500, |v| v.0),
+                max_junk: self.bounds.get(&bucket).map_or(100, |v| v.1),
             })
             .collect()
     }
@@ -29,7 +31,7 @@ impl Calibration {
         }
         Estimate::new(
             ((g + 1) * 10000 / (n + 3)) as u16,
-            ((j + 1) * 10000 / (n + 3)) as u16,
+            ((j + 1) * 10000).div_ceil(n + 3) as u16,
             b,
             self.digest,
         )
@@ -39,13 +41,7 @@ pub struct StatBrain<'a> {
     pub lm: Option<Language<'a>>,
     pub calibration: Calibration,
 }
-pub fn token(c: char) -> u16 {
-    match c {
-        '㐀'..='鿿' => c as u16,
-        _ if c.is_ascii() => 4,
-        _ => 3,
-    }
-}
+pub use lueying_dict::v1::token;
 pub fn initial(p: &Prepared) -> StateRef {
     StateRef(u64::from_le_bytes(p.0[..8].try_into().unwrap()))
 }
@@ -71,7 +67,7 @@ impl Brain for StatBrain<'_> {
                 schema: StateSchemaId(1),
             },
             scale: ScoreScale(256),
-            tokenizer: [1; 32],
+            tokenizer: self.lm.as_ref().map_or([1; 32], |m| m.tokenizer),
             feature_schema: [3; 32],
             limits: WorkLimits {
                 columns: 80,
@@ -83,10 +79,7 @@ impl Brain for StatBrain<'_> {
     }
     fn prepare(&self, q: &Query, cache: &mut EncodeCache) -> Prepared {
         let h = if q.grant.context {
-            q.context
-                .left
-                .chars()
-                .fold(2u64, |h, c| (h << 16) | token(c) as u64)
+            lueying_dict::v1::language_history(q.context.left, |_, _| {})
         } else {
             0
         };
@@ -166,4 +159,32 @@ impl Proposer for StatBrain<'_> {
     fn stat(&self) -> &StatBrain<'_> {
         self
     }
+}
+
+/// Same-generation assets or the two pinned clean_v1 training exports.
+/// The latter use the readings source hash instead of a facts hash.
+/// The caller authenticates the base and its source manifest separately.
+pub fn paired<'a>(
+    base: &'a [u8],
+    lm: &'a [u8],
+    readings: Digest,
+) -> Result<(channel::Lexicon<'a>, StatBrain<'a>), &'static str> {
+    let lex = channel::Lexicon::load(base)?;
+    let brain = StatBrain::load(lm)?;
+    if base[40..72] != lm[40..72] {
+        return Err("token mismatch");
+    }
+    if base[24..104] != lm[24..104] {
+        let hash = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(lm));
+        if lm[72..104] != readings
+            || !matches!(
+                hash.as_str(),
+                "27db87065b1135e4fbceba25b20d3c319eae26e35e0ce1a2bb01cde16c543e68"
+                    | "dfc90873363f446b0693116a2c6c26f2935c6f6f0124df820403a150dca2270d"
+            )
+        {
+            return Err("generation mismatch");
+        }
+    }
+    Ok((lex, brain))
 }
