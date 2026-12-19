@@ -27,6 +27,11 @@ impl brain_stat::Calibration {
         if !params.iter().all(|v| v.is_finite()) || params[0] <= 0. {
             return Err("LYC1 temperature");
         }
+        // A direct LYC1 consumer must not interpret the obsolete margin
+        // profile as an unrestricted table after the solver upgrade.
+        if params == [1., 2048., 0., 0.] {
+            return Err("obsolete statistical calibration");
+        }
         let mut c = Self {
             digest: id,
             params,
@@ -40,7 +45,7 @@ impl brain_stat::Calibration {
                 || j > 100
                 || counts == [0; 3]
                 || key.0 & 3 == 3
-                || key.0 & 512 != 0
+                || key.0 & 512 != 0 && (!c.margin() || key.0 & (4 | 8 | 16 | 32) != 0)
                 || key.0 >> 10 > 5
                 || c.validated
                     .last_key_value()
@@ -90,6 +95,16 @@ mod tests {
             assert!(parse(&b[..i]).is_err())
         }
         assert!(Calibration::parse(&b, [0; 32], [7; 32]).is_err());
+        let mut old = b;
+        old[44..48].copy_from_slice(&2048f32.to_le_bytes());
+        assert!(parse(&old).is_err());
+        let mut revised = old;
+        revised[48..52].copy_from_slice(&4096f32.to_le_bytes());
+        revised[52..56].copy_from_slice(&2f32.to_le_bytes());
+        revised[60..64].copy_from_slice(&832u32.to_le_bytes());
+        assert!(parse(&revised).unwrap().margin());
+        revised[60..64].copy_from_slice(&840u32.to_le_bytes());
+        assert!(parse(&revised).is_err());
         let c = parse(&b).unwrap();
         let t = c.thresholds();
         assert_eq!((t[0].min_good, t[0].max_junk), (9900, 5));

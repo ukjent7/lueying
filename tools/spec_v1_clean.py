@@ -174,7 +174,7 @@ def pair(args, extra):
         calibration_source=DEV if 30 not in extra else "external-gpu-kit",
         feature_schema=extra[30][64:96].hex()
         if 30 in extra
-        else sha(b"margin2048-v1").hex(),
+        else sha(b"margin2048-4096-v2").hex(),
         neural_tokenizer=extra[30][32:64].hex() if 30 in extra else None,
         probes=[28, 32] if 30 in extra else [],
         packaging=packaging.hex(),
@@ -223,7 +223,17 @@ def fit(args, out):
     with tempfile.TemporaryDirectory(dir=out) as d:
         for name, b in files.items():
             (Path(d) / name).write_bytes(b)
-        rows = replay(d, "fit", args.root / "fit")
+        from concurrent.futures import ThreadPoolExecutor
+
+        lines = (args.root / "fit").read_bytes().splitlines(keepends=True)
+        size = (len(lines) + 3) // 4
+        shards = []
+        for i in range(0, len(lines), size):
+            task = Path(d) / f"fit-{i}"
+            task.write_bytes(b"".join(lines[i : i + size]))
+            shards.append(task)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            rows = [r for part in pool.map(lambda t: replay(d, "fit", t), shards) for r in part]
     counts = collections.defaultdict(lambda: [0, 0, 0])
     for row in rows:
         for bucket, hit, _, _ in row:
@@ -238,12 +248,12 @@ def fit(args, out):
     identity = sha(
         sha(files[rel.LM])
         + sha((args.root / "fit").read_bytes())
-        + b"margin2048-v1"
+        + b"margin2048-4096-v2"
         + records
     )
     table = (
         struct.pack(
-            "<4sI32s4fI", b"LYC1", 1, identity, 1, 2048, 0, 0, len(records) // 20
+            "<4sI32s4fI", b"LYC1", 1, identity, 1, 2048, 4096, 2, len(records) // 20
         )
         + records
     )
@@ -295,7 +305,7 @@ def package(args, out):
         identity = sha(
             sha(raw[rel.LM])
             + sha((args.root / "fit").read_bytes())
-            + b"margin2048-v1"
+            + b"margin2048-4096-v2"
             + table[60:]
         )
         check(table[8:40] == identity, "wrong calibration partition or generation")

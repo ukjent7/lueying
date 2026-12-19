@@ -15,7 +15,7 @@ pub(super) enum Ends {
     Margin,
 }
 
-fn bucket(
+pub(super) fn bucket(
     q: &Query,
     width: usize,
     source: u64,
@@ -73,12 +73,30 @@ struct ArcEdge {
     end: usize,
     text: String,
     ids: Vec<u16>,
+    prior: Option<u16>,
     cost: i32,
     kind: ChannelKind,
     source: u64,
     pin: Option<u32>,
 }
 impl ArcEdge {
+    // PYD4 stores 255 * ln(freq) / ln(max_freq). In clean LYM units
+    // (512/nat) the historical unigram log prior is ~36*q - 10800.
+    // Shrink a backed-off word toward that prior once, never add both
+    // likelihoods or penalize stronger contextual evidence.
+    fn lexical_gain(&self, local: i64) -> i64 {
+        self.prior
+            .map_or(0, |q| (36 * i64::from(q) - 10800 - local).max(0) / 2)
+    }
+
+    // Bound phrase proposals separately from character successors.
+    fn parent_limit(&self) -> usize {
+        if self.source == 2 && self.kind == ChannelKind::Abbreviation {
+            4
+        } else {
+            usize::MAX
+        }
+    }
     fn span(&self, raw: &str) -> RawRange {
         RawRange::new(raw, self.start, self.end).unwrap()
     }
@@ -147,6 +165,33 @@ fn write(text: &str, cut: RawPos, ev: Vec<Evidence>, score: i64) -> Action {
         score,
     }
 }
+// Let the best regular continuation inform a short action only if the
+// latter was independently generated at that cut. No long text, confidence,
+// learning policy or automatic eligibility is copied to the prefix.
+fn support_prefixes(q: &Query, actions: &mut [Action]) {
+    let Some(best) = actions
+        .iter()
+        .filter(|a| !a.alias() && a.rest(q.raw) == Some(""))
+        .min_by_key(|a| (Reverse(a.score), !a.flags.exact, &a.display))
+    else {
+        return;
+    };
+    let text = best.display.clone();
+    let limit = best.score - 1;
+    for a in actions {
+        if a.alias()
+            || !a.flags.continuable
+            || !text.starts_with(&*a.display)
+            || text == a.display
+            || a.rest(q.raw) == Some("")
+        {
+            continue;
+        }
+        if visible(&a.display) == 2 {
+            a.score = a.score.max((a.score + 2048).min(limit));
+        }
+    }
+}
 fn empty(q: &Query) -> Draft {
     project(q.stamp.clone(), [], &[])
 }
@@ -172,6 +217,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             cs.sort_by_key(|&c| (Reverse(brain.stat().score(0, token(c))), c));
             cs.dedup();
         }
+        lex.index_initials();
         let limits = brain.stat().calibration.thresholds();
         Self {
             lex: lex.into(),
@@ -270,7 +316,12 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                         exact[i].push((j, a.syl))
                     }
                     // A sealed column needs only exact connectivity for continuation.
-                    if j <= sealed && (a.cost != 0 || g[j].iter().any(|e: &ArcEdge| e.start == i)) {
+                    if j <= sealed
+                        && (groups.contains_key(&a.cost)
+                            || g[j]
+                                .iter()
+                                .any(|e: &ArcEdge| e.start == i && e.cost == a.cost))
+                    {
                         continue;
                     }
                     for &c in self.lex.chars.get(&a.syl).into_iter().flatten() {
@@ -326,6 +377,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                             end: j,
                             text: c.to_string(),
                             ids: vec![a.syl],
+                            prior: None,
                             cost,
                             kind: a.kind,
                             source: 1,
@@ -367,6 +419,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                     end: j,
                     text: name.into(),
                     ids: vec![],
+                    prior: None,
                     cost: if full { 0 } else { 1300 },
                     kind: if full {
                         ChannelKind::Exact
@@ -399,7 +452,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                         continue;
                     }
                     let mut budgets = [0; 2];
-                    for (_, w, src, _) in words[first..].iter().take_while(|r| r.0 == packed) {
+                    for (_, w, src, prior) in words[first..].iter().take_while(|r| r.0 == packed) {
                         let budget = &mut budgets[(*src == 2) as usize];
                         if !exhaustive && *budget >= 64 {
                             continue;
@@ -410,6 +463,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                             end: j,
                             text: self.lex.surface(*w).to_string(),
                             ids: k.clone(),
+                            prior: (*src != 2).then_some(*prior),
                             cost: 0,
                             kind: ChannelKind::Exact,
                             source: if *src == 2 { 5 } else { 2 },
@@ -419,6 +473,34 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                     let next = j + raw[j..].bytes().take_while(|&b| b == b'\'').count();
                     if next < n && k.len() < 8 {
                         stack.push(Reverse((next, k)))
+                    }
+                }
+            }
+        }
+        // Intersect a run of initials directly with whole readings. Never
+        // enumerate the Cartesian product of possible syllables. Charge the
+        // same channel cost as the corresponding character-by-character walk.
+        if q.scheme.0 == 0 && self.lex.base.is_some() {
+            for j in sealed + 1..=n {
+                for len in 2..=j.min(8) {
+                    let start = j - len;
+                    let letters = &raw.as_bytes()[start..j];
+                    if !letters.iter().all(u8::is_ascii_lowercase) {
+                        break;
+                    }
+                    let limit = if exhaustive { usize::MAX } else { 16 };
+                    for ((key, w, _, prior), cost) in self.lex.abbreviated(letters).take(limit) {
+                        g[j].push(ArcEdge {
+                            start,
+                            end: j,
+                            text: self.lex.surface(*w).into(),
+                            ids: key[..len].to_vec(),
+                            prior: Some(*prior),
+                            cost,
+                            kind: ChannelKind::Abbreviation,
+                            source: 2,
+                            pin: None,
+                        });
                     }
                 }
             }
@@ -454,6 +536,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                                         end: j,
                                         text: self.lex.surface(*w).to_string(),
                                         ids: k.clone(),
+                                        prior: None,
                                         cost: 1900,
                                         kind: ChannelKind::Correction,
                                         source: 2,
@@ -476,6 +559,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                     end: j,
                     text: b.text.clone(),
                     ids: vec![],
+                    prior: None,
                     cost: 0,
                     kind: ChannelKind::Exact,
                     source: 4,
@@ -523,6 +607,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         );
         ev.typed = KeySeqId(id(span.slice(q.raw)?));
         path.alias |= e.source == 5;
+        let mut local = 0i64;
         for (i, c) in e.text.chars().enumerate() {
             if let (Some(base), Some(&t)) = (&self.lex.base, e.ids.get(i)) {
                 path.alias |= base.advance(&mut path.conflict, c, t)
@@ -552,10 +637,12 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             path.h = next.state;
             path.hint = next.keep_hint;
             let d = next.delta;
+            local += i64::from(d.local);
             for delta in [d.channel, d.local, d.learned, d.personal] {
                 path.g = path.g.checked_add(i64::from(delta))?
             }
         }
+        path.g = path.g.checked_add(e.lexical_gain(local))?;
         if path.alias {
             ev.tier = Tier::AuditedAlias
         }
@@ -694,7 +781,11 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         let mut generation = 0;
         let limits = self.brain.contract().limits;
         for (start, group) in groups.iter().enumerate().filter(|(_, g)| !g.is_empty()) {
-            for (j, parent) in cols[start].iter().enumerate() {
+            let limit = group
+                .iter()
+                .map(|&(i, _, _)| edges[i].parent_limit())
+                .max()?;
+            for (j, parent) in cols[start].iter().take(limit).enumerate() {
                 let n = parent.han_len?;
                 if bounded && mode == Ends::Short && n >= 2 {
                     continue;
@@ -713,6 +804,9 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                         continue;
                     }
                     let e = &edges[i];
+                    if j >= e.parent_limit() {
+                        continue;
+                    }
                     work += 1;
                     if work > limits.edges {
                         return None;
@@ -732,7 +826,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                     } else {
                         lm.score(0, t) + back
                     };
-                    let mut score = parent.g + local as i64 - e.cost as i64;
+                    let mut local = i64::from(brain_stat::StatBrain::scalar_score(t, local));
                     let mut history = parent.h.0;
                     let mut conflict = parent.conflict.clone();
                     let mut alias = parent.alias || e.source == 5;
@@ -742,14 +836,12 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                         }
                         let tok = token(c);
                         if pos > 0 {
-                            score += lm.score(history, tok) as i64;
+                            local += self.brain.stat().score(history, tok) as i64;
                         }
                         history = (history << 16) | tok as u64;
                     }
+                    let score = parent.g + local + e.lexical_gain(local) - i64::from(e.cost);
                     if terminal {
-                        // All these writes consume the same cut. The coverage prior
-                        // is constant, and the statistical EOS depends only on history.
-                        score += self.brain.stat().end_score(history) as i64;
                         let first = parent.ev.first().map_or(e.source, |ev| ev.source.0);
                         let width = n + e.ids.len();
                         let approx = parent.approx || e.cost > 0;
@@ -802,6 +894,24 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             // Only complete effects compete here. Prefix reservations use other cuts.
             // Keep a full page per queue, including every competing explanation
             // of a retained effect so projection still detects ambiguous learning.
+            if mode == Ends::Margin {
+                // Two linear scans find the two best distinct regular effects.
+                // Keep *all* their explanations (including losing aliases) so
+                // ambiguity, learning and the winning evidence stay unchanged.
+                let best = |except: Option<&str>| {
+                    ends.iter()
+                        .filter(|(rank, range, _, _)| {
+                            !rank.0 && Some(&texts[range.clone()]) != except
+                        })
+                        .min_by_key(|(rank, range, _, _)| (*rank, &texts[range.clone()]))
+                        .map(|(_, range, _, _)| &texts[range.clone()])
+                };
+                let winner = best(None);
+                let runner = best(winner);
+                ends.retain(|(_, range, _, short)| {
+                    *short || [winner, runner].contains(&Some(&texts[range.clone()]))
+                });
+            }
             ends.sort_unstable_by(|a, b| {
                 a.0.cmp(&b.0)
                     .then_with(|| texts[a.1.clone()].cmp(&texts[b.1.clone()]))
@@ -831,6 +941,22 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 kept.push(self.extend(q, p, &cols[e.start][j], e, "")?);
             }
             return Some(kept);
+        }
+        // Protection is independent of the ordinary beam. Only sort the
+        // beam and class winners, preserving the full scalar tie order.
+        let beam = limits.states as usize;
+        if ranks.len() > beam && !ranks.iter().any(|r| r.0) {
+            ranks.select_nth_unstable(beam);
+            let mut protected = [None; 48];
+            for &rank in &ranks[beam..] {
+                let key = (rank.2 as usize * 6 + rank.5 as usize) * 4 + rank.6;
+                let best = &mut protected[key];
+                if best.is_none_or(|old| rank < old) {
+                    *best = Some(rank);
+                }
+            }
+            ranks.truncate(beam);
+            ranks.extend(protected.into_iter().flatten());
         }
         ranks.sort_unstable();
         let mut seen = std::collections::HashSet::new();
@@ -873,7 +999,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             }
             let han = e.text.chars().all(plain_han);
             let width = e.text.chars().count();
-            for (parent, mask) in parents.iter().zip(masks) {
+            for (parent, mask) in parents.iter().take(e.parent_limit()).zip(masks) {
                 if short_end && han && parent.han_len.is_some_and(|v| v + width > 2) {
                     continue;
                 }
@@ -968,15 +1094,35 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         let g = self.graph(q, &p, raw, reference, cols.len() - 1);
         let mut continuation = vec![false; n + 1];
         continuation[n] = true;
+        // Compare a prefix to a complete write by charging for the remaining
+        // keys. A cheap, text-independent syllable walk avoids making a bad
+        // split look good just because it consumes many bytes. Charge an
+        // unparseable byte (such as a split-syllable vowel) at least as much as
+        // an abbreviated syllable so non-continuable mid-syllable cuts never
+        // bypass the suffix charge. Never charge a made-up EOS to an open
+        // prefix. A full write pays zero, including personal hits added outside
+        // this graph.
+        const SUFFIX_STEP: i64 = 4096;
+        const SUFFIX_SKIP: i64 = SUFFIX_STEP + 1450;
+        let mut suffix = vec![i64::MAX; n + 1];
+        suffix[n] = 0;
         for j in (1..=n).rev() {
-            if continuation[j] {
-                if raw.as_bytes()[j - 1] == b'\'' {
-                    continuation[j - 1] = true
+            if raw.as_bytes()[j - 1] == b'\'' {
+                suffix[j - 1] = suffix[j];
+                continuation[j - 1] = continuation[j];
+            } else {
+                suffix[j - 1] = suffix[j - 1].min(suffix[j].saturating_add(SUFFIX_SKIP));
+            }
+            for e in &g[j] {
+                // An abbreviation word represents the same sequence of
+                // one-key arcs. Those are available even on sealed columns.
+                if e.source == 2 && e.kind == ChannelKind::Abbreviation {
+                    continue;
                 }
-                for e in &g[j] {
-                    if e.cost == 0 {
-                        continuation[e.start] = true
-                    }
+                let cost = SUFFIX_STEP * e.ids.len().max(1) as i64 + i64::from(e.cost);
+                suffix[e.start] = suffix[e.start].min(suffix[j].saturating_add(cost));
+                if continuation[j] && (e.cost == 0 || e.kind == ChannelKind::Abbreviation) {
+                    continuation[e.start] = true;
                 }
             }
         }
@@ -1065,9 +1211,19 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 {
                     continue;
                 }
-                let a = self.finish(q, &p, path, cut, continuation[j]);
+                let mut a = self.finish(q, &p, path, cut, continuation[j]);
+                if q.goal == Goal::Compose {
+                    a.score -= suffix[j];
+                }
                 actions.push(a)
             }
+        }
+        if q.goal == Goal::Compose
+            && !matches!(mode, Ends::Short | Ends::Calibrated)
+            && self.brain.statistical_only()
+            && self.brain.stat().lm.is_some()
+        {
+            support_prefixes(q, &mut actions);
         }
         if reuse {
             cols.pop();
@@ -1177,6 +1333,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                     end,
                     text,
                     ids,
+                    prior: None,
                     cost: 0,
                     kind: ChannelKind::Exact,
                     source: if explicit {
@@ -1334,7 +1491,11 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             {
                 Ends::All
             } else if self.limits.is_empty() {
-                Ends::Short
+                if self.brain.statistical_only() && self.brain.stat().lm.is_some() {
+                    Ends::Margin
+                } else {
+                    Ends::Short
+                }
             } else if self.brain.statistical_only()
                 && raw == q.raw
                 && snapshot.is_none_or(|(snap, _)| snap.exact_keys(raw).is_empty())
@@ -1353,7 +1514,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             self.personal(q, snap, now, &mut actions)
         }
         if self.brain.statistical_only() && self.brain.stat().calibration.margin() {
-            brain_stat::restrict_margin(q, &mut actions);
+            brain_stat::restrict_margin(q, &mut actions, &self.brain.stat().calibration);
         }
         let mut page = action::project_inner(stamp, actions.drain(..), &self.limits, gate);
         if !distinct.is_empty()
@@ -1590,11 +1751,15 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         lex.words.extend(aliases);
         lex.words
             .sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.3.cmp(&a.3)).then(a.1.cmp(&b.1)));
+        lex.index_initials();
         self.clear()
     }
 }
 #[cfg(test)]
 impl<B: Proposer> CandidateEngine<'_, B> {
+    pub(super) fn stat_calibration(&self) -> &brain_stat::Calibration {
+        &self.brain.stat().calibration
+    }
     pub(super) fn cold_check(&self, q: &Query) -> Draft {
         let saved = self.cache.take();
         self.scalar_check.set(true);
@@ -1604,3 +1769,6 @@ impl<B: Proposer> CandidateEngine<'_, B> {
         page
     }
 }
+
+#[cfg(test)]
+mod diagnose;
