@@ -2827,6 +2827,7 @@ fn wrap_v6(frame: &[u8], ticket: Option<lueying_protocol::V6Ticket>) -> Option<V
                 .union(Caps::PERSONAL_READ)
                 .union(Caps::PERSONAL_WRITE),
         ),
+        (Some(_), Request::CommitAck(_)) => return None,
         (Some(t), body) => V6Request::dispatch(
             t,
             t.request_seq.checked_add(1)?,
@@ -3379,6 +3380,31 @@ mod tests {
     };
     use super::{Client, OwnedPendingOp, remaining_ms, transport};
 
+    #[test]
+    fn v6_worker_binds_dispatch_to_ticket_and_rejects_ordinary_ack() {
+        use lueying_protocol::{
+            CapabilitySet, Request, V6Request, V6Ticket, decode, encode, v1::Operation,
+        };
+        let r = Request::V1 {
+            session: 3,
+            op: Operation::CancelWrite,
+        };
+        let frame = encode(&r).unwrap();
+        assert!(super::wrap_v6(&frame, None).is_none());
+        let t = V6Ticket::issue(1, 3, 4, CapabilitySet::BASIC_INPUT);
+        let wrapped = super::wrap_v6(&frame, Some(t)).unwrap();
+        assert!(matches!(decode::<V6Request>(&wrapped[4..]).unwrap(),
+            V6Request::Dispatch{previous,next_seq:1,body:Request::V1{session:3,op:Operation::CancelWrite},..} if previous==t));
+        let ack = Request::CommitAck(lueying_protocol::CommitAckBatch {
+            session: 3,
+            incarnation: 4,
+            focus_epoch: 0,
+            batch_id: 1,
+            outcomes: vec![],
+        });
+        assert!(super::wrap_v6(&encode(&ack).unwrap(), Some(t)).is_none());
+    }
+
     const ITERATIONS: usize = 128;
     const SERVER: &str = r"C:\Program Files\Lueying\lueying-server.exe";
 
@@ -3787,7 +3813,24 @@ mod tests {
     /// 全程没有 `mem::forget`、没有 INFINITE、没有 join。
     #[test]
     fn worker_owns_pipe_and_key_thread_never_waits_unbounded() {
-        let source = include_str!("client.rs");
+        // Test drivers join their own threads. Audit production code only,
+        // excluding line comments that describe the banned operations.
+        let normalized = include_str!("client.rs").replace("\r\n", "\n");
+        let (production, _) = normalized
+            .split_once("// PKG11_CLIENT_TESTS_BEGIN")
+            .unwrap();
+        let (before, tests) = production
+            .split_once("    #[cfg(test)]\n    mod tests {")
+            .unwrap();
+        let (_, after) = tests
+            .split_once("\n    }\n}\n// R18I_TRANSPORT_PURE_END")
+            .unwrap();
+        let source = before
+            .lines()
+            .chain(after.lines())
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let start = source
             .find("pub(crate) struct Client {")
             .expect("应存在 Client 定义");
@@ -3801,7 +3844,7 @@ mod tests {
             );
         }
         let forget = concat!("mem::", "forget");
-        assert!(!source.contains(forget), "禁止 mem::forget 泄漏在途对象");
+        assert!(!source.contains(forget), "禁止泄漏在途对象");
         let infinite = concat!("IN", "FINITE");
         assert!(!source.contains(infinite), "禁止无界等待");
         let join = concat!(".", "join()");
