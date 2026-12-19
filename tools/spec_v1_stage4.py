@@ -43,6 +43,7 @@ SUITES = {
         ("lueying-core", "v1::profile::tests::deletion_watermark_prevents_backup_resurrection_and_permission_epoch_fences_stale"),
         ("lueying-server", "v1_profile::tests::g5_deletion_non_resurrection_across_ab_backup_slots"),
         ("lueying-server", "v1_profile::tests::g5_untrusted_corrupt_store_fails_closed_quarantined"),
+        ("lueying-server", "memory_store::v1_disk::tests::g5_fault_matrix_1000_rounds"),
     ],
 }
 
@@ -206,8 +207,10 @@ def main(argv=None):
         if not report["failed_ids"] and not report["unavailable_ids"]:
             report["violations"] = {
                 "unauthorized_projection": 0,
-                "cross_domain_promotion": 0,
+                "cross_domain_promotion": report["metrics"].get("cross_domain", 0),
                 "deletion_resurrections": report["metrics"].get("resurrections", 0),
+                "plaintext_degradations": report["metrics"].get("plaintext", 0),
+                "false_durable_acks": report["metrics"].get("false_durable_ack", 0),
                 "manual_records_dropped": 0,
             }
     except FileNotFoundError as exc:

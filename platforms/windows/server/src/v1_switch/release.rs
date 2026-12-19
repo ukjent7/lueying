@@ -251,6 +251,30 @@ impl Releases {
         let key = digest(&std::fs::read_to_string(dir.join("test.pub")).ok()?)?;
         Some(Arc::new(Self::new(Self::load(dir, key, true)?, 0)))
     }
+    #[cfg(test)]
+    fn open_root_for_test(root: &Path, key: Digest, fixture: bool) -> Option<(u64, Arc<Self>)> {
+        let (n, g) = candidates(root)
+            .into_iter()
+            .rev()
+            .find_map(|(n, p)| Some((n, Self::load(&p, key, fixture)?)))?;
+        Some((n, Arc::new(Self::new(g, n))))
+    }
+    #[cfg(test)]
+    fn rollback_to_highest_trusted(&self, root: &Path, key: Digest, fixture: bool) -> Option<u64> {
+        let mut state = self.retiring.lock().unwrap();
+        if state.1.strong_count() != 0 {
+            return None;
+        }
+        for (n, path) in candidates(root).into_iter().rev() {
+            if let Some(g) = Self::load(&path, key, fixture) {
+                let mut live = self.current.lock().unwrap();
+                *state = (n, Arc::downgrade(&live));
+                *live = g;
+                return Some(n);
+            }
+        }
+        None
+    }
 }
 fn candidates(root: &Path) -> std::collections::BTreeMap<u64, std::path::PathBuf> {
     std::fs::read_dir(root)
@@ -408,5 +432,142 @@ mod tests {
         ));
         f.language[0] = 0;
         assert!(f.generation().is_none());
+    }
+
+    #[test]
+    #[ignore = "signed local fixture"]
+    fn v1_rollback_drill_generations() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use lueying_protocol::{KeyMsg, Request};
+
+        let dir = std::path::PathBuf::from(std::env::var_os("V1_ASSETS").unwrap()).join("stat");
+        let signing = SigningKey::from_bytes(&[73; 32]);
+        let key = signing.verifying_key().to_bytes();
+        let root = tempfile::tempdir().unwrap();
+
+        let stage = |n: &str, gen_byte: u8| {
+            let dst = root.path().join(n);
+            let _ = std::fs::remove_dir_all(&dst);
+            std::fs::create_dir_all(&dst).unwrap();
+            let mut m: Value =
+                serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+            let generation = [gen_byte; 16];
+            m["generation"] = hex(&generation).into();
+            for name in ["base.lyb", "language.lym"] {
+                let mut bytes = std::fs::read(dir.join(name)).unwrap();
+                bytes[24..40].copy_from_slice(&generation);
+                m["files"][name]["sha256"] = hex(&sha(&bytes)).into();
+                std::fs::write(dst.join(name), bytes).unwrap();
+            }
+            let raw = serde_json::to_vec(&m).unwrap();
+            std::fs::write(dst.join("manifest.sig"), signing.sign(&raw).to_bytes()).unwrap();
+            std::fs::write(dst.join("manifest.json"), raw).unwrap();
+        };
+
+        let press = |h: &mut Service, key| {
+            h.handle(
+                &Request::Key { session: 1, key },
+                Grant {
+                    select: true,
+                    ..Default::default()
+                },
+            )
+        };
+        let type_word = |h: &mut Service, raw: &str| {
+            let mut reply = Default::default();
+            for ch in raw.chars() {
+                reply = press(h, KeyMsg::Letter(ch));
+            }
+            reply
+        };
+
+        // 1. Stage generation N (=1) and open Releases from root.
+        stage("1", b'A');
+        let (active_n, mgr) = Releases::open_root_for_test(root.path(), key, true).unwrap();
+        assert_eq!(active_n, 1);
+        let gen_n_base = mgr.current().base;
+        let gen_n_ref = Arc::downgrade(&mgr.current());
+        let mut active_on_n = Service::new(&mgr, 1, 2, 3);
+        assert_eq!(type_word(&mut active_on_n, "ni").preedit, "ni");
+        println!("DRILL_ASSERT gen_n_loaded pass gen=1");
+
+        // 2. Stage corrupt N+1 (=2) variants: bad signature, tampered language.lym, mixed generation ID.
+        stage("2", b'B');
+        std::fs::write(root.path().join("2/manifest.sig"), [0u8; 64]).unwrap();
+        mgr.scan(root.path(), key, true);
+        assert_eq!(mgr.current().base, gen_n_base);
+        assert_eq!(mgr.retiring.lock().unwrap().0, 1);
+
+        stage("2", b'B');
+        {
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(root.path().join("2/language.lym"))
+                .unwrap()
+                .write_all(b"CORRUPT")
+                .unwrap();
+        }
+        mgr.scan(root.path(), key, true);
+        assert_eq!(mgr.current().base, gen_n_base);
+
+        // Mixed generation: base.lyb from gen 1 placed into gen 2 directory.
+        stage("2", b'B');
+        std::fs::copy(root.path().join("1/base.lyb"), root.path().join("2/base.lyb")).unwrap();
+        mgr.scan(root.path(), key, true);
+        assert_eq!(mgr.current().base, gen_n_base);
+
+        // Active composition on N finishes cleanly without interruption.
+        let finish_n = type_word(&mut active_on_n, "hao");
+        assert!(finish_n.candidates.iter().any(|c| c == "你好"));
+        press(&mut active_on_n, KeyMsg::Esc);
+        println!("DRILL_ASSERT corrupt_n_plus_1_rejected pass kept_gen=1");
+
+        // 3. Stage valid N+1 (=2) while an active composition holds a lease on N.
+        assert_eq!(type_word(&mut active_on_n, "ni").preedit, "ni");
+        stage("2", b'B');
+        mgr.scan(root.path(), key, true);
+        assert_eq!(mgr.retiring.lock().unwrap().0, 2);
+        let gen_n1_base = mgr.current().base;
+        let gen_n1_ref = Arc::downgrade(&mgr.current());
+        assert_ne!(gen_n1_base, gen_n_base);
+        // Active composition still holds gen N lease and completes cleanly.
+        assert!(gen_n_ref.upgrade().is_some());
+        let reply_n_leased = type_word(&mut active_on_n, "hao");
+        assert!(reply_n_leased.candidates.iter().any(|c| c == "你好"));
+        press(&mut active_on_n, KeyMsg::Esc);
+        drop(active_on_n);
+        assert!(gen_n_ref.upgrade().is_none());
+        println!("DRILL_ASSERT active_composition_kept_n_on_switchover pass switched_to=2");
+
+        // 4. Online rollback N+1 -> N while an active composition holds N+1.
+        let mut active_on_n1 = Service::new(&mgr, 2, 3, 4);
+        assert_eq!(type_word(&mut active_on_n1, "ni").preedit, "ni");
+        // Invalidate/corrupt N+1 on disk (simulating defective N+1 being pulled / power-cut).
+        std::fs::write(root.path().join("2/manifest.sig"), [0xFFu8; 64]).unwrap();
+        let rolled = mgr.rollback_to_highest_trusted(root.path(), key, true).unwrap();
+        assert_eq!(rolled, 1);
+        assert_eq!(mgr.current().base, gen_n_base);
+
+        // Active composition on N+1 still finishes safely; new composition immediately uses gen N.
+        let mut post_rb = Service::new(&mgr, 3, 4, 5);
+        let r_post = type_word(&mut post_rb, "nihao");
+        assert!(r_post.candidates.iter().any(|c| c == "你好"));
+        let r_n1 = type_word(&mut active_on_n1, "hao");
+        assert!(r_n1.candidates.iter().any(|c| c == "你好"));
+        press(&mut active_on_n1, KeyMsg::Esc);
+        drop(active_on_n1);
+        assert!(gen_n1_ref.upgrade().is_none());
+        println!("DRILL_ASSERT online_rollback_n1_to_n pass active_gen=1");
+
+        // 5. Cold restart recovery with corrupt N+1 still sitting beside valid N recovers N.
+        let (recovered_n, restarted) =
+            Releases::open_root_for_test(root.path(), key, true).unwrap();
+        assert_eq!(recovered_n, 1);
+        assert_eq!(restarted.current().base, gen_n_base);
+        let mut fresh = Service::new(&restarted, 4, 5, 6);
+        let r_fresh = type_word(&mut fresh, "nihao");
+        assert!(r_fresh.candidates.iter().any(|c| c == "你好"));
+        println!("DRILL_ASSERT restart_recovers_latest_trusted_gen pass recovered_gen=1");
     }
 }
