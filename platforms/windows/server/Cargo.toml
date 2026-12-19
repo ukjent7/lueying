@@ -10,6 +10,7 @@ name = "lueying-server"
 path = "src/main.rs"
 
 [dependencies]
+postcard = { version = "1.2.0", features = ["use-std"] }
 ed25519-dalek = "3.0.0"
 tempfile = "3.27.0"
 lueying-dict.workspace = true

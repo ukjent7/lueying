@@ -91,6 +91,7 @@ struct UpdateSessionState {
     write: Write,
     /// 编辑发起时捕获的文档/组句/修订/片段顺序。
     capture: EditCapture,
+    anchor: Option<crate::ranges::Anchor>,
 }
 
 impl ITfEditSession_Impl for UpdateSession_Impl {
@@ -166,6 +167,11 @@ impl ITfEditSession_Impl for UpdateSession_Impl {
                     }
                     AnchorVerdict::RangeMismatch => {
                         // 范围对不上:正文可以照常上屏,但绝不学习。
+                        if state.shared.anchor.get().is_some() {
+                            reject_token(&state.shared, state.write.token, WriteExecution::Stale);
+                            state.shared.cancel_range();
+                            return Ok(());
+                        }
                         log("写回范围与片段不一致:只上屏不学习");
                         reject_token(&state.shared, state.write.token, WriteExecution::Ambiguous);
                     }
@@ -189,7 +195,8 @@ impl ITfEditSession_Impl for UpdateSession_Impl {
                 // 失焦落定:只把已经取到的上屏文本写回旧输入框。新输入框可能
                 // 已经起了组句,不能碰共享组句状态,也不写内联拼音。
                 if let Some(text) = &state.write.commit {
-                    let result = commit_text(&state.shared, &state.context, ec, text, true);
+                    let result =
+                        commit_text(&state.shared, &state.context, ec, text, true, &mut None);
                     execution.set(Some(commit_execution(&result)));
                     if let Err(error) = &result {
                         log(&format!("失焦落定失败: {error}"));
@@ -202,11 +209,17 @@ impl ITfEditSession_Impl for UpdateSession_Impl {
                 && (state.shared.revision.get() != guard.revision
                     || state.shared.preedit.borrow().as_str() != guard.base_preedit.as_str())
             {
+                if state.shared.anchor.get().is_some() && state.write.commit.is_some() {
+                    reject_token(&state.shared, state.write.token, WriteExecution::Stale);
+                    state.shared.cancel_range();
+                    return Ok(());
+                }
                 // 过期的是内联文本,不是已经取走的上屏文本。丢弃 commit 会把
                 // 快速点选/别的窗口切模式产生的字吞掉;编辑会话按请求顺序执行,
                 // 先落的旧 commit 不会覆盖随后按键自己的写回。
                 if let Some(text) = &state.write.commit {
-                    let result = commit_text(&state.shared, &state.context, ec, text, false);
+                    let result =
+                        commit_text(&state.shared, &state.context, ec, text, false, &mut None);
                     execution.set(Some(commit_execution(&result)));
                     if let Err(error) = &result {
                         log(&format!("过期轮询上屏失败: {error}"));
@@ -215,9 +228,33 @@ impl ITfEditSession_Impl for UpdateSession_Impl {
                 settle_ack(&state.shared, &state.write, execution.get());
                 return Ok(());
             }
+            let mut written = None;
+            let before = state.anchor;
+            if state.write.commit.is_some() && before != state.shared.anchor.get() {
+                reject_token(&state.shared, state.write.token, WriteExecution::Stale);
+                state.shared.cancel_range();
+                return Ok(());
+            }
             let result = catch_unwind(AssertUnwindSafe(|| {
                 if let Some(text) = &state.write.commit {
-                    match commit_text(&state.shared, &state.context, ec, text, false) {
+                    if let Some(a) = before {
+                        let start = match live_composition(&state.shared, &state.context) {
+                            Some(c) => unsafe { c.GetRange().ok() }
+                                .and_then(|r| crate::ranges::extent(&r))
+                                .map(|e| e.0),
+                            None => caret_acp(&state.context, ec),
+                        };
+                        if a.context != state.context.as_raw() as usize
+                            || start != Some(a.position)
+                            || !state.shared.privacy.get().reads_host()
+                        {
+                            state.shared.cancel_range();
+                            execution.set(Some(WriteExecution::Stale));
+                            return Err(Error::from(E_FAIL));
+                        }
+                    }
+                    match commit_text(&state.shared, &state.context, ec, text, false, &mut written)
+                    {
                         Ok(TextCommit::Applied) => {
                             // 正文已写入;后续 preedit 失败也不得回头改判。
                             execution.set(Some(WriteExecution::Complete));
@@ -302,6 +339,66 @@ impl ITfEditSession_Impl for UpdateSession_Impl {
                     Err(Error::from(E_FAIL))
                 }
             };
+            if let Some(a) = before
+                && state.write.commit.is_some()
+                && state.shared.anchor.get() == before
+            {
+                let proof = (|| {
+                    if done.is_err()
+                        || !matches!(execution.get(), Some(WriteExecution::Complete))
+                        || state.write.token.is_none()
+                        || !state.shared.privacy.get().reads_host()
+                        || !is_write_context(&state.shared, &state.context)
+                    {
+                        return None;
+                    }
+                    let range = written.as_ref()?;
+                    let extent = crate::ranges::extent(range)?;
+                    if extent.1 > 4096
+                        || extent.0 != a.position
+                        || extent.1 != state.capture.commit_utf16
+                    {
+                        return None;
+                    }
+                    if preedit_text.is_empty()
+                        && caret_acp(&state.context, ec) != Some(extent.0.checked_add(extent.1)?)
+                    {
+                        return None;
+                    }
+                    let mut actual = vec![0; extent.1 as usize + 1];
+                    let mut n = 0;
+                    unsafe { range.GetText(ec, 0, &mut actual, &mut n).ok()? };
+                    if n != extent.1 || state.shared.anchor.get() != before {
+                        return None;
+                    }
+                    actual.truncate(n as usize);
+                    a.applied(state.write.batch?, &state.write.parts, extent, &actual)
+                })();
+                if let Some(lueying_protocol::v1::Operation::Applied { meta, parts }) = proof {
+                    let p = parts.last().unwrap();
+                    state.shared.anchor.set(Some(crate::ranges::Anchor {
+                        position: p.end,
+                        revision: p.revision,
+                        ..a
+                    }));
+                    if parts.len() == 1
+                        && preedit_text.is_empty()
+                        && let Some(total) = doc_end(&state.context, ec)
+                    {
+                        state
+                            .shared
+                            .tracked
+                            .replace(Some((written.unwrap(), p.clone(), total)));
+                    }
+                    state
+                        .shared
+                        .receipts
+                        .borrow_mut()
+                        .push_back(lueying_protocol::v1::Operation::Applied { meta, parts });
+                } else {
+                    state.shared.cancel_range();
+                }
+            }
             settle_ack(&state.shared, &state.write, execution.get());
             done
         })
@@ -438,6 +535,25 @@ fn composition_text_matches(shared: &Shared, ec: u32, expected: &str) -> Option<
 }
 
 /// 插入路径下选区是否仍为空(折叠光标)。读取失败返回 `None`(不写)。
+pub(crate) fn doc_end(context: &ITfContext, ec: u32) -> Option<u32> {
+    let end = unsafe { context.GetEnd(ec).ok()? };
+    crate::ranges::extent(&end).map(|e| e.0)
+}
+pub(crate) fn caret_acp(context: &ITfContext, ec: u32) -> Option<u32> {
+    let mut selection = [TF_SELECTION::default()];
+    let mut fetched = 0;
+    unsafe {
+        context
+            .GetSelection(ec, TF_DEFAULT_SELECTION, &mut selection, &mut fetched)
+            .ok()?
+    };
+    if fetched != 1 {
+        return None;
+    }
+    let range = unsafe { ManuallyDrop::take(&mut selection[0].range) }?;
+    let (start, len) = crate::ranges::extent(&range)?;
+    (len == 0).then_some(start)
+}
 fn selection_empty(context: &ITfContext, ec: u32) -> Option<bool> {
     let mut selection = [TF_SELECTION::default()];
     let mut fetched = 0u32;
@@ -518,6 +634,7 @@ pub(crate) fn request_update(
             client,
             write,
             capture,
+            anchor: shared.anchor.get(),
         }),
     }
     .into();
@@ -584,6 +701,7 @@ fn commit_text(
     ec: u32,
     text: &str,
     stale: bool,
+    written: &mut Option<ITfRange>,
 ) -> Result<TextCommit> {
     let utf16: Vec<u16> = text.encode_utf16().collect();
     let composition = if stale {
@@ -614,6 +732,7 @@ fn commit_text(
             if !stale {
                 post_imm_candidate(true);
             }
+            *written = Some(range);
         }
         None => {
             let insert: ITfInsertAtSelection = context.cast()?;
@@ -623,6 +742,7 @@ fn commit_text(
             };
             // 不移光标的话下一次插入又落在原处,字会从右往左堆。
             move_selection_to_end(context, ec, &range)?;
+            *written = Some(range);
         }
     }
     Ok(TextCommit::Applied)
@@ -1138,6 +1258,7 @@ impl ITfCompositionSink_Impl for CompositionSink_Impl {
                 return Ok(());
             }
             log("组句被应用终止,清状态");
+            state.shared.clear_ranges();
             clear_composition(&state.shared);
             state.shared.touch();
             let mut guard = state.client.borrow_mut();

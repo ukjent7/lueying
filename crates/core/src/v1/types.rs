@@ -3,7 +3,7 @@ use std::sync::Arc;
 macro_rules! ids {
     ($($id:ident),*) => {
         $(
-            #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+            #[derive(serde::Serialize,serde::Deserialize,Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
             pub struct $id(pub u64);
         )*
     };

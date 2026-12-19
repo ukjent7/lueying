@@ -1,4 +1,4 @@
-//! One owner per pipe incarnation. No persistent writer or legacy selection path.
+//! One session gate per pipe incarnation. Only verified commits reach the writer.
 use super::*;
 use lueying_protocol::{
     CommitBatchMeta, CommitPart, KeyMsg as K, Reply, Request, WirePrivacyState, WireWriteProof,
@@ -6,12 +6,19 @@ use lueying_protocol::{
 };
 use profile::ConfirmContext;
 
-pub struct Service<'a> {
+pub struct Service {
     id: u64,
     publication: u64,
     accepted: u64,
-    deferred: std::collections::VecDeque<K>,
-    c: Composition<'a>,
+    deferred: std::collections::VecDeque<Request>,
+    version: u64,
+    nonce: u64,
+    full: bool,
+    chinese_punct: bool,
+    quotes: (bool, bool),
+    domain: Scope,
+    releases: std::sync::Arc<Releases>,
+    c: Composition<'static>,
     bridge: ProfileBridge,
     page: Option<FrozenPage>,
     start: usize,
@@ -22,8 +29,8 @@ pub struct Service<'a> {
     last: Option<RangePart>,
     draft: Option<(u64, PlanToken, Event)>,
 }
-impl<'a> Service<'a> {
-    pub fn new(g: &Generation<'a>, id: u64, connection: u64, instance: u64) -> Self {
+impl Service {
+    pub fn new(g: &std::sync::Arc<Releases>, id: u64, connection: u64, instance: u64) -> Self {
         let stamp = InputStamp {
             connection: ConnectionId(connection),
             instance: InstanceId(instance),
@@ -33,13 +40,27 @@ impl<'a> Service<'a> {
             },
             ..Default::default()
         };
+        let nonce = crate::memory_store::random_store_id()
+            .map(|b| u64::from_le_bytes(b[..8].try_into().unwrap()) >> 2)
+            .unwrap_or(0);
+        let mut c = g.current().begin(stamp.clone());
+        c.active = Some(Session::with_watermark(c.stamp().unwrap().clone(), nonce).unwrap());
+        c.engine = Engine::Idle;
+        c.lease = None;
         Self {
+            version: 0,
+            nonce,
+            full: false,
+            chinese_punct: true,
+            quotes: (false, false),
+            domain: Scope(0),
             id,
             publication: 0,
             accepted: 0,
             deferred: Default::default(),
             bridge: ProfileBridge::isolated_volatile(&stamp),
-            c: g.begin(stamp),
+            releases: g.clone(),
+            c,
             page: None,
             start: 0,
             left: String::new(),
@@ -55,6 +76,64 @@ impl<'a> Service<'a> {
     }
     fn stamp(&self) -> InputStamp {
         self.session().stamp().clone()
+    }
+    pub fn output_mode(&mut self, full: bool, chinese: bool, host: &str) {
+        self.full = full;
+        self.chinese_punct = chinese;
+        self.domain = Scope(
+            u64::from_le_bytes(
+                sha(&[self.releases.personal.salt.as_slice(), host.as_bytes()].concat())[..8]
+                    .try_into()
+                    .unwrap(),
+            )
+            .max(1),
+        );
+    }
+    fn refresh(&mut self, st: &mut InputStamp) {
+        use profile::ProfileStateKind as Kind;
+        let kind = self.releases.profile_status().0;
+        if !kind.allows_projection() || self.nonce == 0 {
+            st.grant.personal = false;
+            st.grant.learn = false;
+        }
+        if st.grant.personal && kind == Kind::Ready {
+            let (version, data) = self.releases.personal.snapshot();
+            self.version = version;
+            self.bridge = ProfileBridge::projection(st, kind);
+            if let Some(b) = data {
+                st.grant.epoch.0 = st.grant.epoch.0.max(b.permission_epoch.0 + 1);
+                st.deletion = b.deletion_watermark;
+                let mut view = (*b).clone();
+                for fact in &mut view.auto_facts {
+                    if fact.sessions.contains(&self.nonce)
+                        && fact.kind != profile::AutoFactKind::Phrase
+                    {
+                        fact.explicit_reselect = true;
+                    }
+                }
+                if self
+                    .bridge
+                    .restore_from_backup(&view, None, crate::commit_coordinator::now_secs())
+                    .is_err()
+                {
+                    st.grant.personal = false;
+                    st.grant.learn = false;
+                }
+            }
+        }
+        st.scope = self.domain;
+        self.bridge.rebind_session_gate(st).unwrap();
+    }
+    fn persist(&mut self, purge: bool) -> bool {
+        match self.releases.profile_status().0 {
+            profile::ProfileStateKind::Ready => self.releases.personal.publish(
+                &mut self.version,
+                self.bridge.export_backup(),
+                purge,
+            ),
+            profile::ProfileStateKind::Volatile => true,
+            _ => false,
+        }
     }
     pub fn scheme(&mut self, scheme: lueying_core::schemes::SchemeId) {
         use lueying_core::schemes::SchemeId::*;
@@ -95,6 +174,7 @@ impl<'a> Service<'a> {
             .reset(s)
             .expect("monotonic local reset");
         match &self.c.engine {
+            Engine::Idle => (),
             Engine::Stat(e) => e.clear(),
             Engine::Neural(e) => e.clear(),
         }
@@ -103,9 +183,17 @@ impl<'a> Service<'a> {
     pub fn facts(&self) -> usize {
         self.bridge.writer().auto_fact_count()
     }
-    pub fn delete_auto(&mut self) {
-        self.bridge.delete_all_auto().expect("volatile profile");
+    pub fn watermark(&self) -> u64 {
+        self.stamp().deletion.0
+    }
+    pub fn delete_auto(&mut self) -> bool {
+        let mut st = self.stamp();
+        st.grant.personal = true;
+        self.refresh(&mut st);
+        self.reset(st);
+        let ok = self.bridge.delete_all_auto().is_ok() && self.persist(true);
         self.fence();
+        ok
     }
     pub fn fence(&mut self) {
         let mut s = self.stamp();
@@ -115,19 +203,32 @@ impl<'a> Service<'a> {
             ..Default::default()
         };
         self.bridge.revoke_permission(s.grant).expect("fresh epoch");
+        s.deletion = self.bridge.durable_deletion_watermark();
         s.raw = Default::default();
         s.cursor = 0;
         s.goal = Goal::Compose;
         s.context = [0; 32];
+        if self.stamp().grant.personal
+            && self.releases.profile_status().0 != profile::ProfileStateKind::Volatile
+        {
+            self.releases.personal.barrier();
+            self.bridge = ProfileBridge::isolated_volatile(&s);
+        }
         self.deferred.clear();
         self.last = None;
         self.ranges = false;
         self.left.clear();
         self.c.privacy = PrivacyState::Unknown;
         self.reset(s);
+        self.c.engine = Engine::Idle;
+        self.c.lease = None;
     }
     fn solve(&mut self) {
         self.publish();
+        if self.c.lease.is_none() && !self.stamp().raw.is_empty() {
+            self.fence();
+            return;
+        }
         let s = self.stamp();
         self.start = 0;
         self.page = if s.raw.is_empty() {
@@ -185,7 +286,44 @@ impl<'a> Service<'a> {
     fn key(&self, k: K) -> Option<Intent> {
         let s = self.session().stamp();
         let h = self.session().highlight();
+        let flush = |suffix: String| Intent::Flush {
+            suffix,
+            restart: None,
+        };
+        if s.raw.is_empty() && self.full {
+            let c = match k {
+                K::Space => Some(' '),
+                K::Digit(d) => char::from_digit(d as u32, 10),
+                K::Punct(c) => Some(c),
+                _ => None,
+            };
+            if let Some(w) = c.and_then(lueying_core::punct::fullwidth) {
+                return Some(flush(w.to_string()));
+            }
+        }
+        if let K::Punct(c) = k
+            && (s.raw.is_empty() || !(c == '\'' || c == ';' && s.scheme.0 != 0))
+        {
+            let (mut dq, mut sq) = self.quotes;
+            let mut digit = self.left.ends_with(|c: char| c.is_ascii_digit());
+            if self.chinese_punct
+                && let Some(text) = lueying_core::punct::map(c, &mut dq, &mut sq, &mut digit)
+            {
+                return Some(flush(text.into()));
+            }
+            if !s.raw.is_empty() && !self.chinese_punct {
+                return Some(flush(c.to_string()));
+            }
+        }
         Some(match k {
+            K::Letter(c) | K::Punct(c)
+                if c.is_ascii_graphic() && s.raw.len() == 80 && s.cursor == 80 =>
+            {
+                Intent::Flush {
+                    suffix: String::new(),
+                    restart: Some(c),
+                }
+            }
             K::Letter(c) | K::Punct(c)
                 if c.is_ascii_graphic()
                     && s.raw.len() < 80
@@ -197,8 +335,8 @@ impl<'a> Service<'a> {
             K::Space => Intent::Select(self.c.ticket(h?)?),
             K::Enter if !s.raw.is_empty() => Intent::Literal,
             K::Esc if !s.raw.is_empty() => Intent::Cancel,
-            K::Backspace if !s.raw.is_empty() => Intent::Backspace,
-            K::Delete if !s.raw.is_empty() => Intent::Delete,
+            K::Backspace | K::SegmentBackspace if !s.raw.is_empty() => Intent::Backspace,
+            K::Delete | K::SegmentDelete if !s.raw.is_empty() => Intent::Delete,
             K::Left if !s.raw.is_empty() => Intent::Move(s.cursor.saturating_sub(1)),
             K::Right if !s.raw.is_empty() => Intent::Move((s.cursor + 1).min(s.raw.len())),
             K::Home if !s.raw.is_empty() => Intent::Move(0),
@@ -251,6 +389,7 @@ impl<'a> Service<'a> {
             self.fence();
             return;
         };
+        let mut s = self.stamp();
         if grant.learn
             && ctx.explicit_selection
             && self
@@ -258,9 +397,17 @@ impl<'a> Service<'a> {
                 .apply_confirmed(batch, ctx)
                 .is_ok_and(|o| o.applied_facts > 0)
         {
-            self.last = parts.first().cloned();
+            if self.persist(false) {
+                self.last = parts.first().cloned();
+            } else {
+                // A full queue or concurrent writer may drop weak evidence.
+                // Host text is already verified. Preserve the tail and queued input.
+                s.grant.epoch.0 += 1;
+                s.grant.learn = false;
+                s.grant.personal = false;
+                self.bridge = ProfileBridge::isolated_volatile(&s);
+            }
         }
-        let mut s = self.stamp();
         if grant.context {
             let Some(left) = self.c.active.as_mut().unwrap().context(Snapshot {
                 document: before.document,
@@ -287,6 +434,30 @@ impl<'a> Service<'a> {
     }
     /// The adapter computes access from the verified connection, focus and app policy.
     pub fn handle(&mut self, req: &Request, access: Grant) -> Reply {
+        if self.stamp().raw.is_empty() && self.draft.is_none() && self.pending.is_none() {
+            let current = self.releases.current();
+            if !self
+                .c
+                .lease
+                .as_ref()
+                .is_some_and(|g| std::sync::Arc::ptr_eq(g, &current))
+            {
+                let mut next = current.begin(self.stamp());
+                let mut session = self.c.active.take().unwrap();
+                session.reset(next.stamp().unwrap().clone()).unwrap();
+                next.active = Some(session);
+                next.privacy = self.c.privacy;
+                self.c = next;
+            }
+        }
+        let r = self.process(req, access);
+        if self.stamp().raw.is_empty() && self.draft.is_none() && self.pending.is_none() {
+            self.c.engine = Engine::Idle;
+            self.c.lease = None;
+        }
+        r
+    }
+    fn process(&mut self, req: &Request, access: Grant) -> Reply {
         let op = match req {
             Request::V1 { op, .. } => Some(op),
             _ => None,
@@ -306,6 +477,7 @@ impl<'a> Service<'a> {
         let s = self.stamp();
         match req {
             Request::Focus { focused, .. } => {
+                self.quotes = (false, false);
                 self.fence();
                 if *focused {
                     let mut s = self.stamp();
@@ -339,6 +511,9 @@ impl<'a> Service<'a> {
                 {
                     return self.view();
                 }
+                if !same_epoch || p.privacy != WirePrivacyState::Normal {
+                    self.quotes = (false, false);
+                }
                 self.fence();
                 self.c.privacy = match p.privacy {
                     WirePrivacyState::Private => PrivacyState::Private,
@@ -366,6 +541,18 @@ impl<'a> Service<'a> {
                 return self.view();
             }
             _ => {}
+        }
+        if s.grant.personal
+            && (!self.releases.profile_status().0.allows_projection()
+                || self
+                    .releases
+                    .personal
+                    .snapshot()
+                    .1
+                    .is_some_and(|b| b.deletion_watermark > s.deletion))
+        {
+            self.fence();
+            return self.view();
         }
         if self.c.privacy == PrivacyState::Private || !access.select {
             return Reply {
@@ -400,7 +587,7 @@ impl<'a> Service<'a> {
                 st.grant.epoch.0 += 1;
                 st.grant.personal = access.personal;
                 st.grant.learn = access.personal && access.learn;
-                self.bridge.revoke_permission(st.grant).unwrap();
+                self.refresh(&mut st);
                 self.ranges = true;
                 self.last = None;
                 self.reset(st);
@@ -412,13 +599,10 @@ impl<'a> Service<'a> {
                 while self.pending.is_none()
                     && let Some(key) = self.deferred.pop_front()
                 {
-                    reply = self.handle(
-                        &Request::Key {
-                            session: self.id,
-                            key,
-                        },
-                        access,
-                    );
+                    reply = self.handle(&key, access);
+                    if !reply.commits.is_empty() {
+                        break;
+                    }
                 }
                 return reply;
             }
@@ -429,17 +613,47 @@ impl<'a> Service<'a> {
             Some(Op::Undo(p))
                 if self.pending.is_none() && self.last.as_ref() == Some(p) && s.grant.learn =>
             {
+                if self.version != self.releases.personal.snapshot().0 {
+                    let mut st = s.clone();
+                    self.refresh(&mut st);
+                    self.reset(st);
+                }
                 self.bridge.revoke_commit(CommitId(p.id.counter));
+                self.persist(true);
                 self.fence();
                 return self.view();
             }
             _ => {}
         }
         if self.pending.is_some() {
-            if let Request::Key { key, .. } = req
-                && self.deferred.len() < 80
-            {
-                self.deferred.push_back(*key);
+            if matches!(
+                req,
+                Request::Key { .. }
+                    | Request::V1 {
+                        op: Op::Key { .. } | Op::Readings,
+                        ..
+                    }
+                    | Request::PickAt { .. }
+                    | Request::PickIndexAt { .. }
+                    | Request::SelectIndex { .. }
+                    | Request::Page { .. }
+                    | Request::Expand { .. }
+                    | Request::Finalize { .. }
+            ) {
+                let reserved = usize::from(matches!(op, Some(Op::Key { test: true, .. })));
+                if self.deferred.len() + reserved >= 160 {
+                    let mut r = self.view();
+                    r.passthrough = matches!(
+                        req,
+                        Request::Key { .. }
+                            | Request::V1 {
+                                op: Op::Key { .. },
+                                ..
+                            }
+                    );
+                    return r;
+                }
+                self.deferred.push_back(req.clone());
             }
             return self.view();
         }
@@ -506,6 +720,29 @@ impl<'a> Service<'a> {
         };
         let Some(intent) = intent else {
             let mut r = self.view();
+            if !test
+                && s.raw.len() == 80
+                && s.cursor < 80
+                && matches!(
+                    req,
+                    Request::Key {
+                        key: K::Letter(_) | K::Punct(_),
+                        ..
+                    } | Request::V1 {
+                        op: Op::Key {
+                            key: K::Letter(_) | K::Punct(_),
+                            ..
+                        },
+                        ..
+                    }
+                )
+            {
+                r.ext = Some(lueying_protocol::ExtReply {
+                    ok: false,
+                    error: "v1-input-limit".into(),
+                    value: serde_json::Value::Null,
+                });
+            }
             r.passthrough = s.raw.is_empty()
                 && matches!(
                     req,
@@ -516,6 +753,10 @@ impl<'a> Service<'a> {
                         }
                 );
             return r;
+        };
+        let quote = match &intent {
+            Intent::Flush { suffix, .. } => suffix.clone(),
+            _ => String::new(),
         };
         event.intent = intent;
         let active = self.c.active.as_mut().unwrap();
@@ -568,6 +809,11 @@ impl<'a> Service<'a> {
                 return r;
             }
             Ok(Effects::Write(b)) => {
+                match quote.as_str() {
+                    "“" | "”" => self.quotes.0 = !self.quotes.0,
+                    "‘" | "’" => self.quotes.1 = !self.quotes.1,
+                    _ => {}
+                }
                 self.publish();
                 self.page = None;
                 self.start = 0;
@@ -580,10 +826,10 @@ impl<'a> Service<'a> {
                     batch_id: receipt.batch.0,
                 };
                 if self.ranges {
-                    let cut = s.raw.len() - self.stamp().raw.len();
+                    let cut = s.raw.len().saturating_sub(self.stamp().raw.len());
                     let mut ctx = ConfirmContext::explicit_word(
                         &s.raw[..cut],
-                        s.instance.0,
+                        self.nonce,
                         crate::commit_coordinator::now_secs(),
                     );
                     ctx.explicit_selection = !weak;
@@ -620,7 +866,7 @@ mod tests {
     #[ignore = "signed local fixture"]
     fn service_matrix() {
         let path = std::path::PathBuf::from(std::env::var_os("V1_ASSETS").unwrap()).join("stat");
-        let g = Generation::test_fixture(&path).unwrap();
+        let g = Releases::test_fixture(&path).unwrap();
         let mut h = Service::new(&g, 1, 2, 3);
         let access = Grant {
             select: true,
@@ -765,5 +1011,175 @@ mod tests {
         let before = h.stamp().deletion;
         h.delete_auto();
         assert!(h.stamp().deletion > before);
+    }
+
+    #[test]
+    #[ignore = "local fixtures and isolated subprocess"]
+    fn restart_matrix() {
+        if std::env::var_os("V1_CHILD_DB").is_none() {
+            let tmp = tempfile::tempdir().unwrap();
+            for phase in ["first", "second", "undo", "delete", "empty"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["restart_matrix", "--ignored", "--nocapture"])
+                    .env_remove("LUEYING_V1_IMPORT")
+                    .env("V1_CHILD_DB", tmp.path().join("db"))
+                    .env("V1_PHASE", phase)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{phase}: {} {}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        }
+        use crate::memory_store::MemoryStore;
+        let path = std::path::PathBuf::from(std::env::var_os("V1_ASSETS").unwrap()).join("stat");
+        let mut mgr = Releases::test_fixture(&path).unwrap();
+        let db = std::path::PathBuf::from(std::env::var_os("V1_CHILD_DB").unwrap());
+        #[cfg(windows)]
+        let store = MemoryStore::new(db);
+        #[cfg(not(windows))]
+        let store = MemoryStore::with_protector(
+            db,
+            Box::new(crate::memory_store::test_support::envelope(9)),
+        );
+        std::sync::Arc::get_mut(&mut mgr).unwrap().personal =
+            personal::Personal::open(store).unwrap();
+        let phase = std::env::var("V1_PHASE").unwrap();
+        let mut h = Service::new(&mgr, 1, 2, 3);
+        let access = Grant {
+            select: true,
+            personal: true,
+            learn: true,
+            context: true,
+            ..Default::default()
+        };
+        let key = |key| Request::Key { session: 1, key };
+        let op = |op| Request::V1 { session: 1, op };
+        h.output_mode(false, true, if phase == "undo" { "other" } else { "app" });
+        h.handle(
+            &Request::Context {
+                session: 1,
+                payload: ContextPayload {
+                    epoch: 1,
+                    sequence: 1,
+                    privacy: WirePrivacyState::Normal,
+                    anchor_revision: 1,
+                    ..Default::default()
+                },
+            },
+            access,
+        );
+        h.handle(
+            &op(Op::Snapshot {
+                document: 1,
+                revision: 2,
+                anchor: 1,
+                position: 10,
+            }),
+            access,
+        );
+        let before = h.bridge.export_backup();
+        match phase.as_str() {
+            "first" => assert!(before.auto_facts.is_empty()),
+            "second" => assert!(!before.auto_facts[0].promoted),
+            "undo" => assert!(before.auto_facts[0].promoted),
+            "delete" => {
+                assert_eq!(before.recent_commits.len(), 2);
+                h.delete_auto();
+                return;
+            }
+            "empty" => {
+                assert!(before.auto_facts.is_empty() && before.deletion_watermark.0 > 0);
+                return;
+            }
+            _ => panic!(),
+        }
+        h.handle(&key(K::Letter('n')), access);
+        let page = h.handle(&key(K::Letter('i')), access);
+        let i = page.candidates.iter().position(|s| s == "你").unwrap();
+        let write = h.handle(&key(K::Digit(i as u8 + 1)), access);
+        let part = RangePart {
+            id: write.commit_parts[0].commit_id,
+            ordinal: 0,
+            utf16_len: 1,
+            status: WireWriteProof::Applied,
+            document: 1,
+            revision: 3,
+            anchor: 1,
+            start: 10,
+            end: 11,
+        };
+        for k in [
+            K::Letter('n'),
+            K::PageDown,
+            K::Backspace,
+            K::Esc,
+            K::Letter('i'),
+        ] {
+            h.handle(&key(k), access);
+        }
+        assert_eq!(h.deferred.len(), 5);
+        let r = h.handle(
+            &op(Op::Applied {
+                meta: write.commit_batch.unwrap(),
+                parts: vec![part.clone()],
+            }),
+            access,
+        );
+        assert_eq!(r.preedit, "i");
+        assert!(
+            h.last.is_some(),
+            "missing confirmed write {:?} {}",
+            mgr.profile_status(),
+            h.bridge.writer().recent_commit_count()
+        );
+        if phase == "undo" {
+            h.handle(&op(Op::Undo(part)), access);
+        }
+        h.fence();
+        mgr.personal.barrier();
+        assert!(mgr.profile_status().1.is_process_crash_safe());
+    }
+
+    #[test]
+    #[ignore = "signed fixture"]
+    fn interaction_matrix() {
+        let path = std::path::PathBuf::from(std::env::var_os("V1_ASSETS").unwrap()).join("stat");
+        let mgr = Releases::test_fixture(&path).unwrap();
+        let mut h = Service::new(&mgr, 1, 2, 3);
+        let press = |h: &mut Service, key| {
+            h.handle(
+                &Request::Key { session: 1, key },
+                Grant {
+                    select: true,
+                    ..Default::default()
+                },
+            )
+        };
+        for (c, out) in [(',', "，"), ('"', "“"), ('"', "”")] {
+            assert_eq!(press(&mut h, K::Punct(c)).commits, [out]);
+        }
+        h.output_mode(true, true, "app");
+        assert_eq!(press(&mut h, K::Digit(3)).commits, ["３"]);
+        assert_eq!(press(&mut h, K::Space).commits, ["　"]);
+        h.output_mode(false, true, "app");
+        let mut st = h.stamp();
+        st.raw = "x".repeat(79).into();
+        st.cursor = 79;
+        h.reset(st);
+        h.c = mgr.current().begin(h.stamp());
+        assert_eq!(press(&mut h, K::Letter('x')).preedit.len(), 80);
+        press(&mut h, K::Left);
+        let refused = press(&mut h, K::Letter('z'));
+        assert_eq!(refused.preedit, "x".repeat(80));
+        assert_eq!(refused.ext.unwrap().error, "v1-input-limit");
+        press(&mut h, K::End);
+        let r = press(&mut h, K::Letter('z'));
+        assert_eq!(r.commits, ["x".repeat(80)]);
+        assert_eq!(r.preedit, "z");
     }
 }

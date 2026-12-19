@@ -48,6 +48,8 @@ mod ui_element;
 // 写回证明归集只依赖协议类型,Linux 上也能单测。
 #[cfg(any(windows, test))]
 mod writeback;
+#[cfg(any(windows,test))]
+mod ranges;
 
 #[cfg(windows)]
 use core::ffi::c_void;

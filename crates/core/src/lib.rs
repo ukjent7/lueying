@@ -50,7 +50,7 @@ mod provenance_tests;
 #[cfg(test)]
 mod prune_tests;
 mod publication;
-mod punct;
+pub mod punct;
 #[cfg(test)]
 mod pyd3_tests;
 mod query;

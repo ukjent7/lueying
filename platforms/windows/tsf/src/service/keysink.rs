@@ -260,6 +260,17 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                             if reply.passthrough {
                                 return Ok(FALSE);
                             }
+                            if reply
+                                .ext
+                                .as_ref()
+                                .is_some_and(|e| e.error == "v1-input-limit")
+                            {
+                                unsafe {
+                                    let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(
+                                        windows::Win32::UI::WindowsAndMessaging::MB_ICONWARNING,
+                                    );
+                                }
+                            }
                             state.apply(&pending.context, &reply, Some(vk));
                         }
                         return Ok(true.into());

@@ -87,7 +87,7 @@ fn local_time() -> CivilTime {
 }
 
 pub(super) struct Session {
-    pub(super) v1: Option<Box<lueying_server::v1_switch::Service<'static>>>,
+    pub(super) v1: Option<Box<lueying_server::v1_switch::Service>>,
     /// 管道会话号;提交归属链据此区分会话。
     pub(super) session: u64,
     pub(super) engine: Engine,
@@ -448,8 +448,8 @@ impl Session {
         let generation_changed = stamp.visible_gen != self.memory_visible_gen;
         if self.v1.is_some() {
             if generation_changed {
+                // Permission changes invalidate views while preserving stored facts.
                 self.fence_v1();
-                self.v1.as_mut().unwrap().delete_auto();
             }
             self.memory_visible_gen = stamp.visible_gen;
             self.page_gen = Some(stamp.visible_gen);
@@ -1257,7 +1257,7 @@ pub(super) struct ModeHud {
 }
 
 pub(super) struct State {
-    pub(super) v1: Option<lueying_server::v1_switch::Generation<'static>>,
+    pub(super) v1: Option<Arc<lueying_server::v1_switch::Releases>>,
     pub(super) dict: Arc<Dictionary>,
     pub(super) gram: Option<Arc<Gram>>,
     pub(super) sessions: Mutex<HashMap<u64, Arc<SessionHandle>>>,
@@ -1983,10 +1983,14 @@ pub(super) fn real_main() {
         app_config.ocr_backend == config::OcrBackend::Ppocr,
         private_recipients(&app_config.extensions),
     );
-    let v1 = lueying_server::v1_switch::Generation::configured();
+    let v1 = lueying_server::v1_switch::Releases::configured();
     if std::env::var_os("LUEYING_V1_RELEASE").is_some() {
         match &v1 {
-            Some(g) => println!("V1 启用，模型 {}，个人资料仅会话内有效", g.model()),
+            Some(g) => println!(
+                "V1 启用，模型 {}，个人库 {:?}",
+                g.model(),
+                g.profile_status()
+            ),
             None => println!("V1 发布代未通过准入，使用 Legacy"),
         }
     }

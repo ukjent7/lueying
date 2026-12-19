@@ -2335,7 +2335,7 @@ fn handle_v6(
                 println!("拒绝 v6 Hello({}):pid={pid}", error.as_str());
                 return (V6Reply::rejected(0, V6Status::Denied), false);
             }
-            let reply = server.accept(
+            let mut reply = server.accept(
                 V6_PROTOCOL_VERSION,
                 session,
                 &host,
@@ -2358,7 +2358,11 @@ fn handle_v6(
                 record.instance,
                 Some(record),
             ) {
-                Ok(_) => {
+                Ok(mut hello) => {
+                    if state.v1.is_some() {
+                        hello.publication_revision = lueying_protocol::v1::PAIRED_KEYS;
+                        reply.reply = Some(hello);
+                    }
                     *owner = Some(record);
                     // 新会话/重连:旧会话的原回包一条都不留。
                     outcomes.bind(session);
@@ -2416,6 +2420,7 @@ fn handle_v6(
                         | Request::V1 {
                             op: lueying_protocol::v1::Operation::Snapshot { .. }
                                 | lueying_protocol::v1::Operation::Undo(_)
+                                | lueying_protocol::v1::Operation::DeleteAuto
                                 | lueying_protocol::v1::Operation::CancelWrite,
                             ..
                         }
@@ -2461,7 +2466,37 @@ fn handle_v6(
             else {
                 return (V6Reply::rejected(next_seq, V6Status::Unresolved), true);
             };
-            let out = server.dispatch(&previous, next_seq, intent, &body_for_v6, reply);
+            let mut out = server.dispatch(&previous, next_seq, intent, &body_for_v6, reply);
+            if matches!(
+                body_for_v6,
+                Request::V1 {
+                    op: lueying_protocol::v1::Operation::DeleteAuto,
+                    ..
+                }
+            ) {
+                use lueying_protocol::{V6DeletionLevel, V6DeletionReceipt, V6DeletionStatus};
+                let watermark = out
+                    .reply
+                    .as_ref()
+                    .and_then(|r| r.ext.as_ref())
+                    .filter(|e| e.ok)
+                    .and_then(|e| e.value["watermark"].as_u64())
+                    .filter(|v| *v != 0);
+                out.deletion = Some(V6DeletionReceipt {
+                    status: if watermark.is_some() {
+                        V6DeletionStatus::Applied
+                    } else {
+                        V6DeletionStatus::Rejected
+                    },
+                    level: if watermark.is_some() {
+                        V6DeletionLevel::Logical
+                    } else {
+                        V6DeletionLevel::None
+                    },
+                    generation: out.ticket.map_or(0, |t| t.policy_gen),
+                    watermark: watermark.unwrap_or(0),
+                });
+            }
             if state.v1.is_some() {
                 server.retain_current_v1_page();
             }
@@ -3416,8 +3451,11 @@ mod wire_e2e_tests {
         let mut h = Harness::open();
         let dir = std::path::PathBuf::from(std::env::var_os("V1_ASSETS").unwrap());
         Arc::get_mut(&mut h.state).unwrap().v1 =
-            Some(lueying_server::v1_switch::Generation::test_fixture(&dir).unwrap());
-        h.hello();
+            Some(lueying_server::v1_switch::Releases::test_fixture(&dir).unwrap());
+        assert_eq!(
+            h.hello().reply.unwrap().publication_revision,
+            lueying_protocol::v1::PAIRED_KEYS
+        );
         let session = SESSION;
         let op = |op| Request::V1 { session, op };
         h.dispatch(Request::Focus {
@@ -3432,14 +3470,23 @@ mod wire_e2e_tests {
             position: 10,
         }));
         let mut page = Reply::default();
-        for c in "nihao".chars() {
-            page = h
-                .dispatch(Request::Key {
-                    session,
+        for (i, c) in "nihao".chars().enumerate() {
+            let paired = |test| {
+                op(Operation::Key {
+                    test,
+                    sequence: i as u64 + 1,
+                    vk: c as u16,
+                    scan: 1,
+                    repeat: 1,
+                    modifiers: 0,
                     key: KeyMsg::Letter(c),
                 })
-                .reply
-                .unwrap();
+            };
+            assert_eq!(
+                h.dispatch(paired(true)).reply.unwrap().preedit,
+                page.preedit
+            );
+            page = h.dispatch(paired(false)).reply.unwrap();
         }
         let slot = page.candidates.iter().position(|s| s == "你好").unwrap();
         let pick = |publication_revision| Request::PickAt {
@@ -3544,6 +3591,16 @@ mod wire_e2e_tests {
                 .candidates
                 .is_empty()
         );
+        let status = h
+            .dispatch(op(Operation::ProfileStatus))
+            .reply
+            .unwrap()
+            .ext
+            .unwrap();
+        assert_eq!(status.value["state"], "Volatile");
+        let deleted = h.dispatch(op(Operation::DeleteAuto)).deletion.unwrap();
+        assert_eq!(deleted.level, lueying_protocol::V6DeletionLevel::Logical);
+        assert!(deleted.watermark > 0);
         // Real v5 negotiation and paired key route; basic-only even with Normal.
         let mut owner = None;
         let session = SESSION + 1;

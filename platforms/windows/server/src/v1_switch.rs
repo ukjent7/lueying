@@ -1,11 +1,13 @@
 //! Process-wide opt-in. Only range-capable hosts can confirm learning.
 //! Never retry a failed selection against a legacy page.
 mod release;
-pub use release::Generation;
+pub use release::{Generation, Releases};
+mod personal;
 mod service;
 use lueying_core::v1::brain_neural::NeuralBrain;
 pub use service::Service;
 enum Engine<'a> {
+    Idle,
     Stat(CandidateEngine<'a, StatBrain<'a>>),
     Neural(CandidateEngine<'a, NeuralBrain<'a>>),
 }
@@ -37,6 +39,8 @@ pub enum Stop {
 pub struct Composition<'a> {
     active: Option<Session>,
     engine: Engine<'a>,
+    // Drop the borrowed engine before releasing its storage.
+    lease: Option<std::sync::Arc<Generation<'static>>>,
     dispatch: Dispatcher,
     assets: Assets,
     privacy: PrivacyState,
@@ -76,6 +80,7 @@ impl Config {
             brain: brain.contract(),
         };
         Ok(Composition {
+            lease: None,
             active: Some(Session::with_watermark(stamp, watermark).map_err(|_| Stop::Legacy)?),
             engine: Engine::Stat(CandidateEngine::new(lex, brain, Default::default())),
             dispatch: Default::default(),
@@ -96,6 +101,7 @@ impl Composition<'_> {
         self.active = None;
         self.dispatch.discard();
         match &self.engine {
+            Engine::Idle => unreachable!(),
             Engine::Stat(e) => e.clear(),
             Engine::Neural(e) => e.clear(),
         }
@@ -149,6 +155,7 @@ impl Composition<'_> {
         };
         // CandidateEngine dispatches Goal::Readings to its installed ReadingIndex.
         let page = match &self.engine {
+            Engine::Idle => unreachable!(),
             Engine::Stat(e) => e.solve_snapshot(q, &view, now),
             Engine::Neural(e) => e.solve_snapshot(q, &view, now),
         };

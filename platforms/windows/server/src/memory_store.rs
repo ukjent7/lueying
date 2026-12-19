@@ -4272,7 +4272,7 @@ fn acquire_write_lock(dir: &Path) -> Result<LockGuard, StoreError> {
     }
 }
 
-fn random_store_id() -> Result<[u8; STORE_ID_LEN], StoreError> {
+pub(crate) fn random_store_id() -> Result<[u8; STORE_ID_LEN], StoreError> {
     let mut id = [0u8; STORE_ID_LEN];
     sys::random_bytes(&mut id)?;
     // 全零标识会让「未初始化」与真实标识混淆,直接拒绝。
@@ -8339,3 +8339,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(any(test, windows))]
+#[path = "v1_disk.rs"]
+pub(crate) mod v1_disk;
