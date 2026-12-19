@@ -98,6 +98,8 @@ pub(crate) struct Shared {
     /// 最近一次按键请求已完整写出但没有拿到应答:已消费待核实,
     /// 禁止本地透传同一键(防重复输入),用下一轮 `Sync` 对齐文档。
     pub consumed_unverified: std::cell::Cell<bool>,
+    paired_keys: Cell<bool>,
+    key_sequence: Cell<u64>,
     /// 最近一次已知的 Server 会话实例代 / 焦点代(0 = 未知)。
     pub wire_incarnation: std::cell::Cell<u64>,
     pub wire_focus_epoch: std::cell::Cell<u64>,
@@ -583,6 +585,7 @@ pub(crate) type SharedClient = Rc<RefCell<Option<Client>>>;
 
 /// TestKeyDown 缓存、待 KeyDown 写文档的应答。
 struct Pending {
+    paired: Option<(u64, lueying_protocol::v1::Operation)>,
     context: ITfContext,
     reply: Reply,
     /// 产生这条应答的虚拟键;OnKeyDown 必须对得上才应用。
@@ -687,6 +690,8 @@ impl TextServiceState {
                 pending_acks: RefCell::new(AckQueue::default()),
                 seal: RefCell::new(PageSeal::default()),
                 ledger: RefCell::new(CommitLedger::new()),
+                paired_keys: Cell::new(false),
+                key_sequence: Cell::new(0),
                 consumed_unverified: std::cell::Cell::new(false),
                 wire_incarnation: std::cell::Cell::new(0),
                 wire_focus_epoch: std::cell::Cell::new(0),
@@ -785,6 +790,7 @@ impl TextServiceState {
             self.shared.seal.borrow_mut().observe(identity);
         }
         *self.pending.borrow_mut() = Some(Pending {
+            paired: None,
             context: context.clone(),
             reply,
             vk,
@@ -993,7 +999,10 @@ impl Drop for TextServiceState {
 /// 回调类别与预算。首个相关回调据此建立绝对截止。
 fn callback_budget(req: &Request) -> (CallbackKind, u64) {
     match req {
-        Request::Key { .. } | Request::ToggleFullwidth { .. } | Request::ToggleMode { .. } => {
+        Request::V1 { .. }
+        | Request::Key { .. }
+        | Request::ToggleFullwidth { .. }
+        | Request::ToggleMode { .. } => {
             (CallbackKind::Key, crate::writeback::KEY_CALLBACK_BUDGET_MS)
         }
         Request::Sync { .. } => (
@@ -1032,7 +1041,8 @@ pub(crate) fn request_with(client: &SharedClient, shared: &Shared, req: Request)
     // 只有真正由本键触发的请求才需要「已消费待核实」保护。
     let carries_key = matches!(
         &req,
-        Request::Key { .. }
+        Request::V1 { .. }
+            | Request::Key { .. }
             | Request::ToggleFullwidth { .. }
             | Request::ToggleMode { .. }
             | Request::SetMode { .. }
@@ -1042,31 +1052,35 @@ pub(crate) fn request_with(client: &SharedClient, shared: &Shared, req: Request)
     let ticket = shared.begin_callback(kind, budget);
     // Hello 的应答带全局中/英状态;先放开连接锁再写 compartment,
     // 因为 SetValue 可能同步回调 OnChange,回调里还要借同一个客户端。
-    let hello_chinese = {
-        let mut guard = client.borrow_mut();
-        if guard.is_none() {
-            // 管道打开很快;连不上就直通这一键。拉起进程的节流在 client 内部,
-            // 不能因为“刚试过”就让用户在接下来两秒里一直打不出中文。
-            if let Some(mut new_client) = Client::connect() {
-                let hello = new_client.round_trip(&Request::Hello {
-                    session: shared.session,
-                    host: host_app_name(),
-                });
-                // Hello 没回来就别把连接留下:管道里可能还躺着它的应答,
-                // 下一次请求会把旧帧当成自己的回复。
-                if hello.is_some() {
-                    *guard = Some(new_client);
-                    // 新连接:连接代递增,旧封页与旧序号一律作废。
-                    shared.note_new_connection();
+    let hello_chinese =
+        {
+            let mut guard = client.borrow_mut();
+            if guard.is_none() {
+                // 管道打开很快;连不上就直通这一键。拉起进程的节流在 client 内部,
+                // 不能因为“刚试过”就让用户在接下来两秒里一直打不出中文。
+                if let Some(mut new_client) = Client::connect() {
+                    let hello = new_client.round_trip(&Request::Hello {
+                        session: shared.session,
+                        host: host_app_name(),
+                    });
+                    // Hello 没回来就别把连接留下:管道里可能还躺着它的应答,
+                    // 下一次请求会把旧帧当成自己的回复。
+                    shared.paired_keys.set(hello.as_ref().is_some_and(|r| {
+                        r.publication_revision == lueying_protocol::v1::PAIRED_KEYS
+                    }));
+                    if hello.is_some() {
+                        *guard = Some(new_client);
+                        // 新连接:连接代递增,旧封页与旧序号一律作废。
+                        shared.note_new_connection();
+                    }
+                    hello.map(|reply| (reply.chinese, reply.fullwidth))
+                } else {
+                    None
                 }
-                hello.map(|reply| (reply.chinese, reply.fullwidth))
             } else {
                 None
             }
-        } else {
-            None
-        }
-    };
+        };
     if let Some((chinese, fullwidth)) = hello_chinese {
         shared.set_chinese(chinese);
         shared.set_fullwidth(fullwidth);
@@ -1079,6 +1093,22 @@ pub(crate) fn request_with(client: &SharedClient, shared: &Shared, req: Request)
     let remaining = ticket.remaining_ms(crate::client::now_ms()).max(1);
     let deadline = Instant::now() + Duration::from_millis(remaining);
     // 键/模式/焦点请求都在编辑锁之外;ACK 已由 R18I 后台泵独立发送。
+    // Only a successful Hello can enable paired events. Never retry an
+    // acceptance against a new Legacy connection.
+    let req = match req {
+        Request::V1 {
+            session,
+            op:
+                lueying_protocol::v1::Operation::Key {
+                    test: true, key, ..
+                },
+        } if !shared.paired_keys.get() => Request::Key { session, key },
+        Request::V1 {
+            op: lueying_protocol::v1::Operation::Key { test: false, .. },
+            ..
+        } if !shared.paired_keys.get() => return None,
+        other => other,
+    };
     match connection.request_until(&req, deadline) {
         crate::client::Outcome::Reply { seq, reply } => {
             shared.note_ticket(ticket, seq);

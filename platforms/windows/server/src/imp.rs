@@ -87,6 +87,7 @@ fn local_time() -> CivilTime {
 }
 
 pub(super) struct Session {
+    pub(super) v1: Option<Box<lueying_server::v1_switch::Service<'static>>>,
     /// 管道会话号;提交归属链据此区分会话。
     pub(super) session: u64,
     pub(super) engine: Engine,
@@ -289,6 +290,28 @@ pub(super) fn session_memory_policy(
 }
 
 impl Session {
+    fn composing(&self) -> bool {
+        if self.v1.is_some() {
+            !self.view.raw.is_empty()
+        } else {
+            self.engine.composition().is_some()
+        }
+    }
+    fn fence_v1(&mut self) {
+        if let Some(service) = &mut self.v1 {
+            service.fence();
+            self.ui_reply = None;
+            self.private = true;
+            self.context_epoch = self.context_epoch.saturating_add(1);
+            self.view = SessionView {
+                host: self.view.host.clone(),
+                chinese: self.view.chinese,
+                fullwidth: self.view.fullwidth,
+                ..Default::default()
+            };
+        }
+    }
+
     /// 本会话当前事实对应的候选票据(尚未提交)。
     pub(super) fn live_ticket(&self) -> ConnectionTicket {
         // 线上版本是能力上限之一:即使调用方把 grant 构造错了,旧协议也
@@ -423,6 +446,15 @@ impl Session {
     pub(super) fn sync_memory(&mut self) {
         let stamp = self.shared_memory.read_stamp();
         let generation_changed = stamp.visible_gen != self.memory_visible_gen;
+        if self.v1.is_some() {
+            if generation_changed {
+                self.fence_v1();
+                self.v1.as_mut().unwrap().delete_auto();
+            }
+            self.memory_visible_gen = stamp.visible_gen;
+            self.page_gen = Some(stamp.visible_gen);
+            return;
+        }
         if generation_changed {
             self.page_gen = None;
         }
@@ -443,6 +475,7 @@ impl Session {
 
     /// 焦点/隐私/会话结束时清理过期批次;返回丢弃的片段数。
     pub(super) fn clear_pending_batches(&mut self, reason: DiscardReason) -> usize {
+        self.fence_v1();
         let discarded = self.coordinator.clear(&mut self.engine, reason);
         self.flush_neural_revocations();
         discarded
@@ -518,7 +551,7 @@ impl Published {
             view: s.view.clone(),
             private: s.private,
             host_draws: s.host_draws,
-            composing: s.engine.composition().is_some(),
+            composing: s.composing(),
         }
     }
 
@@ -526,7 +559,7 @@ impl Published {
     fn matches(&self, s: &Session) -> bool {
         self.private == s.private
             && self.host_draws == s.host_draws
-            && self.composing == s.engine.composition().is_some()
+            && self.composing == s.composing()
             && self.view == s.view
     }
 }
@@ -1009,7 +1042,7 @@ impl SessionHandle {
             view,
             private: s.private,
             host_draws: s.host_draws,
-            composing: s.engine.composition().is_some(),
+            composing: s.composing(),
         });
         // 锁外预建应答:候选与页身份都来自同一个已物化基础页。
         let mut reply = Reply {
@@ -1224,6 +1257,7 @@ pub(super) struct ModeHud {
 }
 
 pub(super) struct State {
+    pub(super) v1: Option<lueying_server::v1_switch::Generation<'static>>,
     pub(super) dict: Arc<Dictionary>,
     pub(super) gram: Option<Arc<Gram>>,
     pub(super) sessions: Mutex<HashMap<u64, Arc<SessionHandle>>>,
@@ -1328,6 +1362,7 @@ pub(crate) fn visual_state() -> Arc<State> {
     let shared_memory =
         SharedMemoryService::spawn(Arc::clone(&memory_service), MEMORY_WORK_CAPACITY);
     Arc::new(State {
+        v1: None,
         dict: Arc::new(Dictionary::builtin()),
         dict_source: "builtin",
         gram: None,
@@ -1948,7 +1983,15 @@ pub(super) fn real_main() {
         app_config.ocr_backend == config::OcrBackend::Ppocr,
         private_recipients(&app_config.extensions),
     );
+    let v1 = lueying_server::v1_switch::Generation::configured();
+    if std::env::var_os("LUEYING_V1_RELEASE").is_some() {
+        match &v1 {
+            Some(g) => println!("V1 启用，模型 {}，个人资料仅会话内有效", g.model()),
+            None => println!("V1 发布代未通过准入，使用 Legacy"),
+        }
+    }
     let state = Arc::new(State {
+        v1,
         dict: Arc::new(dict),
         dict_source,
         gram,
@@ -2223,6 +2266,23 @@ pub(crate) fn apply_config(state: &State, mut cfg: AppConfig) -> TypingApplyRepo
     crate::ui::kick_toolbar();
     for (_, handle) in state.all_sessions() {
         let mut s = handle.lock();
+        if s.v1.is_some() {
+            s.fence_v1();
+            s.app_learning = if state
+                .config
+                .read()
+                .unwrap()
+                .app_override(&s.view.host)
+                .learning
+                == Some(false)
+            {
+                LearningMode::Disabled
+            } else {
+                LearningMode::Persistent
+            };
+            handle.publish(&s);
+            continue;
+        }
         s.begin_page_scope();
         if let Some(scheme) = &scheme {
             if let Some(memory) = &mut s.neural_memory {

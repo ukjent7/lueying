@@ -8,6 +8,10 @@ type Result<T> = std::result::Result<T, Stale>;
 pub enum Intent {
     Type(char),
     Backspace,
+    Move(usize),
+    Delete,
+    Literal,
+    Readings,
     Cancel,
     View(PageTicket),
     Scroll(PageTicket, usize),
@@ -84,6 +88,9 @@ impl Session {
     }
     pub fn stamp(&self) -> &InputStamp {
         &self.stamp
+    }
+    pub fn next_request(&self) -> Option<RequestId> {
+        self.request.0.checked_add(1).map(RequestId)
     }
     pub fn pending(&self) -> Option<&Batch> {
         self.pending.as_ref()
@@ -221,15 +228,43 @@ pub fn reduce(s: &Session, event: Event, grant: Grant) -> Result<Plan> {
             Effects::Write(Box::new(Batch::build(
                 &s.stamp,
                 token,
-                a,
+                Some(a),
                 out,
                 matches!(event.intent, Intent::SelectAndSpace(_)),
             )?))
+        }
+        Intent::Literal => {
+            if next.raw.is_empty() {
+                return Err(Stale);
+            }
+            let out = std::mem::take(&mut next.raw);
+            next.cursor = 0;
+            next.goal = Goal::Compose;
+            Effects::Write(Box::new(Batch::build(&s.stamp, token, None, out, false)?))
+        }
+        Intent::Readings => {
+            next.goal = Goal::Readings {
+                span: RawRange::new(&next.raw, 0, next.raw.len()).ok_or(Stale)?,
+                split: SplitConstraint::Any,
+                after: None,
+            };
+            Effects::Edit
         }
         Intent::Backspace if next.cursor == 0 => Effects::Passthrough,
         _ => {
             let mut raw = next.raw.to_string();
             match event.intent {
+                Intent::Move(i) => {
+                    if !raw.is_char_boundary(i) {
+                        return Err(Stale);
+                    }
+                    next.cursor = i;
+                }
+                Intent::Delete => {
+                    if next.cursor < raw.len() {
+                        raw.remove(next.cursor);
+                    }
+                }
                 Intent::Type(c) => {
                     raw.insert(next.cursor, c);
                     next.cursor += c.len_utf8()

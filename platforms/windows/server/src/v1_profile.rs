@@ -540,6 +540,14 @@ pub struct ProfileBridge {
 }
 
 impl ProfileBridge {
+    /// Fresh instance-local store. Never opens or imports the durable Legacy profile.
+    pub(crate) fn isolated_volatile(stamp: &InputStamp) -> Self {
+        let mut bridge = Self::new_legacy_active(stamp);
+        bridge.writer.set_state_kind(ProfileStateKind::Volatile);
+        bridge.owner = WriterOwner::V1Active;
+        bridge
+    }
+
     /// Create a new bridge while the legacy writer is still active.
     pub fn new_legacy_active(stamp: &InputStamp) -> Self {
         Self::with_scoring(stamp, ScoringParams::default())

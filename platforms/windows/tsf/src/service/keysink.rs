@@ -122,9 +122,21 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                         state.client.clone(),
                     );
                 }
-                let Some(reply) = state.request(Request::Key {
-                    session: state.shared.session,
+                let sequence = state.shared.key_sequence.get().checked_add(1).unwrap();
+                state.shared.key_sequence.set(sequence);
+                let mut op = lueying_protocol::v1::Operation::Key {
+                    test: true,
+                    sequence,
+                    vk: vk as u16,
+                    scan: scan as u16,
+                    modifiers: u16::from(keys::shift_down())
+                        | (u16::from(keys::command_mods()) << 1),
+                    repeat: lparam.0 as u16,
                     key,
+                };
+                let Some(reply) = state.request(Request::V1 {
+                    session: state.shared.session,
+                    op: op.clone(),
                 }) else {
                     // 请求已完整写出但应答丢失:服务端可能已消费这个键。
                     // 本地再打一遍会重复输入,所以吃掉它,由下一轮 Sync 对齐文档。
@@ -157,6 +169,15 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                 if !state.remember(context, reply, vk, false) {
                     return Ok(FALSE);
                 }
+                if state.shared.paired_keys.get() {
+                    if let lueying_protocol::v1::Operation::Key { test, .. } = &mut op {
+                        *test = false;
+                    }
+                    if let Some(pending) = state.pending.borrow_mut().as_mut() {
+                        pending.paired = Some((state.shared.connection_epoch.get(), op));
+                    }
+                    return Ok(true.into());
+                }
                 if let Some(pending) = state.pending.borrow().as_ref() {
                     state.adopt_mode(&pending.reply);
                 }
@@ -178,7 +199,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         })
     }
 
-    fn OnKeyDown(&self, pic: Ref<ITfContext>, wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
+    fn OnKeyDown(&self, pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
         self.state.call(|state| {
             match catch_unwind(AssertUnwindSafe(|| {
                 // 下一个请求发出前先清掉编辑会话攒下的写回证明。
@@ -207,6 +228,40 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                 if let Some(pending) = pending {
                     // 切全角只消费 Shift+Space,不改文档;组句中的内联文本保持原样。
                     if pending.consume_only {
+                        return Ok(true.into());
+                    }
+                    if let Some((connection, op)) = pending.paired {
+                        let lueying_protocol::v1::Operation::Key {
+                            scan,
+                            repeat,
+                            modifiers,
+                            ..
+                        } = &op
+                        else {
+                            return Ok(FALSE);
+                        };
+                        if pic
+                            .ok()
+                            .map_or(true, |c| c.as_raw() != pending.context.as_raw())
+                            || connection != state.shared.connection_epoch.get()
+                            || state.client.borrow().is_none()
+                            || *scan != ((lparam.0 >> 16) & 255) as u16
+                            || *repeat != lparam.0 as u16
+                            || *modifiers
+                                != (u16::from(keys::shift_down())
+                                    | (u16::from(keys::command_mods()) << 1))
+                        {
+                            return Ok(FALSE);
+                        }
+                        if let Some(reply) = state.request(Request::V1 {
+                            session: state.shared.session,
+                            op,
+                        }) {
+                            if reply.passthrough {
+                                return Ok(FALSE);
+                            }
+                            state.apply(&pending.context, &reply, Some(vk));
+                        }
                         return Ok(true.into());
                     }
                     // 同上:只记段数与字数,不记文字。

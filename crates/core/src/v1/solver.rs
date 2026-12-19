@@ -100,8 +100,8 @@ struct Tickets {
     map: HashMap<Cursor, Resume>,
 }
 pub struct CandidateEngine<'a, B> {
-    lex: Lexicon<'a>,
-    brain: B,
+    lex: std::sync::Arc<Lexicon<'a>>,
+    brain: std::sync::Arc<B>,
     opt: Settings,
     limits: Vec<Threshold>,
     cache: RefCell<Option<Cached>>,
@@ -173,10 +173,28 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         }
         let limits = brain.stat().calibration.thresholds();
         Self {
-            lex,
-            brain,
+            lex: lex.into(),
+            brain: brain.into(),
             opt,
             limits,
+            cache: Default::default(),
+            tickets: Default::default(),
+            #[cfg(test)]
+            scalar_check: Default::default(),
+            #[cfg(test)]
+            reused: Default::default(),
+        }
+    }
+    pub fn contract(&self) -> Contract {
+        self.brain.contract()
+    }
+    /// Share sorted immutable tables, never session caches or cursors.
+    pub fn fork(&self) -> Self {
+        Self {
+            lex: self.lex.clone(),
+            brain: self.brain.clone(),
+            opt: self.opt.clone(),
+            limits: self.brain.stat().calibration.thresholds(),
             cache: Default::default(),
             tickets: Default::default(),
             #[cfg(test)]
@@ -1553,9 +1571,9 @@ impl<B: Proposer> ReadingIndex for CandidateEngine<'_, B> {
 #[cfg(test)]
 impl<'a, B: Proposer> CandidateEngine<'a, B> {
     pub(super) fn restore(&mut self, aliases: Vec<Word>) {
-        self.lex.words.extend(aliases);
-        self.lex
-            .words
+        let lex = std::sync::Arc::get_mut(&mut self.lex).unwrap();
+        lex.words.extend(aliases);
+        lex.words
             .sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.3.cmp(&a.3)).then(a.1.cmp(&b.1)));
         self.clear()
     }

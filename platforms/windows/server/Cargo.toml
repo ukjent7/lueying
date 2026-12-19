@@ -10,6 +10,7 @@ name = "lueying-server"
 path = "src/main.rs"
 
 [dependencies]
+ed25519-dalek = "3.0.0"
 tempfile = "3.27.0"
 lueying-dict.workspace = true
 lueying-core.workspace = true
