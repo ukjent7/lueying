@@ -24,3 +24,20 @@ G0 在三键小表上逐条比对深搜与终点列求解的投影前动作、�
 从同代不可变字节构建 `channel::Lexicon::load` 和 `brain_stat::StatBrain::load`，用 `solver::CandidateEngine::new` 冻结信道配置和个人视图。全拼为 SchemeId(0)，双拼 1–4 按 mspy、sogou、xiaohe、ziranma 排列。辅码用反引号引入。调用 Solver 时传 None 全算，传可写 Frontier 开启引擎内单组合缓存。撤权或删除时立即 clear 并替换含个人视图的实例。原文单独取 literal_action。其他读音通过 ReadingIndex::enumerate 独立分页。
 
 统计档可装入分桶的 Good、Other、Junk 验证计数，按加一平滑估计概率。实验包未提供已验证桶，普通长项全部弃权。神经模块是有探针的实验骨架，随包没有训练权重。禁止据此宣布 G2/G3 或发布门通过。
+
+## 阶段 5 热候选器对拍
+
+在 WSL 中运行 `python3 tools/spec_v1_stage5.py`。仅复测延迟可运行
+`python3 tools/spec_v1_stage5.py g6 calibrated-latency`。检测到 PowerShell 和
+wslpath 时，脚本还会用 `LUEYING_NO_UIACCESS=1` 交叉编译
+`x86_64-pc-windows-gnu` 测试程序，复制到 Windows 临时目录并通过 WSL 互操作原生执行。
+报告写到 `/tmp/v1-stage5-smoke/stage5.json`，双平台验收应同时检查
+`linux` 和 `windows-gnu` 两组结果。
+
+A 使用空校准表，B 使用脚本生成的六桶 LYC1 压测表。每个任务清空组合缓存，任务内逐键增量输入。
+先在计时外回放 16 轮，每键将首屏长度与完整有序 Action 列表的 Rust Debug 表示取 SHA-256。
+每轮 639 个十六进制摘要以换行连接，末尾无换行，再与 74ccb077 同轨迹的摘要比对。
+Debug 格式或资产变更会触发差异，需要复核实际动作再更新基线。
+计时使用独立进程，预热一轮，再按 ABBA 每段八轮采样。每模式合并 10,224 个原始样本取分位数，
+CPU 按进程时间差除以键数，驻留取两段结束时 RSS 或 Windows WorkingSetSize 的较大值。
+这里只覆盖统计档热候选器，合成表不能证明线上质量，也不能替代 MSVC 实机发行门。
