@@ -246,7 +246,9 @@ impl Disk {
         }
         #[cfg(test)]
         let body = if fault == TestFault::TruncatedBodyWrite {
-            let cut = (sealed.len() / 2).max(1).min(sealed.len().saturating_sub(1));
+            let cut = (sealed.len() / 2)
+                .max(1)
+                .min(sealed.len().saturating_sub(1));
             let _ = std::fs::write(self.store.dir.join(h.slot().file_name()), &sealed[..cut]);
             return Err(StoreError::Io);
         } else {
@@ -378,7 +380,8 @@ mod tests {
         session_id: u64,
         now: u64,
     ) -> lueying_core::v1::profile::ConfirmContext {
-        let mut ctx = lueying_core::v1::profile::ConfirmContext::explicit_word(key, session_id, now);
+        let mut ctx =
+            lueying_core::v1::profile::ConfirmContext::explicit_word(key, session_id, now);
         ctx.kind = lueying_core::v1::profile::AutoFactKind::English;
         ctx.is_enter_english = true;
         ctx
@@ -496,7 +499,9 @@ mod tests {
 
     fn run_g5_fault_matrix(rounds: usize, seed: u64, use_native_windows_dpapi: bool) {
         use crate::v1_profile::{BridgeError, ProfileBridge};
-        use lueying_core::v1::profile::{PrivacyState, ProfileError, ProfileScope, ProfileView, ScopeId};
+        use lueying_core::v1::profile::{
+            PrivacyState, ProfileError, ProfileScope, ProfileView, ScopeId,
+        };
         use lueying_core::v1::{Dispatcher, Session};
         use lueying_ranking::LearnPolicy;
         use std::collections::{BTreeMap, BTreeSet};
@@ -524,7 +529,8 @@ mod tests {
         ];
 
         let mut epoch = 1u64;
-        let mut bridge = ProfileBridge::new_legacy_active(&g5_stamp("ni", ProfileScope::Global, epoch, 0));
+        let mut bridge =
+            ProfileBridge::new_legacy_active(&g5_stamp("ni", ProfileScope::Global, epoch, 0));
         bridge.migrate_from_trusted("", &empty_load, 1000).unwrap();
         bridge.stop_legacy_writer().unwrap();
         bridge.activate_v1_writer().unwrap();
@@ -550,32 +556,42 @@ mod tests {
 
         let initial_word = "LueyingInitWord";
         let init_scope = ProfileScope::Domain(ScopeId(101));
-        let mut init_stamp = g5_stamp("lueyinginitword", init_scope, epoch, bridge.durable_deletion_watermark().0);
+        let mut init_stamp = g5_stamp(
+            "lueyinginitword",
+            init_scope,
+            epoch,
+            bridge.durable_deletion_watermark().0,
+        );
         bridge.rebind_session_gate(&init_stamp).unwrap();
         let mut init_sess = Session::new(init_stamp.clone()).unwrap();
-        let init_batch = g5_verified_batch(&mut init_sess, &mut dispatcher, "lueyinginitword", initial_word, LearnPolicy::EnglishExplicit);
+        let init_batch = g5_verified_batch(
+            &mut init_sess,
+            &mut dispatcher,
+            "lueyinginitword",
+            initial_word,
+            LearnPolicy::EnglishExplicit,
+        );
         bridge
             .apply_confirmed(init_batch, g5_english_ctx("lueyinginitword", 1, 1001))
             .unwrap();
         live_words.insert((init_scope, "lueyinginitword".into()), initial_word.into());
         let mut last_committed_backup = bridge.export_backup();
-        let ack0 = disk.save(&last_committed_backup, false, || Some(())).unwrap();
+        let ack0 = disk
+            .save(&last_committed_backup, false, || Some(()))
+            .unwrap();
         if !ack0.is_process_crash_safe() {
             false_durable_acks += 1;
         }
         let mut last_good_head = std::fs::read(db_path.join(HEAD)).unwrap();
         let mut last_good_floor = std::fs::read(db_path.join(FLOOR)).unwrap();
         let mut last_good_slot = disk.head.slot();
-        let mut last_good_slot_bytes = std::fs::read(db_path.join(last_good_slot.file_name())).unwrap();
+        let mut last_good_slot_bytes =
+            std::fs::read(db_path.join(last_good_slot.file_name())).unwrap();
         let mut active_sentinels: Vec<String> = vec![initial_word.to_string()];
 
         for round in 0..rounds {
             // Ensure all 8 classes are exercised deterministically and evenly.
-            let class = if round < 8 {
-                round
-            } else {
-                rng.pick(8)
-            };
+            let class = if round < 8 { round } else { rng.pick(8) };
             class_counts[class] += 1;
             let now = 2000 + round as u64;
             let tag = g5_tag(round);
@@ -590,7 +606,13 @@ mod tests {
                     init_stamp = g5_stamp(&token_key, scope, epoch, wm);
                     bridge.rebind_session_gate(&init_stamp).unwrap();
                     let mut sess = Session::new(init_stamp.clone()).unwrap();
-                    let batch = g5_verified_batch(&mut sess, &mut dispatcher, &token_key, &token_text, LearnPolicy::EnglishExplicit);
+                    let batch = g5_verified_batch(
+                        &mut sess,
+                        &mut dispatcher,
+                        &token_key,
+                        &token_text,
+                        LearnPolicy::EnglishExplicit,
+                    );
                     bridge
                         .apply_confirmed(batch, g5_english_ctx(&token_key, (round as u64) + 2, now))
                         .unwrap();
@@ -606,7 +628,8 @@ mod tests {
                             last_good_head = std::fs::read(db_path.join(HEAD)).unwrap();
                             last_good_floor = std::fs::read(db_path.join(FLOOR)).unwrap();
                             last_good_slot = disk.head.slot();
-                            last_good_slot_bytes = std::fs::read(db_path.join(last_good_slot.file_name())).unwrap();
+                            last_good_slot_bytes =
+                                std::fs::read(db_path.join(last_good_slot.file_name())).unwrap();
                         }
                         Err(_) => failed_rounds += 1,
                     }
@@ -645,14 +668,18 @@ mod tests {
                             last_good_head = std::fs::read(db_path.join(HEAD)).unwrap();
                             last_good_floor = std::fs::read(db_path.join(FLOOR)).unwrap();
                             last_good_slot = reopened.head.slot();
-                            last_good_slot_bytes = std::fs::read(db_path.join(last_good_slot.file_name())).unwrap();
+                            last_good_slot_bytes =
+                                std::fs::read(db_path.join(last_good_slot.file_name())).unwrap();
                             disk = reopened;
                         }
                         Err(_) => {
                             failed_rounds += 1;
                             let _ = std::fs::write(db_path.join(HEAD), &last_good_head);
                             let _ = std::fs::write(db_path.join(FLOOR), &last_good_floor);
-                            let _ = std::fs::write(db_path.join(last_good_slot.file_name()), &last_good_slot_bytes);
+                            let _ = std::fs::write(
+                                db_path.join(last_good_slot.file_name()),
+                                &last_good_slot_bytes,
+                            );
                             disk = Disk::open(make_store()).unwrap().0;
                         }
                     }
@@ -706,7 +733,8 @@ mod tests {
                         std::fs::write(db_path.join(HEAD), &old_head).unwrap();
                         if let Some((old_slot, old_bytes)) = stale_slots.last() {
                             if *old_slot != last_good_slot {
-                                let _ = std::fs::write(db_path.join(old_slot.file_name()), old_bytes);
+                                let _ =
+                                    std::fs::write(db_path.join(old_slot.file_name()), old_bytes);
                             }
                         }
                         if Disk::open(make_store()).is_ok() {
@@ -714,7 +742,8 @@ mod tests {
                             failed_rounds += 1;
                         }
                         // Clean up restored stale slot and restore legitimate head.
-                        let _ = std::fs::remove_file(db_path.join(last_good_slot.other().file_name()));
+                        let _ =
+                            std::fs::remove_file(db_path.join(last_good_slot.other().file_name()));
                         std::fs::write(db_path.join(HEAD), &last_good_head).unwrap();
                         let (reopened, loaded) = Disk::open(make_store()).unwrap();
                         if loaded.as_ref() != Some(&last_committed_backup) {
@@ -759,8 +788,13 @@ mod tests {
                         // Recover from last_good_* snapshot for subsequent rounds.
                         std::fs::write(db_path.join(HEAD), &last_good_head).unwrap();
                         std::fs::write(db_path.join(FLOOR), &last_good_floor).unwrap();
-                        std::fs::write(db_path.join(last_good_slot.file_name()), &last_good_slot_bytes).unwrap();
-                        let _ = std::fs::remove_file(db_path.join(last_good_slot.other().file_name()));
+                        std::fs::write(
+                            db_path.join(last_good_slot.file_name()),
+                            &last_good_slot_bytes,
+                        )
+                        .unwrap();
+                        let _ =
+                            std::fs::remove_file(db_path.join(last_good_slot.other().file_name()));
                         disk = Disk::open(make_store()).unwrap().0;
                     } else {
                         // Non-purge power loss leaves uncommitted slot on disk; reopen MUST recover prior committed generation.
@@ -772,7 +806,9 @@ mod tests {
                                 last_good_head = std::fs::read(db_path.join(HEAD)).unwrap();
                                 last_good_floor = std::fs::read(db_path.join(FLOOR)).unwrap();
                                 last_good_slot = reopened.head.slot();
-                                last_good_slot_bytes = std::fs::read(db_path.join(last_good_slot.file_name())).unwrap();
+                                last_good_slot_bytes =
+                                    std::fs::read(db_path.join(last_good_slot.file_name()))
+                                        .unwrap();
                                 disk = reopened;
                             }
                             Err(_) => {
@@ -799,9 +835,18 @@ mod tests {
                     no_learn.grant.learn = false;
                     bridge.rebind_session_gate(&no_learn).unwrap();
                     let mut bad_sess = Session::new(no_learn).unwrap();
-                    let bad_batch = g5_verified_batch(&mut bad_sess, &mut dispatcher, &secret_key, &secret_word, LearnPolicy::EnglishExplicit);
+                    let bad_batch = g5_verified_batch(
+                        &mut bad_sess,
+                        &mut dispatcher,
+                        &secret_key,
+                        &secret_word,
+                        LearnPolicy::EnglishExplicit,
+                    );
                     if bridge
-                        .apply_confirmed(bad_batch, g5_english_ctx(&secret_key, (round as u64) + 50, now))
+                        .apply_confirmed(
+                            bad_batch,
+                            g5_english_ctx(&secret_key, (round as u64) + 50, now),
+                        )
                         .is_ok()
                     {
                         cross_domain_leaks += 1;
@@ -811,15 +856,30 @@ mod tests {
                     let auth_stamp = g5_stamp(&secret_key, target_dom, epoch, wm);
                     bridge.rebind_session_gate(&auth_stamp).unwrap();
                     let mut ok_sess = Session::new(auth_stamp).unwrap();
-                    let ok_batch = g5_verified_batch(&mut ok_sess, &mut dispatcher, &secret_key, &secret_word, LearnPolicy::EnglishExplicit);
+                    let ok_batch = g5_verified_batch(
+                        &mut ok_sess,
+                        &mut dispatcher,
+                        &secret_key,
+                        &secret_word,
+                        LearnPolicy::EnglishExplicit,
+                    );
                     bridge
-                        .apply_confirmed(ok_batch, g5_english_ctx(&secret_key, (round as u64) + 51, now))
+                        .apply_confirmed(
+                            ok_batch,
+                            g5_english_ctx(&secret_key, (round as u64) + 51, now),
+                        )
                         .unwrap();
 
-                    let other_snap = bridge.project(other_dom, g5_grant(epoch), PrivacyState::Normal);
-                    let global_snap = bridge.project(ProfileScope::Global, g5_grant(epoch), PrivacyState::Normal);
-                    if !other_snap.lookup_folded_latin(&secret_key, now, 5).is_empty()
-                        || !global_snap.lookup_folded_latin(&secret_key, now, 5).is_empty()
+                    let other_snap =
+                        bridge.project(other_dom, g5_grant(epoch), PrivacyState::Normal);
+                    let global_snap =
+                        bridge.project(ProfileScope::Global, g5_grant(epoch), PrivacyState::Normal);
+                    if !other_snap
+                        .lookup_folded_latin(&secret_key, now, 5)
+                        .is_empty()
+                        || !global_snap
+                            .lookup_folded_latin(&secret_key, now, 5)
+                            .is_empty()
                     {
                         cross_domain_leaks += 1;
                     }
@@ -846,11 +906,20 @@ mod tests {
 
                 // 6: Revocation barrier (concurrent valid()==None + permission epoch bump).
                 6 => {
-                    let old_snap = bridge.project(ProfileScope::Global, g5_grant(epoch), PrivacyState::Normal);
+                    let old_snap =
+                        bridge.project(ProfileScope::Global, g5_grant(epoch), PrivacyState::Normal);
                     let stale_epoch = epoch;
                     let wm = bridge.durable_deletion_watermark().0;
-                    let mut stale_sess = Session::new(g5_stamp("stalew", ProfileScope::Global, stale_epoch, wm)).unwrap();
-                    let stale_batch = g5_verified_batch(&mut stale_sess, &mut dispatcher, "stalew", "StaleW", LearnPolicy::EnglishExplicit);
+                    let mut stale_sess =
+                        Session::new(g5_stamp("stalew", ProfileScope::Global, stale_epoch, wm))
+                            .unwrap();
+                    let stale_batch = g5_verified_batch(
+                        &mut stale_sess,
+                        &mut dispatcher,
+                        "stalew",
+                        "StaleW",
+                        LearnPolicy::EnglishExplicit,
+                    );
 
                     epoch += 1;
                     let mut revoked = g5_grant(epoch);
@@ -865,7 +934,10 @@ mod tests {
                         cross_domain_leaks += 1;
                     }
                     if !matches!(
-                        bridge.apply_confirmed(stale_batch, g5_english_ctx("stalew", round as u64, now)),
+                        bridge.apply_confirmed(
+                            stale_batch,
+                            g5_english_ctx("stalew", round as u64, now)
+                        ),
                         Err(BridgeError::Profile(ProfileError::StalePermissionEpoch))
                     ) {
                         cross_domain_leaks += 1;
@@ -892,7 +964,13 @@ mod tests {
                     let st = g5_stamp(&del_key, del_scope, epoch, wm);
                     bridge.rebind_session_gate(&st).unwrap();
                     let mut sess = Session::new(st).unwrap();
-                    let batch = g5_verified_batch(&mut sess, &mut dispatcher, &del_key, &del_word, LearnPolicy::EnglishExplicit);
+                    let batch = g5_verified_batch(
+                        &mut sess,
+                        &mut dispatcher,
+                        &del_key,
+                        &del_word,
+                        LearnPolicy::EnglishExplicit,
+                    );
                     bridge
                         .apply_confirmed(batch, g5_english_ctx(&del_key, (round as u64) + 99, now))
                         .unwrap();
@@ -930,7 +1008,8 @@ mod tests {
                     last_good_head = std::fs::read(db_path.join(HEAD)).unwrap();
                     last_good_floor = std::fs::read(db_path.join(FLOOR)).unwrap();
                     last_good_slot = disk.head.slot();
-                    last_good_slot_bytes = std::fs::read(db_path.join(last_good_slot.file_name())).unwrap();
+                    last_good_slot_bytes =
+                        std::fs::read(db_path.join(last_good_slot.file_name())).unwrap();
 
                     // Old slot must be durably removed after purge.
                     if db_path.join(last_good_slot.other().file_name()).exists() {
@@ -955,20 +1034,30 @@ mod tests {
                     std::fs::write(db_path.join(HEAD), &last_good_head).unwrap();
                     let (reopened, loaded) = Disk::open(make_store()).unwrap();
                     let loaded = loaded.unwrap();
-                    if loaded.auto_facts.iter().any(|f| f.canonical_text == del_word) {
+                    if loaded
+                        .auto_facts
+                        .iter()
+                        .any(|f| f.canonical_text == del_word)
+                    {
                         resurrections += 1;
                     }
                     let _ = std::fs::remove_file(db_path.join(pre_slot.file_name()));
                     disk = reopened;
 
                     // Attack 2: Restore pre-delete Backup into ProfileBridge without tombstones -> rejected.
-                    if bridge.restore_from_backup(&pre_del_backup, None, now + 1).is_ok() {
+                    if bridge
+                        .restore_from_backup(&pre_del_backup, None, now + 1)
+                        .is_ok()
+                    {
                         resurrections += 1;
                     }
                     // Attack 3: Restore with durable tombstones -> 0 deleted words resurrected!
                     let tombs = bridge.writer().tombstones().clone();
-                    let _ = bridge.restore_from_backup(&pre_del_backup, Some(&tombs), now + 2).unwrap();
-                    let snap_after = bridge.project(del_scope, g5_grant(epoch), PrivacyState::Normal);
+                    let _ = bridge
+                        .restore_from_backup(&pre_del_backup, Some(&tombs), now + 2)
+                        .unwrap();
+                    let snap_after =
+                        bridge.project(del_scope, g5_grant(epoch), PrivacyState::Normal);
                     if snap_after
                         .lookup_folded_latin(&del_key, now + 2, 10)
                         .iter()
@@ -998,11 +1087,26 @@ mod tests {
             }
         }
 
-        assert_eq!(resurrections, 0, "G5 hard invariant violated: resurrections={resurrections}");
-        assert_eq!(cross_domain_leaks, 0, "G5 hard invariant violated: cross_domain={cross_domain_leaks}");
-        assert_eq!(plaintext_degradations, 0, "G5 hard invariant violated: plaintext={plaintext_degradations}");
-        assert_eq!(false_durable_acks, 0, "G5 hard invariant violated: false_durable_ack={false_durable_acks}");
-        assert_eq!(failed_rounds, 0, "G5 hard invariant violated: failed_rounds={failed_rounds}");
+        assert_eq!(
+            resurrections, 0,
+            "G5 hard invariant violated: resurrections={resurrections}"
+        );
+        assert_eq!(
+            cross_domain_leaks, 0,
+            "G5 hard invariant violated: cross_domain={cross_domain_leaks}"
+        );
+        assert_eq!(
+            plaintext_degradations, 0,
+            "G5 hard invariant violated: plaintext={plaintext_degradations}"
+        );
+        assert_eq!(
+            false_durable_acks, 0,
+            "G5 hard invariant violated: false_durable_ack={false_durable_acks}"
+        );
+        assert_eq!(
+            failed_rounds, 0,
+            "G5 hard invariant violated: failed_rounds={failed_rounds}"
+        );
 
         if !use_native_windows_dpapi {
             println!("METRIC g5_seed {seed}");
@@ -1037,7 +1141,9 @@ mod tests {
     #[test]
     fn v1_rollback_drill_profile_to_legacy() {
         use crate::v1_profile::{EXPLICIT_TSV_HEADER, EngineMode, ProfileBridge, WriterOwner};
-        use lueying_core::v1::profile::{PrivacyState, ProfileError, ProfileScope, ProfileView, ScopeId};
+        use lueying_core::v1::profile::{
+            PrivacyState, ProfileError, ProfileScope, ProfileView, ScopeId,
+        };
         use lueying_core::v1::{Dispatcher, Epoch, Session};
         use lueying_memory::consolidate::{Consolidator, MemoryFact, StableEvent};
         use lueying_memory::event::{CommitId as MemCommitId, MemoryScope};
@@ -1059,13 +1165,14 @@ mod tests {
         #[cfg(windows)]
         let mut legacy_store = MemoryStore::new(&legacy_mem_dir);
         #[cfg(not(windows))]
-        let mut legacy_store = MemoryStore::with_protector(
-            &legacy_mem_dir,
-            Box::new(test_support::envelope(19)),
-        );
+        let mut legacy_store =
+            MemoryStore::with_protector(&legacy_mem_dir, Box::new(test_support::envelope(19)));
         let mut consolidator = Consolidator::new();
         consolidator.enqueue_stable(StableEvent::new(
-            MemCommitId { instance: 1, counter: 1 },
+            MemCommitId {
+                instance: 1,
+                counter: 1,
+            },
             1,
             MemoryScope::Global,
             1000,
@@ -1075,7 +1182,9 @@ mod tests {
             }],
         ));
         consolidator.step(16);
-        legacy_store.save_at(&consolidator.export_state(), 1).unwrap();
+        legacy_store
+            .save_at(&consolidator.export_state(), 1)
+            .unwrap();
 
         let hash_tree = |base: &Path| -> Vec<(String, [u8; 32])> {
             let mut out = Vec::new();
@@ -1098,8 +1207,11 @@ mod tests {
 
         // 2. Migrate into V1 ProfileBridge and persist to isolated profile-v1 Disk.
         let epoch = 1u64;
-        let mut bridge = ProfileBridge::new_legacy_active(&g5_stamp("ni", ProfileScope::Global, epoch, 0));
-        let mig = bridge.migrate_from_paths(&legacy_tsv, &legacy_store, 2000).unwrap();
+        let mut bridge =
+            ProfileBridge::new_legacy_active(&g5_stamp("ni", ProfileScope::Global, epoch, 0));
+        let mig = bridge
+            .migrate_from_paths(&legacy_tsv, &legacy_store, 2000)
+            .unwrap();
         assert_eq!(mig.manual_migrated, 1);
         bridge.stop_legacy_writer().unwrap();
         bridge.activate_v1_writer().unwrap();
@@ -1118,16 +1230,31 @@ mod tests {
         let secret = "RollbackVaultWord";
         let secret_key = "rollbackvaultword";
         let dom = ProfileScope::Domain(ScopeId(55));
-        let st = g5_stamp(secret_key, dom, epoch, bridge.durable_deletion_watermark().0);
+        let st = g5_stamp(
+            secret_key,
+            dom,
+            epoch,
+            bridge.durable_deletion_watermark().0,
+        );
         bridge.rebind_session_gate(&st).unwrap();
         let mut sess = Session::new(st).unwrap();
-        let batch = g5_verified_batch(&mut sess, &mut dispatcher, secret_key, secret, LearnPolicy::EnglishExplicit);
+        let batch = g5_verified_batch(
+            &mut sess,
+            &mut dispatcher,
+            secret_key,
+            secret,
+            LearnPolicy::EnglishExplicit,
+        );
         bridge
             .apply_confirmed(batch, g5_english_ctx(secret_key, 10, 2005))
             .unwrap();
 
         let pre_del_backup = bridge.export_backup();
-        assert!(disk.save(&pre_del_backup, false, || Some(())).unwrap().is_process_crash_safe());
+        assert!(
+            disk.save(&pre_del_backup, false, || Some(()))
+                .unwrap()
+                .is_process_crash_safe()
+        );
         let pre_head = std::fs::read(v1_dir.join(HEAD)).unwrap();
         let pre_slot = disk.head.slot();
         let pre_slot_bytes = std::fs::read(v1_dir.join(pre_slot.file_name())).unwrap();
@@ -1139,11 +1266,18 @@ mod tests {
         let watermark = del2.deletion_watermark;
         assert!(watermark.0 >= 3);
         let post_del_backup = bridge.export_backup();
-        assert!(disk.save(&post_del_backup, true, || Some(())).unwrap().is_process_crash_safe());
+        assert!(
+            disk.save(&post_del_backup, true, || Some(()))
+                .unwrap()
+                .is_process_crash_safe()
+        );
         let post_head = std::fs::read(v1_dir.join(HEAD)).unwrap();
         assert!(!v1_dir.join(pre_slot.file_name()).exists());
         drop(disk);
-        println!("DRILL_ASSERT profile_watermark_advanced pass watermark={}", watermark.0);
+        println!(
+            "DRILL_ASSERT profile_watermark_advanced pass watermark={}",
+            watermark.0
+        );
 
         // 4. Roll back candidate engine to Legacy mode (legacy does NOT honor V1 deletion watermark).
         let rb = bridge.rollback_candidate_engine(false);
@@ -1155,12 +1289,18 @@ mod tests {
         let snap = bridge.project(dom, g5_grant(epoch), PrivacyState::Normal);
         assert!(snap.is_empty());
         assert_eq!(bridge.storage_probes(), probes_before);
-        println!("DRILL_ASSERT legacy_rollback_preserves_watermark pass watermark={}", rb.preserved_deletion_watermark.0);
+        println!(
+            "DRILL_ASSERT legacy_rollback_preserves_watermark pass watermark={}",
+            rb.preserved_deletion_watermark.0
+        );
 
         // 5. Verify legacy directory is 100% untouched (zero cross-write).
         let legacy_after = hash_tree(&legacy_dir);
         assert_eq!(legacy_before, legacy_after);
-        println!("DRILL_ASSERT legacy_dir_isolated_zero_crosswrite pass files={}", legacy_after.len());
+        println!(
+            "DRILL_ASSERT legacy_dir_isolated_zero_crosswrite pass files={}",
+            legacy_after.len()
+        );
 
         // 6. Verify old backup slot + old v1.head restoration fails closed with 0 resurrections.
         std::fs::write(v1_dir.join(pre_slot.file_name()), &pre_slot_bytes).unwrap();
@@ -1173,12 +1313,22 @@ mod tests {
         assert!(loaded.auto_facts.is_empty());
         assert_eq!(
             bridge.restore_from_backup(&pre_del_backup, None, 3000),
-            Err(crate::v1_profile::BridgeError::Profile(ProfileError::StaleDeletionWatermark))
+            Err(crate::v1_profile::BridgeError::Profile(
+                ProfileError::StaleDeletionWatermark
+            ))
         );
         let tombs = bridge.writer().tombstones().clone();
-        assert_eq!(bridge.restore_from_backup(&pre_del_backup, Some(&tombs), 3001).unwrap(), 0);
+        assert_eq!(
+            bridge
+                .restore_from_backup(&pre_del_backup, Some(&tombs), 3001)
+                .unwrap(),
+            0
+        );
         assert!(!dir_contains_plaintext(&v1_dir, &[secret.as_bytes()]));
-        println!("DRILL_ASSERT deleted_slots_zero_resurrection pass watermark={}", loaded.deletion_watermark.0);
+        println!(
+            "DRILL_ASSERT deleted_slots_zero_resurrection pass watermark={}",
+            loaded.deletion_watermark.0
+        );
         assert_eq!(loaded.deletion_watermark, Epoch(watermark.0));
     }
 }

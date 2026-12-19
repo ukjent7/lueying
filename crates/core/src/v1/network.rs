@@ -521,6 +521,17 @@ impl<'a> Network<'a> {
         let tok_emb_s = take_arr(&mut f_raw, "tok_emb.w.s")?.into_boxed_slice();
         let cand_emb_q = q_raw.remove("cand_emb.w")?;
         let cand_emb_s = take_arr(&mut f_raw, "cand_emb.w.s")?.into_boxed_slice();
+        // The current Rust kernel is one explicit tensor profile.  Reject a
+        // mismatched graph before any fixed-array conversion or slicing so a
+        // wider experimental model fails closed instead of panicking or being
+        // silently interpreted with the wrong layout.
+        if tok_emb_q.len() != 8128 * 96
+            || tok_emb_s.len() != 8128
+            || cand_emb_q.len() != 8128 * 96
+            || cand_emb_s.len() != 8128
+        {
+            return None;
+        }
 
         let ctx_type_flat =
             take_dequant(&mut q_raw, &mut f_raw, "ctx_type_emb.w", "ctx_type_emb.w.s")?;
@@ -536,6 +547,9 @@ impl<'a> Network<'a> {
         let ctx_proj_q = q_raw.remove("ctx_proj.w")?;
         let ctx_proj_s: [f32; 96] = take_arr(&mut f_raw, "ctx_proj.w.s")?.try_into().ok()?;
         let ctx_proj_b: [f32; 96] = take_arr(&mut f_raw, "ctx_proj.b")?.try_into().ok()?;
+        if ctx_proj_q.len() != 96 * 96 || ctx_proj_s.len() != 96 {
+            return None;
+        }
 
         // Build fused conv1 + skip LUT directly from int8 tensors (no intermediate f32 matrices).
         let key_emb_q = q_raw.remove("key_emb.w")?;

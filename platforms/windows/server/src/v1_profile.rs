@@ -21,9 +21,9 @@ use std::path::Path;
 use lueying_core::v1::profile::{
     AutoFact, AutoFactKind, ConfirmContext, DeletionReceipt, DeletionTombstones,
     DurableProfileBackup, FactId, LanguageTag, MAX_PHRASE_VISIBLE_CHARS, ManualKind, ManualRecord,
-    PrivacyState, ProfileError, ProfileScope, ProfileSnapshot, ProfileStateKind,
-    ProfileWriter, RevocationReceipt, RevokeReport, ScopeId, ScoringParams, SourceOrigin,
-    fold_latin_key, looks_like_internal_token_id, normalize_reading_key, validate_canonical_text,
+    PrivacyState, ProfileError, ProfileScope, ProfileSnapshot, ProfileStateKind, ProfileWriter,
+    RevocationReceipt, RevokeReport, ScopeId, ScoringParams, SourceOrigin, fold_latin_key,
+    looks_like_internal_token_id, normalize_reading_key, validate_canonical_text,
 };
 use lueying_core::v1::{AppliedBatch, CommitId, Epoch, Grant, InputStamp, Revision, visible};
 use lueying_memory::consolidate::{ConsolidatorState, FactKey, MemoryFact, is_sensitive};
@@ -312,12 +312,13 @@ pub fn parse_explicit_manual_tsv(text: &str) -> Result<ParsedManualStore, Bridge
                         detail: "malformed d manual demote record",
                     });
                 }
-                let strength = cols[3].parse::<u16>().map_err(|_| {
-                    BridgeError::CorruptManualStore {
-                        line: line_no,
-                        detail: "invalid d demote strength",
-                    }
-                })?;
+                let strength =
+                    cols[3]
+                        .parse::<u16>()
+                        .map_err(|_| BridgeError::CorruptManualStore {
+                            line: line_no,
+                            detail: "invalid d demote strength",
+                        })?;
                 let key = normalize_reading_key(cols[1])
                     .or_else(|_| fold_latin_key(cols[1]))
                     .map_err(|_| BridgeError::CorruptManualStore {
@@ -426,8 +427,7 @@ pub fn translate_legacy_tombstones(
         for (word, &wm) in words {
             let eff = wm.max(1);
             max_watermark = max_watermark.max(eff);
-            out.deleted_words
-                .insert((pscope, word.clone()), Epoch(eff));
+            out.deleted_words.insert((pscope, word.clone()), Epoch(eff));
         }
     }
     for (&scope, &wm) in state.tombstones.deleted_scopes() {
@@ -706,10 +706,7 @@ impl ProfileBridge {
                     auto_tombstoned_skipped += 1;
                     continue;
                 }
-                let source_hash = event
-                    .commit
-                    .instance
-                    .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                let source_hash = event.commit.instance.wrapping_mul(0x9e37_79b9_7f4a_7c15)
                     ^ event.commit.counter.wrapping_mul(31)
                     ^ (fact_idx as u64);
                 let legacy_kind = fact_kind_name(fact);
@@ -727,7 +724,9 @@ impl ProfileBridge {
                             existing.folded_time_secs =
                                 existing.folded_time_secs.max(translated.folded_time_secs);
                             existing.count = existing.count.saturating_add(1);
-                            existing.sessions.extend(translated.sessions.iter().copied());
+                            existing
+                                .sessions
+                                .extend(translated.sessions.iter().copied());
                             existing
                                 .folded_sessions
                                 .extend(translated.folded_sessions.iter().copied());
@@ -854,38 +853,29 @@ impl ProfileBridge {
         canonical_text: &str,
     ) -> Result<DeletionReceipt, BridgeError> {
         let receipt = self.writer.delete_word(scope, canonical_text)?;
-        self.durable_watermark = Epoch(
-            self.durable_watermark
-                .0
-                .max(receipt.deletion_watermark.0),
-        );
+        self.durable_watermark = Epoch(self.durable_watermark.0.max(receipt.deletion_watermark.0));
         Ok(receipt)
     }
 
     /// Delete all automatic facts in a scope and advance durable deletion watermark.
     pub fn delete_scope(&mut self, scope: ProfileScope) -> Result<DeletionReceipt, BridgeError> {
         let receipt = self.writer.delete_scope(scope)?;
-        self.durable_watermark = Epoch(
-            self.durable_watermark
-                .0
-                .max(receipt.deletion_watermark.0),
-        );
+        self.durable_watermark = Epoch(self.durable_watermark.0.max(receipt.deletion_watermark.0));
         Ok(receipt)
     }
 
     /// Delete all automatic facts and advance durable deletion watermark.
     pub fn delete_all_auto(&mut self) -> Result<DeletionReceipt, BridgeError> {
         let receipt = self.writer.delete_all_auto()?;
-        self.durable_watermark = Epoch(
-            self.durable_watermark
-                .0
-                .max(receipt.deletion_watermark.0),
-        );
+        self.durable_watermark = Epoch(self.durable_watermark.0.max(receipt.deletion_watermark.0));
         Ok(receipt)
     }
 
     /// Advance the permission revocation barrier.
-    pub fn revoke_permission(&mut self, new_grant: Grant) -> Result<RevocationReceipt, BridgeError> {
+    pub fn revoke_permission(
+        &mut self,
+        new_grant: Grant,
+    ) -> Result<RevocationReceipt, BridgeError> {
         Ok(self.writer.revoke_permission(new_grant)?)
     }
 
@@ -894,7 +884,10 @@ impl ProfileBridge {
     ///
     /// If `legacy_recognizes_watermark` is `false`, personal profile exposure is disabled
     /// while keeping the V1 personal service & deletion watermark intact.
-    pub fn rollback_candidate_engine(&mut self, legacy_recognizes_watermark: bool) -> RollbackReceipt {
+    pub fn rollback_candidate_engine(
+        &mut self,
+        legacy_recognizes_watermark: bool,
+    ) -> RollbackReceipt {
         self.engine_mode = EngineMode::LegacyCandidateFallback;
         // Never move durable_watermark backwards, never return ownership to LegacyActive!
         let preserved = self.durable_deletion_watermark();
@@ -1116,8 +1109,15 @@ mod tests {
         let pin_hits = snap.lookup_exact_reading("ni'hao", 2000);
         assert_eq!(pin_hits[0].canonical_text, "你好");
         assert_eq!(pin_hits[0].score.pin_order, Some(0));
-        assert!(snap.score_candidate("ni'hao", "泥豪", 2000).demotion_penalty < 0.0);
-        assert_eq!(snap.lookup_folded_latin("git", 2000, 5)[0].canonical_text, "GitHub");
+        assert!(
+            snap.score_candidate("ni'hao", "泥豪", 2000)
+                .demotion_penalty
+                < 0.0
+        );
+        assert_eq!(
+            snap.lookup_folded_latin("git", 2000, 5)[0].canonical_text,
+            "GitHub"
+        );
 
         // Headerless legacy TSV MUST NOT silently enter manual store.
         let legacy_no_header = "w\tni\t你\t3\t1.0\t100\t0\n";
@@ -1152,7 +1152,10 @@ mod tests {
         // Mixed, overlong Sentence, internal token ID, Session-scoped) automatic facts.
         let events = [
             StableEvent::new(
-                MemCommitId { instance: 1, counter: 1 },
+                MemCommitId {
+                    instance: 1,
+                    counter: 1,
+                },
                 1,
                 MemoryScope::Global,
                 1000,
@@ -1162,7 +1165,10 @@ mod tests {
                 }],
             ),
             StableEvent::new(
-                MemCommitId { instance: 1, counter: 2 },
+                MemCommitId {
+                    instance: 1,
+                    counter: 2,
+                },
                 2,
                 MemoryScope::Global,
                 1001,
@@ -1172,7 +1178,10 @@ mod tests {
                 }],
             ),
             StableEvent::new(
-                MemCommitId { instance: 1, counter: 3 },
+                MemCommitId {
+                    instance: 1,
+                    counter: 3,
+                },
                 1,
                 MemoryScope::Domain(ScopeId(77)),
                 1002,
@@ -1181,7 +1190,10 @@ mod tests {
                 }],
             ),
             StableEvent::new(
-                MemCommitId { instance: 1, counter: 4 },
+                MemCommitId {
+                    instance: 1,
+                    counter: 4,
+                },
                 1,
                 MemoryScope::Global,
                 1003,
@@ -1208,7 +1220,10 @@ mod tests {
             )
             .with_continuity(true),
             StableEvent::new(
-                MemCommitId { instance: 1, counter: 5 },
+                MemCommitId {
+                    instance: 1,
+                    counter: 5,
+                },
                 1,
                 MemoryScope::Session(5),
                 1004,
@@ -1234,18 +1249,34 @@ mod tests {
             .migrate_from_paths(&manual_tsv, &store, 2000)
             .unwrap();
 
-        assert_eq!(report.manual_migrated, 1, "manual records must be 100% preserved");
+        assert_eq!(
+            report.manual_migrated, 1,
+            "manual records must be 100% preserved"
+        );
         assert_eq!(report.auto_translated, 2, "Word '测试' + English 'ChatGPT'");
-        assert_eq!(report.auto_quarantined, 6, "5 untranslatable global facts + 1 session fact");
+        assert_eq!(
+            report.auto_quarantined, 6,
+            "5 untranslatable global facts + 1 session fact"
+        );
         assert_eq!(report.deletion_watermark, Epoch(3));
 
         // Verify valid translated facts are accessible strictly within their scopes.
         let snap_g = bridge.project(ProfileScope::Global, grant(0), PrivacyState::Normal);
         assert_eq!(snap_g.lookup_exact_reading("ce'shi", 2000).len(), 1);
         assert!(snap_g.lookup_folded_latin("chat", 2000, 5).is_empty());
-        let snap_d = bridge.project(ProfileScope::Domain(ScopeId(77)), grant(0), PrivacyState::Normal);
-        assert_eq!(snap_d.lookup_folded_latin("chat", 2000, 5)[0].canonical_text, "ChatGPT");
-        println!("METRIC auto_translated {} \nMETRIC auto_quarantined {}", report.auto_translated, report.auto_quarantined);
+        let snap_d = bridge.project(
+            ProfileScope::Domain(ScopeId(77)),
+            grant(0),
+            PrivacyState::Normal,
+        );
+        assert_eq!(
+            snap_d.lookup_folded_latin("chat", 2000, 5)[0].canonical_text,
+            "ChatGPT"
+        );
+        println!(
+            "METRIC auto_translated {} \nMETRIC auto_quarantined {}",
+            report.auto_translated, report.auto_quarantined
+        );
     }
 
     #[test]
@@ -1305,14 +1336,20 @@ mod tests {
 
         // Advance deletion watermark to 2 via two deletions.
         let d1 = bridge.delete_word(ProfileScope::Global, "密").unwrap();
-        let d2 = bridge.delete_scope(ProfileScope::Domain(ScopeId(5))).unwrap();
+        let d2 = bridge
+            .delete_scope(ProfileScope::Domain(ScopeId(5)))
+            .unwrap();
         assert_eq!(d1.deletion_watermark, Epoch(1));
         assert_eq!(d2.deletion_watermark, Epoch(2));
 
         // Roll back candidate engine to legacy engine that does NOT recognize deletion watermark.
         let rb = bridge.rollback_candidate_engine(false);
         assert_eq!(rb.engine_mode, EngineMode::LegacyCandidateFallback);
-        assert_eq!(rb.writer_owner, WriterOwner::V1Active, "legacy writer must NOT be re-enabled");
+        assert_eq!(
+            rb.writer_owner,
+            WriterOwner::V1Active,
+            "legacy writer must NOT be re-enabled"
+        );
         assert_eq!(
             rb.preserved_deletion_watermark,
             Epoch(2),
@@ -1336,7 +1373,9 @@ mod tests {
         let mut bridge = ProfileBridge::new_legacy_active(&s);
         let load = empty_trusted_load_report();
         let manual_tsv = format!("{EXPLICIT_TSV_HEADER}\np\tni\t你\n");
-        bridge.migrate_from_trusted(&manual_tsv, &load, 1000).unwrap();
+        bridge
+            .migrate_from_trusted(&manual_tsv, &load, 1000)
+            .unwrap();
         bridge.stop_legacy_writer().unwrap();
         bridge.activate_v1_writer().unwrap();
 
@@ -1438,8 +1477,13 @@ mod tests {
             (2, 2000, vec![]),
             (2, 2001, vec![]),
         ] {
-            let bp =
-                verified_batch(&mut session, &mut disp, "beijing", "北京", LearnPolicy::Chinese);
+            let bp = verified_batch(
+                &mut session,
+                &mut disp,
+                "beijing",
+                "北京",
+                LearnPolicy::Chinese,
+            );
             bridge
                 .apply_confirmed(
                     bp,
@@ -1515,7 +1559,10 @@ mod tests {
         let mut store = MemoryStore::new_unprotected_for_test(dir.path());
         let mut consolidator = Consolidator::new();
         consolidator.enqueue_stable(StableEvent::new(
-            MemCommitId { instance: 1, counter: 1 },
+            MemCommitId {
+                instance: 1,
+                counter: 1,
+            },
             1,
             MemoryScope::Global,
             1000,
@@ -1525,7 +1572,10 @@ mod tests {
             }],
         ));
         consolidator.enqueue_stable(StableEvent::new(
-            MemCommitId { instance: 1, counter: 2 },
+            MemCommitId {
+                instance: 1,
+                counter: 2,
+            },
             1,
             MemoryScope::Global,
             1001,
@@ -1558,8 +1608,7 @@ mod tests {
         let recovered_store = MemoryStore::new_unprotected_for_test(dir.path());
         let load = recovered_store.load();
         assert!(load.degraded.is_none());
-        let mut bridge =
-            ProfileBridge::new_legacy_active(&stamp("mi", ProfileScope::Global, 0, 0));
+        let mut bridge = ProfileBridge::new_legacy_active(&stamp("mi", ProfileScope::Global, 0, 0));
         bridge.migrate_from_trusted("", &load, 2000).unwrap();
         bridge.stop_legacy_writer().unwrap();
         bridge.activate_v1_writer().unwrap();
@@ -1608,8 +1657,7 @@ mod tests {
         let load = store.load();
         assert!(load.degraded.is_some());
 
-        let mut bridge =
-            ProfileBridge::new_legacy_active(&stamp("ni", ProfileScope::Global, 0, 0));
+        let mut bridge = ProfileBridge::new_legacy_active(&stamp("ni", ProfileScope::Global, 0, 0));
         assert!(matches!(
             bridge.migrate_from_trusted("", &load, 1000),
             Err(BridgeError::UntrustedMemoryStore(Some(_)))
