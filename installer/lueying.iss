@@ -26,6 +26,10 @@
 #ifndef OutDir
   #define OutDir "Output"
 #endif
+; V1 发布代仅由 xtask 显式传入 /DV1Build=1 时安装。
+#ifdef V1Build
+  #define V1ReleaseEnabled
+#endif
 
 [Setup]
 AppId={#AppId}
@@ -122,6 +126,10 @@ Source: "{#PayloadDir}\rank-intent-v1.bin"; DestDir: "{app}"; \
     Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#PayloadDir}\rank-calibration-v1.bin"; DestDir: "{app}"; \
     Flags: ignoreversion skipifsourcedoesntexist
+#ifdef V1ReleaseEnabled
+Source: "{#PayloadDir}\v1\*"; DestDir: "{app}\v1"; \
+    Flags: ignoreversion recursesubdirs createallsubdirs
+#endif
 ; 一体化零停顿重排模型(约 7.5 MB)随包离线捆绑,装完即可打字即重排。
 ; PP-OCR 模型体积大且很少变动,仍由设置窗按需下载到用户数据目录
 ; (%LOCALAPPDATA%\lueying\models)。
@@ -134,6 +142,7 @@ Name: "{group}\卸载掠影"; Filename: "{uninstallexe}"
 ; EXE 与进程清理已由 CurUninstallStepChanged 里的 --quiesce-uninstall 完成;
 ; 这里只收回当前用户状态:输入法列表、Run 键、开发证书。
 ; 契约:卸载只删 {app},不删 %LOCALAPPDATA%\lueying(个人词库与长期记忆)。
+; V1 回退安全: %LOCALAPPDATA%\lueying\profile-v1 及其删除水位永远由用户状态程序保留。
 #ifdef ServerSigned
 Filename: "{app}\lueying-user.exe"; Parameters: "--uninstall"; \
     Flags: runhidden waituntilterminated; RunOnceId: "LueyingUserCleanup"
