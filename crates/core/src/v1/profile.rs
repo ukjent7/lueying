@@ -686,7 +686,12 @@ pub trait ProfileView {
     fn is_authorized(&self) -> bool;
     fn lookup_exact_reading(&self, reading: &str, now_secs: u64) -> Vec<ProfileHit>;
     fn lookup_prefix_reading(&self, prefix: &str, now_secs: u64, limit: usize) -> Vec<ProfileHit>;
-    fn lookup_folded_latin(&self, latin_prefix: &str, now_secs: u64, limit: usize) -> Vec<ProfileHit>;
+    fn lookup_folded_latin(
+        &self,
+        latin_prefix: &str,
+        now_secs: u64,
+        limit: usize,
+    ) -> Vec<ProfileHit>;
     fn lookup_manual(&self, canonical_key: &str) -> Vec<ManualRecord>;
     fn score_candidate(
         &self,
@@ -825,7 +830,9 @@ impl SnapshotData {
         for s in Self::visible_scopes(scope) {
             if let Some(records) = self.manual_by_key.get(&(s, key.to_owned())) {
                 for r in records {
-                    if latin && r.language != LanguageTag::English && r.language != LanguageTag::Mixed
+                    if latin
+                        && r.language != LanguageTag::English
+                        && r.language != LanguageTag::Mixed
                     {
                         continue;
                     }
@@ -889,10 +896,7 @@ impl SnapshotData {
         let mut keys = BTreeSet::new();
         let prefix_owned = prefix.to_owned();
         for s in Self::visible_scopes(scope) {
-            for ((ms, k), records) in self
-                .manual_by_key
-                .range((s, prefix_owned.clone())..)
-            {
+            for ((ms, k), records) in self.manual_by_key.range((s, prefix_owned.clone())..) {
                 if *ms != s || !k.starts_with(prefix) {
                     break;
                 }
@@ -934,11 +938,7 @@ fn sort_hits(hits: &mut [ProfileHit]) {
         (a.score.pin_order.is_none(), a_pin)
             .cmp(&(b.score.pin_order.is_none(), b_pin))
             .then_with(|| (!a.score.manual_binding).cmp(&(!b.score.manual_binding)))
-            .then_with(|| {
-                b.score
-                    .net_score
-                    .total_cmp(&a.score.net_score)
-            })
+            .then_with(|| b.score.net_score.total_cmp(&a.score.net_score))
             .then_with(|| a.canonical_key.cmp(&b.canonical_key))
             .then_with(|| a.canonical_text.cmp(&b.canonical_text))
     });
@@ -964,7 +964,10 @@ impl Clone for ProfileSnapshot {
             revision: self.revision,
             permission_epoch: self.permission_epoch,
             deletion_watermark: self.deletion_watermark,
-            index_handle: self.index_handle.as_ref().map(|h| ProfileIndex { id: h.id }),
+            index_handle: self
+                .index_handle
+                .as_ref()
+                .map(|h| ProfileIndex { id: h.id }),
             data: self.data.clone(),
         }
     }
@@ -1466,7 +1469,8 @@ impl ProfileWriter {
             return Err(ProfileError::StalePermissionEpoch);
         }
         let batch_epoch = checked.receipt().epoch;
-        let deltas = confirm(&mut self.ack_gate, checked).map_err(|_: Reject| ProfileError::AckRejected)?;
+        let deltas =
+            confirm(&mut self.ack_gate, checked).map_err(|_: Reject| ProfileError::AckRejected)?;
 
         if ctx.is_auto_flush_or_cmd {
             return Ok(ApplyOutcome {
@@ -1976,11 +1980,7 @@ impl ProfileWriter {
         if let Some(ext) = external_tombstones {
             merged_tombstones.merge(ext);
         }
-        let required_watermark = Epoch(
-            durable_watermark
-                .0
-                .max(self.tombstones.watermark.0),
-        );
+        let required_watermark = Epoch(durable_watermark.0.max(self.tombstones.watermark.0));
         if external_tombstones.is_none() && backup.deletion_watermark < required_watermark {
             return Err(ProfileError::StaleDeletionWatermark);
         }
@@ -2095,7 +2095,8 @@ impl ProfileWriter {
                 for rec in records {
                     if let Some(fact) = self.auto_facts.get_mut(&rec.fact_id) {
                         for e in &fact.recent_evidence {
-                            if e.commit == victim && fact.folded_sessions.len() < MAX_SESSIONS_PER_FACT
+                            if e.commit == victim
+                                && fact.folded_sessions.len() < MAX_SESSIONS_PER_FACT
                             {
                                 fact.folded_sessions.insert(e.session_id);
                             }
@@ -2110,8 +2111,9 @@ impl ProfileWriter {
                                 let anchor = fact.folded_time_secs.max(rec.time_secs);
                                 let h = self.scoring.half_life_secs.max(1.0);
                                 let d1 = fact.folded_evidence
-                                    * 2.0_f64
-                                        .powf(-(anchor.saturating_sub(fact.folded_time_secs) as f64) / h);
+                                    * 2.0_f64.powf(
+                                        -(anchor.saturating_sub(fact.folded_time_secs) as f64) / h,
+                                    );
                                 let d2 = rec.signed_delta
                                     * 2.0_f64
                                         .powf(-(anchor.saturating_sub(rec.time_secs) as f64) / h);
@@ -2541,8 +2543,13 @@ mod tests {
             (2, 2000, vec![]),
             (2, 2001, vec![]),
         ] {
-            let bp =
-                make_verified_batch(&mut session, &mut disp, "xian", "西安", LearnPolicy::Chinese);
+            let bp = make_verified_batch(
+                &mut session,
+                &mut disp,
+                "xian",
+                "西安",
+                LearnPolicy::Chinese,
+            );
             writer
                 .apply_confirmed(
                     bp,
@@ -2642,7 +2649,11 @@ mod tests {
                 kind: AutoFactKind::Word,
                 scope: ProfileScope::Global,
                 optional_prev: None,
-                folded_evidence: if i == 0 { 0.01 } else { 1.0 + f64::from(i % 10) },
+                folded_evidence: if i == 0 {
+                    0.01
+                } else {
+                    1.0 + f64::from(i % 10)
+                },
                 folded_time_secs: if i == 0 { 1 } else { 100_000 },
                 folded_sessions: [1, 2].into_iter().collect(),
                 recent_evidence: Vec::new(),
