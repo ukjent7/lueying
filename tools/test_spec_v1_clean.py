@@ -81,6 +81,10 @@ class Contracts(unittest.TestCase):
             (bkt,) = struct.unpack_from("<I", buf.bucket_id, 4 * i)
             feats = struct.unpack_from("<16f", buf.stat_features, 64 * i)
             self.assertEqual(feats[8], 0.0)
+            # Feature 13 is intentionally neutral.  Rust does not carry a
+            # per-terminal polyphone ratio into the quality head, so training
+            # must not learn from a value inference cannot reproduce.
+            self.assertEqual(feats[13], 0.0)
             if (bkt & 4) == 0:
                 complete_count += 1
                 self.assertEqual(bkt & 256, 256)

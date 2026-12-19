@@ -394,6 +394,12 @@ impl Brain for NeuralBrain<'_> {
             let v = visible(&t.text).max(1) as f32;
             let inv_v = 1. / v;
             let mut f = [0f32; 16];
+            // `min_logp` is a real feature, rather than a sentinel.  The old
+            // zero initialisation made every candidate look as if its least
+            // likely character had log-probability zero.  That value never
+            // occurs in the exporter and pushed the quality head out of its
+            // calibrated domain for otherwise ordinary long candidates.
+            f[1] = f32::INFINITY;
             let mut history = brain_stat::initial(p).0;
             let mut run = 0;
             for x in t.text.chars() {
@@ -414,6 +420,12 @@ impl Brain for NeuralBrain<'_> {
                     f[3] = f32::max(f[3], run as f32 * inv_v)
                 }
                 history = history << 16 | tok as u64;
+            }
+            if !f[1].is_finite() {
+                // Keep the serialized feature finite for an empty/unsupported
+                // terminal.  Such a terminal is rejected by the normal action
+                // validation path, but the quality head must remain total.
+                f[1] = 0.;
             }
             // Missing competitor and polyphone summaries are neutral.
             f[4..].copy_from_slice(&[
