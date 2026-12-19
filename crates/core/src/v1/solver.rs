@@ -18,6 +18,28 @@ pub(super) enum Ends {
     Margin,
 }
 
+impl Ends {
+    #[inline]
+    fn emits_terminals(self) -> bool {
+        !matches!(self, Self::All)
+    }
+
+    #[inline]
+    fn protects_short(self) -> bool {
+        matches!(self, Self::Short | Self::Margin)
+    }
+
+    #[inline]
+    fn measures_margin(self) -> bool {
+        matches!(self, Self::Margin)
+    }
+
+    #[inline]
+    fn calibrated(self) -> bool {
+        matches!(self, Self::Calibrated)
+    }
+}
+
 pub(super) fn bucket(
     q: &Query,
     width: usize,
@@ -1300,7 +1322,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         edges: &[ArcEdge],
         mode: Ends,
     ) -> Option<Column> {
-        let terminal = mode != Ends::All;
+        let terminal = mode.emits_terminals();
         let lm = self.brain.stat().lm.as_ref()?;
         let stat_only = self.brain.statistical_only();
         let neural_fast = !stat_only && self.brain.has_neural_fast_path();
@@ -1435,11 +1457,10 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 .fold(seed, |h, b| h.wrapping_mul(131).wrapping_add(b as u16))
         }
         let complete_supported =
-            !terminal || mode == Ends::Margin || self.limits.iter().any(|t| t.bucket.0 & 4 == 0);
-        let short_only = mode == Ends::Short || (terminal && !complete_supported);
-        let exact_only = !short_only
-            && mode == Ends::Calibrated
-            && !self.limits.iter().any(|t| t.bucket.0 & 8 != 0);
+            !terminal || mode.measures_margin() || self.limits.iter().any(|t| t.bucket.0 & 4 == 0);
+        let short_only = matches!(mode, Ends::Short) || (terminal && !complete_supported);
+        let exact_only =
+            !short_only && mode.calibrated() && !self.limits.iter().any(|t| t.bucket.0 & 8 != 0);
         let mut possible = vec![false; if exact_only { 65536 } else { 0 }];
         if exact_only {
             for e in edges.iter().filter(|e| e.cost <= 0) {
@@ -1594,7 +1615,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                             let e = &edges[i];
                             let first = parent.ev.first().map_or(fe.source, |ev| ev.source.0);
                             let pass = width <= 2
-                                || mode != Ends::Margin && {
+                                || !mode.measures_margin() && {
                                     let id = bucket(
                                         q,
                                         width,
@@ -1767,7 +1788,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             // Only complete effects compete here. Prefix reservations use other cuts.
             // Keep a full page per queue, including every competing explanation
             // of a retained effect so projection still detects ambiguous learning.
-            if mode == Ends::Margin {
+            if mode.measures_margin() {
                 // Two linear scans find the two best distinct regular effects.
                 // Keep *all* their explanations (including losing aliases) so
                 // ambiguity, learning and the winning evidence stay unchanged.
@@ -1801,7 +1822,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                     let count = &mut counts[alias as usize];
                     // Two distinct non-alias winners suffice to measure the
                     // score gap. Keep short effects independently of that gap.
-                    let compete = mode == Ends::Margin && !alias && competitors < 2;
+                    let compete = mode.measures_margin() && !alias && competitors < 2;
                     competitors += usize::from(compete);
                     let take = pass && *count < V1Policy::PAGE_LIMIT;
                     *count += usize::from(take);
@@ -2078,7 +2099,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         } else {
             for j in cols.len()..=n {
                 if self.fast_paths()
-                    && (j < n || mode != Ends::All)
+                    && (j < n || mode.emits_terminals())
                     && raw.as_bytes()[j - 1] != b'\''
                     && aux.is_empty()
                     && let Some(row) = self.statistical_column(
@@ -2095,22 +2116,29 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 let row = if raw.as_bytes()[j - 1] == b'\'' {
                     if j == 1 { vec![] } else { cols[j - 1].clone() }
                 } else {
-                    self.column(q, &p, &cols, &g[j], aux, mode == Ends::Short && j == n)
+                    self.column(
+                        q,
+                        &p,
+                        &cols,
+                        &g[j],
+                        aux,
+                        matches!(mode, Ends::Short) && j == n,
+                    )
                 };
                 cols.push(if j == n { row } else { self.prune(row) })
             }
         }
         // If no prefix bucket exists, no explanation of a long Han
         // prefix can pass. Keep the open paths intact for later keys.
-        let short_prefix = matches!(mode, Ends::Short | Ends::Margin)
-            || mode == Ends::Calibrated && !self.limits.iter().any(|t| t.bucket.0 & 4 != 0);
+        let short_prefix = mode.protects_short()
+            || mode.calibrated() && !self.limits.iter().any(|t| t.bucket.0 & 4 != 0);
         let mut actions = vec![];
         for j in 1..=n {
             if raw[j..].starts_with('\'') || (!aux.is_empty() && j != n) {
                 continue;
             }
             for path in &cols[j] {
-                if ((mode == Ends::Short || j < n && short_prefix)
+                if ((matches!(mode, Ends::Short) || j < n && short_prefix)
                     && path.han_len.is_some_and(|v| v > 2))
                     || path.aux != aux.len()
                 {
@@ -2147,7 +2175,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             }
         }
         if q.goal == Goal::Compose
-            && !matches!(mode, Ends::Short | Ends::Calibrated)
+            && !(matches!(mode, Ends::Short) || mode.calibrated())
             && self.brain.statistical_only()
             && self.brain.stat().lm.is_some()
         {

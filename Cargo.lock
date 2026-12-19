@@ -2373,6 +2373,7 @@ dependencies = [
  "lueying-render",
  "lueying-rerank",
  "lueying-win-keys",
+ "memmap2",
  "mimalloc",
  "postcard",
  "rayon",

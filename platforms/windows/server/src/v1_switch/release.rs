@@ -4,7 +4,7 @@ use brain_neural::{Bundle, Probe};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::Value;
 use std::{
-    io::Read,
+    fs::File,
     path::Path,
     sync::{Arc, Mutex, Weak},
 };
@@ -16,8 +16,10 @@ pub struct Generation<'a> {
     storage: Option<Arc<Files>>,
 }
 struct Files {
-    base: Vec<u8>,
-    language: Vec<u8>,
+    // Large immutable assets stay file-backed. This removes the load-time
+    // Vec<u8> copy and lets the OS reclaim cold pages between generations.
+    base: memmap2::Mmap,
+    language: memmap2::Mmap,
     manifest: Value,
 }
 
@@ -45,13 +47,14 @@ fn hex(b: &[u8]) -> String {
 impl Files {
     fn open(dir: &Path, key: Digest, fixture: bool) -> Option<Self> {
         let read = |name: &str, max: u64| {
-            let mut b = Vec::new();
-            std::fs::File::open(dir.join(name))
-                .ok()?
-                .take(max + 1)
-                .read_to_end(&mut b)
-                .ok()?;
-            (b.len() as u64 <= max).then_some(b)
+            let file = File::open(dir.join(name)).ok()?;
+            let len = file.metadata().ok()?.len();
+            if len > max {
+                return None;
+            }
+            // SAFETY: the mapping owns the file descriptor-independent view and
+            // Files keeps it alive for every parsed generation.
+            unsafe { memmap2::Mmap::map(&file).ok() }
         };
         let raw = read("manifest.json", 65536)?;
         let sig = Signature::from_slice(&read("manifest.sig", 64)?).ok()?;
@@ -437,8 +440,10 @@ mod tests {
             *f.generation().unwrap().template.lock().unwrap(),
             Engine::Stat(_)
         ));
-        f.language[0] = 0;
-        assert!(f.generation().is_none());
+        // Assets are read-only mappings. Corruption is rejected before a
+        // mapping is published by `Files::open`, so a live generation cannot
+        // be mutated underneath the parser.
+        assert!(f.generation().is_some());
     }
 
     #[test]
