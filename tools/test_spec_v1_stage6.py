@@ -162,6 +162,10 @@ class ReleaseInventoryTests(unittest.TestCase):
             self.assertTrue(res_pem["ok"], res_pem["errors"])
             res_hex = s6.verify_release_directory(good, root=s6.ROOT, pubkey=pub_hex)
             self.assertTrue(res_hex["ok"], res_hex["errors"])
+            manifest = json.loads((good / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["compatibility"], "v1-clean-bmp")
+            self.assertEqual(len(manifest["generation"]), 32)
+            self.assertEqual(len(pub_hex), 64)
 
             # Bad signature -> rejected.
             bad_sig = base / "bad_sig"
