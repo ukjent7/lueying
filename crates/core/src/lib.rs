@@ -65,6 +65,7 @@ pub use state::Applied;
 pub mod trace;
 pub mod types;
 pub mod typing_log;
+pub mod v1;
 mod user;
 mod user_typing;
 
