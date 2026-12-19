@@ -16,6 +16,7 @@ pub mod brain_neural;
 pub mod brain_stat;
 pub mod channel;
 pub mod incremental;
+pub mod profile;
 pub mod solver;
 #[cfg(test)]
 mod stage3;
