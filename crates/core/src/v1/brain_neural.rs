@@ -501,24 +501,45 @@ impl<'a> NeuralBrain<'a> {
         let r3 = slot_r(p, end, true, true);
         let rs = [r0, r1, r2, r3];
         // Candidate ids are the stable vocabulary index used by the model.
-        // Indexing the complete bounded vocabulary removes collision retries
-        // from wide columns and makes every token score exactly once.
-        const VOCAB_SIZE: usize = 8128;
-        let mut cache = [f32::NAN; VOCAB_SIZE];
+        // A complete-vocabulary scratch array used to live here.  Apart from
+        // being needlessly large for ordinary columns, its initialization
+        // wrote 32 KiB to the stack on every call.  Columns normally contain
+        // only a few dozen distinct ids, so use a small open-addressed cache
+        // and fall back to the model for a pathological collision-heavy
+        // column.  The cache is deliberately local to preserve the immutable
+        // Brain contract and avoid cross-query state.
+        const CACHE_SLOTS: usize = 512;
+        const CACHE_MASK: usize = CACHE_SLOTS - 1;
+        let mut cache_ids = [u16::MAX; CACHE_SLOTS];
+        let mut cache_scores = [0f32; CACHE_SLOTS];
         let mut score_id = |id: usize| -> f32 {
-            if id >= VOCAB_SIZE {
-                // Keep a forward-compatible model from turning a schema
-                // mismatch into an out-of-bounds panic. Such ids are rare and
-                // intentionally bypass the bounded cache.
+            // The shipped vocabulary is below u16::MAX.  Keep larger ids
+            // uncached so a future model cannot truncate an index.
+            let Ok(key) = u16::try_from(id) else {
                 return n.score(&q, id);
+            };
+            let mut slot = (usize::from(key).wrapping_mul(17)) & CACHE_MASK;
+            for _ in 0..CACHE_SLOTS {
+                let cached = cache_ids[slot];
+                if cached == key {
+                    let score = cache_scores[slot];
+                    if score.is_finite() {
+                        return score;
+                    }
+                    break;
+                }
+                if cached == u16::MAX {
+                    let score = n.score(&q, id);
+                    if score.is_finite() {
+                        cache_ids[slot] = key;
+                        cache_scores[slot] = score;
+                    }
+                    return score;
+                }
+                slot = (slot + 1) & CACHE_MASK;
             }
-            if cache[id].is_finite() {
-                cache[id]
-            } else {
-                let s = n.score(&q, id);
-                cache[id] = s;
-                s
-            }
+            // Full tables and non-finite scores are intentionally uncached.
+            n.score(&q, id)
         };
         out.clear();
         out.reserve(edges.len());
