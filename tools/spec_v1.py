@@ -333,6 +333,9 @@ def audit(report, config, dest):
 def main():
     if len(sys.argv) >= 3:
         task = "-".join(sys.argv[1:3])
+        if task in {"release-inventory", "rollback-drill", "gates-g5-faults"}:
+            import spec_v1_stage6
+            return spec_v1_stage6.main()
         if "--clean" in sys.argv and task in {"pack-seed", "pack-release", "pack-reproduce",
                 "update-faults", "train-calibrate", "quality-dev", "quality-legacy", "quality-compare"}:
             import spec_v1_clean
