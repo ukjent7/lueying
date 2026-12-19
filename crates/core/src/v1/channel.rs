@@ -1,0 +1,300 @@
+//! All graph coordinates are raw byte boundaries. 0 = pinyin, 1..4 follow
+//! the layout order of base.lyb. A backtick introduces auxiliary keys.
+use super::*;
+use lueying_dict::v1::ReadingIndex as Base;
+use std::collections::HashMap;
+pub const NAMES: &[&str] = &["GitHub", "AI", "C++", "amen", "Rust", "Python", "OpenAI"];
+#[derive(Default, Clone)]
+pub struct Settings {
+    pub fuzzy: [bool; 7],
+    pub edits: bool,
+    pub resync: bool,
+    pub codes: HashMap<char, String>,
+    pub names: Vec<String>,
+    pub bindings: Vec<Binding>,
+}
+#[derive(Clone)]
+pub struct Binding {
+    pub profile: ProfileId,
+    pub revision: Revision,
+    pub scope: Scope,
+    pub scheme: SchemeId,
+    pub raw: String,
+    pub text: String,
+    pub pin: Option<u32>,
+}
+impl Binding {
+    pub fn authorized(&self, q: &Query) -> bool {
+        q.grant.personal
+            && q.profile.permission_epoch == q.grant.epoch
+            && q.profile
+                .index
+                .is_some_and(|i| i.id == self.profile && i.id == q.stamp.profile)
+            && self.scope == q.profile.scope
+            && self.revision == q.profile.revision
+            && self.scheme == q.scheme
+    }
+}
+pub(crate) fn id(s: &str) -> u64 {
+    s.bytes()
+        .fold(0, |a, c| a.wrapping_mul(257).wrapping_add(c as u64 + 1))
+}
+pub(crate) fn evidence(
+    raw: RawRange,
+    scope: Scope,
+    tier: Tier,
+    source: u64,
+    reading: Option<ReadingSeqId>,
+) -> Evidence {
+    Evidence {
+        raw,
+        align: AlignId((raw.start().byte() * 81 + raw.end().byte()) as u64),
+        typed: KeySeqId(0),
+        reading,
+        scope,
+        source: SourceId(source),
+        tier,
+        ambiguous: false,
+        may_auto_commit: false,
+    }
+}
+pub fn literal(s: &str) -> bool {
+    s.contains(['@', '/', '\\', '_', ':', '.']) || s.bytes().any(|b| b.is_ascii_digit())
+}
+pub fn aux_step(mut state: usize, keys: &str, code: &str) -> usize {
+    for c in code.bytes() {
+        if keys.as_bytes().get(state) == Some(&c) {
+            state += 1
+        }
+    }
+    state
+}
+pub fn fuzzy(a: &str, b: &str, enabled: [bool; 7]) -> bool {
+    for (i, (x, y)) in [
+        ("z", "zh"),
+        ("c", "ch"),
+        ("s", "sh"),
+        ("l", "n"),
+        ("f", "h"),
+        ("r", "l"),
+        ("an", "ang"),
+        ("en", "eng"),
+        ("in", "ing"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        if !enabled[i.saturating_sub(2)] {
+            continue;
+        }
+        for (p, q) in [(*x, *y), (*y, *x)] {
+            let strip = |s: &str, k: &str| {
+                if i < 6 {
+                    s.strip_prefix(k).map(str::len)
+                } else {
+                    s.strip_suffix(k).map(str::len)
+                }
+            };
+            if let (Some(m), Some(n)) = (strip(a, p), strip(b, q))
+                && m == n
+                && if i < 6 {
+                    a[p.len()..] == b[q.len()..]
+                } else {
+                    a[..m] == b[..n]
+                }
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+/// One edit per path. Separate costs for adjacent keys, reversal, repeat,
+/// omitted and extra keys. Hard separators never enter this function.
+pub fn edit(a: &[u8], b: &[u8]) -> Option<i32> {
+    let k = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    if a.len() == b.len() {
+        if k == a.len() {
+            return None;
+        }
+        if a[k + 1..] == b[k + 1..] {
+            let pos = |c| b"qwertyuiopasdfghjkl;zxcvbnm".iter().position(|&x| x == c);
+            return pos(a[k])
+                .zip(pos(b[k]))
+                .filter(|(x, y)| matches!(x.abs_diff(*y), 1 | 9 | 10 | 11))
+                .map(|_| 2100);
+        }
+        if k + 1 < a.len() && a[k] == b[k + 1] && a[k + 1] == b[k] && a[k + 2..] == b[k + 2..] {
+            return Some(1900);
+        }
+    } else if a.len() == b.len() + 1 && a[k + 1..] == b[k..] {
+        return Some(if k > 0 && a[k] == a[k - 1] {
+            1700
+        } else {
+            2300
+        });
+    } else if b.len() == a.len() + 1 && a[k..] == b[k + 1..] {
+        return Some(2200);
+    }
+    None
+}
+#[derive(Clone, Copy)]
+pub(crate) struct Sound {
+    pub syl: u16,
+    pub cost: i32,
+    pub kind: ChannelKind,
+}
+pub struct Lexicon<'a> {
+    pub base: Option<Base<'a>>,
+    pub(crate) chars: HashMap<u16, Vec<char>>,
+    pub(crate) spell: HashMap<String, Vec<Sound>>,
+    pairs: HashMap<(u8, String), Vec<u16>>,
+    pub(crate) words: Vec<(Vec<u16>, &'a str, u8, u16)>,
+}
+impl<'a> Lexicon<'a> {
+    pub fn small(rows: &[(&str, &str)]) -> Self {
+        let mut l = Self {
+            base: None,
+            chars: HashMap::new(),
+            spell: HashMap::new(),
+            pairs: HashMap::new(),
+            words: vec![],
+        };
+        for (i, &(s, cs)) in rows.iter().enumerate() {
+            l.add(s, i as u16 + 1);
+            l.chars.insert(i as u16 + 1, cs.chars().collect());
+        }
+        l
+    }
+    /// Extend a layout with an audited alternate pair, preserving all readings.
+    pub fn add_pair(&mut self, layout: u8, pair: [u8; 2], syl: u16) {
+        assert!(
+            layout < 4
+                && pair[0].is_ascii_lowercase()
+                && (pair[1].is_ascii_lowercase() || pair[1] == b';')
+        );
+        let s = std::str::from_utf8(&pair).unwrap();
+        for key in [s, &s[..1]] {
+            let row = self.pairs.entry((layout, key.into())).or_default();
+            if !row.contains(&syl) {
+                row.push(syl)
+            }
+        }
+    }
+    fn add(&mut self, s: &str, syl: u16) {
+        self.spell.entry(s.into()).or_default().push(Sound {
+            syl,
+            cost: 0,
+            kind: ChannelKind::Exact,
+        });
+        for n in [1, 2] {
+            if s.len() > n && (n == 1 || matches!(&s[..2], "zh" | "ch" | "sh")) {
+                self.spell.entry(s[..n].into()).or_default().push(Sound {
+                    syl,
+                    cost: 1450,
+                    kind: ChannelKind::Abbreviation,
+                })
+            }
+        }
+    }
+    pub fn load(bytes: &'a [u8]) -> Result<Self, &'static str> {
+        let base = Base::parse(bytes)?;
+        let mut l = Self::small(&[]);
+        for (s, t) in base.syllables() {
+            l.add(s, t)
+        }
+        for (s, a) in [("lve", "lue"), ("nve", "nue")] {
+            if let Some(t) = base.syllable(s) {
+                l.add(a, t)
+            }
+        }
+        for (c, t) in base.regular() {
+            l.chars.entry(t).or_default().push(c)
+        }
+        for (layout, k, t) in base.pairs() {
+            l.add_pair(layout, k, t)
+        }
+        for i in 0..base.len() {
+            let w = base.word(i).unwrap();
+            for (key, src, prior) in base.readings(i) {
+                if key.len() > 1 {
+                    l.words.push((key, w, src, prior))
+                }
+            }
+        }
+        l.words
+            .sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.3.cmp(&a.3)).then(a.1.cmp(b.1)));
+        l.base = Some(base);
+        Ok(l)
+    }
+    pub(crate) fn sounds(&self, s: &str, layout: u64, tail: bool, opt: &Settings) -> Vec<Sound> {
+        let mut v = vec![];
+        if layout != 0 {
+            if layout > 4 {
+                return v;
+            }
+            if s.len() == 2 || tail && s.len() == 1 {
+                for &syl in self
+                    .pairs
+                    .get(&((layout - 1) as u8, s.into()))
+                    .into_iter()
+                    .flatten()
+                {
+                    v.push(if s.len() == 2 {
+                        Sound {
+                            syl,
+                            cost: 0,
+                            kind: ChannelKind::Exact,
+                        }
+                    } else {
+                        Sound {
+                            syl,
+                            cost: 1450,
+                            kind: ChannelKind::Completion,
+                        }
+                    })
+                }
+            }
+            if opt.resync && s.len() == 3 {
+                for &syl in self
+                    .pairs
+                    .get(&((layout - 1) as u8, s[1..].into()))
+                    .into_iter()
+                    .flatten()
+                {
+                    v.push(Sound {
+                        syl,
+                        cost: 2600,
+                        kind: ChannelKind::Correction,
+                    })
+                }
+            }
+            return v;
+        }
+        v.extend(self.spell.get(s).into_iter().flatten().copied());
+        if opt.edits || opt.fuzzy.contains(&true) || tail && s.len() > 1 {
+            for (name, row) in &self.spell {
+                let change = if opt.fuzzy.contains(&true) && fuzzy(s, name, opt.fuzzy) {
+                    Some((900, ChannelKind::Fuzzy))
+                } else if tail && s.len() > 1 && name.starts_with(s) && name != s {
+                    Some((1500, ChannelKind::Completion))
+                } else if opt.edits && s.len() > 1 {
+                    edit(s.as_bytes(), name.as_bytes()).map(|c| (c, ChannelKind::Correction))
+                } else {
+                    None
+                };
+                if let Some((cost, kind)) = change {
+                    for a in row.iter().filter(|a| a.cost == 0) {
+                        v.push(Sound {
+                            syl: a.syl,
+                            cost,
+                            kind,
+                        })
+                    }
+                }
+            }
+        }
+        v.sort_by_key(|a| (a.cost, a.syl));
+        v
+    }
+}

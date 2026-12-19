@@ -85,7 +85,7 @@ impl<'a> Language<'a> {
             h(self.s.0[27], 2 * j) as i16
         }
     }
-    pub fn lookup(&self, key: u64, t: u16) -> Option<(i16, Option<i16>)> {
+    fn row(&self, key: u64) -> Option<usize> {
         let b = self.s.0[22];
         let mut r = self.shard(key as u16 as usize);
         while r.start < r.end {
@@ -96,23 +96,41 @@ impl<'a> Language<'a> {
             } else if v > key >> 16 {
                 r.end = i;
             } else {
-                let mut a = self.range(i);
-                let back = h(b, 12 * i + 6) as i16;
-                while a.start < a.end {
-                    let j = a.start + a.len() / 2;
-                    let c = h(self.s.0[23], 2 * j);
-                    if c < t {
-                        a.start = j + 1;
-                    } else if c > t {
-                        a.end = j;
-                    } else {
-                        return Some((back, Some(self.value(j))));
-                    }
-                }
-                return Some((back, None));
+                return Some(i);
             }
         }
         None
+    }
+    /// Conditional proposals only. Do not expand the unigram row.
+    pub fn successors(&self, history: u64, mut emit: impl FnMut(u16)) {
+        for order in 0..4 {
+            if history >> (16 * order) == 0 {
+                break;
+            }
+            if let Some(i) = self.row(history & (u64::MAX >> (48 - 16 * order))) {
+                for j in self.range(i) {
+                    emit(h(self.s.0[23], 2 * j))
+                }
+            }
+        }
+    }
+    pub fn lookup(&self, key: u64, t: u16) -> Option<(i16, Option<i16>)> {
+        let b = self.s.0[22];
+        let i = self.row(key)?;
+        let mut a = self.range(i);
+        let back = h(b, 12 * i + 6) as i16;
+        while a.start < a.end {
+            let j = a.start + a.len() / 2;
+            let c = h(self.s.0[23], 2 * j);
+            if c < t {
+                a.start = j + 1;
+            } else if c > t {
+                a.end = j;
+            } else {
+                return Some((back, Some(self.value(j))));
+            }
+        }
+        Some((back, None))
     }
     pub fn score(&self, key: u64, t: u16) -> i32 {
         let mut q = h(self.s.0[25], 2 * t as usize) as i16 as i32;
