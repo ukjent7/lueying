@@ -37,7 +37,7 @@ def manifest(out, files):
         {
             "compatibility": "v1-qrich-bmp",
             "generation": gen.hex(),
-            "minimum_reader": 1,
+            "minimum_reader": 2,
             "files": {k: describe(v) for k, v in files.items()},
             "dependencies": {LM: [BASE]},
             "token": td.hex(),
@@ -109,7 +109,7 @@ def load(path, public):
         )
         check(
             m["generation"] == path.name
-            and m["minimum_reader"] == 1
+            and m["minimum_reader"] == 2
             and m["compatibility"] == "v1-qrich-bmp"
             and m["units_per_nat"] == 512
             and m["experimental"]

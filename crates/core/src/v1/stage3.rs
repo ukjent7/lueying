@@ -78,7 +78,7 @@ fn oracle() {
             assert_eq!(expected, actual, "{raw}");
             // Compare even long paths that disappear in projection.
             let all = |oracle| {
-                let mut paths = e.search(&q, &raw, "", false, oracle);
+                let mut paths = e.search(&q, &raw, "", false, oracle, false);
                 paths.sort_by_cached_key(|a| format!("{a:?}"));
                 paths
             };
@@ -248,6 +248,7 @@ fn traces() {
     let a = assets();
     let e = small();
     let full = small();
+    full.scalar_check.set(true);
     let mut seed = 42u64;
     let mut rnd = || {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -431,7 +432,7 @@ fn installed() {
                 let start = Instant::now();
                 let p = e.offline(&q, true, gate);
                 times.push(start.elapsed().as_micros() as u64);
-                if gate && installed_checks < 64 {
+                if gate {
                     // Full rebuild in a separate scratch context, outside the timer.
                     assert_eq!(p, e.cold_check(&q), "{s} key {j}");
                     installed_checks += 1;
@@ -523,4 +524,96 @@ fn installed() {
             json!({"installed_recompute_checks":installed_checks,"failed_completion":failures,"verified_selections":selections,"gate":gate,"tasks":tasks.len(),"long":long,"two":two,"completed":done,"top5":top5,"keys":times.len(),"p50_us":times[times.len()/2],"p99_us":times[times.len()*99/100]}),
         )
     }
+}
+
+// Process CPU in ns and current resident bytes. Run this test in isolation.
+#[cfg(target_os = "linux")]
+fn usage() -> (u64, u64) {
+    unsafe extern "C" {
+        fn clock_gettime(id: i32, time: *mut i64) -> i32;
+    }
+    let mut t = [0i64; 2];
+    // CLOCK_PROCESS_CPUTIME_ID, timespec on Linux x86_64.
+    assert_eq!(unsafe { clock_gettime(2, t.as_mut_ptr()) }, 0);
+    let s = fs::read_to_string("/proc/self/status").unwrap();
+    let kb = s
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    ((t[0] * 1_000_000_000 + t[1]) as u64, kb * 1024)
+}
+#[cfg(windows)]
+fn usage() -> (u64, u64) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetProcessTimes(p: isize, a: *mut u64, b: *mut u64, k: *mut u64, u: *mut u64) -> i32;
+        fn K32GetProcessMemoryInfo(p: isize, c: *mut usize, size: u32) -> i32;
+    }
+    let (mut a, mut b, mut k, mut u) = (0, 0, 0, 0);
+    let mut counters = [0usize; 10];
+    // Current process pseudo-handle, four FILETIMEs and PROCESS_MEMORY_COUNTERS.
+    unsafe {
+        assert_ne!(GetProcessTimes(-1, &mut a, &mut b, &mut k, &mut u), 0);
+        assert_ne!(
+            K32GetProcessMemoryInfo(
+                -1,
+                counters.as_mut_ptr(),
+                std::mem::size_of_val(&counters) as u32
+            ),
+            0
+        );
+    }
+    ((k + u) * 100, counters[2] as u64)
+}
+#[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
+#[test]
+#[ignore = "requires stage2 assets and isolated release process"]
+fn hot() {
+    let dir = std::path::PathBuf::from(std::env::var_os("V1_ASSETS").unwrap());
+    let b = fs::read(dir.join("base.lyb")).unwrap();
+    let l = fs::read(dir.join("language.lym")).unwrap();
+    let e = CandidateEngine::new(
+        Lexicon::load(&b).unwrap(),
+        StatBrain::load(&l).unwrap(),
+        Default::default(),
+    );
+    let a = assets();
+    let tasks: Vec<_> = include_str!("../../../../dicts/eval-clean-extra.tsv")
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .filter(|(s, w)| {
+            !s.starts_with('#') && s.is_ascii() && w.chars().count() >= 3 && s.len() <= 80
+        })
+        .take(32)
+        .collect();
+    let replay = |times: &mut Vec<u64>| {
+        for &(s, _) in &tasks {
+            e.clear();
+            for j in 1..=s.len() {
+                let q = query(&s[..j], &a);
+                let start = Instant::now();
+                let p = e.offline(&q, true, true);
+                times.push(start.elapsed().as_nanos() as u64);
+                std::hint::black_box(p);
+            }
+        }
+    };
+    replay(&mut vec![]);
+    let mut times = vec![];
+    let start = usage().0;
+    for _ in 0..3 {
+        replay(&mut times);
+    }
+    let (cpu, rss) = usage();
+    times.sort_unstable();
+    let pct = |p: usize| times[(times.len() * p).div_ceil(100) - 1];
+    metric(
+        "hot",
+        json!({"keys":times.len(),"p50_ns":pct(50),"p95_ns":pct(95),"p99_ns":pct(99),"cpu_ns":(cpu-start)/times.len() as u64,"rss":rss}),
+    );
 }

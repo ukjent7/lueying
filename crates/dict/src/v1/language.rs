@@ -114,6 +114,28 @@ impl<'a> Language<'a> {
             }
         }
     }
+    /// Scatter conditional scores in increasing order. Higher orders overwrite
+    /// lower ones. Include the backoffs of all later rows in each emitted score.
+    /// The return value is the backoff to add to an untouched unigram.
+    pub fn conditional_scores(&self, history: u64, mut emit: impl FnMut(u16, i32)) -> i32 {
+        let mut rows = [None; 4];
+        let mut back = 0;
+        for order in (0..4).rev() {
+            if history >> (16 * order) == 0 {
+                continue;
+            }
+            if let Some(i) = self.row(history & (u64::MAX >> (48 - 16 * order))) {
+                rows[order] = Some((i, back));
+                back += h(self.s.0[22], 12 * i + 6) as i16 as i32;
+            }
+        }
+        for (i, delta) in rows.into_iter().flatten() {
+            for j in self.range(i) {
+                emit(h(self.s.0[23], 2 * j), delta + self.value(j) as i32);
+            }
+        }
+        back
+    }
     pub fn lookup(&self, key: u64, t: u16) -> Option<(i16, Option<i16>)> {
         let b = self.s.0[22];
         let i = self.row(key)?;

@@ -11,6 +11,8 @@ pub struct ReadingIndex<'a> {
     transitions: BTreeMap<(u16, u8), (u16, u16)>,
     forward: BTreeMap<char, Vec<u16>>,
     inverse: BTreeMap<u16, Vec<char>>,
+    primary: Vec<u16>,
+    explicit: std::collections::HashMap<usize, (&'a [u8], usize)>,
     segments: BTreeMap<(usize, char), Range<usize>>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,17 +57,14 @@ impl<'a> ReadingIndex<'a> {
             transitions: BTreeMap::new(),
             forward: BTreeMap::new(),
             inverse: BTreeMap::new(),
+            primary: vec![0; 65536],
+            explicit: Default::default(),
             segments: BTreeMap::new(),
         };
         let d = &m.s.0;
         let n = d[2].len() / 4;
         require(
-            n >= 2
-                && d[9].len() == 4 * n
-                && u(d[2], 0) == 0
-                && u(d[9], 0) == 0
-                && u(d[2], 4 * n - 4) == d[1].len()
-                && u(d[9], 4 * n - 4) == d[8].len() / 20,
+            n >= 2 && d[9].len() == n - 1 && u(d[2], 0) == 0 && u(d[2], 4 * n - 4) == d[1].len(),
         )?;
         require(d[7] == include_bytes!("../../../../extensions/shuangpin/layouts.json"))?;
         for (i, v) in d[4].chunks_exact(8).enumerate() {
@@ -114,6 +113,11 @@ impl<'a> ReadingIndex<'a> {
                     && seen.insert((c, k, h(v, 6))),
             )?;
             if h(v, 6) & 2 != 0 {
+                if let Some(slot) = m.primary.get_mut(c as usize) {
+                    if *slot == 0 {
+                        *slot = k;
+                    }
+                }
                 m.forward.entry(c).or_default().push(k);
             }
         }
@@ -144,6 +148,7 @@ impl<'a> ReadingIndex<'a> {
                 )?;
             }
         }
+        let mut stream = d[8];
         let mut end = 0;
         let mut exceptions = vec![];
         let mut prev = (0, "");
@@ -170,18 +175,22 @@ impl<'a> ReadingIndex<'a> {
                         && w.chars().all(|c| chars.contains(&c)),
                 )?;
                 prev = (len, w);
-                let x = u(d[9], 4 * i);
-                let y = u(d[9], 4 * i + 4);
-                require(x <= y && y <= d[8].len() / 20)?;
+                if d[9][i] != 255 {
+                    require(w.chars().all(|c| m.first(c) != 0))?;
+                    continue;
+                }
+                require(stream.len() >= 2)?;
+                let count = h(stream, 0) as usize;
+                let stride = 2 + 2 * len;
+                stream = &stream[2..];
+                let (records, rest) = stream.split_at_checked(count * stride).ok_or("key count")?;
+                stream = rest;
+                m.explicit.insert(i, (records, stride));
                 let mut outside = false;
-                for k in m.keys(i) {
-                    require(
-                        k[0] as usize == len
-                            && (1..=2).contains(&k[1])
-                            && k[4 + len * 2..].iter().all(|x| *x == 0),
-                    )?;
+                for k in records.chunks_exact(stride) {
+                    require((1..=2).contains(&k[0]))?;
                     for (j, c) in w.chars().enumerate() {
-                        let t = h(k, 4 + 2 * j);
+                        let t = h(k, 2 + 2 * j);
                         require(valid(t))?;
                         outside |= !m.has(c, t);
                     }
@@ -192,7 +201,8 @@ impl<'a> ReadingIndex<'a> {
             }
         }
         require(
-            end == n - 1
+            stream.is_empty()
+                && end == n - 1
                 && exceptions
                     .into_iter()
                     .eq(d[11].chunks_exact(4).map(|v| u(v, 0))),
@@ -212,12 +222,21 @@ impl<'a> ReadingIndex<'a> {
         let d = &self.s.0;
         std::str::from_utf8(&d[1][u(d[2], 4 * i)..u(d[2], 4 * i + 4)]).ok()
     }
+    fn first(&self, c: char) -> u16 {
+        self.primary.get(c as usize).copied().unwrap_or_else(|| {
+            self.forward
+                .get(&c)
+                .and_then(|v| v.first())
+                .copied()
+                .unwrap_or(0)
+        })
+    }
     fn keys(&self, i: usize) -> std::slice::ChunksExact<'a, u8> {
-        let d = &self.s.0;
-        d[8][20 * u(d[9], 4 * i)..20 * u(d[9], 4 * i + 4)].chunks_exact(20)
+        let (bytes, stride) = self.explicit[&i];
+        bytes.chunks_exact(stride)
     }
     fn has(&self, c: char, id: u16) -> bool {
-        self.forward.get(&c).is_some_and(|a| a.contains(&id))
+        self.first(c) == id || self.forward.get(&c).is_some_and(|a| a.contains(&id))
     }
     pub fn syllable(&self, s: &str) -> Option<u16> {
         let mut state = (0, 0);
@@ -306,20 +325,33 @@ impl<'a> ReadingIndex<'a> {
         })
     }
     fn direct(&self, i: usize, split: &[u16]) -> u8 {
+        if self.s.0[9][i] != 255 {
+            return u8::from(
+                self.word(i)
+                    .unwrap()
+                    .chars()
+                    .map(|c| self.first(c))
+                    .eq(split.iter().copied()),
+            );
+        }
         self.keys(i)
             .filter(|k| {
-                k[0] as usize == split.len()
-                    && split.iter().enumerate().all(|(j, &x)| h(k, 4 + j * 2) == x)
+                k.len() == 2 + 2 * split.len()
+                    && split.iter().enumerate().all(|(j, &x)| h(k, 2 + j * 2) == x)
             })
-            .fold(0, |b, k| b | k[1])
+            .fold(0, |mask, k| mask | k[0])
     }
     fn classify(&self, i: usize, split: &[u16]) -> Option<(u8, u8)> {
         let w = self.word(i)?;
-        let direct = self.direct(i, split);
+        let implicit = self.s.0[9][i] != 255;
+        let mut direct = if implicit { 1 } else { self.direct(i, split) };
         let mut state = ConflictState::default();
         let mut conflict = false;
         let mut full = true;
         for (c, &t) in w.chars().zip(split) {
+            if implicit && self.first(c) != t {
+                direct = 0;
+            }
             full &= self.has(c, t);
             if !full && direct == 0 {
                 return None;
@@ -393,10 +425,15 @@ impl ReadingIndex<'_> {
         let mut i = 0;
         let mut old = 0;
         let mut last = "";
+        let mut record = 0;
         for line in facts.lines().skip(1) {
             let mut fields = line.split('\t');
             let word = fields.next().ok_or("word")?;
             if last != word {
+                if i > 0 {
+                    require(record == self.readings(i - 1).count())?;
+                }
+                record = 0;
                 last = word;
                 i += 1;
             }
@@ -417,10 +454,17 @@ impl ReadingIndex<'_> {
                 } else {
                     2
                 };
+                let prior = fields
+                    .nth(2)
+                    .ok_or("prior")?
+                    .parse::<u16>()
+                    .map_err(|_| "prior")?;
                 require(self.direct(i - 1, &split) & flag != 0)?;
+                require(self.readings(i - 1).nth(record) == Some((split, flag, prior)))?;
+                record += 1;
             }
         }
-        require(i == self.len())?;
+        require(i == self.len() && (i == 0 || record == self.readings(i - 1).count()))?;
         // Each Cartesian product is disjoint by surface. Subtract precisely
         // those inherited keys already represented by the full columns.
         let mut extra = 0usize;
@@ -430,15 +474,18 @@ impl ReadingIndex<'_> {
                 .chars()
                 .try_fold(1usize, |n, c| n.checked_mul(self.forward.get(&c)?.len()))
                 .ok_or("full")?;
-            let covered = self
-                .keys(i)
-                .filter(|k| {
-                    k[1] == 1
-                        && w.chars()
-                            .enumerate()
-                            .all(|(j, c)| self.has(c, h(k, 4 + 2 * j)))
-                })
-                .count();
+            let covered = if self.s.0[9][i] != 255 {
+                1
+            } else {
+                self.keys(i)
+                    .filter(|k| {
+                        k[0] == 1
+                            && w.chars()
+                                .enumerate()
+                                .all(|(j, c)| self.has(c, h(k, 2 + 2 * j)))
+                    })
+                    .count()
+            };
             extra = extra
                 .checked_add(count.checked_sub(covered).ok_or("keys")?)
                 .ok_or("extra")?;
@@ -456,7 +503,7 @@ mod tests {
         let mut s = Sections([&[]; 29]);
         s.0[1] = "银行".as_bytes();
         s.0[2] = &[0, 0, 0, 0, 6, 0, 0, 0];
-        s.0[9] = &[0; 8];
+        s.0[9] = &[255];
         ReadingIndex {
             s,
             generation: [1; 16],
@@ -464,6 +511,8 @@ mod tests {
             transitions: BTreeMap::new(),
             forward: BTreeMap::from([('银', vec![1]), ('行', vec![2])]),
             inverse: BTreeMap::from([(1, vec!['银']), (2, vec!['行'])]),
+            primary: vec![0; 65536],
+            explicit: std::collections::HashMap::from([(0, (&[][..], 6))]),
             segments: BTreeMap::from([((2, '银'), 0..1)]),
         }
     }
@@ -539,16 +588,30 @@ impl<'a> ReadingIndex<'a> {
     }
     /// Installed whole readings, source mask and historical prior.
     pub fn readings(&self, i: usize) -> impl Iterator<Item = (Vec<u16>, u8, u16)> + '_ {
-        (i < self.len())
-            .then(|| self.keys(i))
-            .into_iter()
-            .flatten()
-            .map(|k| {
-                (
-                    (0..k[0] as usize).map(|j| h(k, 4 + 2 * j)).collect(),
-                    k[1],
-                    h(k, 2),
-                )
-            })
+        let prior = self.s.0[9].get(i).copied();
+        let implicit = prior.filter(|&v| v != 255).map(|v| {
+            (
+                self.word(i)
+                    .unwrap()
+                    .chars()
+                    .map(|c| self.first(c))
+                    .collect(),
+                1,
+                v as u16,
+            )
+        });
+        implicit.into_iter().chain(
+            (prior == Some(255))
+                .then(|| self.keys(i))
+                .into_iter()
+                .flatten()
+                .map(|k| {
+                    (
+                        k[2..].chunks_exact(2).map(|v| h(v, 0)).collect(),
+                        k[0],
+                        k[1] as u16,
+                    )
+                }),
+        )
     }
 }

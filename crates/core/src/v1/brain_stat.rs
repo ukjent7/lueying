@@ -56,6 +56,9 @@ impl<'a> StatBrain<'a> {
             calibration: Calibration::default(),
         })
     }
+    pub(crate) fn end_score(&self, history: u64) -> i32 {
+        (self.score(history, 1) - self.score(0, 1)) / 2
+    }
     pub fn score(&self, h: u64, t: u16) -> i32 {
         self.lm.as_ref().map_or(0, |m| m.score(h, t))
     }
@@ -133,7 +136,7 @@ impl Brain for StatBrain<'_> {
             // No sentence-end score is applied to a prefix.
             f.terminal = 850 * e.cut.byte() as i32
                 + if e.complete {
-                    (self.score(e.state.0, 1) - self.score(0, 1)) / 2
+                    self.end_score(e.state.0)
                 } else if e.continuable {
                     0
                 } else {
@@ -150,9 +153,16 @@ impl Brain for StatBrain<'_> {
 }
 
 pub trait Proposer: Brain {
+    /// Only opt in if advance is exactly the scalar statistical recurrence.
+    fn statistical_only(&self) -> bool {
+        false
+    }
     fn stat(&self) -> &StatBrain<'_>;
 }
 impl Proposer for StatBrain<'_> {
+    fn statistical_only(&self) -> bool {
+        true
+    }
     fn stat(&self) -> &StatBrain<'_> {
         self
     }

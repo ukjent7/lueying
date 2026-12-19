@@ -144,12 +144,19 @@ pub(crate) struct Sound {
     pub cost: i32,
     pub kind: ChannelKind,
 }
+// IDs start at 1. Zero padding preserves lexicographic prefix order.
+pub(crate) type Word = ([u16; 8], u32, u8, u16);
+pub(crate) fn padded(key: &[u16]) -> [u16; 8] {
+    let mut ids = [0; 8];
+    ids[..key.len()].copy_from_slice(key);
+    ids
+}
 pub struct Lexicon<'a> {
     pub base: Option<Base<'a>>,
     pub(crate) chars: HashMap<u16, Vec<char>>,
     pub(crate) spell: HashMap<String, Vec<Sound>>,
     pairs: HashMap<(u8, String), Vec<u16>>,
-    pub(crate) words: Vec<(Vec<u16>, &'a str, u8, u16)>,
+    pub(crate) words: Vec<Word>,
 }
 impl<'a> Lexicon<'a> {
     pub fn small(rows: &[(&str, &str)]) -> Self {
@@ -214,18 +221,21 @@ impl<'a> Lexicon<'a> {
         for (layout, k, t) in base.pairs() {
             l.add_pair(layout, k, t)
         }
+        l.words.reserve(base.len());
         for i in 0..base.len() {
-            let w = base.word(i).unwrap();
             for (key, src, prior) in base.readings(i) {
                 if key.len() > 1 {
-                    l.words.push((key, w, src, prior))
+                    l.words.push((padded(&key), i as u32, src, prior))
                 }
             }
         }
         l.words
-            .sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.3.cmp(&a.3)).then(a.1.cmp(b.1)));
+            .sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.3.cmp(&a.3)).then(a.1.cmp(&b.1)));
         l.base = Some(base);
         Ok(l)
+    }
+    pub(crate) fn surface(&self, id: u32) -> &'a str {
+        self.base.as_ref().unwrap().word(id as usize).unwrap()
     }
     pub(crate) fn sounds(&self, s: &str, layout: u64, tail: bool, opt: &Settings) -> Vec<Sound> {
         let mut v = vec![];
