@@ -56,6 +56,12 @@ pub struct Threshold {
     pub min_good: u16,
     pub max_junk: u16,
 }
+
+/// Compatibility shim for the search module.  Admission itself lives in the
+/// shared quality contract so every producer uses identical thresholds.
+pub(super) fn admission(est: Estimate, limits: &[Threshold]) -> (Route, Reason) {
+    quality::admit(est, limits)
+}
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ViewOp {
     Scroll(i32),
@@ -117,17 +123,6 @@ impl FrozenPage {
     }
     pub fn rest(&self, index: usize) -> Option<&str> {
         self.items.get(index)?.rest(&self.stamp.raw)
-    }
-}
-pub(super) fn admission(est: Estimate, limits: &[Threshold]) -> (Route, Reason) {
-    match limits
-        .iter()
-        .find(|t| t.bucket == est.bucket && t.calibration == est.calibration)
-    {
-        None => (Route::Abstain, Reason::OutOfDomain),
-        Some(t) if est.good_bp < t.min_good.max(9500) => (Route::Abstain, Reason::LowGood),
-        Some(t) if est.junk_bp > t.max_junk.min(100) => (Route::Abstain, Reason::HighJunk),
-        _ => (Route::Pass, Reason::Calibrated),
     }
 }
 impl Action {
@@ -217,7 +212,7 @@ impl Action {
         } else if n <= 2 {
             (Route::Short, Reason::Short)
         } else if let Some(est) = self.quality.estimate {
-            admission(est, limits)
+            quality::admit(est, limits)
         } else {
             (Route::Abstain, Reason::Missing)
         };

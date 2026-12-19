@@ -20,6 +20,7 @@ pub mod generation;
 pub mod incremental;
 mod network;
 pub mod profile;
+pub mod quality;
 pub mod solver;
 #[cfg(test)]
 mod stage3;
