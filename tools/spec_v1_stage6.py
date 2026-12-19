@@ -445,6 +445,7 @@ def audit_asset_catalog(root: Path = ROOT) -> dict:
         "count": len(items),
         "v1_count": sum(1 for x in items if x["is_v1"]),
         "legacy_count": sum(1 for x in items if not x["is_v1"]),
+        "v1_release_catalog_declared": "V1_RELEASE_ASSETS" in src and all(x in src for x in ("manifest.json", "manifest.sig", "base.lyb", "language.lym")),
         "entries": items,
     }
 
@@ -469,6 +470,9 @@ def audit_xtask_pack(root: Path = ROOT) -> dict:
         "uses_feature_schema_version": "FEATURE_SCHEMA_VERSION" in src,
         "requires_main_pyd4": 'payload.join("main.pyd4")' in src,
         "references_rank_fast_fusion": ("ID_RANK_FAST" in src and "ID_RANK_FUSION" in src),
+        "supports_v1_release_opt_in": "--v1-release-dir" in src and "--v1-public-key" in src,
+        "verifies_v1_signature_and_layout": "VerifyingKey" in src and "规范十进制代号目录" in src,
+        "v1_release_assets": all(x in src for x in ("manifest.json", "manifest.sig", "base.lyb", "language.lym")),
         "bundled_license_files": sorted(set(license_files)),
     }
 
@@ -500,6 +504,8 @@ def audit_installer_iss(root: Path = ROOT, catalog_info: dict | None = None) -> 
         "legacy_assets_present": legacy_files,
         "catalog_files_missing_from_installer": missing_from_iss,
         "bundles_licenses": ("LICENSE" in sources and "licenses\\*" in sources),
+        "supports_v1_opt_in": "V1ReleaseEnabled" in src and "\\v1\\*" in src,
+        "preserves_v1_profile_watermark": "profile-v1" in src or "LOCALAPPDATA" in src,
     }
 
 

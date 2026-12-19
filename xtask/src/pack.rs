@@ -7,6 +7,7 @@ use std::process::Command;
 
 use lueying_ext::manifest::sha256::sha256_reader;
 use lueying_ranking::features::FEATURE_SCHEMA_VERSION;
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
 pub(crate) struct PackArgs {
     bin: PathBuf,
@@ -18,6 +19,8 @@ pub(crate) struct PackArgs {
     root: Option<PathBuf>,
     allow_missing_data: bool,
     server_signed: bool,
+    v1_release_dir: Option<PathBuf>,
+    v1_public_key: Option<String>,
 }
 
 pub(crate) fn parse_pack(it: &mut impl Iterator<Item = String>) -> PackArgs {
@@ -29,6 +32,8 @@ pub(crate) fn parse_pack(it: &mut impl Iterator<Item = String>) -> PackArgs {
         root: None,
         allow_missing_data: false,
         server_signed: false,
+        v1_release_dir: None,
+        v1_public_key: None,
     };
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -39,6 +44,8 @@ pub(crate) fn parse_pack(it: &mut impl Iterator<Item = String>) -> PackArgs {
             "--root" => args.root = it.next().map(PathBuf::from).or(args.root),
             "--allow-missing-data" => args.allow_missing_data = true,
             "--server-signed" => args.server_signed = true,
+            "--v1-release-dir" => args.v1_release_dir = it.next().map(PathBuf::from),
+            "--v1-public-key" => args.v1_public_key = it.next(),
             other => {
                 eprintln!("未知参数: {other}");
                 std::process::exit(2);
@@ -59,7 +66,7 @@ const PACK_DLL: &str = "lueying_tsf.dll";
 #[path = "../../platforms/windows/server/src/asset_catalog.rs"]
 #[allow(dead_code)]
 mod catalog;
-use catalog::{AssetRequirement, ID_RANK_FAST, ID_RANK_FUSION, PRODUCTION_ASSETS};
+use catalog::{AssetRequirement, ID_RANK_FAST, ID_RANK_FUSION, PRODUCTION_ASSETS, V1_RELEASE_ASSETS};
 
 /// 正式资产清单文件名(与可执行文件同目录)。
 const ASSETS_MANIFEST: &str = "assets-manifest.json";
@@ -95,6 +102,45 @@ fn copy_assets(
     Ok(())
 }
 
+fn copy_v1_release(root: &Path, payload: &Path, key_text: &str, files: &mut Vec<(String, u64)>) -> Result<(), String> {
+    let mut candidates = Vec::new();
+    for entry in std::fs::read_dir(root).map_err(|e| format!("读取 V1 发布根: {e}"))? {
+        let entry = entry.map_err(|e| format!("读取 V1 发布根: {e}"))?;
+        if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+            let name = entry.file_name();
+            if let Ok(n) = name.to_string_lossy().parse::<u64>()
+                && n > 0
+                && name == std::ffi::OsStr::new(&n.to_string())
+            { candidates.push((n, entry.path())); }
+        }
+    }
+    candidates.sort_by_key(|x| x.0);
+    let (generation_id, dir) = candidates.pop().ok_or("V1 发布根缺少规范十进制代号目录")?;
+    let hex_to_bytes = |s: &str| -> Result<Vec<u8>, String> { if s.len()!=64 { return Err("V1 公钥必须是 32 字节十六进制".into()); } (0..32).map(|i| u8::from_str_radix(&s[i*2..i*2+2],16).map_err(|_| "V1 公钥不是十六进制".to_string())).collect() };
+    let key = VerifyingKey::from_bytes(&hex_to_bytes(key_text)?.try_into().map_err(|_| "V1 公钥长度无效")?).map_err(|e| format!("V1 公钥无效: {e}"))?;
+    let raw = std::fs::read(dir.join("manifest.json")).map_err(|e| format!("读取 V1 manifest: {e}"))?;
+    let sig = Signature::from_slice(&std::fs::read(dir.join("manifest.sig")).map_err(|e| format!("读取 V1 签名: {e}"))?).map_err(|e| format!("V1 签名无效: {e}"))?;
+    key.verify(&raw, &sig).map_err(|_| "V1 manifest 签名校验失败".to_string())?;
+    let m: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| format!("解析 V1 manifest: {e}"))?;
+    let generation_ok = m["generation"].as_str().map(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())).unwrap_or(false);
+    let layout_id_ok = m["generation_id"].as_u64().map_or(true, |n| n == generation_id);
+    if m["release_allowed"] != true || m["experimental"] == true
+        || !matches!(m["compatibility"].as_str(), Some("v1-qrich-bmp" | "v1-clean-bmp"))
+        || !generation_ok || !layout_id_ok {
+        return Err("V1 发布包兼容性、实验状态或 generation_id 不符合发布契约".into());
+    }
+    for name in V1_RELEASE_ASSETS {
+        let src = dir.join(name); if !src.is_file() { return Err(format!("V1 发布包缺少 {name}")); }
+        if *name != "manifest.json" && *name != "manifest.sig" {
+            let meta = &m["files"][*name]; let expected = meta["sha256"].as_str().ok_or(format!("V1 {name} 缺少 sha256"))?;
+            let got = sha256_reader(std::fs::File::open(&src).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            if got != expected { return Err(format!("V1 {name} SHA-256 不匹配")); }
+        }
+        copy_file(&src, payload, &format!("v1/{generation_id}/{name}"), files)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn pack(args: PackArgs) -> Result<(), String> {
     let version =
         semver::Version::parse(&args.version).map_err(|e| format!("发布版本无效: {e}"))?;
@@ -114,6 +160,8 @@ pub(crate) fn pack(args: PackArgs) -> Result<(), String> {
         copy_file(&args.bin.join(name), &payload, name, &mut files)?;
     }
     copy_assets(&args.data, &payload, args.allow_missing_data, &mut files)?;
+    if args.v1_release_dir.is_some() != args.v1_public_key.is_some() { return Err("--v1-release-dir 与 --v1-public-key 必须同时提供".into()); }
+    if let (Some(dir), Some(key)) = (&args.v1_release_dir, &args.v1_public_key) { copy_v1_release(dir, &payload, key, &mut files)?; }
 
     // 许可与第三方署名随二进制分发。主程序 GPL 放根目录;LM 运行时与两档
     // 重排模型是 Apache-2.0,放 licenses/,避免安装包里只有可执行文件。
@@ -226,6 +274,7 @@ b8f84f0b80c529de40b4fbb3544b84fa7233a513);\
         &root,
         &version,
         args.server_signed,
+        args.v1_release_dir.is_some(),
     )?;
     let mut installer =
         tempfile::NamedTempFile::new_in(parent).map_err(|e| format!("暂存安装包: {e}"))?;
@@ -564,6 +613,7 @@ fn compile_setup(
     root: &Path,
     version: &semver::Version,
     server_signed: bool,
+    v1_build: bool,
 ) -> Result<PathBuf, String> {
     let iscc = iscc_path()?;
     let script = root.join("installer/lueying.iss");
@@ -578,6 +628,7 @@ fn compile_setup(
     if server_signed {
         command.arg("/DServerSigned=1");
     }
+    if v1_build { command.arg("/DV1Build=1"); }
     command.arg(&script);
     let output = command
         .output()
@@ -638,6 +689,7 @@ fn copy_file(
     files: &mut Vec<(String, u64)>,
 ) -> Result<(), String> {
     let target = out.join(name);
+    if let Some(parent) = target.parent() { std::fs::create_dir_all(parent).map_err(|e| format!("创建 {}: {e}", parent.display()))?; }
     let bytes =
         std::fs::copy(source, &target).map_err(|e| format!("复制 {}: {e}", source.display()))?;
     files.push((name.to_string(), bytes));
@@ -647,9 +699,67 @@ fn copy_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
 
     fn parse(args: &[&str]) -> PackArgs {
         parse_pack(&mut args.iter().map(|arg| arg.to_string()))
+    }
+
+    fn signed_v1(root: &Path, id: &str, experimental: bool, release_allowed: bool) -> (String, SigningKey) {
+        let dir = root.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = b"base bytes";
+        let language = b"language bytes";
+        std::fs::write(dir.join("base.lyb"), base).unwrap();
+        std::fs::write(dir.join("language.lym"), language).unwrap();
+        let digest = |b: &[u8]| sha256_reader(std::io::Cursor::new(b)).unwrap();
+        let manifest = serde_json::json!({
+            "compatibility": "v1-clean-bmp", "generation": "11".repeat(16),
+            "generation_id": id.parse::<u64>().unwrap(), "experimental": experimental,
+            "release_allowed": release_allowed,
+            "files": {"base.lyb": {"sha256": digest(base)}, "language.lym": {"sha256": digest(language)}}
+        });
+        let raw = serde_json::to_vec(&manifest).unwrap();
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        std::fs::write(dir.join("manifest.json"), &raw).unwrap();
+        std::fs::write(dir.join("manifest.sig"), key.sign(&raw).to_bytes()).unwrap();
+        (key.verifying_key().to_bytes().iter().map(|b| format!("{b:02x}")).collect(), key)
+    }
+
+    #[test]
+    fn copy_v1_release_verifies_signature_and_layout() {
+        let root = tempfile::tempdir().unwrap();
+        let (pubkey, _) = signed_v1(root.path(), "7", false, true);
+        let payload = root.path().join("payload");
+        let mut files = Vec::new();
+        copy_v1_release(root.path(), &payload, &pubkey, &mut files).unwrap();
+        for name in ["manifest.json", "manifest.sig", "base.lyb", "language.lym"] {
+            let p = payload.join("v1/7").join(name);
+            assert!(p.is_file());
+            assert_eq!(std::fs::read(p).unwrap(), std::fs::read(root.path().join("7").join(name)).unwrap());
+            assert!(files.iter().any(|(n, _)| n == &format!("v1/7/{name}")));
+        }
+        assert!(!payload.join("v1/7/v1/7").exists());
+    }
+
+    #[test]
+    fn copy_v1_release_rejects_bad_signature_flags_and_noncanonical_dirs() {
+        for (id, experimental, allowed) in [("0", false, true), ("01", false, true), ("2", true, false)] {
+            let root = tempfile::tempdir().unwrap();
+            let (mut pubkey, _) = signed_v1(root.path(), id, experimental, allowed);
+            if id == "2" { pubkey = "00".repeat(32); }
+            let mut files = Vec::new();
+            assert!(copy_v1_release(root.path(), root.path().join("payload").as_path(), &pubkey, &mut files).is_err());
+        }
+        let root = tempfile::tempdir().unwrap();
+        let (pubkey, _) = signed_v1(root.path(), "3", false, true);
+        std::fs::write(root.path().join("3/manifest.sig"), [0u8; 64]).unwrap();
+        assert!(copy_v1_release(root.path(), &root.path().join("payload"), &pubkey, &mut Vec::new()).is_err());
+        let root = tempfile::tempdir().unwrap();
+        let (pubkey, _) = signed_v1(root.path(), "4", false, true);
+        std::fs::write(root.path().join("4/base.lyb"), b"tampered").unwrap();
+        let error = copy_v1_release(root.path(), &root.path().join("payload"), &pubkey, &mut Vec::new()).unwrap_err();
+        assert!(error.contains("SHA-256"));
     }
 
     #[test]
