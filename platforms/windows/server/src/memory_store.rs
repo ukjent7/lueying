@@ -993,6 +993,10 @@ mod dpapi {
         }
 
         fn load_existing(&self) -> Result<Option<(MasterKey, KeyBinding)>, StoreError> {
+            if matches!(std::fs::symlink_metadata(&self.dir), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(None);
+            }
             let bytes = match bounded_read(&self.dir.join(KEY_FILE), KEY_FILE_MAX_BYTES)? {
                 Some(bytes) => bytes,
                 None => return Ok(None),
@@ -1217,7 +1221,7 @@ mod dpapi {
     ///
     /// 句柄用 `Drop` 守卫包装,配置失败、生成失败与成功路径都不会泄漏。
     struct CngAesGcm {
-        alg: BCRYPT_ALG_HANDLE,
+        _provider: AlgGuard,
         key: BCRYPT_KEY_HANDLE,
     }
 
@@ -1280,14 +1284,16 @@ mod dpapi {
             ) {
                 return Err(StoreError::Protection);
             }
-            drop(alg_guard);
 
             // provider 句柄继续由 `Self` 持有;生成密钥失败时显式关闭。
             let mut key = BCRYPT_KEY_HANDLE::default();
             unsafe { BCryptGenerateSymmetricKey(alg, &mut key, None, secret, 0) }
                 .ok()
                 .map_err(|_| StoreError::Protection)?;
-            Ok(Self { alg, key })
+            Ok(Self {
+                _provider: alg_guard,
+                key,
+            })
         }
 
         /// 构造真正的同步调用作用域内的认证参数。
@@ -1418,16 +1424,39 @@ mod dpapi {
         }
     }
 
+    /// 回归测试入口:私有句柄无法从 `mod tests` 直接构造,这里用最小包装
+    /// 覆盖「provider 活到实例析构」的真实路径(SPEC §8.1 Bug 2)。
+    #[cfg(test)]
+    pub(in crate::memory_store) fn cng_round_trip(
+        secret: &[u8; KEY_LEN],
+    ) -> Result<(), StoreError> {
+        let cipher = CngAesGcm::new(secret)?;
+        let mut nonce = [0u8; ENVELOPE_NONCE_LEN];
+        cipher.random_nonce(&mut nonce)?;
+        let aad = b"stage0-0b-cng-lifecycle";
+        let plaintext = b"provider must outlive the symmetric key";
+        let (ciphertext, tag) = cipher.seal(&nonce, aad, plaintext)?;
+        if cipher.open(&nonce, aad, &ciphertext, &tag)?.as_slice() != plaintext.as_slice() {
+            return Err(StoreError::Protection);
+        }
+        // 同一实例上标签必须仍被认证:句柄在解密路径同样有效。
+        let mut tampered = tag.clone();
+        tampered[0] ^= 0x80;
+        if cipher.open(&nonce, aad, &ciphertext, &tampered).is_ok() {
+            return Err(StoreError::Protection);
+        }
+        Ok(())
+    }
+
     impl Drop for CngAesGcm {
         fn drop(&mut self) {
             unsafe {
                 let _ = BCryptDestroyKey(self.key);
-                let _ = BCryptCloseAlgorithmProvider(self.alg, 0);
             }
         }
     }
 
-    /// provider 句柄的 RAII 守卫(只在构造过程中使用)。
+    /// provider 句柄的 RAII 守卫。
     struct AlgGuard(BCRYPT_ALG_HANDLE);
 
     impl Drop for AlgGuard {
@@ -4324,7 +4353,7 @@ mod sys {
         /// `ACCESS_ALLOWED_ACE_TYPE`。
         const ACCESS_ALLOWED: u8 = 0;
         /// `OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE`:目录 ACE 必须可继承。
-        const INHERIT_CHILDREN: u8 = 0x02 | 0x04;
+        const INHERIT_CHILDREN: u8 = 0x01 | 0x02;
         /// Windows SID 长度上限(含将来扩展)。
         const MAX_SID_BYTES: usize = 68;
         /// `LOCAL_SYSTEM` 的字符串形式。
@@ -5074,6 +5103,60 @@ mod sys {
                     let _ = LocalFree(Some(HLOCAL(self.0.0)));
                 }
             }
+        }
+
+        /// 回归测试用:逐条读出 DACL 里允许 ACE 的 `AceFlags` 与 SID 文本。
+        ///
+        /// 只用于在真机上钉住 `INHERIT_CHILDREN` 的语义(SPEC §8.1 Bug 3),
+        /// 生产代码不调用。
+        #[cfg(test)]
+        pub(in crate::memory_store) fn ace_summary(
+            path: &Path,
+        ) -> Result<Vec<(u8, String)>, StoreError> {
+            let units = wide(path)?;
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            let mut descriptor = PSECURITY_DESCRIPTOR::default();
+            let status = unsafe {
+                GetNamedSecurityInfoW(
+                    PCWSTR(units.as_ptr()),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    None,
+                    None,
+                    Some(&mut dacl),
+                    None,
+                    &mut descriptor,
+                )
+            };
+            if status.is_err() || descriptor.0.is_null() || dacl.is_null() {
+                return Err(StoreError::Protection);
+            }
+            let _guard = NamedDescriptor(descriptor);
+            let mut size = ACL_SIZE_INFORMATION::default();
+            unsafe {
+                GetAclInformation(
+                    dacl,
+                    (&mut size as *mut ACL_SIZE_INFORMATION).cast(),
+                    size_of::<ACL_SIZE_INFORMATION>() as u32,
+                    AclSizeInformation,
+                )
+            }
+            .map_err(|_| StoreError::Protection)?;
+            let mut entries = Vec::new();
+            for index in 0..size.AceCount {
+                let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
+                unsafe { GetAce(dacl, index, &mut ace) }.map_err(|_| StoreError::Protection)?;
+                if ace.is_null() {
+                    return Err(StoreError::Protection);
+                }
+                let ace = unsafe { &*(ace as *const ACCESS_ALLOWED_ACE) };
+                if ace.Header.AceType != ACCESS_ALLOWED {
+                    return Err(StoreError::Protection);
+                }
+                let sid = PSID((&ace.SidStart as *const u32).cast_mut().cast());
+                entries.push((ace.Header.AceFlags, sid_to_string(sid)?));
+            }
+            Ok(entries)
         }
     }
 
@@ -8113,5 +8196,146 @@ mod tests {
         let report = fresh.load();
         assert_eq!(report.degraded, Some(DegradedReason::ProtectionUnavailable));
         assert!(fresh.is_blocked());
+    }
+
+    // ---- 阶段 0 §8.1 三处缺陷的回归用例 ----
+    //
+    // 旧实现对应用法:目录不存在被 `load_existing` 当 I/O 故障 → 首启锁存
+    // 禁写;`CngAesGcm` 在生成密钥前 drop 掉 provider → AES-GCM 整体不可用;
+    // `INHERIT_CHILDREN = 0x02|0x04` → 受保护目录的 DACL 核验恒失败。
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_first_load_in_an_absent_directory_is_not_a_protection_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("memory");
+        assert!(!path.exists(), "前置条件:memory 目录必须尚不存在");
+
+        let (_, state) = state_with_word(SENTINEL);
+        let mut store = MemoryStore::new(path.clone());
+        let report = store.load();
+        assert_eq!(report.degraded, None, "目录不存在只是首次无键,不是保护失败");
+        assert!(!store.protection_failed());
+        assert!(!store.is_blocked(), "首启的 load() 绝不允许锁存禁写");
+
+        // 旧实现到这里就返回 StoreError::Protection,并永久禁写。
+        let saved = store.save(&state).expect("全新安装的首次保存必须成功");
+        assert!(path.join(KEY_FILE).is_file(), "首次保存必须落地主密钥");
+        let first_generation = store.commit_generation();
+        drop(store);
+
+        // 重启必须读回同一份证据,而不是一个新库。
+        let mut fresh = MemoryStore::new(path.clone());
+        let report = fresh.load();
+        assert_eq!(report.degraded, None);
+        assert_eq!(report.revision, saved.revision);
+        assert_eq!(report.slot, Some(saved.slot));
+        assert_eq!(report.commit_generation, first_generation);
+        let restored = Consolidator::restore(report.state);
+        assert_eq!(restored.snapshot().global().words("ni")[0].word, SENTINEL);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cng_aead_round_trips_and_releases_the_provider_on_drop() {
+        // 每次循环都新建 provider + 对称密钥,再整实例析构:旧实现第一步
+        // (BCryptGenerateSymmetricKey 用已关闭的 provider)就失败。
+        let secret = [0x5au8; KEY_LEN];
+        for _ in 0..4 {
+            dpapi::cng_round_trip(&secret).expect("AES-256-GCM 往返与句柄析构必须无异常");
+        }
+
+        // 真实存储路径:一次性 CNG 句柄的 DPAPI + AES-GCM 组合必须反复可用。
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("memory");
+        let (_, state) = state_with_word(SENTINEL);
+        let mut store = MemoryStore::new(path.clone());
+        let first = store.save(&state).unwrap();
+        let mut next = state.clone();
+        next.revision = first.revision.next();
+        store.save(&next).unwrap();
+        drop(store);
+
+        let mut fresh = MemoryStore::new(path.clone());
+        let report = fresh.load();
+        assert_eq!(report.degraded, None);
+        assert_eq!(report.revision, next.revision);
+        let restored = Consolidator::restore(report.state);
+        assert_eq!(restored.snapshot().global().words("ni")[0].word, SENTINEL);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_protected_directory_and_new_files_keep_object_and_container_inherit_aces() {
+        /// `OBJECT_INHERIT_ACE`:子文件继承。
+        const OBJECT_INHERIT: u8 = 0x01;
+        /// `CONTAINER_INHERIT_ACE`:子目录继承。
+        const CONTAINER_INHERIT: u8 = 0x02;
+        /// `NO_PROPAGATE_INHERIT_ACE`:会让子对象只剩一层,必须不出现。
+        const NO_PROPAGATE: u8 = 0x04;
+        const BOTH: u8 = OBJECT_INHERIT | CONTAINER_INHERIT;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("memory");
+
+        // 旧常量 0x06 下,这一行内部核验(0x03 & 0x06 = 0x02 ≠ 0x06)必然失败。
+        sys::ensure_dir(&path).expect("受保护目录必须能通过自己的 DACL 核验");
+
+        let entries = sys::ace_summary(&path).unwrap();
+        assert_eq!(
+            entries.len(),
+            2,
+            "只允许用户与 SYSTEM 两个主体: {entries:?}"
+        );
+        assert!(
+            entries.iter().any(|(_, sid)| sid == "S-1-5-18"),
+            "SYSTEM 必须在允许清单里: {entries:?}"
+        );
+        for (flags, sid) in &entries {
+            assert_eq!(
+                *flags & BOTH,
+                BOTH,
+                "目录 ACE 必须同时带 OBJECT_INHERIT 0x01 与 CONTAINER_INHERIT 0x02 (sid {sid})"
+            );
+            assert_eq!(
+                *flags & NO_PROPAGATE,
+                0,
+                "目录 ACE 不得带 NO_PROPAGATE_INHERIT 0x04 (sid {sid})"
+            );
+        }
+
+        // 新建文件走显式 file_sddl(无继承位):继承位绝不能漏到文件上。
+        let key = path.join(KEY_FILE);
+        let created = sys::create_new_file(&key, b"stage0-0b");
+        assert!(
+            matches!(created, Ok(CreateOutcome::Created)),
+            "新建受保护文件必须成功"
+        );
+        let file_entries = sys::ace_summary(&key).unwrap();
+        assert_eq!(
+            file_entries.len(),
+            2,
+            "文件只允许用户与 SYSTEM: {file_entries:?}"
+        );
+        for (flags, sid) in &file_entries {
+            assert_eq!(*flags & BOTH, 0, "文件 ACE 不得带继承位 (sid {sid})");
+        }
+
+        // 子目录必须由父目录继承到两个继承位,并且仍然只有这两个主体。
+        let child = path.join("child");
+        std::fs::create_dir(&child).unwrap();
+        let child_entries = sys::ace_summary(&child).unwrap();
+        assert_eq!(
+            child_entries.len(),
+            2,
+            "子目录只应继承用户与 SYSTEM: {child_entries:?}"
+        );
+        for (flags, sid) in &child_entries {
+            assert_eq!(
+                *flags & BOTH,
+                BOTH,
+                "子目录必须继承 OBJECT|CONTAINER 继承位 (sid {sid})"
+            );
+        }
     }
 }
