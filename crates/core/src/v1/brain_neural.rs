@@ -393,13 +393,15 @@ impl Brain for NeuralBrain<'_> {
             let flag = |m: u64| (b & m != 0) as u8 as f32;
             let v = visible(&t.text).max(1) as f32;
             let inv_v = 1. / v;
-            let mut f = [0f32; 16];
+            let mut f = quality::Features::default();
             // `min_logp` is a real feature, rather than a sentinel.  The old
             // zero initialisation made every candidate look as if its least
             // likely character had log-probability zero.  That value never
             // occurs in the exporter and pushed the quality head out of its
             // calibrated domain for otherwise ordinary long candidates.
-            f[1] = f32::INFINITY;
+            // Internal accumulator sentinel. It is replaced by a finite value
+            // before the feature vector crosses the quality-head boundary.
+            f.0[1] = f32::INFINITY;
             let mut history = brain_stat::initial(p).0;
             let mut run = 0;
             for x in t.text.chars() {
@@ -410,39 +412,40 @@ impl Brain for NeuralBrain<'_> {
                     .as_ref()
                     .map_or((0, false), |m| m.score_and_bigram(history, tok));
                 let lp = brain_stat::StatBrain::scalar_score(tok, raw_s) as f32 * (1. / 512.);
-                f[0] += lp * inv_v;
-                f[1] = f32::min(f[1], lp);
+                f.0[0] += lp * inv_v;
+                f.0[1] = f32::min(f.0[1], lp);
                 if bi {
-                    f[2] += inv_v;
+                    f.0[2] += inv_v;
                     run = 0
                 } else {
                     run += 1;
-                    f[3] = f32::max(f[3], run as f32 * inv_v)
+                    f.0[3] = f32::max(f.0[3], run as f32 * inv_v)
                 }
                 history = history << 16 | tok as u64;
             }
-            if !f[1].is_finite() {
+            if !f.0[1].is_finite() {
                 // Keep the serialized feature finite for an empty/unsupported
                 // terminal.  Such a terminal is rejected by the normal action
                 // validation path, but the quality head must remain total.
-                f[1] = 0.;
+                f.0[1] = 0.;
             }
-            // Missing competitor and polyphone summaries are neutral.
-            f[4..].copy_from_slice(&[
-                (b >> 10) as f32 / 5.,
-                1. - flag(8),
-                flag(8) * (1. - flag(16)),
-                flag(16) / len as f32,
-                0.,
-                v / 16.,
-                flag(4),
-                flag(64),
-                (t.complete || t.continuable) as u8 as f32,
-                0.,
-                len as f32 / (4. * v),
-                flag(32),
-            ]);
-            let z = n.quality_fast(&kc, &ids[..id_len], &f);
+            // Missing competitor and polyphone summaries are neutral.  These
+            // named setters make the Rust side auditable against the Python
+            // contract and prevent an offset shift from silently changing the
+            // calibrated model.
+            f.set_source((b >> 10) as f32 / 5.);
+            f.set_exact_ratio(1. - flag(8));
+            f.set_abbreviation_ratio(flag(8) * (1. - flag(16)));
+            f.set_edit_rate(flag(16) / len as f32);
+            f.set_competitor_margin(0.);
+            f.set_visible_length(v / 16.);
+            f.set_incomplete(flag(4));
+            f.set_authorized_context(flag(64));
+            f.set_continuable((t.complete || t.continuable) as u8 as f32);
+            f.set_polyphone_ratio(0.);
+            f.set_key_density(len as f32 / (4. * v));
+            f.set_audited_alias(flag(32));
+            let z = n.quality_fast(&kc, &ids[..id_len], &f.0);
             y.terminal = y.terminal.saturating_add(units(z[3]));
             y.estimate = if t.text.chars().count() > 16 {
                 None

@@ -6,13 +6,14 @@ use super::{
 };
 use std::collections::HashMap;
 
+const INV_SQRT_96: f32 = 0.10206207;
+
 pub struct Network<'a> {
     ids: Box<[u16; 27654]>,
     tok_emb_q: &'a [u8],
     tok_emb_s: Box<[f32]>,
     cand_emb_q: &'a [u8],
     cand_emb_s: Box<[f32]>,
-    cand_emb_s_scaled: Box<[f32]>,
     ctx_type_emb: [[f32; 96]; 4],
     gru_ih_q: &'a [u8],
     gru_ih_s: [f32; 288],
@@ -520,8 +521,6 @@ impl<'a> Network<'a> {
         let tok_emb_s = take_arr(&mut f_raw, "tok_emb.w.s")?.into_boxed_slice();
         let cand_emb_q = q_raw.remove("cand_emb.w")?;
         let cand_emb_s = take_arr(&mut f_raw, "cand_emb.w.s")?.into_boxed_slice();
-        let inv_sqrt96 = 1.0 / 96f32.sqrt();
-        let cand_emb_s_scaled: Box<[f32]> = cand_emb_s.iter().map(|&s| s * inv_sqrt96).collect();
 
         let ctx_type_flat =
             take_dequant(&mut q_raw, &mut f_raw, "ctx_type_emb.w", "ctx_type_emb.w.s")?;
@@ -632,7 +631,6 @@ impl<'a> Network<'a> {
             tok_emb_s,
             cand_emb_q,
             cand_emb_s,
-            cand_emb_s_scaled,
             ctx_type_emb,
             gru_ih_q,
             gru_ih_s,
@@ -992,7 +990,13 @@ impl<'a> Network<'a> {
 
     #[inline(always)]
     pub fn score(&self, q: &[f32; 96], i: usize) -> f32 {
-        dot_i8_96(self.avx2, q, &self.cand_emb_q[i * 96..i * 96 + 96]) * self.cand_emb_s_scaled[i]
+        // Keep only the quantized embedding and its per-row scale.  The old
+        // loader materialized a second scaled table solely for this multiply,
+        // adding ~3 MiB to every resident Network.  Scaling is one scalar per
+        // candidate and is lost in the noise beside the 96-wide dot product.
+        dot_i8_96(self.avx2, q, &self.cand_emb_q[i * 96..i * 96 + 96])
+            * self.cand_emb_s[i]
+            * INV_SQRT_96
     }
 
     pub fn qual_c_bias(&self, c: &[f32; 96]) -> [f32; 128] {

@@ -1,4 +1,5 @@
 //! Frozen V1 score units, budgets, and the cross-language bucket contract.
+use super::quality::{BucketFeatures, bucket_id};
 use crate::v1::{BucketId, Query};
 
 /// Policy values are part of the V1 ranking contract. Scores use 1/256 nat.
@@ -61,22 +62,17 @@ pub fn bucket_with_context(
     english: bool,
     more: bool,
 ) -> BucketId {
-    let length = match width {
-        0..=4 => 0,
-        5..=8 => 1,
-        _ => 2,
-    };
-    BucketId(
-        source * 1024
-            + length
-            + 4 * (!complete as u64)
-            + 8 * (approx as u64)
-            + 16 * (edited as u64)
-            + 32 * (alias as u64)
-            + 64 * (context as u64)
-            + 128 * (english as u64)
-            + 256 * (more as u64),
-    )
+    bucket_id(BucketFeatures {
+        width,
+        source,
+        complete,
+        approx,
+        edited,
+        alias,
+        context,
+        english,
+        continuable: more,
+    })
 }
 
 #[cfg(test)]
