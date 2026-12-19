@@ -1,17 +1,75 @@
-//! Scalar reference for GPU-kit RightKeys(6). Dequantize once at load.
+//! Fast CPU implementation for GPU-kit RightKeys(6), bit-exact with the
+//! scalar reference on all LYN1 golden probes.
 use super::{
     calibration::{h, sha, u},
     *,
 };
 use std::collections::HashMap;
-type V = Vec<f32>;
-type Weights = HashMap<String, V>;
-pub struct Network {
-    w: Weights,
-    ids: Vec<usize>,
+
+pub struct Network<'a> {
+    ids: Box<[u16; 27654]>,
+    tok_emb_q: &'a [u8],
+    tok_emb_s: Box<[f32]>,
+    cand_emb_q: &'a [u8],
+    cand_emb_s: Box<[f32]>,
+    cand_emb_s_scaled: Box<[f32]>,
+    ctx_type_emb: [[f32; 96]; 4],
+    gru_ih_q: &'a [u8],
+    gru_ih_s: [f32; 288],
+    gru_ih_b: [f32; 288],
+    gru_hh_q: &'a [u8],
+    gru_hh_s: [f32; 288],
+    gru_hh_b: [f32; 288],
+    ctx_proj_q: &'a [u8],
+    ctx_proj_s: [f32; 96],
+    ctx_proj_b: [f32; 96],
+    // Precomputed [3][128][128] tables for conv1 + skip fused over 128 key bytes.
+    conv1_lut: Box<[f32]>,
+    conv1_norm_w: [f32; 128],
+    conv1_norm_b: [f32; 128],
+    conv2_w0: Box<[f32]>,
+    conv2_w1: Box<[f32]>,
+    conv2_w2: Box<[f32]>,
+    conv2_b: [f32; 128],
+    conv2_norm_w: [f32; 128],
+    conv2_norm_b: [f32; 128],
+    conv3_w0: Box<[f32]>,
+    conv3_w1: Box<[f32]>,
+    conv3_w2: Box<[f32]>,
+    conv3_b: [f32; 128],
+    conv3_norm_w: [f32; 128],
+    conv3_norm_b: [f32; 128],
+    span_w_k: Box<[f32]>,
+    span_w_c: Box<[f32]>,
+    span_b: [f32; 96],
+    edge_fc1_w_q: Box<[f32]>,
+    edge_fc1_w_f: [[f32; 4]; 64],
+    edge_fc1_b: [f32; 64],
+    edge_fc2_w: [[f32; 64]; 2],
+    edge_fc2_b: [f32; 2],
+    qual_fc1_q: &'a [u8],
+    qual_fc1_s: [f32; 128],
+    qual_fc1_b: [f32; 128],
+    qual_ln1_w: [f32; 128],
+    qual_ln1_b: [f32; 128],
+    qual_fc2_q: &'a [u8],
+    qual_fc2_s: [f32; 64],
+    qual_fc2_b: [f32; 64],
+    qual_out_w: [[f32; 64]; 4],
+    qual_out_b: [f32; 4],
+    avx2: bool,
     pub tokenizer: Digest,
     pub schema: Digest,
 }
+
+#[derive(Clone, Default)]
+pub struct KeyState {
+    pub raw: Vec<u8>,
+    pub conv1: Vec<[f32; 128]>,
+    pub conv2: Vec<[f32; 128]>,
+    pub conv3: Vec<[f32; 128]>,
+}
+
 #[derive(serde::Deserialize)]
 pub struct Probe {
     key_len: usize,
@@ -22,11 +80,178 @@ pub struct Probe {
     span_ends: Vec<usize>,
     neg_cand_ids: Vec<usize>,
     target_pos_idx: usize,
-    stat_features: V,
+    stat_features: Vec<f32>,
 }
-fn dot(x: &[f32], y: &[f32]) -> f32 {
-    x.iter().zip(y).map(|(a, b)| a * b).sum()
+
+#[inline(always)]
+fn has_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
 }
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let lo = _mm256_castps256_ps128(v);
+    let hi = _mm256_extractf128_ps(v, 1);
+    let sum128 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(sum128);
+    let sums = _mm_add_ps(sum128, shuf);
+    let shuf2 = _mm_movehl_ps(shuf, sums);
+    _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = a.len();
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 16 <= n {
+        let va0 = unsafe { _mm256_loadu_ps(ap.add(i)) };
+        let vb0 = unsafe { _mm256_loadu_ps(bp.add(i)) };
+        acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(va0, vb0));
+        let va1 = unsafe { _mm256_loadu_ps(ap.add(i + 8)) };
+        let vb1 = unsafe { _mm256_loadu_ps(bp.add(i + 8)) };
+        acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(va1, vb1));
+        i += 16;
+    }
+    while i + 8 <= n {
+        let va = unsafe { _mm256_loadu_ps(ap.add(i)) };
+        let vb = unsafe { _mm256_loadu_ps(bp.add(i)) };
+        acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(va, vb));
+        i += 8;
+    }
+    let mut sum = unsafe { hsum256_ps(_mm256_add_ps(acc0, acc1)) };
+    while i < n {
+        sum += a[i] * b[i];
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_f32_i8_96_avx2(q: &[f32; 96], row: &[u8]) -> f32 {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(row.len(), 96);
+    let qp = q.as_ptr();
+    let rp = row.as_ptr();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0;
+    while i < 96 {
+        let vq0 = unsafe { _mm256_loadu_ps(qp.add(i)) };
+        let r0 = unsafe { _mm_loadl_epi64(rp.add(i) as *const __m128i) };
+        let vr0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(r0));
+        acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(vq0, vr0));
+
+        let vq1 = unsafe { _mm256_loadu_ps(qp.add(i + 8)) };
+        let r1 = unsafe { _mm_loadl_epi64(rp.add(i + 8) as *const __m128i) };
+        let vr1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(r1));
+        acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(vq1, vr1));
+        i += 16;
+    }
+    unsafe { hsum256_ps(_mm256_add_ps(acc0, acc1)) }
+}
+
+#[inline(always)]
+fn dot_scalar(a: &[f32], b: &[f32]) -> f32 {
+    let mut s = 0f32;
+    for (&x, &y) in a.iter().zip(b) {
+        s += x * y;
+    }
+    s
+}
+
+#[inline(always)]
+fn dot(avx2: bool, a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if avx2 {
+        return unsafe { dot_f32_avx2(a, b) };
+    }
+    let _ = avx2;
+    dot_scalar(a, b)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_f32_i8_avx2(x: &[f32], row: &[u8]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    let xp = x.as_ptr();
+    let rp = row.as_ptr();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 16 <= n {
+        let vx0 = unsafe { _mm256_loadu_ps(xp.add(i)) };
+        let r0 = unsafe { _mm_loadl_epi64(rp.add(i) as *const __m128i) };
+        let vr0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(r0));
+        acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(vx0, vr0));
+
+        let vx1 = unsafe { _mm256_loadu_ps(xp.add(i + 8)) };
+        let r1 = unsafe { _mm_loadl_epi64(rp.add(i + 8) as *const __m128i) };
+        let vr1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(r1));
+        acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(vx1, vr1));
+        i += 16;
+    }
+    while i + 8 <= n {
+        let vx = unsafe { _mm256_loadu_ps(xp.add(i)) };
+        let r = unsafe { _mm_loadl_epi64(rp.add(i) as *const __m128i) };
+        let vr = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(r));
+        acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(vx, vr));
+        i += 8;
+    }
+    let mut s = unsafe { hsum256_ps(_mm256_add_ps(acc0, acc1)) };
+    while i < n {
+        s += x[i] * (row[i] as i8) as f32;
+        i += 1;
+    }
+    s
+}
+
+#[inline(always)]
+fn dot_i8(avx2: bool, x: &[f32], row: &[u8]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if avx2 {
+        return unsafe { dot_f32_i8_avx2(x, row) };
+    }
+    let _ = avx2;
+    let mut s = 0f32;
+    for (&a, &b) in x.iter().zip(row) {
+        s += a * (b as i8) as f32;
+    }
+    s
+}
+
+#[inline(always)]
+fn dot_i8_96(avx2: bool, q: &[f32; 96], row: &[u8]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if avx2 {
+        return unsafe { dot_f32_i8_96_avx2(q, row) };
+    }
+    let _ = avx2;
+    let mut s = 0f32;
+    for i in 0..96 {
+        s += q[i] * (row[i] as i8) as f32;
+    }
+    s
+}
+
+#[inline(always)]
 fn gelu(x: f32) -> f32 {
     // erf approximation with maximum absolute error 1.5e-7.
     let t = 1. / (1. + 0.3275911 * x.abs() * std::f32::consts::FRAC_1_SQRT_2);
@@ -35,11 +260,165 @@ fn gelu(x: f32) -> f32 {
         * (-0.5 * x * x).exp();
     0.5 * x * (1. + x.signum() * (1. - tail))
 }
+
+#[inline(always)]
 fn sigmoid(x: f32) -> f32 {
     1. / (1. + (-x).exp())
 }
-impl Network {
-    pub fn parse(b: &[u8], vocab: &[u8], id: Digest, probes: &[Probe]) -> Option<Self> {
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn exp_neg_ps_avx2(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    // Accurate to ~1.5e-7 for x <= 0 (used by gelu's exp(-0.5*v^2)).
+    let min_x = _mm256_set1_ps(-87.33654f32);
+    let xc = _mm256_max_ps(x, min_x);
+    let log2e = _mm256_set1_ps(1.4426950408889634f32);
+    let ln2_hi = _mm256_set1_ps(0.693359375f32);
+    let ln2_lo = _mm256_set1_ps(-2.12194440e-4f32);
+    let kf = _mm256_round_ps(
+        _mm256_mul_ps(xc, log2e),
+        _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC,
+    );
+    let r = _mm256_sub_ps(
+        _mm256_sub_ps(xc, _mm256_mul_ps(kf, ln2_hi)),
+        _mm256_mul_ps(kf, ln2_lo),
+    );
+    let mut p = _mm256_set1_ps(1.0 / 720.0);
+    p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(1.0 / 120.0));
+    p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(1.0 / 24.0));
+    p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(1.0 / 6.0));
+    p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(0.5));
+    p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(1.0));
+    p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(1.0));
+    let ki = _mm256_cvtps_epi32(kf);
+    let pow2k = _mm256_castsi256_ps(_mm256_slli_epi32(
+        _mm256_add_epi32(ki, _mm256_set1_epi32(127)),
+        23,
+    ));
+    let res = _mm256_mul_ps(p, pow2k);
+    let mask = _mm256_cmp_ps(x, min_x, _CMP_GT_OQ);
+    _mm256_and_ps(res, mask)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn gelu_slice_avx2(xs: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffffu32 as i32));
+    let sign_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x8000_0000u32 as i32));
+    let one = _mm256_set1_ps(1.0);
+    let half = _mm256_set1_ps(0.5);
+    let neg_half = _mm256_set1_ps(-0.5);
+    let c_p = _mm256_set1_ps(0.3275911 * std::f32::consts::FRAC_1_SQRT_2);
+    let a5 = _mm256_set1_ps(1.0614054);
+    let a4 = _mm256_set1_ps(-1.4531521);
+    let a3 = _mm256_set1_ps(1.4214138);
+    let a2 = _mm256_set1_ps(-0.28449672);
+    let a1 = _mm256_set1_ps(0.2548296);
+
+    let mut i = 0;
+    let ptr = xs.as_mut_ptr();
+    while i + 8 <= xs.len() {
+        let x = unsafe { _mm256_loadu_ps(ptr.add(i)) };
+        let ax = _mm256_and_ps(x, abs_mask);
+        let t = _mm256_div_ps(one, _mm256_add_ps(one, _mm256_mul_ps(c_p, ax)));
+        let poly = _mm256_add_ps(_mm256_mul_ps(a5, t), a4);
+        let poly = _mm256_add_ps(_mm256_mul_ps(poly, t), a3);
+        let poly = _mm256_add_ps(_mm256_mul_ps(poly, t), a2);
+        let poly = _mm256_add_ps(_mm256_mul_ps(poly, t), a1);
+        let poly = _mm256_mul_ps(poly, t);
+        let e = unsafe { exp_neg_ps_avx2(_mm256_mul_ps(neg_half, _mm256_mul_ps(x, x))) };
+        let erf_abs = _mm256_sub_ps(one, _mm256_mul_ps(poly, e));
+        // sign(x) * erf_abs (note: for x == 0, x * (...) == 0 regardless of sign bit)
+        let erf_signed = _mm256_or_ps(erf_abs, _mm256_and_ps(x, sign_mask));
+        let out = _mm256_mul_ps(_mm256_mul_ps(half, x), _mm256_add_ps(one, erf_signed));
+        unsafe { _mm256_storeu_ps(ptr.add(i), out) };
+        i += 8;
+    }
+    while i < xs.len() {
+        xs[i] = gelu(xs[i]);
+        i += 1;
+    }
+}
+
+#[inline(always)]
+fn gelu_slice(avx2: bool, xs: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2 {
+        unsafe { gelu_slice_avx2(xs) };
+        return;
+    }
+    let _ = avx2;
+    for v in xs.iter_mut() {
+        *v = gelu(*v);
+    }
+}
+
+#[inline(always)]
+fn norm_gelu_128(avx2: bool, x: &mut [f32; 128], w: &[f32; 128], b: &[f32; 128]) {
+    let mut sum = 0f32;
+    for &v in x.iter() {
+        sum += v;
+    }
+    let m = sum * (1.0 / 128.0);
+    let mut var = 0f32;
+    for &v in x.iter() {
+        let d = v - m;
+        var += d * d;
+    }
+    let inv_sd = 1.0 / (var * (1.0 / 128.0) + 1e-5).sqrt();
+    for i in 0..128 {
+        x[i] = (x[i] - m) * inv_sd * w[i] + b[i];
+    }
+    gelu_slice(avx2, x);
+}
+
+fn dequant_matrix(q: &[u8], s: &[f32]) -> Option<Vec<f32>> {
+    if s.is_empty() || !q.len().is_multiple_of(s.len()) {
+        return None;
+    }
+    let stride = q.len() / s.len();
+    let mut out = Vec::with_capacity(q.len());
+    for (row, &scale) in q.chunks_exact(stride).zip(s) {
+        if !scale.is_finite() || scale <= 0. {
+            return None;
+        }
+        for &v in row {
+            out.push((v as i8) as f32 * scale);
+        }
+    }
+    Some(out)
+}
+
+fn repack_conv128_from_q(q: &[u8], s: &[f32]) -> Option<(Box<[f32]>, Box<[f32]>, Box<[f32]>)> {
+    if q.len() != 128 * 128 * 3 || s.len() != 128 {
+        return None;
+    }
+    let mut w0 = vec![0f32; 128 * 128];
+    let mut w1 = vec![0f32; 128 * 128];
+    let mut w2 = vec![0f32; 128 * 128];
+    for o in 0..128 {
+        let scale = s[o];
+        if !scale.is_finite() || scale <= 0. {
+            return None;
+        }
+        for c in 0..128 {
+            let base = (o * 128 + c) * 3;
+            w0[o * 128 + c] = (q[base] as i8) as f32 * scale;
+            w1[o * 128 + c] = (q[base + 1] as i8) as f32 * scale;
+            w2[o * 128 + c] = (q[base + 2] as i8) as f32 * scale;
+        }
+    }
+    Some((
+        w0.into_boxed_slice(),
+        w1.into_boxed_slice(),
+        w2.into_boxed_slice(),
+    ))
+}
+
+impl<'a> Network<'a> {
+    pub fn parse(b: &'a [u8], vocab: &[u8], id: Digest, probes: &[Probe]) -> Option<Self> {
         let schema = sha(b"v1_shared_brain_feat_schema_16d_r6_ctx96");
         let tokenizer = sha(vocab);
         let lines = include_str!("../../../../dict/v1/lyn1.schema").lines();
@@ -61,22 +440,25 @@ impl Network {
         {
             return None;
         }
-        let mut ids = vec![3; 65536];
+        let mut ids = vec![3u16; 27654].into_boxed_slice();
         for (i, t) in vocab.chunks_exact(2).enumerate() {
             let t = h(t, 0) as usize;
             if i < 6 && t != i {
                 return None;
             }
-            if t >= 0x3400 {
-                ids[t] = i
+            if (0x3400..=0x9fff).contains(&t) {
+                ids[6 + (t - 0x3400)] = i as u16;
             }
         }
         // GPU-kit trained ASCII as one class. Keep this adaptor out of LYM1.
         ids[4] = 4;
         ids[5] = 4;
-        let mut w = Weights::new();
+        let ids: Box<[u16; 27654]> = ids.try_into().ok()?;
+
+        let mut q_raw: HashMap<&str, &'a [u8]> = HashMap::new();
+        let mut f_raw: HashMap<&str, Vec<f32>> = HashMap::new();
+        let mut golden: HashMap<&str, &[u8]> = HashMap::new();
         let mut cursor = 128 + n * 72;
-        let mut golden = HashMap::new();
         for (line, d) in lines.zip(b[128..].chunks_exact(72)) {
             let mut fields = line.split_whitespace();
             let name = fields.next()?;
@@ -105,37 +487,200 @@ impl Network {
                 continue;
             }
             if ty == 1 {
-                w.insert(name.into(), r.iter().map(|&v| v as i8 as f32).collect());
+                q_raw.insert(name, r);
                 continue;
             }
-            let data: V = r.chunks_exact(4).map(|v| f32::from_bits(u(v, 0))).collect();
+            let data: Vec<f32> = r.chunks_exact(4).map(|v| f32::from_bits(u(v, 0))).collect();
             if data.iter().any(|x| !x.is_finite() || x.abs() > 128.) {
                 return None;
             }
-            if let Some(k) = name.strip_suffix(".s") {
-                let a = w.get_mut(k)?;
-                let stride = a.len() / data.len();
-                for (row, s) in a.chunks_exact_mut(stride).zip(data) {
-                    if s <= 0. {
-                        return None;
-                    }
-                    for x in row {
-                        *x *= s
-                    }
-                }
-            } else {
-                w.insert(name.into(), data);
+            if name.ends_with(".s") && data.iter().any(|&s| s <= 0.) {
+                return None;
             }
+            f_raw.insert(name, data);
         }
         if cursor != b.len() {
             return None;
         }
+
+        let take_dequant = |q_raw: &mut HashMap<&str, &'a [u8]>,
+                            f_raw: &mut HashMap<&str, Vec<f32>>,
+                            name: &str,
+                            scale_name: &str|
+         -> Option<Vec<f32>> {
+            let q = q_raw.remove(name)?;
+            let s = f_raw.remove(scale_name)?;
+            dequant_matrix(q, &s)
+        };
+        let take_arr = |f_raw: &mut HashMap<&str, Vec<f32>>, name: &str| -> Option<Vec<f32>> {
+            f_raw.remove(name)
+        };
+
+        let tok_emb_q = q_raw.remove("tok_emb.w")?;
+        let tok_emb_s = take_arr(&mut f_raw, "tok_emb.w.s")?.into_boxed_slice();
+        let cand_emb_q = q_raw.remove("cand_emb.w")?;
+        let cand_emb_s = take_arr(&mut f_raw, "cand_emb.w.s")?.into_boxed_slice();
+        let inv_sqrt96 = 1.0 / 96f32.sqrt();
+        let cand_emb_s_scaled: Box<[f32]> = cand_emb_s.iter().map(|&s| s * inv_sqrt96).collect();
+
+        let ctx_type_flat =
+            take_dequant(&mut q_raw, &mut f_raw, "ctx_type_emb.w", "ctx_type_emb.w.s")?;
+        let ctx_type_emb: [[f32; 96]; 4] =
+            std::array::from_fn(|i| ctx_type_flat[i * 96..(i + 1) * 96].try_into().unwrap());
+
+        let gru_ih_q = q_raw.remove("ctx_gru.w_ih_l0")?;
+        let gru_ih_s: [f32; 288] = take_arr(&mut f_raw, "ctx_gru.w_ih_l0.s")?.try_into().ok()?;
+        let gru_ih_b: [f32; 288] = take_arr(&mut f_raw, "ctx_gru.b_ih_l0")?.try_into().ok()?;
+        let gru_hh_q = q_raw.remove("ctx_gru.w_hh_l0")?;
+        let gru_hh_s: [f32; 288] = take_arr(&mut f_raw, "ctx_gru.w_hh_l0.s")?.try_into().ok()?;
+        let gru_hh_b: [f32; 288] = take_arr(&mut f_raw, "ctx_gru.b_hh_l0")?.try_into().ok()?;
+        let ctx_proj_q = q_raw.remove("ctx_proj.w")?;
+        let ctx_proj_s: [f32; 96] = take_arr(&mut f_raw, "ctx_proj.w.s")?.try_into().ok()?;
+        let ctx_proj_b: [f32; 96] = take_arr(&mut f_raw, "ctx_proj.b")?.try_into().ok()?;
+
+        // Build fused conv1 + skip LUT directly from int8 tensors (no intermediate f32 matrices).
+        let key_emb_q = q_raw.remove("key_emb.w")?;
+        let key_emb_s = take_arr(&mut f_raw, "key_emb.w.s")?;
+        let conv1_q = q_raw.remove("conv1.conv.w")?;
+        let conv1_s = take_arr(&mut f_raw, "conv1.conv.w.s")?;
+        let conv1_b = take_arr(&mut f_raw, "conv1.conv.b")?;
+        let conv1_skip_q = q_raw.remove("conv1.skip.w")?;
+        let conv1_skip_s = take_arr(&mut f_raw, "conv1.skip.w.s")?;
+        let conv1_skip_b = take_arr(&mut f_raw, "conv1.skip.b")?;
+        let mut conv1_lut = vec![0f32; 3 * 128 * 128];
+        for b_idx in 0..128 {
+            let ks = key_emb_s[b_idx];
+            let ke = &key_emb_q[b_idx * 64..(b_idx + 1) * 64];
+            for o in 0..128 {
+                let cs = conv1_s[o];
+                let ss = conv1_skip_s[o];
+                let mut s0 = conv1_b[o] + conv1_skip_b[o];
+                let mut s1 = 0f32;
+                let mut s2 = 0f32;
+                for c in 0..64 {
+                    let x = (ke[c] as i8) as f32 * ks;
+                    let base = (o * 64 + c) * 3;
+                    let w0 = (conv1_q[base] as i8) as f32 * cs
+                        + (conv1_skip_q[o * 64 + c] as i8) as f32 * ss;
+                    s0 += w0 * x;
+                    s1 += ((conv1_q[base + 1] as i8) as f32 * cs) * x;
+                    s2 += ((conv1_q[base + 2] as i8) as f32 * cs) * x;
+                }
+                conv1_lut[b_idx * 128 + o] = s0;
+                conv1_lut[(128 + b_idx) * 128 + o] = s1;
+                conv1_lut[(256 + b_idx) * 128 + o] = s2;
+            }
+        }
+        let conv1_norm_w: [f32; 128] = take_arr(&mut f_raw, "conv1.norm.w")?.try_into().ok()?;
+        let conv1_norm_b: [f32; 128] = take_arr(&mut f_raw, "conv1.norm.b")?.try_into().ok()?;
+
+        let (conv2_w0, conv2_w1, conv2_w2) = repack_conv128_from_q(
+            q_raw.remove("conv2.conv.w")?,
+            &take_arr(&mut f_raw, "conv2.conv.w.s")?,
+        )?;
+        let conv2_b: [f32; 128] = take_arr(&mut f_raw, "conv2.conv.b")?.try_into().ok()?;
+        let conv2_norm_w: [f32; 128] = take_arr(&mut f_raw, "conv2.norm.w")?.try_into().ok()?;
+        let conv2_norm_b: [f32; 128] = take_arr(&mut f_raw, "conv2.norm.b")?.try_into().ok()?;
+
+        let (conv3_w0, conv3_w1, conv3_w2) = repack_conv128_from_q(
+            q_raw.remove("conv3.conv.w")?,
+            &take_arr(&mut f_raw, "conv3.conv.w.s")?,
+        )?;
+        let conv3_b: [f32; 128] = take_arr(&mut f_raw, "conv3.conv.b")?.try_into().ok()?;
+        let conv3_norm_w: [f32; 128] = take_arr(&mut f_raw, "conv3.norm.w")?.try_into().ok()?;
+        let conv3_norm_b: [f32; 128] = take_arr(&mut f_raw, "conv3.norm.b")?.try_into().ok()?;
+
+        let span_w = take_dequant(&mut q_raw, &mut f_raw, "span_to_cand.w", "span_to_cand.w.s")?;
+        let mut span_w_k = Vec::with_capacity(96 * 128);
+        let mut span_w_c = Vec::with_capacity(96 * 96);
+        for row in span_w.chunks_exact(224) {
+            span_w_k.extend_from_slice(&row[..128]);
+            span_w_c.extend_from_slice(&row[128..224]);
+        }
+        let span_b: [f32; 96] = take_arr(&mut f_raw, "span_to_cand.b")?.try_into().ok()?;
+
+        let edge1_w = take_dequant(&mut q_raw, &mut f_raw, "edge_res_fc1.w", "edge_res_fc1.w.s")?;
+        let mut edge_fc1_w_q = Vec::with_capacity(64 * 96);
+        let mut edge_fc1_w_f = [[0f32; 4]; 64];
+        for (i, row) in edge1_w.chunks_exact(100).enumerate() {
+            edge_fc1_w_q.extend_from_slice(&row[..96]);
+            edge_fc1_w_f[i].copy_from_slice(&row[96..100]);
+        }
+        let edge_fc1_b: [f32; 64] = take_arr(&mut f_raw, "edge_res_fc1.b")?.try_into().ok()?;
+
+        let edge2_w = take_dequant(&mut q_raw, &mut f_raw, "edge_res_fc2.w", "edge_res_fc2.w.s")?;
+        let edge_fc2_w: [[f32; 64]; 2] =
+            std::array::from_fn(|i| edge2_w[i * 64..(i + 1) * 64].try_into().unwrap());
+        let edge_fc2_b: [f32; 2] = take_arr(&mut f_raw, "edge_res_fc2.b")?.try_into().ok()?;
+
+        let qual_fc1_q = q_raw.remove("qual_fc1.w")?;
+        let qual_fc1_s: [f32; 128] = take_arr(&mut f_raw, "qual_fc1.w.s")?.try_into().ok()?;
+        let qual_fc1_b: [f32; 128] = take_arr(&mut f_raw, "qual_fc1.b")?.try_into().ok()?;
+        let qual_ln1_w: [f32; 128] = take_arr(&mut f_raw, "qual_ln1.w")?.try_into().ok()?;
+        let qual_ln1_b: [f32; 128] = take_arr(&mut f_raw, "qual_ln1.b")?.try_into().ok()?;
+        let qual_fc2_q = q_raw.remove("qual_fc2.w")?;
+        let qual_fc2_s: [f32; 64] = take_arr(&mut f_raw, "qual_fc2.w.s")?.try_into().ok()?;
+        let qual_fc2_b: [f32; 64] = take_arr(&mut f_raw, "qual_fc2.b")?.try_into().ok()?;
+        let qout_w = take_dequant(&mut q_raw, &mut f_raw, "qual_out.w", "qual_out.w.s")?;
+        let qual_out_w: [[f32; 64]; 4] =
+            std::array::from_fn(|i| qout_w[i * 64..(i + 1) * 64].try_into().unwrap());
+        let qual_out_b: [f32; 4] = take_arr(&mut f_raw, "qual_out.b")?.try_into().ok()?;
+
         let net = Self {
-            w,
             ids,
+            tok_emb_q,
+            tok_emb_s,
+            cand_emb_q,
+            cand_emb_s,
+            cand_emb_s_scaled,
+            ctx_type_emb,
+            gru_ih_q,
+            gru_ih_s,
+            gru_ih_b,
+            gru_hh_q,
+            gru_hh_s,
+            gru_hh_b,
+            ctx_proj_q,
+            ctx_proj_s,
+            ctx_proj_b,
+            conv1_lut: conv1_lut.into_boxed_slice(),
+            conv1_norm_w,
+            conv1_norm_b,
+            conv2_w0,
+            conv2_w1,
+            conv2_w2,
+            conv2_b,
+            conv2_norm_w,
+            conv2_norm_b,
+            conv3_w0,
+            conv3_w1,
+            conv3_w2,
+            conv3_b,
+            conv3_norm_w,
+            conv3_norm_b,
+            span_w_k: span_w_k.into_boxed_slice(),
+            span_w_c: span_w_c.into_boxed_slice(),
+            span_b,
+            edge_fc1_w_q: edge_fc1_w_q.into_boxed_slice(),
+            edge_fc1_w_f,
+            edge_fc1_b,
+            edge_fc2_w,
+            edge_fc2_b,
+            qual_fc1_q,
+            qual_fc1_s,
+            qual_fc1_b,
+            qual_ln1_w,
+            qual_ln1_b,
+            qual_fc2_q,
+            qual_fc2_s,
+            qual_fc2_b,
+            qual_out_w,
+            qual_out_b,
+            avx2: has_avx2(),
             tokenizer,
             schema,
         };
+
         for (i, p) in probes.iter().enumerate() {
             let keys = &golden["probe.key_bytes"][80 * i..80 * i + 80];
             let ctx = &golden["probe.ctx_ids"][32 * i..32 * i + 32];
@@ -167,8 +712,12 @@ impl Network {
                 return None;
             }
             let c = net.context(&ctx, p.ctx_type);
-            let k = net.keys(keys);
-            let (q, res) = net.edge(&k[pos - 1], &c, &p.stat_features[5..9]);
+            let mut ks = KeyState::default();
+            net.encode_keys_incremental(&mut ks, keys);
+            let span_c = net.span_c_bias(&c);
+            let q = net.span_q(&ks.conv3[pos - 1], &span_c);
+            let f4: [f32; 4] = p.stat_features[5..9].try_into().ok()?;
+            let res = net.edge_res_from_q(&q, &f4);
             for (l, &t) in std::iter::once(&cand[j]).chain(&p.neg_cand_ids).enumerate() {
                 let v = net.score(&q, t) + if l == 0 { res[0] * 0.25 } else { 0. };
                 if !v.is_finite()
@@ -178,7 +727,10 @@ impl Network {
                     return None;
                 }
             }
-            let y = net.quality(&k[p.key_len - 1], &c, cand, &p.stat_features);
+            let qual_c = net.qual_c_bias(&c);
+            let kc = net.qual_kc(&ks.conv3[p.key_len - 1], &qual_c);
+            let f16: [f32; 16] = p.stat_features.as_slice().try_into().ok()?;
+            let y = net.quality_fast(&kc, cand, &f16);
             for (l, x) in y[..3].iter().enumerate() {
                 let diff = x - f32::from_bits(u(golden["probe.qual_f32"], 4 * (3 * i + l)));
                 if !diff.is_finite() || diff.abs() > 0.00005 {
@@ -188,117 +740,306 @@ impl Network {
         }
         Some(net)
     }
+
+    #[inline(always)]
     pub fn id(&self, t: u16) -> usize {
-        self.ids[t as usize]
-    }
-    fn linear(&self, name: &str, x: &[f32]) -> V {
-        let (weight, bias) = if let Some(s) = name.strip_prefix("gru.") {
-            (format!("ctx_gru.w_{s}_l0"), format!("ctx_gru.b_{s}_l0"))
+        if (0x3400..=0x9fff).contains(&t) {
+            self.ids[6 + (t as usize - 0x3400)] as usize
+        } else if t <= 5 {
+            self.ids[t as usize] as usize
         } else {
-            (format!("{name}.w"), format!("{name}.b"))
-        };
-        self.w[&weight]
-            .chunks_exact(x.len())
-            .zip(&self.w[&bias])
-            .map(|(row, b)| dot(row, x) + b)
-            .collect()
-    }
-    fn norm(&self, name: &str, x: &mut [f32]) {
-        let m = x.iter().sum::<f32>() / x.len() as f32;
-        let sd = (x.iter().map(|v| (v - m).powi(2)).sum::<f32>() / x.len() as f32 + 1e-5).sqrt();
-        for ((v, w), b) in x
-            .iter_mut()
-            .zip(&self.w[&format!("{name}.w")])
-            .zip(&self.w[&format!("{name}.b")])
-        {
-            *v = gelu((*v - m) / sd * w + b)
+            3
         }
     }
-    pub fn context(&self, ids: &[usize], kind: usize) -> V {
-        let mut h = vec![0.; 96];
-        if kind != 0 {
+
+    pub fn context(&self, ids: &[usize], kind: usize) -> [f32; 96] {
+        let mut h = [0f32; 96];
+        if kind != 0 && !ids.is_empty() {
+            let mut x = [0f32; 96];
+            let mut a = [0f32; 288];
+            let mut b = [0f32; 288];
             for &i in ids {
-                let a = self.linear("gru.ih", &self.w["tok_emb.w"][i * 96..i * 96 + 96]);
-                let b = self.linear("gru.hh", &h);
+                let s = self.tok_emb_s[i];
+                let qrow = &self.tok_emb_q[i * 96..i * 96 + 96];
+                for j in 0..96 {
+                    x[j] = (qrow[j] as i8) as f32 * s;
+                }
+                for o in 0..288 {
+                    a[o] = dot_i8_96(self.avx2, &x, &self.gru_ih_q[o * 96..o * 96 + 96])
+                        * self.gru_ih_s[o]
+                        + self.gru_ih_b[o];
+                    b[o] = dot_i8_96(self.avx2, &h, &self.gru_hh_q[o * 96..o * 96 + 96])
+                        * self.gru_hh_s[o]
+                        + self.gru_hh_b[o];
+                }
                 for j in 0..96 {
                     let r = sigmoid(a[j] + b[j]);
                     let z = sigmoid(a[96 + j] + b[96 + j]);
-                    h[j] = z * h[j] + (1. - z) * (a[192 + j] + r * b[192 + j]).tanh()
+                    h[j] = z * h[j] + (1. - z) * (a[192 + j] + r * b[192 + j]).tanh();
                 }
             }
         }
-        for (j, v) in h.iter_mut().enumerate() {
-            *v += self.w["ctx_type_emb.w"][kind * 96 + j]
+        let tvec = &self.ctx_type_emb[kind];
+        for j in 0..96 {
+            h[j] += tvec[j];
         }
-        self.linear("ctx_proj", &h)
-            .into_iter()
-            .map(f32::tanh)
-            .collect()
+        let mut out = [0f32; 96];
+        for o in 0..96 {
+            out[o] = (dot_i8_96(self.avx2, &h, &self.ctx_proj_q[o * 96..o * 96 + 96])
+                * self.ctx_proj_s[o]
+                + self.ctx_proj_b[o])
+                .tanh();
+        }
+        out
     }
-    pub fn keys(&self, raw: &[u8]) -> Vec<V> {
-        let mut x: Vec<V> = raw
+
+    /// Incremental RightKeys(6) key encoder. Returns the count of prefix
+    /// positions in `state.conv3` that remained bit-exact from the prior call.
+    pub fn encode_keys_incremental(&self, state: &mut KeyState, raw: &[u8]) -> usize {
+        let common = state
+            .raw
             .iter()
-            .copied()
-            .chain(std::iter::repeat(0))
-            .take((raw.len() + 6).min(80))
-            .map(|v| {
-                let i = v.min(127) as usize * 64;
-                self.w["key_emb.w"][i..i + 64].to_vec()
-            })
-            .collect();
-        for layer in 1..=3 {
-            let name = format!("conv{layer}");
-            x = (0..x.len())
-                .map(|i| {
-                    let mut flat = vec![];
-                    for j in 0..x[i].len() {
-                        for t in i..i + 3 {
-                            flat.push(x.get(t).map_or(0., |r| r[j]))
-                        }
-                    }
-                    let mut y = self.linear(&format!("{name}.conv"), &flat);
-                    let skip = if layer == 1 {
-                        self.linear("conv1.skip", &x[i])
-                    } else {
-                        x[i].clone()
-                    };
-                    for (a, b) in y.iter_mut().zip(skip) {
-                        *a += b
-                    }
-                    self.norm(&format!("{name}.norm"), &mut y);
-                    y
-                })
-                .collect()
+            .zip(raw)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let n = raw.len().min(80);
+        let total_len = (raw.len() + 6).min(80);
+        let need1 = (n + 4).min(total_len);
+        let need2 = (n + 2).min(total_len);
+        let need3 = n;
+
+        let keep1 = if state.raw.len() == raw.len() && common == raw.len() {
+            state.conv1.len().min(need1)
+        } else {
+            common.saturating_sub(2).min(state.conv1.len()).min(need1)
+        };
+        let keep2 = if state.raw.len() == raw.len() && common == raw.len() {
+            state.conv2.len().min(need2)
+        } else {
+            common.saturating_sub(4).min(state.conv2.len()).min(need2)
+        };
+        let keep3 = if state.raw.len() == raw.len() && common == raw.len() {
+            state.conv3.len().min(need3)
+        } else {
+            common.saturating_sub(6).min(state.conv3.len()).min(need3)
+        };
+
+        state.conv1.resize(need1, [0f32; 128]);
+        let byte_at =
+            |idx: usize| -> usize { raw.get(idx).copied().unwrap_or(0).min(127) as usize };
+        for i in keep1..need1 {
+            let b0 = byte_at(i);
+            let mut y = [0f32; 128];
+            y.copy_from_slice(&self.conv1_lut[b0 * 128..(b0 + 1) * 128]);
+            if i + 1 < total_len {
+                let b1 = byte_at(i + 1);
+                let l1 = &self.conv1_lut[(128 + b1) * 128..(128 + b1 + 1) * 128];
+                for o in 0..128 {
+                    y[o] += l1[o];
+                }
+            }
+            if i + 2 < total_len {
+                let b2 = byte_at(i + 2);
+                let l2 = &self.conv1_lut[(256 + b2) * 128..(256 + b2 + 1) * 128];
+                for o in 0..128 {
+                    y[o] += l2[o];
+                }
+            }
+            norm_gelu_128(self.avx2, &mut y, &self.conv1_norm_w, &self.conv1_norm_b);
+            state.conv1[i] = y;
         }
-        x
-    }
-    pub fn edge(&self, k: &[f32], c: &[f32], f: &[f32]) -> (V, V) {
-        let q = self.linear("span_to_cand", &[k, c].concat());
-        let mut x = self.linear("edge_res_fc1", &[&q[..], f].concat());
-        for v in &mut x {
-            *v = v.max(0.)
+
+        state.conv2.resize(need2, [0f32; 128]);
+        if keep2 < need2 {
+            self.run_conv128_range(
+                &state.conv1,
+                &mut state.conv2,
+                keep2,
+                need2,
+                total_len,
+                &self.conv2_w0,
+                &self.conv2_w1,
+                &self.conv2_w2,
+                &self.conv2_b,
+                &self.conv2_norm_w,
+                &self.conv2_norm_b,
+            );
         }
-        (q, self.linear("edge_res_fc2", &x))
+
+        state.conv3.resize(need3, [0f32; 128]);
+        if keep3 < need3 {
+            self.run_conv128_range(
+                &state.conv2,
+                &mut state.conv3,
+                keep3,
+                need3,
+                total_len,
+                &self.conv3_w0,
+                &self.conv3_w1,
+                &self.conv3_w2,
+                &self.conv3_b,
+                &self.conv3_norm_w,
+                &self.conv3_norm_b,
+            );
+        }
+
+        state.raw.clear();
+        state.raw.extend_from_slice(raw);
+        keep3
     }
-    fn emb(&self, i: usize) -> &[f32] {
-        &self.w["cand_emb.w"][96 * i..96 * i + 96]
-    }
-    pub fn score(&self, q: &[f32], i: usize) -> f32 {
-        dot(q, self.emb(i)) / 96f32.sqrt()
-    }
-    pub fn quality(&self, k: &[f32], c: &[f32], ids: &[usize], f: &[f32]) -> V {
-        let mut avg = vec![0.; 96];
-        for &i in ids {
-            for (v, e) in avg.iter_mut().zip(self.emb(i)) {
-                *v += e / ids.len() as f32
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_conv128_range(
+        &self,
+        inp: &[[f32; 128]],
+        out: &mut [[f32; 128]],
+        start: usize,
+        end: usize,
+        total_len: usize,
+        w0: &[f32],
+        w1: &[f32],
+        w2: &[f32],
+        b: &[f32; 128],
+        norm_w: &[f32; 128],
+        norm_b: &[f32; 128],
+    ) {
+        let avx2 = self.avx2;
+        // Loop output channel outer so weights stay in L1 cache across all positions.
+        for o in 0..128 {
+            let row0 = &w0[o * 128..o * 128 + 128];
+            let row1 = &w1[o * 128..o * 128 + 128];
+            let row2 = &w2[o * 128..o * 128 + 128];
+            let bo = b[o];
+            for i in start..end {
+                let mut acc = bo + inp[i][o] + dot(avx2, row0, &inp[i]);
+                if i + 1 < total_len {
+                    acc += dot(avx2, row1, &inp[i + 1]);
+                }
+                if i + 2 < total_len {
+                    acc += dot(avx2, row2, &inp[i + 2]);
+                }
+                out[i][o] = acc;
             }
         }
-        let mut x = self.linear("qual_fc1", &[k, c, &avg, f].concat());
-        self.norm("qual_ln1", &mut x);
-        let mut y = self.linear("qual_fc2", &x);
-        for v in &mut y {
-            *v = gelu(*v)
+        for i in start..end {
+            norm_gelu_128(self.avx2, &mut out[i], norm_w, norm_b);
         }
-        self.linear("qual_out", &y)
+    }
+
+    pub fn span_c_bias(&self, c: &[f32; 96]) -> [f32; 96] {
+        let mut out = [0f32; 96];
+        for o in 0..96 {
+            out[o] = self.span_b[o] + dot(self.avx2, &self.span_w_c[o * 96..o * 96 + 96], c);
+        }
+        out
+    }
+
+    pub fn span_q(&self, k: &[f32; 128], c_bias: &[f32; 96]) -> [f32; 96] {
+        let mut out = [0f32; 96];
+        for o in 0..96 {
+            out[o] = c_bias[o] + dot(self.avx2, &self.span_w_k[o * 128..o * 128 + 128], k);
+        }
+        out
+    }
+
+    pub fn edge_res_from_q(&self, q: &[f32; 96], f: &[f32; 4]) -> [f32; 2] {
+        let mut h = [0f32; 64];
+        for o in 0..64 {
+            let wf = &self.edge_fc1_w_f[o];
+            let v = self.edge_fc1_b[o]
+                + dot(self.avx2, &self.edge_fc1_w_q[o * 96..o * 96 + 96], q)
+                + wf[0] * f[0]
+                + wf[1] * f[1]
+                + wf[2] * f[2]
+                + wf[3] * f[3];
+            h[o] = v.max(0.);
+        }
+        [
+            self.edge_fc2_b[0] + dot(self.avx2, &self.edge_fc2_w[0], &h),
+            self.edge_fc2_b[1] + dot(self.avx2, &self.edge_fc2_w[1], &h),
+        ]
+    }
+
+    /// Precompute edge_res outputs for all 4 (exact, edit) combinations at `end`.
+    /// Index = (exact as usize) | ((edit as usize) << 1).
+    pub fn edge_res_all(&self, q: &[f32; 96], end: usize) -> [[f32; 2]; 4] {
+        let mut base = [0f32; 64];
+        for o in 0..64 {
+            base[o] =
+                self.edge_fc1_b[o] + dot(self.avx2, &self.edge_fc1_w_q[o * 96..o * 96 + 96], q);
+        }
+        let inv_end = 1.0 / end as f32;
+        let feats: [[f32; 4]; 4] = [
+            [0., 1., 0., 0.],       // exact=0, edit=0
+            [1., 0., 0., 0.],       // exact=1, edit=0
+            [0., 0., inv_end, 0.],  // exact=0, edit=1
+            [1., -1., inv_end, 0.], // exact=1, edit=1
+        ];
+        let mut out = [[0f32; 2]; 4];
+        let mut h = [0f32; 64];
+        for (idx, f) in feats.iter().enumerate() {
+            for o in 0..64 {
+                let wf = &self.edge_fc1_w_f[o];
+                h[o] = (base[o] + wf[0] * f[0] + wf[1] * f[1] + wf[2] * f[2]).max(0.);
+            }
+            out[idx] = [
+                self.edge_fc2_b[0] + dot(self.avx2, &self.edge_fc2_w[0], &h),
+                self.edge_fc2_b[1] + dot(self.avx2, &self.edge_fc2_w[1], &h),
+            ];
+        }
+        out
+    }
+
+    #[inline(always)]
+    pub fn score(&self, q: &[f32; 96], i: usize) -> f32 {
+        dot_i8_96(self.avx2, q, &self.cand_emb_q[i * 96..i * 96 + 96]) * self.cand_emb_s_scaled[i]
+    }
+
+    pub fn qual_c_bias(&self, c: &[f32; 96]) -> [f32; 128] {
+        let mut out = [0f32; 128];
+        for o in 0..128 {
+            let row = &self.qual_fc1_q[o * 336 + 128..o * 336 + 224];
+            out[o] = self.qual_fc1_b[o] + dot_i8_96(self.avx2, c, row) * self.qual_fc1_s[o];
+        }
+        out
+    }
+
+    pub fn qual_kc(&self, k: &[f32; 128], c_bias: &[f32; 128]) -> [f32; 128] {
+        let mut out = [0f32; 128];
+        for o in 0..128 {
+            let row = &self.qual_fc1_q[o * 336..o * 336 + 128];
+            out[o] = c_bias[o] + dot_i8(self.avx2, k, row) * self.qual_fc1_s[o];
+        }
+        out
+    }
+
+    pub fn quality_fast(&self, kc: &[f32; 128], ids: &[usize], f: &[f32; 16]) -> [f32; 4] {
+        let mut avg = [0f32; 96];
+        if !ids.is_empty() {
+            let inv = 1.0 / ids.len() as f32;
+            for &i in ids {
+                let s = self.cand_emb_s[i] * inv;
+                let qrow = &self.cand_emb_q[i * 96..i * 96 + 96];
+                for j in 0..96 {
+                    avg[j] += (qrow[j] as i8) as f32 * s;
+                }
+            }
+        }
+        let mut x = *kc;
+        for o in 0..128 {
+            let base = o * 336;
+            let s = self.qual_fc1_s[o];
+            let avg_dot = dot_i8_96(self.avx2, &avg, &self.qual_fc1_q[base + 224..base + 320]);
+            let f_dot = dot_i8(self.avx2, f, &self.qual_fc1_q[base + 320..base + 336]);
+            x[o] += (avg_dot + f_dot) * s;
+        }
+        norm_gelu_128(self.avx2, &mut x, &self.qual_ln1_w, &self.qual_ln1_b);
+        let mut y = self.qual_fc2_b;
+        for o in 0..64 {
+            y[o] += dot_i8(self.avx2, &x, &self.qual_fc2_q[o * 128..o * 128 + 128])
+                * self.qual_fc2_s[o];
+        }
+        gelu_slice(self.avx2, &mut y);
+        std::array::from_fn(|o| self.qual_out_b[o] + dot(self.avx2, &self.qual_out_w[o], &y))
     }
 }

@@ -14,6 +14,26 @@ fn replay() {
     let mode = std::env::var("RUN_MODE").unwrap();
     let data = fs::read_to_string(std::env::var_os("TASKS").unwrap()).unwrap();
     if mode == "fit" {
+        if let Ok(raw_sha) = std::env::var("VERIFIED_SHA")
+            && raw_sha != "null"
+        {
+            use generation::{LoadedBrain, load_generation};
+            let expected: [Digest; 2] = serde_json::from_str(&raw_sha).unwrap();
+            let (lex, brain) = load_generation(&b, &l, expected).unwrap();
+            let LoadedBrain::Neural(mut net) = brain else {
+                panic!("expected neural generation for fit");
+            };
+            net.stat_mut().calibration.params = MARGIN_PROFILE;
+            net.stat_mut().calibration.validated.clear();
+            net.stat_mut().calibration.bounds.clear();
+            for i in 0..6144 {
+                net.stat_mut()
+                    .calibration
+                    .validated
+                    .insert(BucketId(i), [1; 3]);
+            }
+            return run(lex, *net, &mode, &data);
+        }
         let (lex, mut brain) = paired(&b, &l, [0; 32]).unwrap();
         // Expose bucket IDs through non-admitting estimates for collection only.
         brain.calibration.params = MARGIN_PROFILE;
@@ -36,7 +56,6 @@ fn run<'a, B: Proposer>(lex: channel::Lexicon<'a>, brain: B, mode: &str, data: &
         digest: [0; 32],
         brain: brain.contract(),
     };
-    let stat = brain.statistical_only();
     let e = CandidateEngine::new(lex, brain, Default::default());
     let mut times = vec![];
     let mut passed = 0;
@@ -86,7 +105,7 @@ fn run<'a, B: Proposer>(lex: channel::Lexicon<'a>, brain: B, mode: &str, data: &
             continue;
         }
         let page = e.offline(&q, false, true);
-        if mode == "eval" && stat {
+        if mode == "eval" {
             assert_eq!(page, e.cold_check(&q), "{raw}");
         }
         let slots = page.first_window();

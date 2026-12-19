@@ -229,7 +229,15 @@ impl<'a> Lexicon<'a> {
         for (layout, k, t) in base.pairs() {
             l.add_pair(layout, k, t)
         }
-        l.words.reserve(base.len());
+        let mut word_count = 0usize;
+        for i in 0..base.len() {
+            for (key, _, _) in base.readings(i) {
+                if key.len() > 1 {
+                    word_count += 1;
+                }
+            }
+        }
+        l.words.reserve_exact(word_count);
         for i in 0..base.len() {
             for (key, src, prior) in base.readings(i) {
                 if key.len() > 1 {
@@ -261,6 +269,7 @@ impl<'a> Lexicon<'a> {
             let row = &self.words[i as usize];
             (self.initial_key(i), std::cmp::Reverse(row.3), row.1, i)
         });
+        ids.shrink_to_fit();
         self.initials = ids;
     }
     pub(super) fn abbreviated(&self, raw: &[u8]) -> impl Iterator<Item = (&Word, i32)> {

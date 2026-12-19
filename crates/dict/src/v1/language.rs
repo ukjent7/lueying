@@ -131,9 +131,111 @@ impl<'a> Language<'a> {
                 back += h(self.s.0[22], 12 * i + 6) as i16 as i32;
             }
         }
-        for (i, delta) in rows.into_iter().flatten() {
-            for j in self.range(i) {
-                emit(h(self.s.0[23], 2 * j), delta + self.value(j) as i32);
+        let keys = self.s.0[23];
+        if self.s.0[27].is_empty() {
+            let vals = self.s.0[24];
+            for (i, delta) in rows.into_iter().flatten() {
+                let r = self.range(i);
+                for (k, &v) in keys[2 * r.start..2 * r.end]
+                    .chunks_exact(2)
+                    .zip(&vals[r.start..r.end])
+                {
+                    emit(u16::from_le_bytes([k[0], k[1]]), delta - 32 * i32::from(v));
+                }
+            }
+        } else {
+            let vals = self.s.0[27];
+            for (i, delta) in rows.into_iter().flatten() {
+                let r = self.range(i);
+                for (k, v) in keys[2 * r.start..2 * r.end]
+                    .chunks_exact(2)
+                    .zip(vals[2 * r.start..2 * r.end].chunks_exact(2))
+                {
+                    emit(
+                        u16::from_le_bytes([k[0], k[1]]),
+                        delta + i16::from_le_bytes([v[0], v[1]]) as i32,
+                    );
+                }
+            }
+        }
+        back
+    }
+    /// Scatter only order-0 (bigram) scores for last token `c0` (raw values without
+    /// higher-order backoff). Returns order-0 backoff (`0` if `c0 == 0` or missing).
+    pub fn scatter_bigram(&self, c0: u16, mut emit: impl FnMut(u16, i32)) -> i32 {
+        if c0 == 0 {
+            return 0;
+        }
+        let Some(i) = self.row(u64::from(c0)) else {
+            return 0;
+        };
+        let back = h(self.s.0[22], 12 * i + 6) as i16 as i32;
+        let keys = self.s.0[23];
+        let r = self.range(i);
+        if self.s.0[27].is_empty() {
+            let vals = self.s.0[24];
+            for (k, &v) in keys[2 * r.start..2 * r.end]
+                .chunks_exact(2)
+                .zip(&vals[r.start..r.end])
+            {
+                emit(u16::from_le_bytes([k[0], k[1]]), -32 * i32::from(v));
+            }
+        } else {
+            let vals = self.s.0[27];
+            for (k, v) in keys[2 * r.start..2 * r.end]
+                .chunks_exact(2)
+                .zip(vals[2 * r.start..2 * r.end].chunks_exact(2))
+            {
+                emit(
+                    u16::from_le_bytes([k[0], k[1]]),
+                    i16::from_le_bytes([v[0], v[1]]) as i32,
+                );
+            }
+        }
+        back
+    }
+    /// Scatter only orders 1..=3 (trigram..5-gram) in increasing order with their
+    /// accumulated higher-order backoffs. Returns total backoff of orders 1..=3.
+    pub fn scatter_higher_orders(&self, history: u64, mut emit: impl FnMut(u16, i32)) -> i32 {
+        if history >> 16 == 0 {
+            return 0;
+        }
+        let mut rows = [None; 3];
+        let mut back = 0;
+        for order in (1..4).rev() {
+            if history >> (16 * order) == 0 {
+                continue;
+            }
+            if let Some(i) = self.row(history & (u64::MAX >> (48 - 16 * order))) {
+                rows[order - 1] = Some((i, back));
+                back += h(self.s.0[22], 12 * i + 6) as i16 as i32;
+            }
+        }
+        let keys = self.s.0[23];
+        if self.s.0[27].is_empty() {
+            let vals = self.s.0[24];
+            for (i, delta) in rows.into_iter().flatten() {
+                let r = self.range(i);
+                for (k, &v) in keys[2 * r.start..2 * r.end]
+                    .chunks_exact(2)
+                    .zip(&vals[r.start..r.end])
+                {
+                    emit(u16::from_le_bytes([k[0], k[1]]), delta - 32 * i32::from(v));
+                }
+            }
+        } else {
+            let vals = self.s.0[27];
+            for (i, delta) in rows.into_iter().flatten() {
+                let r = self.range(i);
+                for (k, v) in keys[2 * r.start..2 * r.end]
+                    .chunks_exact(2)
+                    .zip(vals[2 * r.start..2 * r.end].chunks_exact(2))
+                {
+                    emit(
+                        u16::from_le_bytes([k[0], k[1]]),
+                        delta + i16::from_le_bytes([v[0], v[1]]) as i32,
+                    );
+                }
             }
         }
         back
@@ -167,6 +269,77 @@ impl<'a> Language<'a> {
             }
         }
         q
+    }
+    /// Pre-resolve the up-to-4 history rows once so small edge groups can score
+    /// individual tokens without scattering every outgoing arc.
+    pub fn prepare_rows(&self, key: u64) -> [(u32, i16); 4] {
+        let mut out = [(u32::MAX, 0i16); 4];
+        let b = self.s.0[22];
+        for i in 0..4 {
+            if key >> (16 * i) == 0 {
+                break;
+            }
+            if let Some(row) = self.row(key & (u64::MAX >> (48 - 16 * i))) {
+                out[i] = (row as u32, h(b, 12 * row + 6) as i16);
+            }
+        }
+        out
+    }
+    #[inline]
+    pub fn score_prepared(&self, rows: &[(u32, i16); 4], t: u16) -> i32 {
+        self.score_prepared_cond(rows, t).0
+    }
+    #[inline]
+    pub fn score_prepared_cond(&self, rows: &[(u32, i16); 4], t: u16) -> (i32, bool) {
+        let mut q = h(self.s.0[25], 2 * t as usize) as i16 as i32;
+        let mut hit = false;
+        for &(row, back) in rows {
+            if row == u32::MAX {
+                continue;
+            }
+            let mut a = self.range(row as usize);
+            let mut found = None;
+            while a.start < a.end {
+                let j = a.start + a.len() / 2;
+                let c = h(self.s.0[23], 2 * j);
+                if c < t {
+                    a.start = j + 1;
+                } else if c > t {
+                    a.end = j;
+                } else {
+                    found = Some(self.value(j));
+                    break;
+                }
+            }
+            if let Some(v) = found {
+                q = i32::from(v);
+                hit = true;
+            } else {
+                q += back as i32;
+            }
+        }
+        (q, hit)
+    }
+    /// Same score as `score(key, t)` plus whether `lookup(key & 65535, t)` matched.
+    pub fn score_and_bigram(&self, key: u64, t: u16) -> (i32, bool) {
+        let mut q = h(self.s.0[25], 2 * t as usize) as i16 as i32;
+        if key == 0 {
+            let bi = self.lookup(0, t).and_then(|r| r.1).is_some();
+            return (q, bi);
+        }
+        let mut bi = false;
+        for i in 0..4 {
+            if key >> (16 * i) == 0 {
+                break;
+            }
+            if let Some((back, val)) = self.lookup(key & (u64::MAX >> (48 - 16 * i)), t) {
+                if i == 0 {
+                    bi = val.is_some();
+                }
+                q = val.map_or(q + back as i32, i32::from)
+            }
+        }
+        (q, bi)
     }
     // Experimental scalar probe: operator, scale, input, expected, calibration.
     /// Probe, LYN1, LYC1, vocabulary and probe inputs (JSON).

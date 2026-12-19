@@ -154,6 +154,28 @@ pub trait Proposer: Brain {
     fn statistical_only(&self) -> bool {
         false
     }
+    /// Opt in when neural advance is parent-independent per column edge.
+    fn has_neural_fast_path(&self) -> bool {
+        false
+    }
+    fn neural_propose_scores(
+        &self,
+        _p: &Prepared,
+        _end: usize,
+        _tokens: &[u16],
+        _out: &mut Vec<i32>,
+    ) -> bool {
+        false
+    }
+    fn neural_score_edges(
+        &self,
+        _p: &Prepared,
+        _end: usize,
+        _edges: &[(i32, ChannelKind, &str)],
+        _out: &mut Vec<(i64, i32)>,
+    ) -> bool {
+        false
+    }
     fn stat(&self) -> &StatBrain<'_>;
 }
 impl Proposer for StatBrain<'_> {

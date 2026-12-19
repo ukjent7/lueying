@@ -159,6 +159,13 @@ def pair(args, extra):
     files = {
         name: b[:24] + header + b[104:] for name, b in [(rel.BASE, base), (rel.LM, lm)]
     }
+    is_neural = 30 in extra
+    is_margin = bool(extra) and struct.unpack_from("<4f", extra[29], 40) == (
+        1.0,
+        2048.0,
+        4096.0,
+        2.0,
+    )
     seed.update(
         generation=gen.hex(),
         token=td.hex(),
@@ -166,17 +173,17 @@ def pair(args, extra):
         compatibility="v1-clean-bmp",
         training=PROVENANCE,
         source_model=model["sha256"],
-        thresholds="neural-lyc1" if 30 in extra else "stat-margin2048-lyc1",
+        thresholds="neural-lyc1" if is_neural else "stat-margin2048-lyc1",
         components={str(k): rel.describe(v) for k, v in extra.items()},
         description="Development only, no blind or human quality evidence",
         retraining_required=False,
         calibration_id=extra[29][8:40].hex() if extra else None,
-        calibration_source=DEV if 30 not in extra else "external-gpu-kit",
+        calibration_source=DEV if (not is_neural or is_margin) else "external-gpu-kit",
         feature_schema=extra[30][64:96].hex()
-        if 30 in extra
+        if is_neural
         else sha(b"margin2048-4096-v2").hex(),
-        neural_tokenizer=extra[30][32:64].hex() if 30 in extra else None,
-        probes=[28, 32] if 30 in extra else [],
+        neural_tokenizer=extra[30][32:64].hex() if is_neural else None,
+        probes=[28, 32] if is_neural else [],
         packaging=packaging.hex(),
         source_base=sha(base).hex(),
     )
@@ -218,8 +225,25 @@ def replay(path, mode, tasks, verified=None):
     return rows
 
 
+def restamp_neural(extra, table):
+    cal_id = table[8:40]
+    check(len(cal_id) == 32 and len(extra[28]) == 20 and len(extra[30]) >= 128, "restamp")
+    cal_u32 = struct.unpack_from("<I", cal_id, 0)[0]
+    probe = extra[28][:16] + struct.pack("<I", cal_u32)
+    model = extra[30][:96] + cal_id + extra[30][128:]
+    return {28: probe, 29: table, 30: model, 31: extra[31], 32: extra[32]}
+
+
 def fit(args, out):
-    files, _ = pair(args, {})
+    raw_base, _ = pair(args, {})
+    if args.bundle:
+        extra = neural(args.bundle, args.shards)
+        files, _ = pair(args, extra)
+        verified = [list(sha(files[k])) for k in (rel.BASE, rel.LM)]
+    else:
+        extra = None
+        files = raw_base
+        verified = None
     with tempfile.TemporaryDirectory(dir=out) as d:
         for name, b in files.items():
             (Path(d) / name).write_bytes(b)
@@ -233,7 +257,11 @@ def fit(args, out):
             task.write_bytes(b"".join(lines[i : i + size]))
             shards.append(task)
         with ThreadPoolExecutor(max_workers=4) as pool:
-            rows = [r for part in pool.map(lambda t: replay(d, "fit", t), shards) for r in part]
+            rows = [
+                r
+                for part in pool.map(lambda t: replay(d, "fit", t, verified), shards)
+                for r in part
+            ]
     counts = collections.defaultdict(lambda: [0, 0, 0])
     for row in rows:
         for bucket, hit, _, _ in row:
@@ -245,19 +273,30 @@ def fit(args, out):
         if sum(v) >= 100
     )
     check(records, "no supported buckets")
-    identity = sha(
-        sha(files[rel.LM])
-        + sha((args.root / "fit").read_bytes())
-        + b"margin2048-4096-v2"
-        + records
-    )
+    if args.bundle:
+        identity = sha(
+            sha(raw_base[rel.LM])
+            + sha(extra[30])
+            + sha((args.root / "fit").read_bytes())
+            + b"neural-margin2048-4096-v2"
+            + records
+        )
+        out_name = "neural.lyc"
+    else:
+        identity = sha(
+            sha(raw_base[rel.LM])
+            + sha((args.root / "fit").read_bytes())
+            + b"margin2048-4096-v2"
+            + records
+        )
+        out_name = "stat.lyc"
     table = (
         struct.pack(
             "<4sI32s4fI", b"LYC1", 1, identity, 1, 2048, 4096, 2, len(records) // 20
         )
         + records
     )
-    (out / "stat.lyc").write_bytes(table)
+    (out / out_name).write_bytes(table)
     (out / "counts.json").write_bytes(dump(dict(counts)))
 
 
@@ -297,13 +336,23 @@ def neural(bundle, shards):
 
 
 def package(args, out):
+    raw_base, _ = pair(args, {})
     if args.bundle:
         extra = neural(args.bundle, args.shards)
+        table = (out / "neural.lyc").read_bytes()
+        identity = sha(
+            sha(raw_base[rel.LM])
+            + sha(extra[30])
+            + sha((args.root / "fit").read_bytes())
+            + b"neural-margin2048-4096-v2"
+            + table[60:]
+        )
+        check(table[8:40] == identity, "wrong neural calibration partition or generation")
+        extra = restamp_neural(extra, table)
     else:
         table = (out / "stat.lyc").read_bytes()
-        raw, _ = pair(args, {})
         identity = sha(
-            sha(raw[rel.LM])
+            sha(raw_base[rel.LM])
             + sha((args.root / "fit").read_bytes())
             + b"margin2048-4096-v2"
             + table[60:]
@@ -335,7 +384,7 @@ def package(args, out):
         "manifest": rel.describe(raw),
         "generation": path.name,
         "hold": sha((args.root / "hold").read_bytes()).hex(),
-        "fit": sha((args.root / "fit").read_bytes()).hex() if not args.bundle else None,
+        "fit": sha((args.root / "fit").read_bytes()).hex(),
         "release_allowed": False,
         "labels": "single-reference exact target, never human Good/Junk",
     }
@@ -556,7 +605,7 @@ def main():
     )
     if args.command in ("quality dev", "train calibrate"):
         split(args.corpus, args.root)
-        if not args.bundle and not args.reuse:
+        if not args.reuse:
             fit(args, out)
         if args.command == "train calibrate":
             return
