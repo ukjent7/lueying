@@ -94,7 +94,7 @@ Source: "{#PayloadDir}\manifest.json"; DestDir: "{app}"; Flags: ignoreversion sk
 Source: "{#PayloadDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#PayloadDir}\licenses\*"; DestDir: "{app}\licenses"; \
     Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
-; 安装冒烟只验证安装/注册/卸载;发版时 xtask 会先确认词典与搭配表齐全,
+; 安装冒烟只验证安装/注册/卸载;发版时 xtask 会先确认主词典存在,
 ; --allow-missing-data 只用于本地调试。
 Source: "{#PayloadDir}\main.pyd4"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#PayloadDir}\collocation.bin"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
@@ -113,6 +113,10 @@ Source: "{#PayloadDir}\conditional.lyci"; DestDir: "{app}"; \
 Source: "{#PayloadDir}\rank-fast-v1.bin"; DestDir: "{app}"; \
     Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#PayloadDir}\rank-fusion-v1.bin"; DestDir: "{app}"; \
+    Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#PayloadDir}\rerank-bidirectional-v1.bin"; DestDir: "{app}"; \
+    Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#PayloadDir}\rerank-bidirectional-v1.safetensors"; DestDir: "{app}"; \
     Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#PayloadDir}\rank-intent-v1.bin"; DestDir: "{app}"; \
     Flags: ignoreversion skipifsourcedoesntexist

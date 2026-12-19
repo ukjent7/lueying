@@ -1,6 +1,6 @@
 [package]
 name = "lueying-server"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "常驻服务进程:命名管道服务各 TSF 会话,持有词典与引擎"
