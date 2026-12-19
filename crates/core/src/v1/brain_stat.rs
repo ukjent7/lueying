@@ -1,0 +1,159 @@
+use super::*;
+use lueying_dict::v1::Language;
+use std::collections::BTreeMap;
+
+/// Counts from a separately validated calibration partition only.
+/// Empty by default: the experimental language file has no labels.
+#[derive(Default)]
+pub struct Calibration {
+    pub digest: Digest,
+    pub validated: BTreeMap<BucketId, [u32; 3]>,
+}
+impl Calibration {
+    pub fn thresholds(&self) -> Vec<Threshold> {
+        self.validated
+            .keys()
+            .map(|&bucket| Threshold {
+                bucket,
+                calibration: self.digest,
+                min_good: 9500,
+                max_junk: 100,
+            })
+            .collect()
+    }
+    fn estimate(&self, b: BucketId) -> Option<Estimate> {
+        let [g, other, j] = self.validated.get(&b)?.map(u64::from);
+        let n = g + j + other;
+        if n == 0 {
+            return None;
+        }
+        Estimate::new(
+            ((g + 1) * 10000 / (n + 3)) as u16,
+            ((j + 1) * 10000 / (n + 3)) as u16,
+            b,
+            self.digest,
+        )
+    }
+}
+pub struct StatBrain<'a> {
+    pub lm: Option<Language<'a>>,
+    pub calibration: Calibration,
+}
+pub fn token(c: char) -> u16 {
+    match c {
+        '㐀'..='鿿' => c as u16,
+        _ if c.is_ascii() => 4,
+        _ => 3,
+    }
+}
+pub fn initial(p: &Prepared) -> StateRef {
+    StateRef(u64::from_le_bytes(p.0[..8].try_into().unwrap()))
+}
+impl<'a> StatBrain<'a> {
+    pub fn load(bytes: &'a [u8]) -> Result<Self, &'static str> {
+        Ok(Self {
+            lm: Some(Language::parse(bytes)?),
+            calibration: Calibration::default(),
+        })
+    }
+    pub fn score(&self, h: u64, t: u16) -> i32 {
+        self.lm.as_ref().map_or(0, |m| m.score(h, t))
+    }
+}
+impl Brain for StatBrain<'_> {
+    fn contract(&self) -> Contract {
+        Contract {
+            dependency: Dependency::Causal,
+            law: StateLaw::Finite {
+                schema: StateSchemaId(1),
+            },
+            scale: ScoreScale(256),
+            tokenizer: [1; 32],
+            feature_schema: [3; 32],
+            limits: WorkLimits {
+                columns: 80,
+                edges: 65536,
+                states: 64,
+            },
+            calibration: self.calibration.digest,
+        }
+    }
+    fn prepare(&self, q: &Query, cache: &mut EncodeCache) -> Prepared {
+        let h = if q.grant.context {
+            q.context
+                .left
+                .chars()
+                .fold(2u64, |h, c| (h << 16) | token(c) as u64)
+        } else {
+            0
+        };
+        cache.0.clear();
+        cache.0.extend(h.to_le_bytes());
+        cache.0.extend(q.raw.as_bytes());
+        Prepared(cache.0.clone())
+    }
+    fn propose(&self, p: &Prepared, loc: RawRange, out: &mut ProposalSink) {
+        // Exact Latin names are proposals only. The channel verifies boundaries.
+        let Some(raw) = p.0.get(8 + loc.start().byte()..8 + loc.end().byte()) else {
+            return;
+        };
+        for name in channel::NAMES {
+            if raw.eq_ignore_ascii_case(name.as_bytes()) {
+                out.push(Edge {
+                    span: loc,
+                    label: Label::Emit(PieceId(channel::id(name))),
+                    kind: ChannelKind::Exact,
+                    cost: 0,
+                    evidence: channel::evidence(loc, Scope(0), Tier::Regular, 3, None),
+                    legal_cuts: vec![loc.end()],
+                })
+            }
+        }
+    }
+    fn advance_batch(&self, _: &Prepared, legal: &[ParentEdge], out: &mut [Next]) {
+        assert_eq!(legal.len(), out.len());
+        for (a, b) in legal.iter().zip(out) {
+            let Label::Emit(PieceId(t)) = a.edge.label else {
+                panic!("expected aligned token")
+            };
+            b.state = StateRef((a.parent.0 << 16) | t);
+            b.delta = Parts {
+                channel: -a.edge.cost,
+                local: self.score(a.parent.0, t as u16),
+                learned: 0,
+                personal: 0,
+            };
+            b.keep_hint = 0;
+        }
+    }
+    fn finish_batch(&self, _: &Prepared, ends: &[Terminal], out: &mut [Finish]) {
+        assert_eq!(ends.len(), out.len());
+        for (e, f) in ends.iter().zip(out) {
+            // Experimental per-key coverage prior for ranking different cuts.
+            // No sentence-end score is applied to a prefix.
+            f.terminal = 850 * e.cut.byte() as i32
+                + if e.complete {
+                    (self.score(e.state.0, 1) - self.score(0, 1)) / 2
+                } else if e.continuable {
+                    0
+                } else {
+                    -6000
+                };
+            f.estimate = self.calibration.estimate(e.bucket);
+            f.reason = if f.estimate.is_some() {
+                Reason::Calibrated
+            } else {
+                Reason::Missing
+            };
+        }
+    }
+}
+
+pub trait Proposer: Brain {
+    fn stat(&self) -> &StatBrain<'_>;
+}
+impl Proposer for StatBrain<'_> {
+    fn stat(&self) -> &StatBrain<'_> {
+        self
+    }
+}

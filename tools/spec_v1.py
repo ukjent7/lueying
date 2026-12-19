@@ -10,6 +10,7 @@ from pathlib import Path
 import platform
 import re
 import subprocess
+import sys
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -330,6 +331,17 @@ def audit(report, config, dest):
 
 
 def main():
+    if len(sys.argv) >= 3:
+        task = "-".join(sys.argv[1:3])
+        import spec_v1_stage1
+        if task in spec_v1_stage1.TASKS:
+            return spec_v1_stage1.main()
+        if task == "gates-run":
+            import spec_v1_stage3
+            return spec_v1_stage3.main()
+        if sys.argv[1] in {"facts", "pack", "readings", "model", "update"}:
+            import spec_v1_stage2
+            return spec_v1_stage2.main()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("group")
     parser.add_argument("action")

@@ -1,4 +1,4 @@
-//! Shadow-only contracts. No registration with Engine or the legacy writer.
+//! Isolated V1 contracts and pure candidate solver. No legacy writer registration.
 mod action;
 mod brain;
 mod types;
@@ -12,5 +12,12 @@ pub use action::*;
 pub use brain::*;
 pub use session::*;
 pub use types::*;
+pub mod brain_neural;
+pub mod brain_stat;
+pub mod channel;
+pub mod incremental;
+pub mod solver;
+#[cfg(test)]
+mod stage3;
 #[cfg(test)]
 mod tests;

@@ -38,7 +38,7 @@ pub struct Page<'a> {
     pub scanned: usize,
     pub next: Option<Cursor>,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ConflictState {
     previous: Option<(char, u16)>,
 }
@@ -498,12 +498,14 @@ mod tests {
                 Err("Stale")
             );
         }
-        assert!(m
-            .enumerate(&q, None, ScanLimit { scans: 0, items: 1 })
-            .is_err());
-        assert!(m
-            .enumerate(&q, None, ScanLimit { scans: 1, items: 0 })
-            .is_err());
+        assert!(
+            m.enumerate(&q, None, ScanLimit { scans: 0, items: 1 })
+                .is_err()
+        );
+        assert!(
+            m.enumerate(&q, None, ScanLimit { scans: 1, items: 0 })
+                .is_err()
+        );
         assert!(m.by_ids(1, 0..1, vec![0]).is_err());
         assert!(m.word(usize::MAX).is_none());
     }
@@ -517,5 +519,36 @@ mod tests {
         assert!(m.advance(&mut state, '行', 2));
         assert!(!m.advance(&mut state, '行', 2));
         assert_eq!(m.classify(0, &[1, 2]), Some((1, 4)));
+    }
+}
+
+impl<'a> ReadingIndex<'a> {
+    pub fn syllables(&self) -> impl Iterator<Item = (&'a str, u16)> + '_ {
+        self.syllables.iter().map(|(&s, &id)| (s, id))
+    }
+    pub fn regular(&self) -> impl Iterator<Item = (char, u16)> + '_ {
+        self.s.0[5]
+            .chunks_exact(8)
+            .filter(|r| h(r, 6) & 1 != 0)
+            .map(|r| (scalar(r, 0).unwrap(), h(r, 4)))
+    }
+    pub fn pairs(&self) -> impl Iterator<Item = (u8, [u8; 2], u16)> + '_ {
+        self.s.0[13]
+            .chunks_exact(6)
+            .map(|r| (r[0], [r[4], r[5]], h(r, 2)))
+    }
+    /// Installed whole readings, source mask and historical prior.
+    pub fn readings(&self, i: usize) -> impl Iterator<Item = (Vec<u16>, u8, u16)> + '_ {
+        (i < self.len())
+            .then(|| self.keys(i))
+            .into_iter()
+            .flatten()
+            .map(|k| {
+                (
+                    (0..k[0] as usize).map(|j| h(k, 4 + 2 * j)).collect(),
+                    k[1],
+                    h(k, 2),
+                )
+            })
     }
 }

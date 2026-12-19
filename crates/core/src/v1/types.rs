@@ -134,16 +134,19 @@ pub struct Assets {
 pub struct ProfileIndex {
     pub id: ProfileId,
 }
+#[derive(Clone)]
 pub struct ProfileView<'a> {
     pub scope: Scope,
     pub revision: Revision,
     pub permission_epoch: Epoch,
     pub index: Option<&'a ProfileIndex>,
 }
+#[derive(Clone)]
 pub struct AuthorizedContext<'a> {
     pub left: &'a str,
     pub right: &'a str,
 }
+#[derive(Clone)]
 pub struct Query<'a> {
     pub raw: &'a str,
     pub cursor: RawPos,
@@ -176,6 +179,7 @@ pub struct Evidence {
     pub may_auto_commit: bool,
 }
 pub type CutSet = Vec<RawPos>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChannelKind {
     Exact,
     Abbreviation,

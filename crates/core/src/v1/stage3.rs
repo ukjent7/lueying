@@ -1,0 +1,526 @@
+use super::{brain_stat::*, channel::*, solver::CandidateEngine, *};
+use serde_json::json;
+use std::{fs, time::Instant};
+fn query<'a>(raw: &'a str, assets: &'a Assets) -> Query<'a> {
+    let grant = Grant {
+        select: true,
+        learn: true,
+        context: true,
+        ..Default::default()
+    };
+    Query {
+        raw,
+        cursor: RawPos::new(raw, raw.len()).unwrap(),
+        scheme: SchemeId(0),
+        goal: Goal::Compose,
+        context: AuthorizedContext {
+            left: "",
+            right: "",
+        },
+        grant,
+        options: &Options { digest: [0; 32] },
+        assets,
+        profile: ProfileView {
+            scope: Scope(0),
+            revision: Revision(0),
+            permission_epoch: Epoch(0),
+            index: None,
+        },
+        stamp: InputStamp {
+            raw: raw.into(),
+            cursor: raw.len(),
+            grant,
+            ..Default::default()
+        },
+    }
+}
+fn small() -> CandidateEngine<'static, StatBrain<'static>> {
+    let mut lex = Lexicon::small(&[("a", "啊"), ("ba", "吧"), ("ab", "甲")]);
+    for l in 0..4 {
+        lex.add_pair(l, *b"ab", 1 + l as u16 % 3);
+        lex.add_pair(l, *b"ba", 2)
+    }
+    CandidateEngine::new(lex, stat(), Settings::default())
+}
+fn stat() -> StatBrain<'static> {
+    StatBrain {
+        lm: None,
+        calibration: Default::default(),
+    }
+}
+fn assets() -> Assets {
+    Assets {
+        digest: [0; 32],
+        brain: stat().contract(),
+    }
+}
+fn metric(g: &str, v: serde_json::Value) {
+    println!("STAGE3 {g} {v}")
+}
+#[test]
+fn oracle() {
+    let a = assets();
+    let e = small();
+    let mut cases = 0;
+    let mut alignments = 0;
+    for n in 0..=6 {
+        for mut x in 0..3usize.pow(n) {
+            let raw: String = (0..n)
+                .map(|_| {
+                    let c = ['a', 'b', '\''][x % 3];
+                    x /= 3;
+                    c
+                })
+                .collect();
+            let q = query(&raw, &a);
+            let expected = e.reference(&q);
+            let actual = e.offline(&q, false, true);
+            assert_eq!(expected, actual, "{raw}");
+            // Compare even long paths that disappear in projection.
+            let all = |oracle| {
+                let mut paths = e.search(&q, &raw, "", false, oracle);
+                paths.sort_by_cached_key(|a| format!("{a:?}"));
+                paths
+            };
+            let oracle = all(true);
+            alignments += oracle.len();
+            assert_eq!(oracle, all(false), "{raw}");
+            cases += 1;
+        }
+    }
+    assert_eq!(
+        incremental::reusable("abcd", "abc", Dependency::RightKeys(2)),
+        1
+    );
+    assert_eq!(
+        incremental::reusable("abc", "abc", Dependency::WholeComposition),
+        0
+    );
+    for (i, (x, y)) in [
+        ("za", "zha"),
+        ("lan", "nan"),
+        ("fa", "ha"),
+        ("ren", "len"),
+        ("an", "ang"),
+        ("en", "eng"),
+        ("in", "ing"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        for j in 0..7 {
+            let mut f = [false; 7];
+            f[j] = true;
+            assert_eq!(fuzzy(x, y, f), i == j)
+        }
+    }
+    for (x, y) in [
+        ("ni", "in"),
+        ("nih", "ni"),
+        ("ni", "nih"),
+        ("nii", "ni"),
+        ("bi", "ni"),
+    ] {
+        assert!(edit(x.as_bytes(), y.as_bytes()).is_some())
+    }
+    for n in [79, 80, 81] {
+        let raw = "a".repeat(n);
+        let q = query(&raw, &a);
+        assert_eq!(e.literal_action(&q).is_some(), n <= 80);
+        assert_eq!(e.offline(&q, false, true).items().is_empty(), n > 80)
+    }
+    for s in ["1.2.3.4", "a@b", "/tmp/x", "https://a", "foo_bar"] {
+        assert!(literal(s))
+    }
+    let mut opt = Settings::default();
+    opt.codes.insert('啊', "xy".into());
+    opt.codes.insert('吧', "z".into());
+    let engine = CandidateEngine::new(Lexicon::small(&[("a", "啊"), ("ba", "吧")]), stat(), opt);
+    for s in ["aba`x", "aba`xy", "aba`xz", "aba`zx"] {
+        let page = engine.offline(&query(s, &a), false, true);
+        assert_eq!(
+            page.items()
+                .iter()
+                .any(|x| &*x.display == "啊吧" && x.rest(s) == Some("")),
+            !s.ends_with("zx")
+        );
+    }
+    let mut q = query("a'ba", &a);
+    q.goal = Goal::ToCut(RawPos::new(q.raw, 1).unwrap());
+    q.stamp.goal = q.goal.clone();
+    assert_eq!(e.offline(&q, false, true).rest(0), Some("ba"));
+    let mut q = query("ab", &a);
+    q.scheme = SchemeId(1);
+    q.stamp.scheme = q.scheme;
+    q.goal = Goal::ToCut(RawPos::new(q.raw, 1).unwrap());
+    q.stamp.goal = q.goal.clone();
+    assert!(e.offline(&q, false, true).items().is_empty());
+    metric(
+        "oracle",
+        json!({"cases":cases,"alignments":alignments,"diff":0,"alphabet":"ab'","fuzzy_switch_checks":49}),
+    )
+}
+#[test]
+fn calibration() {
+    let mut b = stat();
+    b.calibration.validated.insert(BucketId(320), [10000, 0, 0]);
+    let e = CandidateEngine::new(Lexicon::small(&[("a", "甲")]), b, Default::default());
+    let a = assets();
+    let p = e.offline(&query("aaa", &a), false, true);
+    assert!(p.items().iter().any(|a| a.quality.route == Route::Pass));
+    assert!(brain_neural::NeuralBrain::load(stat(), &[], 0).is_err());
+    let mut top = p
+        .items()
+        .iter()
+        .find(|a| a.quality.route == Route::Pass)
+        .unwrap()
+        .clone();
+    let weaker = top.clone();
+    top.score += 1;
+    top.quality.estimate = None;
+    assert!(
+        project(
+            p.stamp().clone(),
+            [top, weaker],
+            &[Threshold {
+                bucket: BucketId(320),
+                calibration: [0; 32],
+                min_good: 9500,
+                max_junk: 100
+            }]
+        )
+        .items()
+        .is_empty()
+    );
+    let mut opt = Settings::default();
+    for (pin, text) in ["甲乙丙", "生僻字"].into_iter().enumerate() {
+        opt.bindings.push(Binding {
+            profile: ProfileId(0),
+            scope: Scope(0),
+            revision: Revision(0),
+            scheme: SchemeId(0),
+            raw: "aa".into(),
+            text: text.into(),
+            pin: Some(pin as u32),
+        });
+    }
+    let e = CandidateEngine::new(Lexicon::small(&[("a", "甲")]), stat(), opt);
+    let mut q = query("aa", &a);
+    q.grant.personal = true;
+    q.stamp.grant = q.grant;
+    q.profile.index = Some(&ProfileIndex { id: ProfileId(0) });
+    let p = e.offline(&q, true, true);
+    assert_eq!(p.items()[0].flags.pin, Some(0));
+    assert!(!p.items()[0].flags.automatic);
+    q.goal = Goal::Readings {
+        span: RawRange::new("aa", 0, 2).unwrap(),
+        split: SplitConstraint::Any,
+        after: None,
+    };
+    q.stamp.goal = q.goal.clone();
+    let ticket = e.enumerate(&q, None, ScanLimit(1)).next.unwrap();
+    assert_eq!(
+        &*e.enumerate(&q, Some(ticket), ScanLimit(1)).items.items()[0].display,
+        "生僻字"
+    );
+    q.grant.personal = false;
+    q.grant.epoch = Epoch(1);
+    q.stamp.grant = q.grant;
+    assert!(
+        e.enumerate(&q, Some(ticket), ScanLimit(1))
+            .items
+            .items()
+            .is_empty()
+    );
+    q.goal = Goal::Compose;
+    q.stamp.goal = q.goal.clone();
+    assert!(
+        e.offline(&q, true, true)
+            .items()
+            .iter()
+            .all(|a| a.flags.pin.is_none())
+    );
+}
+#[test]
+#[ignore = "stage3 runner"]
+fn traces() {
+    let n: usize = std::env::var("V1_TRACES").unwrap().parse().unwrap();
+    let a = assets();
+    let e = small();
+    let full = small();
+    let mut seed = 42u64;
+    let mut rnd = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 32) as usize
+    };
+    let mut ops = [0; 6];
+    for t in 0..n {
+        let mut s = "aba".to_string();
+        let mut cursor = s.len();
+        let mut epoch = 0;
+        let mut layout = 0;
+        e.clear();
+        for step in 0..7 {
+            let key = ['a', 'b', '\''][rnd() % 3];
+            let op = rnd() % 6;
+            ops[op] += 1;
+            match op {
+                0 => {
+                    s.push(key);
+                    cursor = s.len()
+                }
+                1 => {
+                    s.pop();
+                    cursor = cursor.min(s.len())
+                }
+                2 => {
+                    cursor = rnd() % (s.len() + 1);
+                    s.insert(cursor, key)
+                }
+                3 => cursor = rnd() % (s.len() + 1),
+                4 => layout = rnd() % 5,
+                _ => epoch += 1,
+            }
+            let mut q = query(&s, &a);
+            q.stamp.cursor = cursor;
+            q.cursor = RawPos::new(&s, cursor).unwrap();
+            q.stamp.scheme = SchemeId(layout as u64);
+            q.scheme = q.stamp.scheme;
+            q.grant.epoch = Epoch(epoch);
+            q.grant.context = epoch == 0;
+            q.stamp.grant = q.grant;
+            assert_eq!(
+                e.offline(&q, true, true),
+                full.offline(&q, false, true),
+                "trace {t} step {step}"
+            );
+        }
+    }
+    assert!(e.reused.get() > 0);
+    metric(
+        "G4",
+        json!({"traces":n,"edits":7*n,"ops":ops,"reused_columns":e.reused.get(),"differences":0}),
+    )
+}
+#[test]
+#[ignore = "requires stage2 assets"]
+fn installed() {
+    let path = std::path::PathBuf::from(std::env::var("V1_ASSETS").unwrap());
+    let bytes = fs::read(path.join("base.lyb")).unwrap();
+    let lm = fs::read(path.join("language.lym")).unwrap();
+    let mut lex = Lexicon::load(&bytes).unwrap();
+    let mut pairs = [0; 4];
+    for (l, k, t) in lex.base.as_ref().unwrap().pairs() {
+        let s = std::str::from_utf8(&k).unwrap();
+        assert!(
+            lex.sounds(s, l as u64 + 1, false, &Default::default())
+                .iter()
+                .any(|a| a.syl == t)
+        );
+        assert!(
+            !lex.sounds(&s[..1], l as u64 + 1, true, &Default::default())
+                .is_empty()
+        );
+        pairs[l as usize] += 1;
+    }
+    assert!(pairs.iter().all(|&n| n > 0));
+    let a = assets();
+    let cases = [
+        ("jiao'se", "角色"),
+        ("jiaose", "角色"),
+        ("yin'xing", "银行"),
+        ("zhei'ge", "这个"),
+        ("chi", "她"),
+    ];
+    let mut first = vec![];
+    let aliases = lex
+        .words
+        .iter()
+        .filter(|x| x.2 == 2)
+        .cloned()
+        .collect::<Vec<_>>();
+    lex.words.retain(|x| x.2 != 2);
+    let mut e = CandidateEngine::new(lex, StatBrain::load(&lm).unwrap(), Default::default());
+    for (s, _) in cases {
+        let page = e.offline(&query(s, &a), false, true);
+        first.push(page.items()[0].display.clone())
+    }
+    let added = aliases.len();
+    assert!(added > 0);
+    e.restore(aliases);
+    for (i, (s, w)) in cases.iter().enumerate() {
+        let mut q = query(s, &a);
+        let p = e.offline(&q, false, true);
+        println!(
+            "{s} {:?}",
+            p.first_window()
+                .iter()
+                .map(|x| (&x.display, x.alias()))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(first[i], p.items()[0].display);
+        assert!(!p.items()[0].alias());
+        if i < 2 {
+            assert!(
+                p.first_window()
+                    .iter()
+                    .any(|a| &*a.display == *w && a.alias())
+            )
+        }
+        if i == 2 {
+            assert!(p.items().iter().all(|x| &*x.display != *w || x.alias()))
+        }
+        q.goal = Goal::Readings {
+            span: RawRange::new(s, 0, s.len()).unwrap(),
+            split: SplitConstraint::Any,
+            after: None,
+        };
+        q.stamp.goal = q.goal.clone();
+        let mut cursor = None;
+        let mut found = false;
+        loop {
+            let page = e.enumerate(&q, cursor, ScanLimit(128));
+            if page.items.items().iter().any(|a| &*a.display == *w) {
+                found = true;
+                break;
+            }
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert!(found, "{s} {w}")
+    }
+    for (s, w) in [
+        ("dakaiGitHubxiangmu", "打开GitHub项目"),
+        ("AI", "AI"),
+        ("C++", "C++"),
+        ("Git", "GitHub"),
+    ] {
+        let page = e.offline(&query(s, &a), false, false);
+        assert!(page.items().iter().any(|a| &*a.display == w), "{s}");
+    }
+    metric("G0", json!({"layout_pairs":pairs,"latin":4}));
+    metric(
+        "G1",
+        json!({"cases":cases.len(),"added":added,"first_changes":0,"rescue_misses":0}),
+    );
+    if std::env::var_os("V1_EVAL").is_none() {
+        return;
+    }
+    let samples = include_str!("../../../../dicts/eval-clean-extra.tsv");
+    let tasks: Vec<_> = samples
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .filter(|(s, w)| {
+            !s.starts_with('#') && s.is_ascii() && w.chars().count() >= 3 && s.len() <= 80
+        })
+        .take(32)
+        .collect();
+    for gate in [false, true] {
+        let mut times = vec![];
+        let mut installed_checks = 0;
+        let mut failures = vec![];
+        let mut selections = 0;
+        let (mut long, mut two, mut done, mut top5) = (0, 0, 0, 0);
+        for &(s, w) in &tasks {
+            e.clear();
+            let mut last = None;
+            for j in 1..=s.len() {
+                let q = query(&s[..j], &a);
+                let start = Instant::now();
+                let p = e.offline(&q, true, gate);
+                times.push(start.elapsed().as_micros() as u64);
+                if gate && installed_checks < 64 {
+                    // Full rebuild in a separate scratch context, outside the timer.
+                    assert_eq!(p, e.cold_check(&q), "{s} key {j}");
+                    installed_checks += 1;
+                }
+                last = Some(p)
+            }
+            let page = last.unwrap();
+            long += page
+                .items()
+                .iter()
+                .filter(|x| visible(&x.display) > 2)
+                .count();
+            top5 += usize::from(
+                page.first_window()
+                    .iter()
+                    .any(|x| &*x.display == w && x.rest(s) == Some("")),
+            );
+            let mut rest = s;
+            let mut gold = w;
+            let mut steps = 0;
+            let mut left = String::new();
+            loop {
+                let mut next = query(rest, &a);
+                next.context.left = &left;
+                let p = e.offline(&next, false, gate);
+                let Some(act) = p.first_window().iter().find(|x| {
+                    gold.starts_with(&*x.display)
+                        && if steps == 0 {
+                            visible(&x.display) == 2 && x.rest(rest) != Some("")
+                        } else {
+                            true
+                        }
+                }) else {
+                    break;
+                };
+                if steps == 0 {
+                    two += 1
+                }
+                let index = p.first_window().iter().position(|x| x == act).unwrap();
+                let mut session = Session::new(p.stamp().clone()).unwrap();
+                session.install(p.clone()).unwrap();
+                let mut dispatcher = Dispatcher::default();
+                let ticket = session.ticket(index).unwrap();
+                dispatcher
+                    .enqueue(
+                        &session,
+                        Event {
+                            request: RequestId(1),
+                            origin: Origin::Keyboard,
+                            vk: 49 + index as u16,
+                            scan: 2,
+                            modifiers: 0,
+                            repeat: 1,
+                            intent: Intent::Select(ticket),
+                        },
+                    )
+                    .unwrap();
+                let Effects::Write(batch) = dispatcher.next(&mut session).unwrap().unwrap() else {
+                    panic!()
+                };
+                assert_eq!(batch.outputs(), std::slice::from_ref(&act.display));
+                let grant = session.stamp().grant;
+                verify(
+                    &mut session,
+                    HostResult::Applied(batch.expected().clone()),
+                    grant,
+                )
+                .unwrap();
+                assert_eq!(&*session.stamp().raw, act.rest(rest).unwrap());
+                left.push_str(&act.display);
+                selections += 1;
+                steps += 1;
+                gold = &gold[act.display.len()..];
+                rest = act.rest(rest).unwrap();
+                if rest.is_empty() {
+                    if gold.is_empty() {
+                        done += 1
+                    }
+                    break;
+                }
+            }
+            if !rest.is_empty() || !gold.is_empty() {
+                failures.push(s)
+            }
+        }
+        times.sort_unstable();
+        metric(
+            if gate { "G3" } else { "G2" },
+            json!({"installed_recompute_checks":installed_checks,"failed_completion":failures,"verified_selections":selections,"gate":gate,"tasks":tasks.len(),"long":long,"two":two,"completed":done,"top5":top5,"keys":times.len(),"p50_us":times[times.len()/2],"p99_us":times[times.len()*99/100]}),
+        )
+    }
+}

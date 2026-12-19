@@ -48,6 +48,9 @@ pub struct ParentEdge {
     pub edge: Edge,
 }
 pub struct Terminal {
+    pub bucket: BucketId,
+    pub complete: bool,
+    pub continuable: bool,
     pub state: StateRef,
     pub cut: RawPos,
 }

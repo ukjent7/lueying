@@ -56,19 +56,19 @@ pub struct Threshold {
     pub min_good: u16,
     pub max_junk: u16,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ViewOp {
     Scroll(i32),
     Highlight(usize),
     Expand,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ProfileOp {
     Pin,
     Delete,
     Demote,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Effect {
     Write { cut: RawPos, out: TextId },
     Literal,
@@ -160,7 +160,12 @@ impl Action {
                     && out == &self.display
                     && !out.is_empty()
                     && match s.goal {
-                        Goal::ToCut(pos) => pos == *cut,
+                        Goal::ToCut(pos) => {
+                            pos.byte() > 0
+                                && s.raw
+                                    .get(pos.byte()..cut.byte())
+                                    .is_some_and(|suffix| suffix.bytes().all(|b| b == b'\''))
+                        }
                         Goal::Predict => false,
                         _ => true,
                     }
@@ -239,9 +244,27 @@ pub fn project(
     input: impl IntoIterator<Item = Action>,
     limits: &[Threshold],
 ) -> FrozenPage {
+    project_inner(stamp, input, limits, true)
+}
+pub(super) fn project_inner(
+    stamp: InputStamp,
+    input: impl IntoIterator<Item = Action>,
+    limits: &[Threshold],
+    gate: bool,
+) -> FrozenPage {
+    assert!(gate || cfg!(test));
     let mut ranked: Vec<_> = input
         .into_iter()
-        .filter_map(|mut a| a.classify(&stamp, limits).then_some(a))
+        .filter(|a| {
+            a.valid(&stamp)
+                && matches!(a.effect, Effect::Write { .. } | Effect::InsertPrediction(_))
+        })
+        .map(|mut a| {
+            if !a.classify(&stamp, limits) {
+                a.quality.route = Route::Abstain
+            }
+            a
+        })
         .collect();
     ranked.sort_by_key(|a| {
         (
@@ -256,8 +279,10 @@ pub fn project(
         )
     });
     let mut pool: Vec<Action> = vec![];
+    let mut seen = std::collections::HashMap::<Effect, usize>::new();
     for a in ranked {
-        if let Some(old) = pool.iter_mut().find(|b| b.effect == a.effect) {
+        if let Some(&i) = seen.get(&a.effect) {
+            let old = &mut pool[i];
             if old.evidence != a.evidence || old.canonical != a.canonical || old.learn != a.learn {
                 old.flags.automatic = false;
                 for e in &mut old.evidence {
@@ -266,8 +291,14 @@ pub fn project(
                 old.learn.fill(LearnPolicy::None);
             }
         } else {
+            seen.insert(a.effect.clone(), pool.len());
             pool.push(a)
         }
+    }
+    // Classify the winning explanation. A weaker duplicate must not lend
+    // its confidence to a rejected action.
+    if gate {
+        pool.retain(|a| a.quality.route != Route::Abstain);
     }
     let mut chosen = vec![false; pool.len()];
     let mut slots = 5;
