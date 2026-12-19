@@ -1,0 +1,360 @@
+use super::*;
+pub use lueying_protocol::v1::{Origin, PageTicket};
+use std::{collections::VecDeque, sync::Arc};
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stale;
+type Result<T> = std::result::Result<T, Stale>;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Intent {
+    Type(char),
+    Backspace,
+    Cancel,
+    View(PageTicket),
+    Scroll(PageTicket, usize),
+    Select(PageTicket),
+    SelectAndSpace(PageTicket),
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Event {
+    pub request: RequestId,
+    pub vk: u16,
+    pub scan: u16,
+    pub modifiers: u16,
+    pub repeat: u16,
+    pub origin: Origin,
+    pub intent: Intent,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlanToken {
+    pub(crate) connection: ConnectionId,
+    pub(crate) instance: InstanceId,
+    pub(crate) generation: u64,
+    pub(crate) request: RequestId,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Effects {
+    Edit,
+    View,
+    Write(Box<Batch>),
+    Passthrough,
+}
+#[derive(Debug)]
+pub struct Plan {
+    pub token: PlanToken,
+    event: Event,
+    before: InputStamp,
+    next: InputStamp,
+    pub effects: Effects,
+}
+pub struct Session {
+    pub(super) stamp: InputStamp,
+    generation: u64,
+    request: RequestId,
+    page_id: PageId,
+    viewport: ViewportGen,
+    highlight: usize,
+    window: std::ops::Range<usize>,
+    reset_gen: u64,
+    page: Option<FrozenPage>,
+    pub(super) pending: Option<Batch>,
+    pub(super) chain: AnchorChain,
+    pub(super) recovering: bool,
+}
+impl Session {
+    pub fn new(stamp: InputStamp) -> Result<Self> {
+        Self::with_watermark(stamp, 0)
+    }
+    /// Replay adapters seed the generation from the existing publication.
+    pub fn with_watermark(stamp: InputStamp, watermark: u64) -> Result<Self> {
+        RawPos::new(&stamp.raw, stamp.cursor).ok_or(Stale)?;
+        Ok(Self {
+            stamp,
+            generation: watermark,
+            request: RequestId(0),
+            page_id: PageId(0),
+            viewport: ViewportGen(0),
+            highlight: 0,
+            window: 0..0,
+            reset_gen: 0,
+            page: None,
+            pending: None,
+            chain: Default::default(),
+            recovering: false,
+        })
+    }
+    pub fn stamp(&self) -> &InputStamp {
+        &self.stamp
+    }
+    pub fn pending(&self) -> Option<&Batch> {
+        self.pending.as_ref()
+    }
+    pub fn recovering(&self) -> bool {
+        self.recovering
+    }
+    /// Compact only after an authorized snapshot proves which segments echoed.
+    pub fn context(&mut self, snapshot: Snapshot) -> Option<String> {
+        if !self.stamp.grant.context
+            || self.recovering
+            || snapshot.document != self.stamp.document
+            || snapshot.anchor != self.stamp.anchor
+        {
+            return None;
+        }
+        if self.chain.is_empty()
+            && (snapshot.end != self.stamp.utf16_pos || snapshot.revision != self.stamp.revision)
+        {
+            return None;
+        }
+        self.chain.context(snapshot)
+    }
+    pub fn highlight(&self) -> Option<usize> {
+        self.ticket(self.highlight).map(|t| t.index)
+    }
+    pub fn install(&mut self, page: FrozenPage) -> Result<()> {
+        if self.pending.is_some()
+            || self.recovering
+            || page.stamp != self.stamp
+            || !self.stamp.grant.select
+        {
+            return Err(Stale);
+        }
+        self.bump()?;
+        self.page_id = PageId(self.generation);
+        self.viewport = ViewportGen(self.generation);
+        self.highlight = 0;
+        self.window = 0..page.first_len;
+        self.page = Some(page);
+        Ok(())
+    }
+    fn bump(&mut self) -> Result<()> {
+        self.generation = self.generation.checked_add(1).ok_or(Stale)?;
+        Ok(())
+    }
+    pub fn ticket(&self, index: usize) -> Option<PageTicket> {
+        if !self.window.contains(&index) {
+            return None;
+        }
+        self.page.as_ref()?.items.get(index)?;
+        Some(PageTicket {
+            connection: self.stamp.connection.0,
+            instance: self.stamp.instance.0,
+            page_id: self.page_id.0,
+            viewport_gen: self.viewport.0,
+            index,
+        })
+    }
+    fn lookup(&self, t: PageTicket) -> Result<&Action> {
+        if self.ticket(t.index) != Some(t) {
+            return Err(Stale);
+        }
+        let a = &self.page.as_ref().ok_or(Stale)?.items[t.index];
+        a.valid(&self.stamp).then_some(a).ok_or(Stale)
+    }
+    /// Trusted resnapshot after a document change, privacy fence or recovery.
+    pub fn reset(&mut self, stamp: InputStamp) -> Result<()> {
+        if stamp.instance != self.stamp.instance
+            || stamp.connection != self.stamp.connection
+            || stamp.grant.epoch < self.stamp.grant.epoch
+            || stamp.deletion < self.stamp.deletion
+            || !stamp.raw.is_char_boundary(stamp.cursor)
+        {
+            return Err(Stale);
+        }
+        self.bump()?;
+        self.reset_gen = self.generation;
+        self.stamp = stamp;
+        self.page = None;
+        self.pending = None;
+        self.chain = Default::default();
+        self.recovering = false;
+        Ok(())
+    }
+}
+pub fn reduce(s: &Session, event: Event, grant: Grant) -> Result<Plan> {
+    if event.origin != Origin::Keyboard
+        && !matches!(
+            event.intent,
+            Intent::Select(_) | Intent::View(_) | Intent::Scroll(..)
+        )
+    {
+        return Err(Stale);
+    }
+    if grant != s.stamp.grant
+        || !grant.select
+        || s.pending.is_some()
+        || s.recovering
+        || event.request <= s.request
+    {
+        return Err(Stale);
+    }
+    let mut next = s.stamp.clone();
+    let token = PlanToken {
+        connection: next.connection,
+        instance: next.instance,
+        generation: s.generation.checked_add(1).ok_or(Stale)?,
+        request: event.request,
+    };
+    let effects = match event.intent {
+        Intent::Scroll(t, start) => {
+            s.lookup(t)?;
+            let page = s.page.as_ref().ok_or(Stale)?;
+            if start >= page.items.len() || start != 0 && start < page.first_len {
+                return Err(Stale);
+            }
+            Effects::View
+        }
+        Intent::View(t) => {
+            s.lookup(t)?;
+            Effects::View
+        }
+        Intent::Select(t) | Intent::SelectAndSpace(t) => {
+            let a = s.lookup(t)?;
+            let (out, cut) = match &a.effect {
+                Effect::Write { out, cut } => (out.clone(), cut.byte()),
+                Effect::InsertPrediction(out) => (out.clone(), 0),
+                Effect::Literal => (next.raw.clone(), next.raw.len()),
+                _ => return Err(Stale),
+            };
+            next.raw = next.raw[cut..].into();
+            next.cursor = next.cursor.saturating_sub(cut);
+            next.goal = Goal::Compose;
+            Effects::Write(Box::new(Batch::build(
+                &s.stamp,
+                token,
+                a,
+                out,
+                matches!(event.intent, Intent::SelectAndSpace(_)),
+            )?))
+        }
+        Intent::Backspace if next.cursor == 0 => Effects::Passthrough,
+        _ => {
+            let mut raw = next.raw.to_string();
+            match event.intent {
+                Intent::Type(c) => {
+                    raw.insert(next.cursor, c);
+                    next.cursor += c.len_utf8()
+                }
+                Intent::Backspace => {
+                    let i = raw[..next.cursor]
+                        .char_indices()
+                        .next_back()
+                        .ok_or(Stale)?
+                        .0;
+                    raw.remove(i);
+                    next.cursor = i
+                }
+                Intent::Cancel => {
+                    raw.clear();
+                    next.cursor = 0
+                }
+                _ => unreachable!(),
+            }
+            next.raw = raw.into();
+            next.goal = Goal::Compose;
+            Effects::Edit
+        }
+    };
+    Ok(Plan {
+        token,
+        event,
+        before: s.stamp.clone(),
+        next,
+        effects,
+    })
+}
+/// Test cache lives outside the committed state. Only the matching key-down
+/// can consume it. Queued events share one FIFO across all input sources.
+#[derive(Default)]
+pub struct Dispatcher {
+    draft: Option<Arc<Plan>>,
+    queue: VecDeque<(ConnectionId, InstanceId, u64, Event)>,
+    last: u64,
+}
+impl Dispatcher {
+    pub fn test(&mut self, s: &Session, e: Event) -> Result<Arc<Plan>> {
+        if let Some(p) = &self.draft
+            && p.event == e
+            && p.before == s.stamp
+            && p.token.instance == s.stamp.instance
+            && Some(p.token.generation) == s.generation.checked_add(1)
+            && !s.recovering
+        {
+            return Ok(p.clone());
+        }
+        if self
+            .draft
+            .as_ref()
+            .is_some_and(|p| p.event.request == e.request && p.event != e)
+        {
+            return Err(Stale);
+        }
+        self.last = self.last.max(e.request.0);
+        let p = Arc::new(reduce(s, e, s.stamp.grant)?);
+        self.draft = Some(p.clone());
+        Ok(p)
+    }
+    pub fn enqueue(&mut self, s: &Session, mut event: Event) -> Result<RequestId> {
+        self.last = self.last.max(s.request.0).checked_add(1).ok_or(Stale)?;
+        event.request = RequestId(self.last);
+        self.queue
+            .push_back((s.stamp.connection, s.stamp.instance, s.reset_gen, event));
+        Ok(RequestId(self.last))
+    }
+    pub fn next(&mut self, s: &mut Session) -> Option<Result<Effects>> {
+        if s.pending.is_some() || s.recovering {
+            return None;
+        }
+        let (connection, instance, reset_gen, e) = self.queue.pop_front()?;
+        if connection != s.stamp.connection
+            || instance != s.stamp.instance
+            || reset_gen != s.reset_gen
+        {
+            return Some(Err(Stale));
+        }
+        Some(
+            self.test(s, e.clone())
+                .and_then(|p| self.accept(s, p.token, &e)),
+        )
+    }
+    pub fn discard(&mut self) {
+        self.draft = None;
+        self.queue.clear()
+    }
+    pub fn accept(&mut self, s: &mut Session, token: PlanToken, event: &Event) -> Result<Effects> {
+        let p = self.draft.as_ref().ok_or(Stale)?;
+        if p.token != token
+            || p.before != s.stamp
+            || &p.event != event
+            || s.stamp.instance != token.instance
+            || s.generation.checked_add(1) != Some(token.generation)
+            || s.pending.is_some()
+            || s.recovering
+        {
+            return Err(Stale);
+        }
+        s.bump()?;
+        s.request = token.request;
+        if let Intent::Scroll(_, start) = event.intent {
+            let page = s.page.as_ref().expect("validated page");
+            s.window = if start == 0 {
+                0..page.first_len
+            } else {
+                start..page.items.len().min(start.saturating_add(5))
+            };
+            s.highlight = start;
+            s.viewport = ViewportGen(s.generation);
+        } else if let Intent::View(t) = event.intent {
+            s.highlight = t.index;
+            s.viewport = ViewportGen(s.generation)
+        } else {
+            s.page = None;
+            s.stamp = p.next.clone()
+        }
+        if let Effects::Write(b) = &p.effects {
+            s.pending = Some((**b).clone())
+        }
+        let result = p.effects.clone();
+        self.draft = None;
+        Ok(result)
+    }
+}

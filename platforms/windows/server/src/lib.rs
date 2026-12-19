@@ -51,3 +51,5 @@ pub mod services;
 
 #[cfg(windows)]
 pub mod theme;
+
+pub mod v1_shadow;

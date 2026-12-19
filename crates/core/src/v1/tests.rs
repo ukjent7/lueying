@@ -1,0 +1,640 @@
+use super::*;
+use std::sync::Arc;
+fn stamp(raw: &str) -> InputStamp {
+    InputStamp {
+        raw: raw.into(),
+        cursor: raw.len(),
+        grant: Grant {
+            select: true,
+            context: true,
+            learn: true,
+            personal: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+fn action(raw: &str, cut: usize, text: &str, score: i64) -> Action {
+    Action {
+        effect: Effect::Write {
+            cut: RawPos::new(raw, cut).unwrap(),
+            out: text.into(),
+        },
+        display: text.into(),
+        canonical: Some(text.into()),
+        score,
+        flags: Flags {
+            exact: true,
+            continuable: true,
+            automatic: true,
+            pin: None,
+        },
+        quality: Quality {
+            estimate: None,
+            route: Route::Short,
+            reason: Reason::Missing,
+        },
+        learn: vec![LearnPolicy::Chinese],
+        evidence: vec![Evidence {
+            raw: RawRange::new(raw, 0, cut).unwrap(),
+            align: AlignId(0),
+            typed: KeySeqId(0),
+            reading: None,
+            scope: Scope(0),
+            source: SourceId(0),
+            tier: Tier::Regular,
+            ambiguous: false,
+            may_auto_commit: true,
+        }],
+    }
+}
+fn legacy(raw: &str) -> crate::Engine {
+    let (d, bad) = lueying_dict::Dictionary::from_text(
+        "你\t9000\tni\n好\t8000\thao\n你好\t10000\tni'hao\n西\t9000\txi\n安\t7000\tan\n门\t5000\tmen\n西安\t8000\txi'an\n我\t9000\two\n在\t9000\tzai\n用\t9000\tyong\n",
+    );
+    assert_eq!(bad, 0);
+    let mut e = crate::Engine::new(Arc::new(d), Default::default());
+    if raw.contains("chatgpt") {
+        e = e.with_modules(Arc::new(crate::features::builtins(
+            crate::Script::Simplified,
+        )));
+        e.set_page_size(30);
+    }
+    e.set_learning(false);
+    for c in raw.chars() {
+        e.process(if c == '\'' {
+            crate::Key::Punct(c)
+        } else {
+            crate::Key::Letter(c)
+        });
+    }
+    e
+}
+fn diff() -> usize {
+    let mut count = 0;
+    for keys in [
+        "",
+        "nihao",
+        "xi'an",
+        "xi'anmen",
+        "wozaiyongchatgpt",
+        &"z".repeat(79),
+        &"z".repeat(80),
+        &"z".repeat(81),
+    ] {
+        let e = legacy(keys);
+        let raw = e.composition().map_or("", |c| &*c.raw);
+        if keys.len() <= 80 {
+            assert_eq!(raw, keys)
+        } else {
+            assert_eq!(raw, "z")
+        }
+        let before = (
+            e.export_user(),
+            e.revision(),
+            e.candidates(),
+            e.context().to_owned(),
+        );
+        let p = shadow::capture(&e, stamp(raw)).unwrap_or_else(|err| panic!("{keys}: {err:?}"));
+        assert_eq!(
+            before,
+            (
+                e.export_user(),
+                e.revision(),
+                e.candidates(),
+                e.context().to_owned()
+            )
+        );
+        assert_eq!(p.items.len(), e.candidates_detailed().len());
+        if keys == "xi'anmen" {
+            assert!(
+                p.items
+                    .iter()
+                    .any(|a| &*a.display == "西" && a.rest(raw) == Some("anmen"))
+            )
+        }
+        if keys.contains("chatgpt") {
+            assert!(
+                p.items.iter().any(|a| &*a.display == "我在用ChatGPT"),
+                "{:?}",
+                e.candidates()
+            )
+        }
+        if keys == "nihao" {
+            assert!(p.items.iter().any(|a| &*a.display == "你好"))
+        }
+        for (i, a) in p.items.iter().enumerate() {
+            let c = &e.candidates_detailed()[i];
+            assert_eq!(&*a.display, c.text);
+            assert_eq!(a.canonical.as_deref(), Some(c.learning_text()));
+            assert_eq!(a.quality.estimate, None);
+            assert_eq!(a.learn, [LearnPolicy::None]);
+            let mut session = Session::new(p.stamp.clone()).unwrap();
+            session.install(p.clone()).unwrap();
+            let mut dispatcher = Dispatcher::default();
+            if i >= p.first_len {
+                let ticket = session.ticket(0).unwrap();
+                queue(&mut dispatcher, &mut session, Intent::Scroll(ticket, i)).unwrap();
+            }
+            let ticket = session.ticket(i).unwrap();
+            let Effects::Write(b) =
+                queue(&mut dispatcher, &mut session, Intent::Select(ticket)).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(b.outputs(), std::slice::from_ref(&a.display));
+            let mut reference = legacy(keys);
+            assert_eq!(
+                reference.pick(i),
+                [crate::Event::Commit(a.display.to_string())]
+            );
+            let rest = reference.composition().map_or("", |c| &*c.raw);
+            assert_eq!(p.rest(i), Some(rest));
+            assert_eq!(&*session.stamp.raw, rest);
+            let grant = session.stamp.grant;
+            let checked = verify(
+                &mut session,
+                HostResult::Applied(b.expected().clone()),
+                grant,
+            )
+            .unwrap();
+            assert!(
+                confirm(&mut ProfileWriter::new(&session.stamp), checked)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(a.cut().unwrap().byte(), raw.len() - rest.len());
+            count += 1
+        }
+    }
+    count
+}
+#[test]
+fn shadow_legacy() {
+    let n = diff();
+    println!("METRIC actions {n}");
+    assert!(n > 0)
+}
+#[test]
+fn action_diff() {
+    shadow_legacy();
+    let mut e = legacy("nihao");
+    e.set_learning(true);
+    let p = shadow::capture(&e, stamp("nihao")).unwrap();
+    assert_eq!(p.items[0].learn, [LearnPolicy::Chinese]);
+    let mut c = e.cands[0].clone();
+    for spans in [
+        vec![],
+        vec![(0, 0)],
+        vec![(1, 3)],
+        vec![(0, 99)],
+        vec![(0, 1)],
+    ] {
+        c.consume = 1;
+        c.spans = spans;
+        assert!(shadow::adapt(&stamp("你"), &c, 0, true).is_none())
+    }
+    assert!(RawPos::new("你", 2).is_none());
+    assert!(RawRange::new("你", 3, 0).is_none());
+}
+#[test]
+fn action_quality() {
+    for (s, n) in [
+        ("👩🏽‍💻，e\u{301} 你", 3),
+        ("🇨🇳。1", 2),
+        ("中AI", 3),
+        ("क्‍ष", 1),
+        ("a्त", 1),
+        ("가가", 2),
+        ("…？！\n", 0),
+    ] {
+        assert_eq!(visible(s), n, "{s}")
+    }
+    let est = |g, j| Estimate::new(g, j, BucketId(1), [0; 32]);
+    assert!(est(65535, 65535).is_none());
+    assert!(est(9999, 2).is_none());
+    assert!(est(9900, 100).is_some());
+    let limits = [Threshold {
+        bucket: BucketId(1),
+        calibration: [0; 32],
+        min_good: 9500,
+        max_junk: 100,
+    }];
+    for (g, j, pass) in [(9500, 100, true), (9499, 0, false), (9500, 101, false)] {
+        let mut a = action("ab", 2, "中AI", 1);
+        a.quality.estimate = est(g, j);
+        assert!(project(stamp("ab"), [a.clone()], &[]).items.is_empty());
+        let p = project(stamp("ab"), [a], &limits);
+        assert_eq!(!p.items.is_empty(), pass);
+        if pass {
+            assert_eq!(p.items[0].quality.route, Route::Pass);
+            assert!(!p.items[0].flags.automatic)
+        }
+    }
+}
+#[test]
+fn action_slots() {
+    let raw = "abcd";
+    let mut v: Vec<_> = ["一", "二", "三", "四", "五", "六", "长弃权"]
+        .iter()
+        .enumerate()
+        .map(|(i, t)| action(raw, 4, t, 100 - i as i64))
+        .collect();
+    v.extend([
+        action(raw, 2, "前段", 3),
+        action(raw, 2, "同", 2),
+        action(raw, 1, "前", 1),
+    ]);
+    for text in ["别", "另"] {
+        let mut a = action(raw, 3, text, 200);
+        a.evidence[0].tier = Tier::AuditedAlias;
+        v.push(a)
+    }
+    let p = project(stamp(raw), v.clone(), &[]);
+    assert_eq!(
+        p.items[..5].iter().map(|a| &*a.display).collect::<Vec<_>>(),
+        ["一", "二", "前段", "前", "别"]
+    );
+    assert_eq!(p.items.len(), 11);
+    let mut s = stamp(raw);
+    s.goal = Goal::ToCut(RawPos::new(raw, 2).unwrap());
+    assert_eq!(project(s, v, &[]).items.len(), 2);
+    let mut pin = action(raw, 4, "手工长项", -1);
+    pin.flags.pin = Some(0);
+    pin.evidence[0].tier = Tier::Manual;
+    let mut dup = action(raw, 1, "前", 3);
+    dup.evidence[0].source = SourceId(1);
+    let p = project(
+        stamp(raw),
+        [pin, dup, action(raw, 1, "前", 2), action(raw, 2, "前", 1)],
+        &[],
+    );
+    assert_eq!(p.items.len(), 3);
+    assert_eq!(p.items[0].quality.route, Route::Explicit);
+    assert_eq!(p.items[1].learn, [LearnPolicy::None]);
+    assert!(
+        project(stamp("xi'an"), [action("xi'an", 2, "西", 1)], &[])
+            .items
+            .is_empty()
+    );
+}
+fn event(intent: Intent) -> Event {
+    Event {
+        request: RequestId(1),
+        origin: Origin::Keyboard,
+        vk: 65,
+        scan: 30,
+        modifiers: 0,
+        repeat: 1,
+        intent,
+    }
+}
+fn ready() -> Session {
+    let mut s = Session::new(stamp("xi'an")).unwrap();
+    s.install(project(s.stamp.clone(), [action("xi'an", 3, "西", 1)], &[]))
+        .unwrap();
+    s
+}
+fn queue(d: &mut Dispatcher, s: &mut Session, intent: Intent) -> Result<Effects, Stale> {
+    d.enqueue(s, event(intent))?;
+    d.next(s).unwrap()
+}
+#[test]
+fn session_replay() {
+    let mut s = ready();
+    let mut d = Dispatcher::default();
+    let t = s.ticket(0).unwrap();
+    let e = event(Intent::View(t));
+    let p = d.test(&s, e.clone()).unwrap();
+    assert!(Arc::ptr_eq(&p, &d.test(&s, e.clone()).unwrap()));
+    assert_eq!(s.ticket(0), Some(t));
+    assert_eq!(s.stamp, stamp("xi'an"));
+    assert_eq!(
+        d.accept(&mut s, p.token, &event(Intent::Type('x'))),
+        Err(Stale)
+    );
+    d.accept(&mut s, p.token, &e).unwrap();
+    assert_eq!(d.accept(&mut s, p.token, &e), Err(Stale));
+    let mut last = 1;
+    let current = s.ticket(0).unwrap();
+    for (origin, intent) in [
+        (Origin::Mouse, Intent::View(current)),
+        (Origin::Uia, Intent::Select(current)),
+        (Origin::Keyboard, Intent::Type('a')),
+        (Origin::Keyboard, Intent::Type('a')),
+    ] {
+        let mut e = event(intent);
+        e.origin = origin;
+        let id = d.enqueue(&s, e).unwrap();
+        assert!(id.0 > last);
+        last = id.0;
+    }
+    assert_eq!(d.next(&mut s), Some(Ok(Effects::View)));
+    // The mouse changed the viewport before the UIA action.
+    assert_eq!(d.next(&mut s), Some(Err(Stale)));
+    for _ in 0..2 {
+        assert_eq!(d.next(&mut s), Some(Ok(Effects::Edit)))
+    }
+    assert_eq!(&*s.stamp.raw, "xi'anaa");
+    let mut forged = event(Intent::Type('x'));
+    forged.origin = Origin::Uia;
+    d.enqueue(&s, forged).unwrap();
+    assert_eq!(d.next(&mut s), Some(Err(Stale)));
+    println!("METRIC ordered_events 4");
+}
+#[test]
+fn session_stale() {
+    println!("METRIC stale_cases 9");
+    for k in 0..9 {
+        let mut s = ready();
+        let mut d = Dispatcher::default();
+        let mut t = s.ticket(0).unwrap();
+        let e = event(Intent::Select(t));
+        let p = d.test(&s, e.clone()).unwrap();
+        let mut at = s.stamp.clone();
+        match k {
+            0 => t.index = 1,
+            1 => t.viewport_gen += 1,
+            2 => t.instance += 1,
+            3 => t.connection += 1,
+            4 => s
+                .install(project(at.clone(), [action("xi'an", 3, "西", 1)], &[]))
+                .unwrap(),
+            _ => {
+                match k {
+                    5 => at.grant.select = false,
+                    6 => at.deletion.0 += 1,
+                    7 => at.focus.0 += 1,
+                    _ => at.revision.0 += 1,
+                };
+                s.reset(at).unwrap()
+            }
+        }
+        if k >= 4 {
+            assert_eq!(d.accept(&mut s, p.token, &e), Err(Stale))
+        }
+        assert_eq!(queue(&mut d, &mut s, Intent::Select(t)), Err(Stale));
+    }
+}
+fn write(s: &mut Session, d: &mut Dispatcher) -> Receipt {
+    let t = s.ticket(0).unwrap();
+    queue(d, s, Intent::SelectAndSpace(t)).unwrap();
+    s.pending().unwrap().expected().clone()
+}
+#[test]
+fn ack_matrix() {
+    println!("METRIC ack_cases 18");
+    for i in 0..18 {
+        let mut s = ready();
+        let mut d = Dispatcher::default();
+        let mut r = write(&mut s, &mut d);
+        assert_eq!(&*s.stamp.raw, "an");
+        assert_eq!(s.stamp.cursor, 2);
+        let mut grant = s.stamp.grant;
+        d.enqueue(&s, event(Intent::Type('a'))).unwrap();
+        assert!(d.next(&mut s).is_none());
+        match i {
+            0 => r.instance.0 += 1,
+            1 => r.focus.0 += 1,
+            2 => r.batch.0 += 1,
+            3 => r.parts.swap(0, 1),
+            4 => r.parts[0].ordinal += 1,
+            5 => r.parts[1].commit_id.0 += 1,
+            6 => r.parts[1].utf16_len += 1,
+            7 => r.parts[0].proof.anchor.0 += 1,
+            8 => r.plan.generation += 1,
+            9 => r.epoch.0 += 1,
+            10 => {
+                r.parts.pop();
+            }
+            11 => grant.learn = false,
+            _ => {}
+        }
+        let ack = match i {
+            12 => HostResult::Cancelled,
+            13 => HostResult::Partial,
+            14 => HostResult::EndFailed,
+            15 => HostResult::Unknown,
+            16 => HostResult::Unproven,
+            _ => HostResult::Applied(r.clone()),
+        };
+        let checked = verify(&mut s, ack, grant);
+        assert!(verify(&mut s, HostResult::Applied(r), grant).is_err());
+        if i != 17 {
+            assert!(checked.is_err() && s.recovering());
+            assert!(d.next(&mut s).is_none());
+            continue;
+        }
+        let checked = checked.unwrap();
+        for (revision, end, left) in [
+            (0, 0, "西"),
+            (1, 1, "西西"),
+            (1, 1, "西西"),
+            (1, 2, "西西 "),
+        ] {
+            assert_eq!(
+                s.context(Snapshot {
+                    revision: Revision(revision),
+                    document: DocumentId(0),
+                    anchor: AnchorId(0),
+                    end,
+                    left
+                })
+                .as_deref(),
+                Some("西西 ")
+            );
+        }
+        let mut other = s.stamp.clone();
+        other.connection.0 += 1;
+        assert!(confirm(&mut ProfileWriter::new(&other), checked.clone()).is_err());
+        let mut w = ProfileWriter::new(&s.stamp);
+        assert_eq!(confirm(&mut w, checked.clone()).unwrap().len(), 1);
+        assert!(confirm(&mut w, checked.clone()).is_err());
+        let mut w = ProfileWriter::new(&s.stamp);
+        w.fence(grant, Epoch(1)).unwrap();
+        assert!(confirm(&mut w, checked).is_err());
+        assert_eq!(d.next(&mut s), Some(Ok(Effects::Edit)));
+    }
+}
+#[test]
+fn ack_window() {
+    let mut s = ready();
+    let mut d = Dispatcher::default();
+    let mut w = ProfileWriter::new(&s.stamp);
+    println!("METRIC window_batches 150");
+    let mut acks = vec![];
+    for _ in 0..150 {
+        let r = write(&mut s, &mut d);
+        let grant = s.stamp.grant;
+        acks.push(verify(&mut s, HostResult::Applied(r), grant).unwrap());
+        s.reset(stamp("xi'an")).unwrap();
+        s.install(project(s.stamp.clone(), [action("xi'an", 3, "西", 1)], &[]))
+            .unwrap()
+    }
+    for i in [0, 149, 147, 148] {
+        confirm(&mut w, acks[i].clone()).unwrap();
+    }
+    for i in [0, 1, 147, 148, 149] {
+        assert!(confirm(&mut w, acks[i].clone()).is_err())
+    }
+}
+#[test]
+fn session_fuzz() {
+    let traces = std::env::var("V1_TRACES").map_or(1000, |s| s.parse::<usize>().unwrap());
+    let mut seed = std::env::var("V1_SEED").map_or(42, |s| s.parse::<u64>().unwrap());
+    let mut random = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 32) as usize
+    };
+    let mut learned = 0;
+    let mut failures = 0;
+    let mut reordered = 0;
+    let start = std::time::Instant::now();
+    for trace in 0..traces {
+        let mut at = stamp("");
+        at.instance = InstanceId(trace as u64);
+        let mut w = ProfileWriter::new(&at);
+        let mut s = Session::new(at).unwrap();
+        let mut d = Dispatcher::default();
+        let mut expected = String::new();
+        let mut delayed = None;
+        for step in 0..2 {
+            for _ in 0..1 + random() % 5 {
+                let op = if !expected.is_empty() && random() % 4 == 0 {
+                    expected.pop();
+                    Intent::Backspace
+                } else {
+                    let c = ['a', 'i', '你', '𠀀'][random() % 4];
+                    expected.push(c);
+                    Intent::Type(c)
+                };
+                queue(&mut d, &mut s, op).unwrap();
+                assert_eq!(&*s.stamp.raw, expected, "trace {trace}");
+            }
+            if expected.is_empty() {
+                expected.push('x');
+                queue(&mut d, &mut s, Intent::Type('x')).unwrap();
+            }
+            let cut = expected
+                .char_indices()
+                .nth(random() % expected.chars().count())
+                .unwrap()
+                .0;
+            let cut = if cut == 0 { expected.len() } else { cut };
+            let a = action(&expected, cut, "𠀀", 1);
+            // Vary the proposal order and include a higher-scoring
+            // uncalibrated long item. The cold reference expects exactly
+            // the two short actions, including their consumption policies.
+            let backup = action(&expected, expected.len(), "备选", 0);
+            let mut proposals = [a, backup.clone(), action(&expected, cut, "低置信", 99)];
+            proposals.rotate_left(trace % 3);
+            let page = project(s.stamp.clone(), proposals, &[]);
+            assert_eq!(page.items().len(), 2, "trace {trace}");
+            assert_eq!(&*page.items()[0].display, "𠀀", "trace {trace}");
+            assert_eq!(page.items()[0].quality.route, Route::Short);
+            assert_eq!(page.items()[1].learn, [LearnPolicy::Chinese]);
+            let mut cold = s.stamp.clone();
+            cold.raw = expected.as_str().into();
+            cold.cursor = expected.len();
+            assert_eq!(
+                page,
+                project(cold, [action(&expected, cut, "𠀀", 1), backup], &[]),
+                "trace {trace}"
+            );
+            s.install(page).unwrap();
+            let old = s.ticket(0).unwrap();
+            queue(&mut d, &mut s, Intent::View(old)).unwrap();
+            assert_eq!(
+                queue(&mut d, &mut s, Intent::Select(old)),
+                Err(Stale),
+                "trace {trace}"
+            );
+            let mut r = write(&mut s, &mut d);
+            assert_eq!(r.parts[0].utf16_len, 2);
+            assert_eq!(&*s.stamp.raw, &expected[cut..], "trace {trace}");
+            let k = if step == 0 { 0 } else { random() % 10 };
+            let mut g = s.stamp.grant;
+            match k {
+                1 => r.parts.swap(0, 1),
+                2 => r.parts[0].proof.start += 1,
+                3 => g.epoch.0 += 1,
+                _ => {}
+            }
+            let ack = match k {
+                4 => HostResult::Partial,
+                5 => HostResult::Cancelled,
+                _ => HostResult::Applied(r.clone()),
+            };
+            let result = verify(&mut s, ack, g);
+            assert!(verify(&mut s, HostResult::Applied(r), g).is_err());
+            if (1..=5).contains(&k) {
+                assert!(result.is_err() && s.recovering(), "trace {trace}");
+                failures += 1;
+                continue;
+            }
+            expected.drain(..cut);
+            let checked = result.unwrap();
+            if step == 0 {
+                delayed = Some(checked);
+                continue;
+            }
+            if k == 6 {
+                g.epoch.0 += 1;
+                g.learn = false;
+                w.fence(g, Epoch(0)).unwrap()
+            }
+            if k == 7 {
+                w.fence(g, Epoch(1)).unwrap()
+            }
+            let mut pair = [checked, delayed.take().unwrap()];
+            if random() % 2 == 0 {
+                pair.reverse()
+            } else {
+                reordered += 1
+            }
+            for b in pair {
+                let delta = confirm(&mut w, b.clone());
+                if k == 6 || k == 7 {
+                    assert!(delta.is_err(), "trace {trace}")
+                } else {
+                    assert_eq!(delta.unwrap().len(), 1);
+                    learned += 1
+                }
+                assert!(confirm(&mut w, b).is_err(), "trace {trace}");
+            }
+        }
+    }
+    println!(
+        "METRIC traces {traces}\nMETRIC confirmed {learned}\nMETRIC recovery {failures}\nMETRIC reordered {reordered}\nMETRIC elapsed_ms {}",
+        start.elapsed().as_millis()
+    );
+}
+
+#[test]
+fn action_sparse() {
+    let mut v = vec![action("a", 1, "啊", 1)];
+    for t in ["甲", "乙", "丙"] {
+        let mut a = action("a", 1, t, 10);
+        a.evidence[0].tier = Tier::AuditedAlias;
+        v.push(a)
+    }
+    let page = project(stamp("a"), v, &[]);
+    assert_eq!(page.first_window().len(), 2);
+    assert!(!page.first_window()[0].alias());
+    assert!(!page.first_window()[1].flags.automatic);
+    let mut s = Session::new(stamp("a")).unwrap();
+    s.install(page).unwrap();
+    let t = s.ticket(0).unwrap();
+    assert!(s.ticket(2).is_none());
+    let mut d = Dispatcher::default();
+    queue(&mut d, &mut s, Intent::Scroll(t, 2)).unwrap();
+    assert!(s.ticket(2).is_some());
+    assert!(s.ticket(0).is_none());
+    assert_eq!(queue(&mut d, &mut s, Intent::Select(t)), Err(Stale));
+    let mut a = action("a", 1, "手工置顶", 3);
+    a.flags.pin = Some(0);
+    a.evidence[0].tier = Tier::Manual;
+    let mut at = stamp("a");
+    at.grant.personal = false;
+    assert!(project(at, [a], &[]).items.is_empty());
+}

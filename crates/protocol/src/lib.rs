@@ -2814,3 +2814,53 @@ mod frame_tests;
 #[cfg(test)]
 #[path = "compat_tests.rs"]
 mod compat_tests;
+
+/// In-process shadow bridge only. No changes to any negotiated frame.
+pub mod v1 {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct PageTicket {
+        pub connection: u64,
+        pub instance: u64,
+        pub page_id: u64,
+        pub viewport_gen: u64,
+        pub index: usize,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Origin {
+        Keyboard,
+        Mouse,
+        Uia,
+        Host,
+    }
+}
+
+#[cfg(test)]
+mod v1_tests {
+    use super::v1::PageTicket;
+
+    #[test]
+    fn v1_identity() {
+        let ticket = PageTicket {
+            connection: 1,
+            instance: 2,
+            page_id: 3,
+            viewport_gen: 4,
+            index: 0,
+        };
+        assert_ne!(
+            ticket,
+            PageTicket {
+                viewport_gen: 5,
+                ..ticket
+            }
+        );
+        assert_ne!(
+            ticket,
+            PageTicket {
+                instance: 3,
+                ..ticket
+            }
+        );
+    }
+}

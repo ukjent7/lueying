@@ -1,0 +1,334 @@
+use super::*;
+pub use lueying_ranking::LearnPolicy;
+use std::{cmp::Reverse, sync::Arc};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Estimate {
+    good_bp: u16,
+    junk_bp: u16,
+    pub bucket: BucketId,
+    pub calibration: Digest,
+}
+impl Estimate {
+    pub fn new(good_bp: u16, junk_bp: u16, bucket: BucketId, calibration: Digest) -> Option<Self> {
+        (u32::from(good_bp) + u32::from(junk_bp) <= 10000).then_some(Self {
+            good_bp,
+            junk_bp,
+            bucket,
+            calibration,
+        })
+    }
+    pub fn good_bp(self) -> u16 {
+        self.good_bp
+    }
+    pub fn junk_bp(self) -> u16 {
+        self.junk_bp
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    Short,
+    Pass,
+    Abstain,
+    Explicit,
+    Outside,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    Short,
+    Calibrated,
+    Missing,
+    LowGood,
+    HighJunk,
+    OutOfDomain,
+    Protected,
+    Direct,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Quality {
+    pub estimate: Option<Estimate>,
+    pub route: Route,
+    pub reason: Reason,
+}
+pub struct Threshold {
+    pub bucket: BucketId,
+    pub calibration: Digest,
+    pub min_good: u16,
+    pub max_junk: u16,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ViewOp {
+    Scroll(i32),
+    Highlight(usize),
+    Expand,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProfileOp {
+    Pin,
+    Delete,
+    Demote,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Effect {
+    Write { cut: RawPos, out: TextId },
+    Literal,
+    InsertPrediction(TextId),
+    Invoke(CommandId),
+    ChangeView(ViewOp),
+    Manage(ProfileOp),
+}
+pub type EvidenceList = Vec<Evidence>;
+pub type SegmentPolicies = Vec<LearnPolicy>;
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Flags {
+    pub exact: bool,
+    pub pin: Option<u32>,
+    pub continuable: bool,
+    pub automatic: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Action {
+    pub effect: Effect,
+    pub display: TextId,
+    pub canonical: Option<TextId>,
+    pub evidence: EvidenceList,
+    pub learn: SegmentPolicies,
+    pub score: i64,
+    pub quality: Quality,
+    pub flags: Flags,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrozenPage {
+    pub(crate) stamp: InputStamp,
+    pub(crate) items: Arc<[Action]>,
+    pub(crate) first_len: usize,
+}
+impl FrozenPage {
+    /// A sparse first window must not be backfilled from later alias pages.
+    pub fn first_window(&self) -> &[Action] {
+        &self.items[..self.first_len]
+    }
+
+    pub fn items(&self) -> &[Action] {
+        &self.items
+    }
+    pub fn stamp(&self) -> &InputStamp {
+        &self.stamp
+    }
+    pub fn rest(&self, index: usize) -> Option<&str> {
+        self.items.get(index)?.rest(&self.stamp.raw)
+    }
+}
+impl Action {
+    pub fn cut(&self) -> Option<RawPos> {
+        match self.effect {
+            Effect::Write { cut, .. } => Some(cut),
+            _ => None,
+        }
+    }
+    pub fn rest<'a>(&self, raw: &'a str) -> Option<&'a str> {
+        raw.get(self.cut()?.byte()..)
+    }
+    pub fn alias(&self) -> bool {
+        self.evidence.iter().any(|e| e.tier == Tier::AuditedAlias)
+    }
+    pub fn valid(&self, s: &InputStamp) -> bool {
+        if !s.grant.select
+            || !s.raw.is_char_boundary(s.cursor)
+            || self.evidence.is_empty()
+            || self.evidence.len() != self.learn.len()
+        {
+            return false;
+        }
+        let mut end = 0;
+        for e in &self.evidence {
+            if e.raw.start().byte() != end
+                || e.raw.slice(&s.raw).is_none()
+                || matches!(self.effect, Effect::Write { .. }) && e.raw.start() == e.raw.end()
+                || e.scope != s.scope
+                || e.tier == Tier::Manual && !s.grant.personal
+            {
+                return false;
+            }
+            end = e.raw.end().byte();
+        }
+        match &self.effect {
+            Effect::Write { cut, out } => {
+                end > 0
+                    && end == cut.byte()
+                    && !s.raw[end..].starts_with('\'')
+                    && out == &self.display
+                    && !out.is_empty()
+                    && match s.goal {
+                        Goal::ToCut(pos) => pos == *cut,
+                        Goal::Predict => false,
+                        _ => true,
+                    }
+            }
+            Effect::InsertPrediction(out) => {
+                s.goal == Goal::Predict
+                    && s.grant.context
+                    && end == 0
+                    && out == &self.display
+                    && !out.is_empty()
+            }
+            Effect::Literal => self.display == s.raw,
+            Effect::Invoke(_) => s.grant.extensions,
+            Effect::Manage(_) => s.grant.manage,
+            Effect::ChangeView(_) => true,
+        }
+    }
+    fn classify(&mut self, s: &InputStamp, limits: &[Threshold]) -> bool {
+        if !self.valid(s)
+            || !matches!(
+                self.effect,
+                Effect::Write { .. } | Effect::InsertPrediction(_)
+            )
+        {
+            return false;
+        }
+        let manual = self.flags.exact && self.evidence.iter().all(|e| e.tier == Tier::Manual);
+        if !manual {
+            self.flags.pin = None
+        }
+        let lookup = matches!(
+            s.goal,
+            Goal::Readings { .. } | Goal::BindReading { .. } | Goal::EnumerateReading
+        );
+        let direct = self.evidence.iter().all(|e| e.tier == Tier::Direct);
+        if lookup && !manual && !direct && !self.alias() {
+            return false;
+        }
+        let n = visible(&self.display);
+        let (route, reason) = if manual || lookup {
+            (Route::Explicit, Reason::Protected)
+        } else if direct && s.goal == Goal::Code {
+            (Route::Outside, Reason::Direct)
+        } else if n == 0 {
+            return false;
+        } else if n <= 2 {
+            (Route::Short, Reason::Short)
+        } else if let Some(est) = self.quality.estimate {
+            match limits
+                .iter()
+                .find(|t| t.bucket == est.bucket && t.calibration == est.calibration)
+            {
+                None => (Route::Abstain, Reason::OutOfDomain),
+                Some(t) if est.good_bp < t.min_good.max(9500) => (Route::Abstain, Reason::LowGood),
+                Some(t) if est.junk_bp > t.max_junk.min(100) => (Route::Abstain, Reason::HighJunk),
+                _ => (Route::Pass, Reason::Calibrated),
+            }
+        } else {
+            (Route::Abstain, Reason::Missing)
+        };
+        self.quality.route = route;
+        self.quality.reason = reason;
+        self.flags.automatic &= n <= 2
+            && !lookup
+            && !self.alias()
+            && self
+                .evidence
+                .iter()
+                .all(|e| e.may_auto_commit && !e.ambiguous);
+        route != Route::Abstain
+    }
+}
+/// Input is trusted channel evidence. Never trust a producer's prior route.
+pub fn project(
+    stamp: InputStamp,
+    input: impl IntoIterator<Item = Action>,
+    limits: &[Threshold],
+) -> FrozenPage {
+    let mut ranked: Vec<_> = input
+        .into_iter()
+        .filter_map(|mut a| a.classify(&stamp, limits).then_some(a))
+        .collect();
+    ranked.sort_by_key(|a| {
+        (
+            a.alias(),
+            a.flags.pin.is_none(),
+            a.flags.pin,
+            Reverse(a.score),
+            !a.flags.exact,
+            Reverse(a.cut()),
+            a.canonical.clone(),
+            a.evidence[0].source,
+        )
+    });
+    let mut pool: Vec<Action> = vec![];
+    for a in ranked {
+        if let Some(old) = pool.iter_mut().find(|b| b.effect == a.effect) {
+            if old.evidence != a.evidence || old.canonical != a.canonical || old.learn != a.learn {
+                old.flags.automatic = false;
+                for e in &mut old.evidence {
+                    e.ambiguous = true
+                }
+                old.learn.fill(LearnPolicy::None);
+            }
+        } else {
+            pool.push(a)
+        }
+    }
+    let mut chosen = vec![false; pool.len()];
+    let mut slots = 5;
+    for (i, a) in pool.iter().enumerate() {
+        if slots > 0 && !a.alias() && (i == 0 || a.flags.pin.is_some()) {
+            chosen[i] = true;
+            slots -= 1
+        }
+    }
+    let prefix = |a: &Action| a.rest(&stamp.raw).is_some_and(|r| !r.is_empty());
+    let mut used = vec![];
+    for n in [2, 1] {
+        if let Some((i, a)) = pool
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| {
+                !a.alias() && prefix(a) && visible(&a.display) == n && !used.contains(&a.cut())
+            })
+            .min_by_key(|(i, a)| (!chosen[*i], !a.flags.exact, !a.flags.continuable, *i))
+        {
+            used.push(a.cut());
+            if !chosen[i] && slots > 0 {
+                chosen[i] = true;
+                slots -= 1
+            }
+        }
+    }
+    if slots > 0
+        && let Some(i) = pool.iter().position(Action::alias)
+    {
+        chosen[i] = true;
+        slots -= 1
+    }
+    for (i, a) in pool.iter().enumerate() {
+        if slots > 0 && !chosen[i] && !a.alias() {
+            chosen[i] = true;
+            slots -= 1
+        }
+    }
+    let mut items = vec![];
+    let mut groups: [std::collections::VecDeque<Action>; 3] = Default::default();
+    for (a, take) in pool.into_iter().zip(chosen) {
+        if take || a.flags.pin.is_some() {
+            items.push(a)
+        } else {
+            groups[if a.alias() {
+                2
+            } else {
+                usize::from(prefix(&a))
+            }]
+            .push_back(a)
+        }
+    }
+    while groups.iter().any(|g| !g.is_empty()) {
+        for g in &mut groups {
+            items.extend(g.pop_front())
+        }
+    }
+    FrozenPage {
+        stamp,
+        first_len: 5 - slots,
+        items: items.into(),
+    }
+}
