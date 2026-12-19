@@ -1,0 +1,59 @@
+tok_emb.w 1 8128 96
+tok_emb.w.s 2 8128
+ctx_type_emb.w 1 4 96
+ctx_type_emb.w.s 2 4
+ctx_gru.w_ih_l0 1 288 96
+ctx_gru.w_ih_l0.s 2 288
+ctx_gru.w_hh_l0 1 288 96
+ctx_gru.w_hh_l0.s 2 288
+ctx_gru.b_ih_l0 2 288
+ctx_gru.b_hh_l0 2 288
+ctx_proj.w 1 96 96
+ctx_proj.w.s 2 96
+ctx_proj.b 2 96
+key_emb.w 1 128 64
+key_emb.w.s 2 128
+conv1.conv.w 1 128 64 3
+conv1.conv.w.s 2 128
+conv1.conv.b 2 128
+conv1.norm.w 2 128
+conv1.norm.b 2 128
+conv1.skip.w 1 128 64 1
+conv1.skip.w.s 2 128
+conv1.skip.b 2 128
+conv2.conv.w 1 128 128 3
+conv2.conv.w.s 2 128
+conv2.conv.b 2 128
+conv2.norm.w 2 128
+conv2.norm.b 2 128
+conv3.conv.w 1 128 128 3
+conv3.conv.w.s 2 128
+conv3.conv.b 2 128
+conv3.norm.w 2 128
+conv3.norm.b 2 128
+cand_emb.w 1 8128 96
+cand_emb.w.s 2 8128
+span_to_cand.w 1 96 224
+span_to_cand.w.s 2 96
+span_to_cand.b 2 96
+edge_res_fc1.w 1 64 100
+edge_res_fc1.w.s 2 64
+edge_res_fc1.b 2 64
+edge_res_fc2.w 1 2 64
+edge_res_fc2.w.s 2 2
+edge_res_fc2.b 2 2
+qual_fc1.w 1 128 336
+qual_fc1.w.s 2 128
+qual_fc1.b 2 128
+qual_ln1.w 2 128
+qual_ln1.b 2 128
+qual_fc2.w 1 64 128
+qual_fc2.w.s 2 64
+qual_fc2.b 2 64
+qual_out.w 1 4 64
+qual_out.w.s 2 4
+qual_out.b 2 4
+probe.key_bytes 1 4 80
+probe.ctx_ids 4 4 16
+probe.edge_i32 3 4 9
+probe.qual_f32 2 4 3

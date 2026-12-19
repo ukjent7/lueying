@@ -41,6 +41,8 @@ def manifest(out, files):
             "files": {k: describe(v) for k, v in files.items()},
             "dependencies": {LM: [BASE]},
             "token": td.hex(),
+            "punctuation": sha(Path("dict/v1/punctuation.txt").read_bytes()).hex(),
+            "reading_source": sha(inputs[1].read_bytes()).hex(),
             "reading": rd.hex(),
             "layouts": sha(inputs[4].read_bytes()).hex(),
             "syllables": sha((out / "ids.json").read_bytes()).hex(),
@@ -110,6 +112,8 @@ def load(path, public):
         check(
             m["generation"] == path.name
             and m["minimum_reader"] == 2
+            and m["punctuation"] == sha(Path("dict/v1/punctuation.txt").read_bytes()).hex()
+            and m["reading_source"] == sha(inputs[1].read_bytes()).hex()
             and m["compatibility"] == "v1-qrich-bmp"
             and m["units_per_nat"] == 512
             and m["experimental"]

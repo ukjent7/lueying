@@ -1,6 +1,7 @@
 use super::*;
 pub struct Language<'a> {
     s: Sections<'a>,
+    pub tokenizer: [u8; 32],
 }
 fn hist(row: &[u8]) -> u64 {
     u(row, 0) as u64 | ((h(row, 4) as u64) << 32)
@@ -18,6 +19,7 @@ impl<'a> Language<'a> {
     pub fn parse(b: &'a [u8]) -> Result<Self> {
         let m = Self {
             s: Sections::parse(b, false)?,
+            tokenizer: b[40..72].try_into().unwrap(),
         };
         let s = &m.s.0;
         let n = s[22].len() / 12;
@@ -168,7 +170,9 @@ impl<'a> Language<'a> {
     }
     // Experimental scalar probe: operator, scale, input, expected, calibration.
     pub fn probe(&self, ops: u32, calibration: u32) -> bool {
-        let b = self.s.0[28];
+        Self::probe_bytes(self.s.0[28], ops, calibration)
+    }
+    pub fn probe_bytes(b: &[u8], ops: u32, calibration: u32) -> bool {
         if b.len() != 20 {
             return false;
         }
@@ -200,7 +204,10 @@ mod tests {
         let mut s = Sections([&[]; 29]);
         let wide = (-8161i16).to_le_bytes();
         s.0[27] = &wide;
-        let m = Language { s };
+        let m = Language {
+            s,
+            tokenizer: [0; 32],
+        };
         assert_eq!(m.value(0), -8161);
         assert!(!m.probe(1, 42));
         let mut probe = [0u8; 20];
@@ -210,7 +217,82 @@ mod tests {
             probe[4..8].copy_from_slice(&scale.to_le_bytes());
             let mut s = Sections([&[]; 29]);
             s.0[28] = &probe;
-            assert!(!Language { s }.probe(1, 42));
+            assert!(
+                !Language {
+                    s,
+                    tokenizer: [0; 32]
+                }
+                .probe(1, 42)
+            );
         }
     }
+}
+// Offsets are ABI. The last file newline is not a token.
+pub const PUNCTUATION: &str = include!("../../../../dict/v1/punctuation.txt");
+pub const EOS: u16 = 1;
+pub const BOS: u16 = 2;
+pub fn token(c: char) -> u16 {
+    match c {
+        '0'..='9' | '０'..='９' => 4,
+        'a'..='z' | 'A'..='Z' | 'Ａ'..='Ｚ' | 'ａ'..='ｚ' => 5,
+        '㐀'..='䶿' | '一'..='鿿' => c as u16,
+        _ => {
+            if let Some(i) = PUNCTUATION.chars().position(|v| v == c) {
+                0x4dc0 + i as u16
+            } else if c.is_whitespace() {
+                token(' ')
+            } else if c.is_ascii_punctuation()
+                || matches!(c,
+                    '\u{3001}'..='\u{303f}' | '\u{ff01}'..='\u{ff65}' | '\u{2010}'..='\u{2027}'
+                )
+            {
+                0x4dff
+            } else {
+                3
+            }
+        }
+    }
+}
+/// Emit (history, prediction). A truncated document has no implicit EOS.
+pub fn language_history(text: &str, mut emit: impl FnMut(u64, u16)) -> u64 {
+    let mut h = BOS as u64;
+    let mut end = false;
+    let mut it = text.chars().peekable();
+    while let Some(c) = it.next() {
+        let t = token(c);
+        emit(h, t);
+        h = h << 16 | t as u64;
+        end = "。！？!?".contains(c)
+            || (c == '.' && it.peek().is_none_or(|v| v.is_whitespace()))
+            || (end && "”’」』）\"".contains(c));
+        if end && it.peek().is_none_or(|v| !"”’」』）\"！？!?。".contains(*v)) {
+            emit(h, EOS);
+            h = BOS as u64;
+            end = false;
+        }
+        if c == '\n' {
+            h = BOS as u64
+        }
+    }
+    h
+}
+#[test]
+fn clean_tokens() {
+    let p = PUNCTUATION.trim_end();
+    assert_eq!(p.chars().count(), 60);
+    for (i, c) in p.chars().enumerate() {
+        assert_eq!(token(c), 0x4dc0 + i as u16)
+    }
+    assert_eq!(
+        "1９aＺ𠀀䷀、％".chars().map(token).collect::<Vec<_>>(),
+        [4, 4, 5, 5, 3, 3, 0x4dc4, 0x4dff]
+    );
+    assert_eq!(token('\r'), token(' '));
+    let mut e = vec![];
+    assert_eq!(
+        language_history("甲！？”.a. \n乙", |h, t| e.push((h, t))),
+        2 << 16 | '乙' as u64
+    );
+    assert_eq!(e.iter().filter(|x| x.1 == EOS).count(), 2);
+    assert_eq!(e.last(), Some(&(2, '乙' as u16)));
 }

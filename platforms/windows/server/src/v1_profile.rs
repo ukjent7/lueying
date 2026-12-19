@@ -21,7 +21,7 @@ use std::path::Path;
 use lueying_core::v1::profile::{
     AutoFact, AutoFactKind, ConfirmContext, DeletionReceipt, DeletionTombstones,
     DurableProfileBackup, FactId, LanguageTag, MAX_PHRASE_VISIBLE_CHARS, ManualKind, ManualRecord,
-    PrivacyState, ProfileError, ProfileScope, ProfileSnapshot, ProfileStateKind, ProfileView,
+    PrivacyState, ProfileError, ProfileScope, ProfileSnapshot, ProfileStateKind,
     ProfileWriter, RevocationReceipt, RevokeReport, ScopeId, ScoringParams, SourceOrigin,
     fold_latin_key, looks_like_internal_token_id, normalize_reading_key, validate_canonical_text,
 };
@@ -967,6 +967,7 @@ fn fact_kind_name(fact: &MemoryFact) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lueying_core::v1::profile::ProfileView;
     use lueying_core::v1::{
         Action, AlignId, BucketId, Dispatcher, Effect, Estimate, Event, Evidence, Flags,
         HostResult, Intent, KeySeqId, LearnPolicy, Origin, ProfileId, Quality, RawPos, RawRange,
