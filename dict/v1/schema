@@ -5,8 +5,8 @@
 5 forward 8
 6 inverse 8
 7 layouts 0
-8 keys 20
-9 key_offsets 4
+8 explicit_keys 0
+9 prior_or_escape 1
 10 segments 16
 11 exceptions 4
 12 conflicts 16

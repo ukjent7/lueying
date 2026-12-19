@@ -6,11 +6,7 @@ pub use language::*;
 pub use reading::*;
 type Result<T> = std::result::Result<T, &'static str>;
 fn require(x: bool) -> Result<()> {
-    if x {
-        Ok(())
-    } else {
-        Err("invalid asset")
-    }
+    if x { Ok(()) } else { Err("invalid asset") }
 }
 fn h(b: &[u8], i: usize) -> u16 {
     u16::from_le_bytes(b[i..i + 2].try_into().unwrap())
@@ -27,7 +23,7 @@ impl<'a> Sections<'a> {
         require(
             b.len() >= 112
                 && b[..4] == *if base { b"LYB1" } else { b"LYM1" }
-                && u(b, 4) == 1
+                && u(b, 4) == if base { 0x10001 } else { 1 }
                 && u(b, 8) == 0x01020304
                 && wide(b, 16)? == b.len()
                 && u(b, 104) == 512

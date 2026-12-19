@@ -293,7 +293,7 @@ def container(out, base, sections):
         "<4sHHIIQ16s32s32sII",
         b"LYB1" if base else b"LYM1",
         1,
-        0,
+        int(base),
         0x01020304,
         len(sections),
         offset,
@@ -316,6 +316,17 @@ def base(out):
         for line in f:
             syl.update(line.split("\t")[3].split("'"))
     ids = {s: i + 1 for i, s in enumerate(sorted(syl))}
+    # Prefer the most frequent inherited alignment, breaking ties by ID.
+    from collections import Counter
+
+    counts = Counter()
+    with (out / "facts.tsv").open() as f:
+        next(f)
+        for line in f:
+            row = line.split("\t")
+            if row[7] == "main.pyd4":
+                counts.update(zip(row[0], row[3].split("'")))
+    primary = {c: min(a, key=lambda t: (-counts[c, t], t)) for c, (a, _) in rd.items()}
     (out / "ids.json").write_bytes(dump(ids))
     table = [
         (ord(c), ids[s], int(s in b) + 2 * int(s in a))
@@ -324,14 +335,20 @@ def base(out):
     ]
     views = [
         b"".join(
-            pack("<IHH", *row) for row in sorted(table, key=lambda x: x[k : k + 1] + x)
+            pack("<IHH", *row)
+            for row in sorted(
+                table,
+                key=lambda x: (
+                    (x[1], x[0]) if k else (x[0], x[1] != ids[primary[chr(x[0])]], x[1])
+                ),
+            )
         )
         for k in (0, 1)
     ]
     pool = bytearray()
     offsets = bytearray(pack("<I", 0))
     keys = bytearray()
-    ko = bytearray(pack("<I", 0))
+    ko = bytearray()
     segments = []
     exceptions = []
     rules = []
@@ -347,22 +364,29 @@ def base(out):
             seg = (len(w), ord(w[0]))
             if not segments or segments[-1][:2] != seg:
                 segments.append((*seg, i))
+            records = []
             for row in group:
                 if row[7] == "readings.tsv":
                     continue
                 ss = row[3].split("'")
                 if any(s not in rd[c][0] for s, c in zip(ss, w)):
                     exceptions.append(i)
-                keys.extend(
-                    pack(
-                        "<BBH8H",
-                        len(ss),
-                        1 if row[7] == "main.pyd4" else 2,
-                        int(row[-1]),
-                        *(list(map(ids.get, ss)) + [0] * (8 - len(ss))),
+                check(len(ss) == len(w), "alignment")
+                records.append((1 if row[7] == "main.pyd4" else 2, int(row[-1]), ss))
+            if (
+                len(records) == 1
+                and records[0][0] == 1
+                and records[0][1] < 255
+                and records[0][2] == [primary[c] for c in w]
+            ):
+                ko.append(records[0][1])
+            else:
+                ko.append(255)
+                keys.extend(pack("<H", len(records)))
+                for src, prior, ss in records:
+                    keys.extend(
+                        pack(f"<BB{len(w)}H", src, prior, *(ids[t] for t in ss))
                     )
-                )
-            ko.extend(pack("<I", len(keys) // 20))
     for line in inputs[8].read_text().splitlines():
         w, k = line.split("\t")
         a, b = k.split("'")

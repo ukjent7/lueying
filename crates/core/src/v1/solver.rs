@@ -7,8 +7,15 @@ use super::{
 use lueying_dict::v1 as dict;
 use std::{cell::RefCell, cmp::Reverse, collections::HashMap};
 
+const PAGE_LIMIT: usize = 128;
+
+// Each of these scalars contributes one independent visible grapheme.
+fn plain_han(c: char) -> bool {
+    matches!(c as u32, 0x3400..=0x9fff | 0x20000..=0x2a6df | 0x2a700..=0x2b81e | 0x2b820..=0x2cead)
+}
 #[derive(Clone, Default)]
 struct Path {
+    han_len: Option<usize>,
     text: String,
     ev: Vec<Evidence>,
     g: i64,
@@ -64,6 +71,8 @@ pub struct CandidateEngine<'a, B> {
     cache: RefCell<Option<Cached>>,
     tickets: RefCell<Tickets>,
     #[cfg(test)]
+    pub(super) scalar_check: std::cell::Cell<bool>,
+    #[cfg(test)]
     pub(crate) reused: std::cell::Cell<usize>,
 }
 fn blank() -> Next {
@@ -86,13 +95,14 @@ fn missing() -> Quality {
     }
 }
 fn write(text: &str, cut: RawPos, ev: Vec<Evidence>, score: i64) -> Action {
+    let text: TextId = text.into();
     Action {
         effect: Effect::Write {
             cut,
-            out: text.into(),
+            out: text.clone(),
         },
-        display: text.into(),
-        canonical: Some(text.into()),
+        display: text.clone(),
+        canonical: Some(text),
         learn: vec![LearnPolicy::None; ev.len()],
         evidence: ev,
         flags: Flags::default(),
@@ -134,6 +144,8 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             cache: Default::default(),
             tickets: Default::default(),
             #[cfg(test)]
+            scalar_check: Default::default(),
+            #[cfg(test)]
             reused: Default::default(),
         }
     }
@@ -159,7 +171,21 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         a.quality.reason = Reason::Direct;
         Some(a)
     }
-    fn graph(&self, q: &Query, p: &Prepared, raw: &str, exhaustive: bool) -> Vec<Vec<ArcEdge>> {
+    fn fast_paths(&self) -> bool {
+        #[cfg(test)]
+        if self.scalar_check.get() {
+            return false;
+        }
+        true
+    }
+    fn graph(
+        &self,
+        q: &Query,
+        p: &Prepared,
+        raw: &str,
+        exhaustive: bool,
+        sealed: usize,
+    ) -> Vec<Vec<ArcEdge>> {
         let n = raw.len();
         let mut g = vec![vec![]; n + 1];
         let mut exact = vec![vec![]; n + 1];
@@ -188,16 +214,26 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                     if a.cost == 0 {
                         exact[i].push((j, a.syl))
                     }
+                    // A sealed column needs only exact connectivity for continuation.
+                    if j <= sealed && (a.cost != 0 || g[j].iter().any(|e: &ArcEdge| e.start == i)) {
+                        continue;
+                    }
                     for &c in self.lex.chars.get(&a.syl).into_iter().flatten() {
                         groups.entry(a.cost).or_default().push((c, a));
+                        if j <= sealed {
+                            break;
+                        }
                     }
                 }
                 let mut groups: Vec<_> = groups.into_iter().collect();
                 groups.sort_by_key(|r| r.0);
                 for (cost, mut row) in groups {
-                    row.sort_by_key(|&(c, a)| {
-                        (Reverse(self.brain.stat().score(0, token(c))), c, a.syl)
-                    });
+                    // A single syllable already follows unigram order.
+                    if row.len() != self.lex.chars[&row[0].1.syl].len() {
+                        row.sort_by_key(|&(c, a)| {
+                            (Reverse(self.brain.stat().score(0, token(c))), c, a.syl)
+                        });
+                    }
                     for (c, a) in row
                         .into_iter()
                         .take(if exhaustive { usize::MAX } else { 512 })
@@ -274,12 +310,13 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                     let mut k = key.clone();
                     k.push(t);
                     let words = &self.lex.words;
-                    let first = words.partition_point(|r| r.0 < k);
+                    let packed = padded(&k);
+                    let first = words.partition_point(|r| r.0 < packed);
                     if !words.get(first).is_some_and(|r| r.0.starts_with(&k)) {
                         continue;
                     }
                     let mut budgets = [0; 2];
-                    for (_, w, src, _) in words[first..].iter().take_while(|r| r.0 == k) {
+                    for (_, w, src, _) in words[first..].iter().take_while(|r| r.0 == packed) {
                         let budget = &mut budgets[(*src == 2) as usize];
                         if !exhaustive && *budget >= 64 {
                             continue;
@@ -288,7 +325,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                         g[j].push(ArcEdge {
                             start: i,
                             end: j,
-                            text: w.to_string(),
+                            text: self.lex.surface(*w).to_string(),
                             ids: k.clone(),
                             cost: 0,
                             kind: ChannelKind::Exact,
@@ -322,16 +359,17 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                                 (base.syllable(&s[..split]), base.syllable(&s[split..]))
                             {
                                 let k = vec![a, z];
-                                let first = self.lex.words.partition_point(|r| r.0 < k);
+                                let packed = padded(&k);
+                                let first = self.lex.words.partition_point(|r| r.0 < packed);
                                 for (_, w, _, _) in self.lex.words[first..]
                                     .iter()
-                                    .take_while(|r| r.0 == k)
+                                    .take_while(|r| r.0 == packed)
                                     .take(16)
                                 {
                                     g[j].push(ArcEdge {
                                         start: i,
                                         end: j,
-                                        text: w.to_string(),
+                                        text: self.lex.surface(*w).to_string(),
                                         ids: k.clone(),
                                         cost: 1900,
                                         kind: ChannelKind::Correction,
@@ -445,6 +483,10 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         path.english |= e.source == 3;
         path.pin = e.pin;
         path.source = if path.ev.is_empty() { e.source } else { 0 };
+        path.han_len = parent
+            .han_len
+            .filter(|_| e.text.chars().all(plain_han))
+            .map(|v| v + e.text.chars().count());
         path.text.push_str(&e.text);
         path.ev.push(ev);
         Some(path)
@@ -509,6 +551,159 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         }
         a
     }
+    // Return None for unsupported edges or a possible work-limit overflow.
+    // The caller then uses the ordinary edge-major path with separate budgets.
+    // Score before allocating strings or copying evidence. The final tie breakers
+    // restore edge-major, parent-minor traversal even though LM rows run parent-first.
+    fn statistical_column(
+        &self,
+        q: &Query,
+        p: &Prepared,
+        cols: &[Column],
+        edges: &[ArcEdge],
+        terminal: bool,
+    ) -> Option<Column> {
+        let lm = self.brain.stat().lm.as_ref()?;
+        if !self.brain.statistical_only()
+            || !self.opt.codes.is_empty()
+            || edges.iter().any(|e| {
+                !matches!(e.source, 1 | 2 | 5)
+                    || e.kind == ChannelKind::Correction
+                    || !e.text.chars().all(plain_han)
+            })
+        {
+            return None;
+        }
+        let mut groups: Vec<Vec<_>> = vec![vec![]; cols.len()];
+        let mut counts = HashMap::new();
+        for (i, e) in edges.iter().enumerate() {
+            let count = counts.entry((e.start, e.cost, e.source)).or_insert(0);
+            *count += 1;
+            groups[e.start].push((
+                i,
+                e.source == 1 && *count > 16,
+                token(e.text.chars().next()?),
+            ));
+        }
+        let mut ranks = vec![];
+        let mut ends = vec![];
+        let mut work = 0;
+        let bounded = edges.iter().map(|e| cols[e.start].len()).sum::<usize>()
+            <= self.brain.contract().limits.edges as usize;
+        // Stamp each token with its parent to avoid clearing the table per history.
+        let mut scores = vec![(0u32, 0i32); 65536];
+        let mut generation = 0;
+        let limits = self.brain.contract().limits;
+        for (start, group) in groups.iter().enumerate().filter(|(_, g)| !g.is_empty()) {
+            for (j, parent) in cols[start].iter().enumerate() {
+                let n = parent.han_len?;
+                if bounded && terminal && n >= 2 {
+                    continue;
+                }
+                generation += 1;
+                let back =
+                    lm.conditional_scores(parent.h.0, |t, v| scores[t as usize] = (generation, v));
+                for &(i, conditional, t) in group {
+                    let (stamp, value) = scores[t as usize];
+                    if conditional && stamp != generation {
+                        continue;
+                    }
+                    let e = &edges[i];
+                    work += 1;
+                    if work > limits.edges {
+                        return None;
+                    }
+                    if terminal && n + e.ids.len() > 2 {
+                        continue;
+                    }
+                    let local = if stamp == generation {
+                        value
+                    } else {
+                        lm.score(0, t) + back
+                    };
+                    let mut score = parent.g + local as i64 - e.cost as i64;
+                    let mut history = parent.h.0;
+                    let mut conflict = parent.conflict.clone();
+                    let mut alias = parent.alias || e.source == 5;
+                    for (pos, c) in e.text.chars().enumerate() {
+                        if let Some(base) = &self.lex.base {
+                            alias |= base.advance(&mut conflict, c, e.ids[pos]);
+                        }
+                        let tok = token(c);
+                        if pos > 0 {
+                            score += lm.score(history, tok) as i64;
+                        }
+                        history = (history << 16) | tok as u64;
+                    }
+                    if terminal {
+                        let mut text = ['\0'; 2];
+                        for (slot, c) in text
+                            .iter_mut()
+                            .zip(parent.text.chars().chain(e.text.chars()))
+                        {
+                            *slot = c;
+                        }
+                        score += self.brain.stat().end_score(history) as i64;
+                        let source = parent.ev.first().map_or(e.source, |ev| ev.source.0);
+                        ends.push((
+                            alias,
+                            Reverse(score),
+                            parent.approx || e.cost > 0,
+                            text,
+                            source,
+                            i,
+                            j,
+                        ));
+                        continue;
+                    }
+                    let source = if n == 0 { e.source } else { 0 };
+                    ranks.push((
+                        alias,
+                        Reverse(score),
+                        parent.approx || e.cost > 0,
+                        i,
+                        j,
+                        source,
+                        (n + e.ids.len()).min(3),
+                    ));
+                }
+            }
+        }
+        if terminal {
+            // Only complete effects compete here. Prefix reservations use other cuts.
+            // Keep a full page per queue, including every competing explanation
+            // of a retained effect so projection still detects ambiguous learning.
+            ends.sort_unstable();
+            let mut seen = HashMap::new();
+            let mut counts = [0; 2];
+            let mut kept = vec![];
+            for (alias, _, _, text, _, i, j) in ends {
+                let n = &mut counts[alias as usize];
+                if !*seen.entry(text).or_insert_with(|| {
+                    *n += 1;
+                    *n <= PAGE_LIMIT
+                }) {
+                    continue;
+                }
+                let e = &edges[i];
+                kept.push(self.extend(q, p, &cols[e.start][j], e, "")?);
+            }
+            return Some(kept);
+        }
+        ranks.sort_unstable();
+        let mut seen = std::collections::HashSet::new();
+        let mut counts = [0; 2];
+        let mut kept = vec![];
+        for (alias, _, approx, i, j, source, width) in ranks {
+            let n = &mut counts[alias as usize];
+            if seen.insert((alias, approx, source, width)) || *n < limits.states {
+                *n += 1;
+                let e = &edges[i];
+                kept.push(self.extend(q, p, &cols[e.start][j], e, "")?);
+            }
+        }
+        Some(kept)
+    }
     fn column(
         &self,
         q: &Query,
@@ -516,21 +711,36 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         cols: &[Column],
         edges: &[ArcEdge],
         aux: &str,
+        short_end: bool,
     ) -> Column {
         let mut row = vec![];
         let mut counts = HashMap::new();
         let mut work = [0u32; 2];
-        let mut successors = HashMap::new();
+        let mut successors: Vec<Vec<Option<Vec<u64>>>> = (0..cols.len()).map(|_| vec![]).collect();
+        // Skipping rejected terminals must never free edge budget for a later path.
+        let short_end = short_end
+            && edges.iter().map(|e| cols[e.start].len()).sum::<usize>()
+                <= self.brain.contract().limits.edges as usize;
         for e in edges {
             let count = counts.entry((e.start, e.cost, e.source)).or_insert(0);
             *count += 1;
-            for parent in &cols[e.start] {
+            let parents = &cols[e.start];
+            let masks = &mut successors[e.start];
+            if masks.is_empty() {
+                masks.resize_with(parents.len(), || None);
+            }
+            let han = e.text.chars().all(plain_han);
+            let width = e.text.chars().count();
+            for (parent, mask) in parents.iter().zip(masks) {
+                if short_end && han && parent.han_len.is_some_and(|v| v + width > 2) {
+                    continue;
+                }
                 if e.source == 1 && *count > 16 {
                     let t = token(e.text.chars().next().unwrap());
                     let Some(lm) = &self.brain.stat().lm else {
                         continue;
                     };
-                    let bits = successors.entry(parent.h).or_insert_with(|| {
+                    let bits = mask.get_or_insert_with(|| {
                         let mut bits = vec![0u64; 1024];
                         lm.successors(parent.h.0, |v| bits[v as usize / 64] |= 1 << (v % 64));
                         bits
@@ -563,7 +773,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 path.approx,
                 path.aux,
                 path.source,
-                visible(&path.text).min(3),
+                path.han_len.unwrap_or_else(|| visible(&path.text)).min(3),
             );
             if protected.insert(class)
                 || path.pin.is_some()
@@ -582,6 +792,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         aux: &str,
         reuse: bool,
         reference: bool,
+        short_only: bool,
     ) -> Vec<Action> {
         let p = if raw.len() < q.raw.len() && matches!(q.goal, Goal::ToCut(_)) {
             let mut sub = q.clone();
@@ -593,24 +804,10 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         } else {
             self.brain.prepare(q, &mut EncodeCache(vec![]))
         };
-        let g = self.graph(q, &p, raw, reference);
         let n = raw.len();
-        let mut continuation = vec![false; n + 1];
-        continuation[n] = true;
-        for j in (1..=n).rev() {
-            if continuation[j] {
-                if raw.as_bytes()[j - 1] == b'\'' {
-                    continuation[j - 1] = true
-                }
-                for e in &g[j] {
-                    if e.cost == 0 {
-                        continuation[e.start] = true
-                    }
-                }
-            }
-        }
         let key = Snapshot::new(q);
         let mut cols = vec![vec![Path {
+            han_len: Some(0),
             h: initial(&p),
             ..Default::default()
         }]];
@@ -625,6 +822,21 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             cols.truncate(safe + 1);
             #[cfg(test)]
             self.reused.set(self.reused.get() + safe);
+        }
+        let g = self.graph(q, &p, raw, reference, cols.len() - 1);
+        let mut continuation = vec![false; n + 1];
+        continuation[n] = true;
+        for j in (1..=n).rev() {
+            if continuation[j] {
+                if raw.as_bytes()[j - 1] == b'\'' {
+                    continuation[j - 1] = true
+                }
+                for e in &g[j] {
+                    if e.cost == 0 {
+                        continuation[e.start] = true
+                    }
+                }
+            }
         }
         if reference {
             // Independent depth-first traversal over every incoming alignment, with
@@ -649,10 +861,19 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             }
         } else {
             for j in cols.len()..=n {
+                if self.fast_paths()
+                    && (j < n || short_only)
+                    && raw.as_bytes()[j - 1] != b'\''
+                    && aux.is_empty()
+                    && let Some(row) = self.statistical_column(q, &p, &cols, &g[j], j == n)
+                {
+                    cols.push(row);
+                    continue;
+                }
                 let row = if raw.as_bytes()[j - 1] == b'\'' {
                     if j == 1 { vec![] } else { cols[j - 1].clone() }
                 } else {
-                    self.column(q, &p, &cols, &g[j], aux)
+                    self.column(q, &p, &cols, &g[j], aux, short_only && j == n)
                 };
                 cols.push(if j == n { row } else { self.prune(row) })
             }
@@ -663,7 +884,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 continue;
             }
             for path in &cols[j] {
-                if path.aux != aux.len() {
+                if (short_only && path.han_len.is_some_and(|v| v > 2)) || path.aux != aux.len() {
                     continue;
                 }
                 let cut = if aux.is_empty() { j } else { q.raw.len() };
@@ -772,11 +993,11 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             let cut = k.byte() + raw[k.byte()..].bytes().take_while(|&b| b == b'\'').count();
 
             let mut all = if cut < raw.len() {
-                self.search(q, raw, "", false, reference)
+                self.search(q, raw, "", false, reference, false)
             } else {
                 vec![]
             };
-            let mut independent = self.search(q, &raw[..cut], "", false, reference);
+            let mut independent = self.search(q, &raw[..cut], "", false, reference, false);
             if q.scheme.0 != 0 {
                 // Only the trailing incomplete pair is forbidden. A prior English
                 // segment or a paid resync can change raw parity.
@@ -807,7 +1028,15 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             if !aux.is_empty() {
                 self.cache.take();
             }
-            self.search(q, raw, aux, reuse && aux.is_empty(), reference)
+            // With no calibration, every long non-manual effect abstains.
+            // Keep all intermediate paths for competition, continuation and reuse.
+            let short_only = self.fast_paths()
+                && gate
+                && aux.is_empty()
+                && !reference
+                && self.limits.is_empty()
+                && self.opt.bindings.is_empty();
+            self.search(q, raw, aux, reuse && aux.is_empty(), reference, short_only)
         };
         let mut page = action::project_inner(stamp, actions.drain(..), &self.limits, gate);
         if !distinct.is_empty()
@@ -828,13 +1057,13 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         {
             std::sync::Arc::make_mut(&mut page.items).swap(i, j);
         }
-        if !reference && page.items.len() > 128 {
+        if !reference && page.items.len() > PAGE_LIMIT {
             let count = page
                 .items
                 .iter()
                 .take_while(|a| a.flags.pin.is_some())
                 .count()
-                .max(128);
+                .max(PAGE_LIMIT);
             page.items = page.items[..count].into()
         }
         page
@@ -1039,11 +1268,11 @@ impl<B: Proposer> ReadingIndex for CandidateEngine<'_, B> {
 }
 #[cfg(test)]
 impl<'a, B: Proposer> CandidateEngine<'a, B> {
-    pub(super) fn restore(&mut self, aliases: Vec<(Vec<u16>, &'a str, u8, u16)>) {
+    pub(super) fn restore(&mut self, aliases: Vec<Word>) {
         self.lex.words.extend(aliases);
         self.lex
             .words
-            .sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.3.cmp(&a.3)).then(a.1.cmp(b.1)));
+            .sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.3.cmp(&a.3)).then(a.1.cmp(&b.1)));
         self.clear()
     }
 }
@@ -1051,7 +1280,9 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
 impl<B: Proposer> CandidateEngine<'_, B> {
     pub(super) fn cold_check(&self, q: &Query) -> Draft {
         let saved = self.cache.take();
+        self.scalar_check.set(true);
         let page = self.offline(q, false, true);
+        self.scalar_check.set(false);
         self.cache.replace(saved);
         page
     }
