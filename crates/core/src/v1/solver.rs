@@ -957,10 +957,9 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                     }
                     if j > sealed {
                         let mut budgets = [0; 2];
-                        for (_, w, src, prior) in
-                            words[first..].iter().take_while(|r| r.0 == packed)
-                        {
-                            let budget = &mut budgets[(*src == 2) as usize];
+                        for row in words[first..].iter().take_while(|r| r.0 == packed) {
+                            let src = word_src(row);
+                            let budget = &mut budgets[(src == 2) as usize];
                             if !exhaustive && *budget >= 64 {
                                 continue;
                             }
@@ -968,12 +967,12 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                             g[j].push(ArcEdge {
                                 start: i,
                                 end: j,
-                                text: EdgeText::from_str(self.lex.surface(*w)),
+                                text: EdgeText::from_str(self.lex.surface(word_id(row))),
                                 ids: EdgeIds::from_slice(&k),
-                                prior: (*src != 2).then_some(*prior),
+                                prior: (src != 2).then_some(word_prior(row)),
                                 cost: 0,
                                 kind: ChannelKind::Exact,
-                                source: if *src == 2 { 5 } else { 2 },
+                                source: if src == 2 { 5 } else { 2 },
                                 pin: None,
                             })
                         }
@@ -1010,13 +1009,13 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                         break;
                     }
                     let limit = if exhaustive { usize::MAX } else { 16 };
-                    for ((key, w, _, prior), cost) in self.lex.abbreviated(letters).take(limit) {
+                    for (row, cost) in self.lex.abbreviated(letters).take(limit) {
                         g[j].push(ArcEdge {
                             start,
                             end: j,
-                            text: EdgeText::from_str(self.lex.surface(*w)),
-                            ids: EdgeIds::from_slice(&key[..len]),
-                            prior: Some(*prior),
+                            text: EdgeText::from_str(self.lex.surface(word_id(row))),
+                            ids: EdgeIds::from_slice(&row.0[..len]),
+                            prior: (word_src(row) != 2).then_some(word_prior(row)),
                             cost,
                             kind: ChannelKind::Abbreviation,
                             source: 2,
@@ -1053,7 +1052,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                                 let k = vec![a, z];
                                 let packed = padded(&k);
                                 let first = self.lex.words.partition_point(|r| r.0 < packed);
-                                for (_, w, _, _) in self.lex.words[first..]
+                                for row in self.lex.words[first..]
                                     .iter()
                                     .take_while(|r| r.0 == packed)
                                     .take(16)
@@ -1061,7 +1060,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                                     g[j].push(ArcEdge {
                                         start: i,
                                         end: j,
-                                        text: EdgeText::from_str(self.lex.surface(*w)),
+                                        text: EdgeText::from_str(self.lex.surface(word_id(row))),
                                         ids: EdgeIds::from_slice(&k),
                                         prior: None,
                                         cost: 1900,
@@ -2684,8 +2683,11 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
     pub(super) fn restore(&mut self, aliases: Vec<Word>) {
         let lex = std::sync::Arc::get_mut(&mut self.lex).unwrap();
         lex.words.extend(aliases);
-        lex.words
-            .sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.3.cmp(&a.3)).then(a.1.cmp(&b.1)));
+        lex.words.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then(word_prior(b).cmp(&word_prior(a)))
+                .then(word_id(a).cmp(&word_id(b)))
+        });
         lex.index_initials();
         self.clear()
     }

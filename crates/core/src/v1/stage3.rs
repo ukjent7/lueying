@@ -339,10 +339,10 @@ fn installed() {
     let aliases = lex
         .words
         .iter()
-        .filter(|x| x.2 == 2)
+        .filter(|x| word_src(x) == 2)
         .cloned()
         .collect::<Vec<_>>();
-    lex.words.retain(|x| x.2 != 2);
+    lex.words.retain(|x| word_src(x) != 2);
     let mut e = CandidateEngine::new(lex, StatBrain::load(&lm).unwrap(), Default::default());
     for (s, _) in cases {
         let page = e.offline(&query(s, &a), false, true);

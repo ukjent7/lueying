@@ -146,7 +146,27 @@ pub(crate) struct Sound {
     pub kind: ChannelKind,
 }
 // IDs start at 1. Zero padding preserves lexicographic prefix order.
-pub(crate) type Word = ([u16; 8], u32, u8, u16);
+// Corpus metadata fits in the spare bits of a 32-bit word. This removes the
+// tuple's four-byte alignment padding for every installed reading.
+pub(crate) type Word = ([u16; 8], u32);
+const WORD_ID_MASK: u32 = (1 << 22) - 1;
+#[inline]
+pub(crate) fn word_id(w: &Word) -> u32 {
+    w.1 & WORD_ID_MASK
+}
+#[inline]
+pub(crate) fn word_src(w: &Word) -> u8 {
+    ((w.1 >> 22) & 3) as u8
+}
+#[inline]
+pub(crate) fn word_prior(w: &Word) -> u16 {
+    (w.1 >> 24) as u16
+}
+#[inline]
+fn pack_word(id: u32, src: u8, prior: u16) -> Option<u32> {
+    (id <= WORD_ID_MASK && src < 4 && prior < 256)
+        .then_some(id | (u32::from(src) << 22) | (u32::from(prior) << 24))
+}
 pub(crate) fn padded(key: &[u16]) -> [u16; 8] {
     let mut ids = [0; 8];
     ids[..key.len()].copy_from_slice(key);
@@ -241,12 +261,18 @@ impl<'a> Lexicon<'a> {
         for i in 0..base.len() {
             for (key, src, prior) in base.readings(i) {
                 if key.len() > 1 {
-                    l.words.push((padded(&key), i as u32, src, prior))
+                    l.words.push((
+                        padded(&key),
+                        pack_word(i as u32, src, prior).ok_or("word metadata")?,
+                    ))
                 }
             }
         }
-        l.words
-            .sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.3.cmp(&a.3)).then(a.1.cmp(&b.1)));
+        l.words.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then(word_prior(b).cmp(&word_prior(a)))
+                .then(word_id(a).cmp(&word_id(b)))
+        });
         l.base = Some(base);
         Ok(l)
     }
@@ -263,11 +289,16 @@ impl<'a> Lexicon<'a> {
             self.single[id as usize] = s.len() == 1;
         }
         let mut ids: Vec<_> = (0..self.words.len() as u32)
-            .filter(|&i| self.words[i as usize].2 != 2)
+            .filter(|&i| word_src(&self.words[i as usize]) != 2)
             .collect();
         ids.sort_unstable_by_key(|&i| {
             let row = &self.words[i as usize];
-            (self.initial_key(i), std::cmp::Reverse(row.3), row.1, i)
+            (
+                self.initial_key(i),
+                std::cmp::Reverse(word_prior(row)),
+                word_id(row),
+                i,
+            )
         });
         ids.shrink_to_fit();
         self.initials = ids;
