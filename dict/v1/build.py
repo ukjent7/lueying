@@ -257,11 +257,24 @@ schema = {
 specials = pack("<6H", 0, 1, 2, 3, 4, 5)  # padding, EOS, BOS, UNK, digits, English
 
 
+def punctuation():
+    value = json.loads(Path("dict/v1/punctuation.txt").read_bytes())
+    check(len(set(value)) == len(value) == 60, "punctuation slots")
+    return value
+
+
+def token_digest(tokens):
+    slots = b"".join(
+        pack("<II", ord(c), 0x4DC0 + i) for i, c in enumerate(punctuation())
+    )
+    return sha(tokens + specials + slots + pack("<II", 0xFFFFFFFF, 0x4DFF))
+
+
 def metadata(out):
     tokens = b"".join(
         pack("<II", ord(c), ord(c) if ord(c) < 65536 else 3) for c in sorted(readings())
     )
-    td = sha(tokens + specials)
+    td = token_digest(tokens)
     rd = sha((out / "facts.tsv").read_bytes())
     gen = sha(
         td

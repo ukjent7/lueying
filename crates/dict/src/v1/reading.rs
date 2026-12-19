@@ -500,7 +500,7 @@ mod tests {
 
     fn tiny() -> ReadingIndex<'static> {
         // One word, no direct keys. Its two full readings only qualify in layer 2.
-        let mut s = Sections([&[]; 29]);
+        let mut s = Sections([&[]; 33]);
         s.0[1] = "银行".as_bytes();
         s.0[2] = &[0, 0, 0, 0, 6, 0, 0, 0];
         s.0[9] = &[255];

@@ -17,7 +17,7 @@ fn u(b: &[u8], i: usize) -> usize {
 fn wide(b: &[u8], i: usize) -> Result<usize> {
     usize::try_from(u64::from_le_bytes(b[i..i + 8].try_into().unwrap())).map_err(|_| "overflow")
 }
-struct Sections<'a>([&'a [u8]; 29]);
+struct Sections<'a>([&'a [u8]; 33]);
 impl<'a> Sections<'a> {
     fn parse(b: &'a [u8], base: bool) -> Result<Self> {
         require(
@@ -31,10 +31,10 @@ impl<'a> Sections<'a> {
         )?;
         let n = u(b, 12);
         require(n < 1024 && 112 + n * 32 <= b.len())?;
-        let mut s = Self([&[]; 29]);
+        let mut s = Self([&[]; 33]);
         let mut seen = std::collections::BTreeSet::new();
         let mut spans = vec![];
-        let mut strides = [None; 29];
+        let mut strides = [None; 33];
         for line in include_str!("../../../../dict/v1/schema").lines() {
             let mut t = line.split_whitespace();
             let k: usize = t.next().unwrap().parse().unwrap();
@@ -68,8 +68,8 @@ impl<'a> Sections<'a> {
                 s.0[k] = &b[a..z];
             } else {
                 require(f == 0)?;
-                if k == 28 && !base {
-                    s.0[28] = &b[a..z];
+                if (28..=32).contains(&k) && !base {
+                    s.0[k] = &b[a..z];
                 }
             }
         }

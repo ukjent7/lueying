@@ -1539,7 +1539,8 @@ fn product_case(
     gram: &Option<Arc<Gram>>,
     head: Option<&DecisionHead>,
     rerank: &mut Rerank,
-) -> ProductRow {
+    paired_rows: bool,
+) -> (ProductRow, serde_json::Value) {
     rerank.clear_history();
     let mut engine = prepared(dict, gram, case);
     let letters = case.input.chars().count();
@@ -1566,21 +1567,98 @@ fn product_case(
         pool.is_some_and(|snapshot| snapshot.texts.iter().any(|text| text == case.expected));
     let decision = final_step.as_ref().map(|(_, decision)| decision);
     let attribution = first_loss(strict_top5, pool, decision, case.expected);
+    // Fixed five slots for the matched V1 development replay. Keep the
+    // original product-path cost simulation independent of this diagnostic.
+    let page = engine.candidates_detailed();
+    let top = &page[..page.len().min(5)];
+    let rank = top.iter().position(|a| a.full && a.text == case.expected);
+    let long = top.iter().filter(|a| a.text.chars().count() > 2).count();
+    let two = top.iter().any(|a| {
+        !a.full
+            && a.consume == 2
+            && a.text.chars().count() == 2
+            && case.expected.starts_with(&a.text)
+    });
+
     let cost = physical_cost(&mut engine, case.expected, letters, |engine| {
         product_apply(engine, rerank, head);
     });
-    ProductRow {
-        strict_top1,
-        strict_top5,
-        oracle,
-        attribution,
-        protected,
-        skipped,
-        cost,
-        admitted: decision.map_or(0, |decision| decision.admitted),
-        trie_nodes: decision.map_or(0, |decision| decision.trie_nodes),
-        pruned: decision.map_or(0, |decision| decision.pruned.len()),
+    // Replay in a fresh composition so this forced path cannot affect
+    // the free-choice cost. Return the actual first cut for matched scoring.
+    let mut cut = None;
+    let mut steps = 0;
+    let mut done = false;
+    if paired_rows && two {
+        rerank.clear_history();
+        let mut forced = prepared(dict, gram, case);
+        forced.set_page_size(5);
+        for c in case.input.chars() {
+            let before = forced.revision();
+            forced.process(crate::typing::key_of(c));
+            if forced.revision() != before {
+                product_apply(&mut forced, rerank, head);
+            }
+        }
+        let mut gold = case.expected;
+        while steps < crate::typing::MAX_PICKS && !gold.is_empty() {
+            let Some((index, a)) = forced
+                .candidates_detailed()
+                .iter()
+                .take(5)
+                .enumerate()
+                .filter(|(_, a)| {
+                    !a.text.is_empty()
+                        && gold.starts_with(&a.text)
+                        && (steps != 0
+                            || (!a.full && a.consume == 2 && a.text.chars().count() == 2))
+                })
+                .max_by_key(|(_, a)| a.text.len())
+            else {
+                break;
+            };
+            let text = a.text.clone();
+            let events = forced.process(Key::Digit(index as u8 + 1));
+            let output: String = events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Commit(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if output != text {
+                break;
+            }
+            if steps == 0 {
+                cut = forced
+                    .composition()
+                    .and_then(|c| case.input.strip_suffix(&c.raw))
+                    .map(str::len);
+            }
+            steps += 1;
+            gold = &gold[text.len()..];
+            if forced.composition().is_none() {
+                done = gold.is_empty();
+                break;
+            }
+            product_apply(&mut forced, rerank, head);
+        }
     }
+    let paired = json!([rank, long, two, cut, done, steps]);
+    (
+        ProductRow {
+            strict_top1,
+            strict_top5,
+            oracle,
+            attribution,
+            protected,
+            skipped,
+            cost,
+            admitted: decision.map_or(0, |decision| decision.admitted),
+            trie_nodes: decision.map_or(0, |decision| decision.trie_nodes),
+            pruned: decision.map_or(0, |decision| decision.pruned.len()),
+        },
+        paired,
+    )
 }
 
 #[derive(Default)]
@@ -1793,19 +1871,33 @@ fn product_path(args: &[String]) -> Result<(), String> {
     let corpus_cases = cases.len();
     let cases: Vec<&shared::Case<'_>> = cases.iter().take(limit).collect();
     let head_ref = head.as_ref();
+    let paired_path = value(args, "--paired-rows");
     let rows = shared::parallel(&cases, workers, |chunk| {
         let mut rerank = Rerank::new(&model);
         chunk
             .iter()
-            .map(|case| product_case(case, &dict, &gram, head_ref, &mut rerank))
+            .map(|case| {
+                product_case(
+                    case,
+                    &dict,
+                    &gram,
+                    head_ref,
+                    &mut rerank,
+                    paired_path.is_some(),
+                )
+            })
             .collect()
     });
     let mut stats = ProductStats::default();
-    for row in &rows {
+    for (row, _) in &rows {
         stats.add(row);
     }
     if stats.cases == 0 {
         return Err("没有可回放的用例".into());
+    }
+    if let Some(path) = paired_path {
+        let pages: Vec<_> = rows.iter().map(|(_, page)| page).collect();
+        std::fs::write(path, json!(pages).to_string()).map_err(|err| err.to_string())?;
     }
     let result = json!({
         "mode": "product-path",

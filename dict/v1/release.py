@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
 
-from build import check, dump, inputs, metadata, sha, sources
+from build import check, dump, inputs, metadata, sha, sources, token_digest
 
 BASE = "base.lyb"
 LM = "language.lym"
@@ -109,20 +109,27 @@ def load(path, public):
             (path / "manifest.sig").read_bytes(),
             public,
         )
+        clean = m["compatibility"] == "v1-clean-bmp"
         check(
             m["generation"] == path.name
             and m["minimum_reader"] == 2
-            and m["punctuation"] == sha(Path("dict/v1/punctuation.txt").read_bytes()).hex()
-            and m["reading_source"] == sha(inputs[1].read_bytes()).hex()
-            and m["compatibility"] == "v1-qrich-bmp"
+            and m["punctuation"]
+            == sha(Path("dict/v1/punctuation.txt").read_bytes()).hex()
+            and m["reading_source"]
+            == sha(Path("crates/dict/data/readings.tsv").read_bytes()).hex()
+            and (clean or m["compatibility"] == "v1-qrich-bmp")
             and m["units_per_nat"] == 512
             and m["experimental"]
-            and m["retraining_required"]
+            and m["retraining_required"] is (not clean)
             and not m["release_allowed"]
             and m["layouts"] == sha(inputs[4].read_bytes()).hex()
             and m["isa"] == "scalar"
             and m["state"] == "last4-le-zero-pad"
-            and m["thresholds"] == "uncalibrated",
+            and (
+                m["thresholds"] in ("stat-margin2048-lyc1", "neural-lyc1")
+                if clean
+                else m["thresholds"] == "uncalibrated"
+            ),
             "compatibility",
         )
         for name, mode in [(BASE, "base"), (LM, "language")]:
@@ -135,7 +142,7 @@ def load(path, public):
                 name,
             )
             validate(mode, b)
-            if name == BASE:
+            if name == BASE or clean:
                 # Recompute the contracts from the validated sections, even
                 # if both file headers and the signed metadata agree.
                 import struct
@@ -144,10 +151,28 @@ def load(path, public):
                 for i in range(struct.unpack_from("<I", b, 12)[0]):
                     kind, _, off, size = struct.unpack_from("<IIQQ", b, 112 + 32 * i)
                     sections[kind] = memoryview(b)[off : off + size]
-                from build import specials
-
+            if name == LM and clean:
+                kinds = (
+                    {29}
+                    if m["thresholds"] == "stat-margin2048-lyc1"
+                    else set(range(28, 33))
+                )
+                check(set(sections) == set(range(21, 28)) | kinds, "component set")
                 check(
-                    sha(bytes(sections[3]) + specials).hex() == m["token"],
+                    {str(k): describe(sections[k]) for k in kinds} == m["components"],
+                    "component digest",
+                )
+                table = sections[29]
+                check(
+                    bytes(table[:8]) == b"LYC1\x01\x00\x00\x00"
+                    and len(table) >= 60
+                    and table[8:40].hex() == m["calibration_id"]
+                    and len(table) == 60 + 20 * int.from_bytes(table[56:60], "little"),
+                    "calibration",
+                )
+            if name == BASE:
+                check(
+                    token_digest(bytes(sections[3])).hex() == m["token"],
                     "token digest",
                 )
                 ids = {

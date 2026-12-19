@@ -12,6 +12,7 @@ pub(super) enum Ends {
     All,
     Short,
     Calibrated,
+    Margin,
 }
 
 fn bucket(
@@ -734,26 +735,27 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                         let first = parent.ev.first().map_or(e.source, |ev| ev.source.0);
                         let width = n + e.ids.len();
                         let approx = parent.approx || e.cost > 0;
-                        let pass = width <= 2 || {
-                            let id = bucket(
-                                q,
-                                width,
-                                if n == 0 { e.source } else { 0 },
-                                true,
-                                approx,
-                                parent.edited,
-                                alias,
-                                parent.english,
-                                true,
-                            );
-                            self.brain
-                                .stat()
-                                .calibration
-                                .estimate(id)
-                                .is_some_and(|est| {
-                                    action::admission(est, &self.limits).0 == Route::Pass
-                                })
-                        };
+                        let pass = width <= 2
+                            || mode != Ends::Margin && {
+                                let id = bucket(
+                                    q,
+                                    width,
+                                    if n == 0 { e.source } else { 0 },
+                                    true,
+                                    approx,
+                                    parent.edited,
+                                    alias,
+                                    parent.english,
+                                    true,
+                                );
+                                self.brain
+                                    .stat()
+                                    .calibration
+                                    .estimate(id)
+                                    .is_some_and(|est| {
+                                        action::admission(est, &self.limits).0 == Route::Pass
+                                    })
+                            };
                         let offset = texts.len();
                         texts.push_str(&parent.text);
                         texts.push_str(&e.text);
@@ -790,14 +792,19 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             let mut seen = HashMap::with_capacity(ends.len());
             let mut counts = [0; 2];
             let mut kept = vec![];
+            let mut competitors = 0;
             for ((alias, _, _), range, (_, i, j), pass) in ends {
                 // Record a losing gate decision too: a weaker explanation
                 // may not rescue this effect. Keep all duplicates of winners.
                 let take = *seen.entry(&texts[range]).or_insert_with(|| {
                     let count = &mut counts[alias as usize];
+                    // Two distinct non-alias winners suffice to measure the
+                    // score gap. Keep short effects independently of that gap.
+                    let compete = mode == Ends::Margin && !alias && competitors < 2;
+                    competitors += usize::from(compete);
                     let take = pass && *count < PAGE_LIMIT;
                     *count += usize::from(take);
-                    take
+                    compete || take
                 });
                 if !take {
                     continue;
@@ -1003,7 +1010,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         }
         // If no prefix bucket exists, no explanation of a long Han
         // prefix can pass. Keep the open paths intact for later keys.
-        let short_prefix = mode == Ends::Short
+        let short_prefix = matches!(mode, Ends::Short | Ends::Margin)
             || mode == Ends::Calibrated && !self.limits.iter().any(|t| t.bucket.0 & 4 != 0);
         let mut actions = vec![];
         for j in 1..=n {
@@ -1300,6 +1307,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             // Personal hits and demotions can change winners after search.
             // Use the full calibrated pool whenever they can participate.
             // Keep all intermediate paths for competition, continuation and reuse.
+            // Margin calibration needs competing complete effects before admission.
             let mode = if !self.fast_paths()
                 || !gate
                 || !aux.is_empty()
@@ -1313,7 +1321,11 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 && raw == q.raw
                 && snapshot.is_none_or(|(snap, _)| snap.exact_keys(raw).is_empty())
             {
-                Ends::Calibrated
+                if self.brain.stat().calibration.margin() {
+                    Ends::Margin
+                } else {
+                    Ends::Calibrated
+                }
             } else {
                 Ends::All
             };
@@ -1321,6 +1333,9 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         };
         if let Some((snap, now)) = snapshot {
             self.personal(q, snap, now, &mut actions)
+        }
+        if self.brain.statistical_only() && self.brain.stat().calibration.margin() {
+            brain_stat::restrict_margin(q, &mut actions);
         }
         let mut page = action::project_inner(stamp, actions.drain(..), &self.limits, gate);
         if !distinct.is_empty()

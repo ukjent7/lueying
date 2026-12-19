@@ -57,7 +57,7 @@ def faults(out, files, m, key, public):
                 "scalar": (section(b, 3), "I", 0xD800),
                 "key_id": (section(b, 8) + 4, "H", 0),
                 "segment": (section(b, 10) + 8,),
-                "sentinel": (section(b, 2) + 608113 * 4,),
+                "sentinel": (section(b, 2) + struct.unpack_from("<Q", b, 160)[0] - 4,),
                 "stride": (140,),
                 "required": (112, "I", 999),
             },
@@ -67,7 +67,7 @@ def faults(out, files, m, key, public):
             l,
             {
                 "shard": (section(l, 21) + 65536 * 4,),
-                "arc_end": (section(l, 22) + 1535189 * 12 + 8,),
+                "arc_end": (section(l, 22) + struct.unpack_from("<Q", l, 160)[0] - 4,),
                 "degree": (section(l, 22) + 20, "I", 65536),
                 "token": (section(l, 23), "H", 0),
                 "order": (section(l, 23) + 2, "H", 1),
@@ -81,10 +81,13 @@ def faults(out, files, m, key, public):
             cases.append(name)
     validate("language", extension(l, 777, False))
     validate("language", extension(l, 777, True), negative=True)
-    validate("probe", extension(l, 28, False))
-    cases.extend(
-        ["optional", "unknown_required", "probe", "missing_operator", "calibration"]
-    )
+    if "28" in m.get("components", {}):
+        validate("language", extension(l, 28, False), negative=True)
+        cases.append("duplicate_probe")
+    else:
+        validate("probe", extension(l, 28, False))
+        cases.extend(["probe", "missing_operator", "calibration"])
+    cases.extend(["optional", "unknown_required"])
     store = Store(out / "fault-store", public)
     gen = m["generation"]
     original = signed(files, m, key)
