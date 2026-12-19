@@ -23,7 +23,7 @@ impl Calibration {
             })
             .collect()
     }
-    fn estimate(&self, b: BucketId) -> Option<Estimate> {
+    pub(super) fn estimate(&self, b: BucketId) -> Option<Estimate> {
         let [g, other, j] = self.validated.get(&b)?.map(u64::from);
         let n = g + j + other;
         if n == 0 {

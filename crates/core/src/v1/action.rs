@@ -119,6 +119,17 @@ impl FrozenPage {
         self.items.get(index)?.rest(&self.stamp.raw)
     }
 }
+pub(super) fn admission(est: Estimate, limits: &[Threshold]) -> (Route, Reason) {
+    match limits
+        .iter()
+        .find(|t| t.bucket == est.bucket && t.calibration == est.calibration)
+    {
+        None => (Route::Abstain, Reason::OutOfDomain),
+        Some(t) if est.good_bp < t.min_good.max(9500) => (Route::Abstain, Reason::LowGood),
+        Some(t) if est.junk_bp > t.max_junk.min(100) => (Route::Abstain, Reason::HighJunk),
+        _ => (Route::Pass, Reason::Calibrated),
+    }
+}
 impl Action {
     pub fn cut(&self) -> Option<RawPos> {
         match self.effect {
@@ -183,15 +194,7 @@ impl Action {
             Effect::ChangeView(_) => true,
         }
     }
-    fn classify(&mut self, s: &InputStamp, limits: &[Threshold]) -> bool {
-        if !self.valid(s)
-            || !matches!(
-                self.effect,
-                Effect::Write { .. } | Effect::InsertPrediction(_)
-            )
-        {
-            return false;
-        }
+    fn classify_valid(&mut self, s: &InputStamp, limits: &[Threshold]) -> bool {
         let manual = self.flags.exact && self.evidence.iter().all(|e| e.tier == Tier::Manual);
         if !manual {
             self.flags.pin = None
@@ -214,15 +217,7 @@ impl Action {
         } else if n <= 2 {
             (Route::Short, Reason::Short)
         } else if let Some(est) = self.quality.estimate {
-            match limits
-                .iter()
-                .find(|t| t.bucket == est.bucket && t.calibration == est.calibration)
-            {
-                None => (Route::Abstain, Reason::OutOfDomain),
-                Some(t) if est.good_bp < t.min_good.max(9500) => (Route::Abstain, Reason::LowGood),
-                Some(t) if est.junk_bp > t.max_junk.min(100) => (Route::Abstain, Reason::HighJunk),
-                _ => (Route::Pass, Reason::Calibrated),
-            }
+            admission(est, limits)
         } else {
             (Route::Abstain, Reason::Missing)
         };
@@ -260,13 +255,13 @@ pub(super) fn project_inner(
                 && matches!(a.effect, Effect::Write { .. } | Effect::InsertPrediction(_))
         })
         .map(|mut a| {
-            if !a.classify(&stamp, limits) {
+            if !a.classify_valid(&stamp, limits) {
                 a.quality.route = Route::Abstain
             }
             a
         })
         .collect();
-    ranked.sort_by_key(|a| {
+    let rank = |a: &Action| {
         (
             a.alias(),
             a.flags.pin.is_none(),
@@ -274,9 +269,13 @@ pub(super) fn project_inner(
             Reverse(a.score),
             !a.flags.exact,
             Reverse(a.cut()),
-            a.canonical.clone(),
-            a.evidence[0].source,
         )
+    };
+    ranked.sort_by(|a, b| {
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.canonical.cmp(&b.canonical))
+            .then_with(|| a.evidence[0].source.cmp(&b.evidence[0].source))
     });
     let mut pool: Vec<Action> = vec![];
     let mut seen = std::collections::HashMap::<Effect, usize>::new();

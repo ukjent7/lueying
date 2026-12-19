@@ -78,7 +78,7 @@ fn oracle() {
             assert_eq!(expected, actual, "{raw}");
             // Compare even long paths that disappear in projection.
             let all = |oracle| {
-                let mut paths = e.search(&q, &raw, "", false, oracle, false);
+                let mut paths = e.search(&q, &raw, "", false, oracle, solver::Ends::All);
                 paths.sort_by_cached_key(|a| format!("{a:?}"));
                 paths
             };
@@ -599,7 +599,7 @@ fn hot() {
         })
         .take(32)
         .collect();
-    let replay = |times: &mut Vec<u64>| {
+    let replay = |times: &mut Vec<u64>, mut trace: Option<&mut Vec<String>>| {
         for &(s, _) in &tasks {
             e.clear();
             for j in 1..=s.len() {
@@ -614,11 +614,28 @@ fn hot() {
                             .filter(|a| a.quality.route == Route::Pass)
                             .count(),
                 );
+                if let Some(rows) = &mut trace {
+                    rows.push(format!(
+                        "{:x}",
+                        <sha2::Sha256 as sha2::Digest>::digest(
+                            format!("{:?} {:?}", p.first_window().len(), p.items()).as_bytes()
+                        )
+                    ));
+                }
                 std::hint::black_box(p);
             }
         }
     };
-    replay(&mut vec![]);
+    if let Some(file) = std::env::var_os("V1_ACTION_TRACE") {
+        let mut rows = vec![];
+        // Replay both eight-pass legs separately from process CPU timing.
+        for _ in 0..16 {
+            replay(&mut vec![], Some(&mut rows));
+        }
+        fs::write(file, rows.join("\n")).unwrap();
+        return;
+    }
+    replay(&mut vec![], None);
     long.set(0);
     let mut times = vec![];
     let start = usage().0;
@@ -627,7 +644,7 @@ fn hot() {
     } else {
         3
     } {
-        replay(&mut times);
+        replay(&mut times, None);
     }
     let (cpu, rss) = usage();
     times.sort_unstable();

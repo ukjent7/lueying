@@ -7,6 +7,42 @@ use super::{
 use lueying_dict::v1 as dict;
 use std::{cell::RefCell, cmp::Reverse, collections::HashMap};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ends {
+    All,
+    Short,
+    Calibrated,
+}
+
+fn bucket(
+    q: &Query,
+    width: usize,
+    source: u64,
+    complete: bool,
+    approx: bool,
+    edited: bool,
+    alias: bool,
+    english: bool,
+    more: bool,
+) -> BucketId {
+    let length = match width {
+        0..=4 => 0,
+        5..=8 => 1,
+        _ => 2,
+    };
+    BucketId(
+        source * 1024
+            + length
+            + 4 * (!complete as u64)
+            + 8 * (approx as u64)
+            + 16 * (edited as u64)
+            + 32 * (alias as u64)
+            + 64 * (q.grant.context as u64)
+            + 128 * (english as u64)
+            + 256 * (more as u64),
+    )
+}
+
 const PAGE_LIMIT: usize = 128;
 
 // Each of these scalars contributes one independent visible grapheme.
@@ -523,21 +559,16 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         let last = ev.last_mut().unwrap();
         last.raw = RawRange::new(q.raw, last.raw.start().byte(), cut.byte()).unwrap();
         let mut a = write(&path.text, cut, ev, path.g);
-        let length = match visible(&path.text) {
-            0..=4 => 0,
-            5..=8 => 1,
-            _ => 2,
-        };
-        let bucket = BucketId(
-            path.source * 1024
-                + length
-                + 4 * (!complete as u64)
-                + 8 * (path.approx as u64)
-                + 16 * (path.edited as u64)
-                + 32 * (path.alias as u64)
-                + 64 * (q.grant.context as u64)
-                + 128 * (path.english as u64)
-                + 256 * (more as u64),
+        let bucket = bucket(
+            q,
+            path.han_len.unwrap_or_else(|| visible(&path.text)),
+            path.source,
+            complete,
+            path.approx,
+            path.edited,
+            path.alias,
+            path.english,
+            more,
         );
         let mut f = Finish {
             terminal: 0,
@@ -587,14 +618,16 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         p: &Prepared,
         cols: &[Column],
         edges: &[ArcEdge],
-        terminal: bool,
+        mode: Ends,
     ) -> Option<Column> {
+        let terminal = mode != Ends::All;
         let lm = self.brain.stat().lm.as_ref()?;
         if !self.brain.statistical_only()
             || !self.opt.codes.is_empty()
             || edges.iter().any(|e| {
                 !matches!(e.source, 1 | 2 | 5)
                     || e.kind == ChannelKind::Correction
+                    || e.text.chars().count() != e.ids.len()
                     || !e.text.chars().all(plain_han)
             })
         {
@@ -611,7 +644,28 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 token(e.text.chars().next()?),
             ));
         }
+        // When long approximate writes have no support, only score those
+        // that could duplicate an exact write. Hash the concatenation, not
+        // the segmentation. Collisions only cause extra work. Include even
+        // conditional edges here so this filter is a strict superset.
+        fn fingerprint(seed: u16, text: &str) -> u16 {
+            text.bytes()
+                .fold(seed, |h, b| h.wrapping_mul(131).wrapping_add(b as u16))
+        }
+        let exact_only =
+            mode == Ends::Calibrated && !self.limits.iter().any(|t| t.bucket.0 & 8 != 0);
+        let mut possible = vec![false; if exact_only { 65536 } else { 0 }];
+        if exact_only {
+            for e in edges.iter().filter(|e| e.cost <= 0) {
+                for parent in cols[e.start].iter().filter(|p| !p.approx) {
+                    possible[fingerprint(fingerprint(0, &parent.text), &e.text) as usize] = true;
+                }
+            }
+        }
         let mut ranks = vec![];
+        // One backing buffer for canonical tie breaks and exact effect
+        // equality. No per-terminal string or evidence allocation.
+        let mut texts = String::new();
         let mut ends = vec![];
         let mut work = 0;
         let bounded = edges.iter().map(|e| cols[e.start].len()).sum::<usize>()
@@ -623,9 +677,14 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         for (start, group) in groups.iter().enumerate().filter(|(_, g)| !g.is_empty()) {
             for (j, parent) in cols[start].iter().enumerate() {
                 let n = parent.han_len?;
-                if bounded && terminal && n >= 2 {
+                if bounded && mode == Ends::Short && n >= 2 {
                     continue;
                 }
+                let seed = if exact_only {
+                    fingerprint(0, &parent.text)
+                } else {
+                    0
+                };
                 generation += 1;
                 let back =
                     lm.conditional_scores(parent.h.0, |t, v| scores[t as usize] = (generation, v));
@@ -639,7 +698,14 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                     if work > limits.edges {
                         return None;
                     }
-                    if terminal && n + e.ids.len() > 2 {
+                    if mode == Ends::Short && n + e.ids.len() > 2 {
+                        continue;
+                    }
+                    if exact_only
+                        && (parent.approx || e.cost > 0)
+                        && n + e.ids.len() > 2
+                        && !possible[fingerprint(seed, &e.text) as usize]
+                    {
                         continue;
                     }
                     let local = if stamp == generation {
@@ -662,23 +728,40 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                         history = (history << 16) | tok as u64;
                     }
                     if terminal {
-                        let mut text = ['\0'; 2];
-                        for (slot, c) in text
-                            .iter_mut()
-                            .zip(parent.text.chars().chain(e.text.chars()))
-                        {
-                            *slot = c;
-                        }
+                        // All these writes consume the same cut. The coverage prior
+                        // is constant, and the statistical EOS depends only on history.
                         score += self.brain.stat().end_score(history) as i64;
-                        let source = parent.ev.first().map_or(e.source, |ev| ev.source.0);
+                        let first = parent.ev.first().map_or(e.source, |ev| ev.source.0);
+                        let width = n + e.ids.len();
+                        let approx = parent.approx || e.cost > 0;
+                        let pass = width <= 2 || {
+                            let id = bucket(
+                                q,
+                                width,
+                                if n == 0 { e.source } else { 0 },
+                                true,
+                                approx,
+                                parent.edited,
+                                alias,
+                                parent.english,
+                                true,
+                            );
+                            self.brain
+                                .stat()
+                                .calibration
+                                .estimate(id)
+                                .is_some_and(|est| {
+                                    action::admission(est, &self.limits).0 == Route::Pass
+                                })
+                        };
+                        let offset = texts.len();
+                        texts.push_str(&parent.text);
+                        texts.push_str(&e.text);
                         ends.push((
-                            alias,
-                            Reverse(score),
-                            parent.approx || e.cost > 0,
-                            text,
-                            source,
-                            i,
-                            j,
+                            (alias, Reverse(score), approx),
+                            offset..texts.len(),
+                            (first, i, j),
+                            pass,
                         ));
                         continue;
                     }
@@ -699,16 +782,24 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             // Only complete effects compete here. Prefix reservations use other cuts.
             // Keep a full page per queue, including every competing explanation
             // of a retained effect so projection still detects ambiguous learning.
-            ends.sort_unstable();
-            let mut seen = HashMap::new();
+            ends.sort_unstable_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| texts[a.1.clone()].cmp(&texts[b.1.clone()]))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            let mut seen = HashMap::with_capacity(ends.len());
             let mut counts = [0; 2];
             let mut kept = vec![];
-            for (alias, _, _, text, _, i, j) in ends {
-                let n = &mut counts[alias as usize];
-                if !*seen.entry(text).or_insert_with(|| {
-                    *n += 1;
-                    *n <= PAGE_LIMIT
-                }) {
+            for ((alias, _, _), range, (_, i, j), pass) in ends {
+                // Record a losing gate decision too: a weaker explanation
+                // may not rescue this effect. Keep all duplicates of winners.
+                let take = *seen.entry(&texts[range]).or_insert_with(|| {
+                    let count = &mut counts[alias as usize];
+                    let take = pass && *count < PAGE_LIMIT;
+                    *count += usize::from(take);
+                    take
+                });
+                if !take {
                     continue;
                 }
                 let e = &edges[i];
@@ -818,7 +909,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         aux: &str,
         reuse: bool,
         reference: bool,
-        short_only: bool,
+        mode: Ends,
     ) -> Vec<Action> {
         let p = if raw.len() < q.raw.len() && matches!(q.goal, Goal::ToCut(_)) {
             let mut sub = q.clone();
@@ -888,10 +979,16 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         } else {
             for j in cols.len()..=n {
                 if self.fast_paths()
-                    && (j < n || short_only)
+                    && (j < n || mode != Ends::All)
                     && raw.as_bytes()[j - 1] != b'\''
                     && aux.is_empty()
-                    && let Some(row) = self.statistical_column(q, &p, &cols, &g[j], j == n)
+                    && let Some(row) = self.statistical_column(
+                        q,
+                        &p,
+                        &cols,
+                        &g[j],
+                        if j == n { mode } else { Ends::All },
+                    )
                 {
                     cols.push(row);
                     continue;
@@ -899,18 +996,25 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 let row = if raw.as_bytes()[j - 1] == b'\'' {
                     if j == 1 { vec![] } else { cols[j - 1].clone() }
                 } else {
-                    self.column(q, &p, &cols, &g[j], aux, short_only && j == n)
+                    self.column(q, &p, &cols, &g[j], aux, mode == Ends::Short && j == n)
                 };
                 cols.push(if j == n { row } else { self.prune(row) })
             }
         }
+        // If no prefix bucket exists, no explanation of a long Han
+        // prefix can pass. Keep the open paths intact for later keys.
+        let short_prefix = mode == Ends::Short
+            || mode == Ends::Calibrated && !self.limits.iter().any(|t| t.bucket.0 & 4 != 0);
         let mut actions = vec![];
         for j in 1..=n {
             if raw[j..].starts_with('\'') || (!aux.is_empty() && j != n) {
                 continue;
             }
             for path in &cols[j] {
-                if (short_only && path.han_len.is_some_and(|v| v > 2)) || path.aux != aux.len() {
+                if ((mode == Ends::Short || j < n && short_prefix)
+                    && path.han_len.is_some_and(|v| v > 2))
+                    || path.aux != aux.len()
+                {
                     continue;
                 }
                 let cut = if aux.is_empty() { j } else { q.raw.len() };
@@ -1158,11 +1262,11 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             let cut = k.byte() + raw[k.byte()..].bytes().take_while(|&b| b == b'\'').count();
 
             let mut all = if cut < raw.len() {
-                self.search(q, raw, "", false, reference, false)
+                self.search(q, raw, "", false, reference, Ends::All)
             } else {
                 vec![]
             };
-            let mut independent = self.search(q, &raw[..cut], "", false, reference, false);
+            let mut independent = self.search(q, &raw[..cut], "", false, reference, Ends::All);
             if q.scheme.0 != 0 {
                 // Only the trailing incomplete pair is forbidden. A prior English
                 // segment or a paid resync can change raw parity.
@@ -1193,15 +1297,27 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             if !aux.is_empty() {
                 self.cache.take();
             }
-            // With no calibration, every long non-manual effect abstains.
+            // Personal hits and demotions can change winners after search.
+            // Use the full calibrated pool whenever they can participate.
             // Keep all intermediate paths for competition, continuation and reuse.
-            let short_only = self.fast_paths()
-                && gate
-                && aux.is_empty()
-                && !reference
-                && self.limits.is_empty()
-                && self.opt.bindings.is_empty();
-            self.search(q, raw, aux, reuse && aux.is_empty(), reference, short_only)
+            let mode = if !self.fast_paths()
+                || !gate
+                || !aux.is_empty()
+                || reference
+                || !self.opt.bindings.is_empty()
+            {
+                Ends::All
+            } else if self.limits.is_empty() {
+                Ends::Short
+            } else if self.brain.statistical_only()
+                && raw == q.raw
+                && snapshot.is_none_or(|(snap, _)| snap.exact_keys(raw).is_empty())
+            {
+                Ends::Calibrated
+            } else {
+                Ends::All
+            };
+            self.search(q, raw, aux, reuse && aux.is_empty(), reference, mode)
         };
         if let Some((snap, now)) = snapshot {
             self.personal(q, snap, now, &mut actions)
