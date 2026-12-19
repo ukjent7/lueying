@@ -1,3 +1,6 @@
+#[path = "policy.rs"]
+pub(crate) mod policy;
+use self::policy::V1Policy;
 use super::{
     brain_stat::{Proposer, initial, token},
     channel::*,
@@ -26,25 +29,10 @@ pub(super) fn bucket(
     english: bool,
     more: bool,
 ) -> BucketId {
-    let length = match width {
-        0..=4 => 0,
-        5..=8 => 1,
-        _ => 2,
-    };
-    BucketId(
-        source * 1024
-            + length
-            + 4 * (!complete as u64)
-            + 8 * (approx as u64)
-            + 16 * (edited as u64)
-            + 32 * (alias as u64)
-            + 64 * (q.grant.context as u64)
-            + 128 * (english as u64)
-            + 256 * (more as u64),
+    policy::bucket(
+        q, width, source, complete, approx, edited, alias, english, more,
     )
 }
-
-const PAGE_LIMIT: usize = 128;
 
 // Each of these scalars contributes one independent visible grapheme.
 fn plain_han(c: char) -> bool {
@@ -180,7 +168,7 @@ impl ArcEdge {
     // Bound phrase proposals separately from character successors.
     fn parent_limit(&self) -> usize {
         if self.source == 2 && self.kind == ChannelKind::Abbreviation {
-            4
+            V1Policy::ABBREVIATION_PARENT_LIMIT
         } else {
             usize::MAX
         }
@@ -323,7 +311,9 @@ fn support_prefixes(q: &Query, actions: &mut [Action]) {
             continue;
         }
         if visible(&a.display) == 2 {
-            a.score = a.score.max((a.score + 2048).min(limit));
+            a.score = a
+                .score
+                .max((a.score + V1Policy::PREFIX_PROTECTION).min(limit));
         }
     }
 }
@@ -633,11 +623,11 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                                     continue;
                                 }
                             }
-                            for &(c, syl) in
-                                cg.rows
-                                    .iter()
-                                    .take(if exhaustive { usize::MAX } else { 512 })
-                            {
+                            for &(c, syl) in cg.rows.iter().take(if exhaustive {
+                                usize::MAX
+                            } else {
+                                V1Policy::COLUMN_EXPANSION_LIMIT
+                            }) {
                                 g[j].push(ArcEdge {
                                     start: i,
                                     end: j,
@@ -731,7 +721,11 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                                 continue;
                             }
                         }
-                        for &c in chars.iter().take(if exhaustive { usize::MAX } else { 512 }) {
+                        for &c in chars.iter().take(if exhaustive {
+                            usize::MAX
+                        } else {
+                            V1Policy::COLUMN_EXPANSION_LIMIT
+                        }) {
                             g[j].push(ArcEdge {
                                 start: i,
                                 end: j,
@@ -872,10 +866,11 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                             });
                         }
                     }
-                    for (c, a) in row
-                        .into_iter()
-                        .take(if exhaustive { usize::MAX } else { 512 })
-                    {
+                    for (c, a) in row.into_iter().take(if exhaustive {
+                        usize::MAX
+                    } else {
+                        V1Policy::COLUMN_EXPANSION_LIMIT
+                    }) {
                         g[j].push(ArcEdge {
                             start: i,
                             end: j,
@@ -943,7 +938,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             let mut visits = 0;
             while let Some(Reverse((at, key))) = stack.pop() {
                 visits += 1;
-                if !exhaustive && visits > 256 {
+                if !exhaustive && visits > V1Policy::GRAPH_VISIT_LIMIT {
                     break;
                 }
                 for &(j, t) in &exact[at] {
@@ -1808,7 +1803,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                     // score gap. Keep short effects independently of that gap.
                     let compete = mode == Ends::Margin && !alias && competitors < 2;
                     competitors += usize::from(compete);
-                    let take = pass && *count < PAGE_LIMIT;
+                    let take = pass && *count < V1Policy::PAGE_LIMIT;
                     *count += usize::from(take);
                     compete || take
                 });
@@ -2035,8 +2030,8 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         // bypass the suffix charge. Never charge a made-up EOS to an open
         // prefix. A full write pays zero, including personal hits added outside
         // this graph.
-        const SUFFIX_STEP: i64 = 4096;
-        const SUFFIX_SKIP: i64 = SUFFIX_STEP + 1450;
+        const SUFFIX_STEP: i64 = V1Policy::SUFFIX_STEP;
+        const SUFFIX_SKIP: i64 = V1Policy::SUFFIX_SKIP;
         let mut suffix = vec![i64::MAX; n + 1];
         suffix[n] = 0;
         for j in (1..=n).rev() {
@@ -2469,13 +2464,13 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         {
             std::sync::Arc::make_mut(&mut page.items).swap(i, j);
         }
-        if !reference && page.items.len() > PAGE_LIMIT {
+        if !reference && page.items.len() > V1Policy::PAGE_LIMIT {
             let count = page
                 .items
                 .iter()
                 .take_while(|a| a.flags.pin.is_some())
                 .count()
-                .max(PAGE_LIMIT);
+                .max(V1Policy::PAGE_LIMIT);
             page.items = page.items[..count].into()
         }
         page

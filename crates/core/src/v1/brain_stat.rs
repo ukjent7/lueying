@@ -1,3 +1,4 @@
+use super::solver::policy::V1Policy;
 use super::*;
 use lueying_dict::v1::Language;
 use std::collections::BTreeMap;
@@ -18,8 +19,14 @@ impl Calibration {
             .map(|&bucket| Threshold {
                 bucket,
                 calibration: self.digest,
-                min_good: self.bounds.get(&bucket).map_or(9500, |v| v.0),
-                max_junk: self.bounds.get(&bucket).map_or(100, |v| v.1),
+                min_good: self
+                    .bounds
+                    .get(&bucket)
+                    .map_or(V1Policy::MIN_GOOD_FLOOR_BP, |v| v.0),
+                max_junk: self
+                    .bounds
+                    .get(&bucket)
+                    .map_or(V1Policy::MAX_JUNK_CEIL_BP, |v| v.1),
             })
             .collect()
     }
@@ -56,7 +63,11 @@ impl<'a> StatBrain<'a> {
     // extension characters the (often near-certain) UNK -> UNK transition.
     // Use a single unseen scalar's log floor, retaining the spelling and state.
     pub(super) fn scalar_score(t: u16, score: i32) -> i32 {
-        if t == 3 { score.min(-10240) } else { score }
+        if t == 3 {
+            score.min(V1Policy::UNK_FLOOR)
+        } else {
+            score
+        }
     }
     pub fn score(&self, h: u64, t: u16) -> i32 {
         self.lm
@@ -133,11 +144,11 @@ impl Brain for StatBrain<'_> {
             // A composition is a fragment, even when all keys were consumed.
             // In particular, never append a fictitious EOS to a dictionary word.
             f.terminal = if e.complete {
-                3072
+                V1Policy::TERMINAL_COMPLETE
             } else if e.continuable {
                 0
             } else {
-                -6000
+                V1Policy::TERMINAL_INCOMPLETE
             };
             f.estimate = self.calibration.estimate(e.bucket);
             f.reason = if f.estimate.is_some() {
@@ -217,7 +228,7 @@ pub fn paired<'a>(
 
 // Stat-only LYC1 profile: temperature placeholder, entry margin,
 // strong margin and solver revision. Do not reuse pre-revision tables.
-pub(super) const MARGIN_PROFILE: [f32; 4] = [1., 2048., 4096., 2.];
+pub(super) const MARGIN_PROFILE: [f32; 4] = V1Policy::MARGIN_PROFILE;
 impl Calibration {
     pub(super) fn margin(&self) -> bool {
         self.params == MARGIN_PROFILE
@@ -234,11 +245,11 @@ pub(super) fn restrict_margin(q: &Query, actions: &mut [Action], calibration: &C
             .filter(|a| a.effect != b.effect)
             .map(|a| a.score)
             .max()?;
-        (b.score - runner >= 2048
+        (b.score - runner >= V1Policy::PREFIX_PROTECTION
             && q.context.left.is_empty()
             && q.scheme.0 == 0
             && q.goal == Goal::Compose)
-            .then(|| (b.effect.clone(), b.score - runner >= 4096))
+            .then(|| (b.effect.clone(), b.score - runner >= V1Policy::SUFFIX_STEP))
     });
     for a in actions {
         if Some(&a.effect) != allowed.as_ref().map(|v| &v.0) {

@@ -20,6 +20,15 @@ struct Files {
     language: Vec<u8>,
     manifest: Value,
 }
+
+/// The only lifetime extension used by the release loader. `Generation` keeps
+/// the owning `Arc<Files>` in `storage`, and every engine fork keeps its
+/// generation lease, so the view cannot outlive the allocation it references.
+#[inline]
+fn stable_files_view(files: &Arc<Files>) -> &'static Files {
+    // SAFETY: the Arc allocation is immutable and retained by Generation::storage.
+    unsafe { &*Arc::as_ptr(files) }
+}
 fn digest(s: &str) -> Option<Digest> {
     if s.len() != 64 || !s.is_ascii() {
         return None;
@@ -169,9 +178,7 @@ pub struct Releases {
 impl Releases {
     fn load(dir: &Path, key: Digest, fixture: bool) -> Option<Arc<Generation<'static>>> {
         let files = Arc::new(Files::open(dir, key, fixture)?);
-        // SAFETY: immutable stable Arc allocation. Owned by Generation (storage
-        // drops last). Every fork of this template holds that Generation in lease.
-        let view: &'static Files = unsafe { &*Arc::as_ptr(&files) };
+        let view = stable_files_view(&files);
         let mut g = view.generation()?;
         g.storage = Some(files);
         Some(Arc::new(g))
@@ -513,7 +520,11 @@ mod tests {
 
         // Mixed generation: base.lyb from gen 1 placed into gen 2 directory.
         stage("2", b'B');
-        std::fs::copy(root.path().join("1/base.lyb"), root.path().join("2/base.lyb")).unwrap();
+        std::fs::copy(
+            root.path().join("1/base.lyb"),
+            root.path().join("2/base.lyb"),
+        )
+        .unwrap();
         mgr.scan(root.path(), key, true);
         assert_eq!(mgr.current().base, gen_n_base);
 
@@ -545,7 +556,9 @@ mod tests {
         assert_eq!(type_word(&mut active_on_n1, "ni").preedit, "ni");
         // Invalidate/corrupt N+1 on disk (simulating defective N+1 being pulled / power-cut).
         std::fs::write(root.path().join("2/manifest.sig"), [0xFFu8; 64]).unwrap();
-        let rolled = mgr.rollback_to_highest_trusted(root.path(), key, true).unwrap();
+        let rolled = mgr
+            .rollback_to_highest_trusted(root.path(), key, true)
+            .unwrap();
         assert_eq!(rolled, 1);
         assert_eq!(mgr.current().base, gen_n_base);
 

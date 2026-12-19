@@ -8,6 +8,16 @@ import spec_v1_clean as clean
 
 
 class Contracts(unittest.TestCase):
+    def test_rust_python_bucket_golden_vectors(self):
+        import importlib.util
+        from pathlib import Path
+        path = Path(__file__).resolve().parents[2] / "redesign/gpu-kit/v1_contract.py"
+        spec = importlib.util.spec_from_file_location("v1_contract", path)
+        contract = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(contract)
+        contract.check_bucket_golden_vectors()
+        self.assertEqual(contract.POLICY["page_limit"], 128)
+
     def test_ordered_punctuation(self):
         build = clean.build
         punctuation = build.punctuation()

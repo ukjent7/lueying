@@ -1,9 +1,9 @@
 //! All graph coordinates are raw byte boundaries. 0 = pinyin, 1..4 follow
 //! the layout order of base.lyb. A backtick introduces auxiliary keys.
+use super::solver::policy::V1Policy;
 use super::*;
 use lueying_dict::v1::ReadingIndex as Base;
 use std::collections::HashMap;
-const ABBREVIATION: i32 = 1450;
 pub const NAMES: &[&str] = &["GitHub", "AI", "C++", "amen", "Rust", "Python", "OpenAI"];
 #[derive(Default, Clone)]
 pub struct Settings {
@@ -130,9 +130,9 @@ pub fn edit(a: &[u8], b: &[u8]) -> Option<i32> {
         }
     } else if a.len() == b.len() + 1 && a[k + 1..] == b[k..] {
         return Some(if k > 0 && a[k] == a[k - 1] {
-            1700
+            V1Policy::EDIT_OMISSION
         } else {
-            2300
+            V1Policy::EDIT_EXTRA
         });
     } else if b.len() == a.len() + 1 && a[k..] == b[k + 1..] {
         return Some(2200);
@@ -226,7 +226,7 @@ impl<'a> Lexicon<'a> {
             if s.len() > n && (n == 1 || matches!(&s[..2], "zh" | "ch" | "sh")) {
                 self.spell.entry(s[..n].into()).or_default().push(Sound {
                     syl,
-                    cost: ABBREVIATION,
+                    cost: V1Policy::ABBREVIATION_COST,
                     kind: ChannelKind::Abbreviation,
                 })
             }
@@ -318,7 +318,7 @@ impl<'a> Lexicon<'a> {
                     .iter()
                     .filter(|&&s| !self.single[s as usize])
                     .count() as i32
-                    * ABBREVIATION;
+                    * V1Policy::ABBREVIATION_COST;
                 (cost > 0).then_some((row, cost))
             })
     }
@@ -347,7 +347,7 @@ impl<'a> Lexicon<'a> {
                     } else {
                         Sound {
                             syl,
-                            cost: ABBREVIATION,
+                            cost: V1Policy::ABBREVIATION_COST,
                             kind: ChannelKind::Completion,
                         }
                     })
