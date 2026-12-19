@@ -57,7 +57,7 @@ jobs:
           advanced-security: false
           annotations: true
       - name: 安装 cargo-machete
-        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-machete
       - name: 未使用依赖 (cargo-machete)
@@ -75,7 +75,7 @@ jobs:
         with:
           cache-targets: false
       - name: 安装 cargo-hack
-        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-hack
       - name: 每个特性单独编译 (cargo hack)
@@ -97,7 +97,7 @@ jobs:
         with:
           cache-targets: false
       - name: 安装 cargo-mutants
-        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-mutants
       - name: 只看 PR 改动行的变异测试
