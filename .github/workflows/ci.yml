@@ -108,7 +108,7 @@ jobs:
         run: cargo clippy --workspace --exclude ppocr --all-targets --locked -- -D warnings
       # nextest 按测试进程并行,多 crate 单测一次跑完。
       - name: 安装 cargo-nextest
-        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-nextest
       # 缺陷清单里的路径会随重构漂移;清单与代码对不上时这里红。
@@ -118,7 +118,7 @@ jobs:
           python3 tools/bug_inventory.py --check
       # 组件缝验证桩:lueying-ext 宿主的测试要在运行时把 guest 包成组件。
       - name: 安装 wasm-tools
-        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: wasm-tools
       # ranking 的集成门禁要读 data/rank-fusion-v1.bin;其余 crate 的测试不需要资产。

@@ -155,7 +155,7 @@ jobs:
       - name: Clippy
         run: cargo clippy -p lueying-core -p lueying-rerank -p lueying-bench --all-targets --locked -- -D warnings
       - name: 安装 cargo-nextest
-        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-nextest
       - name: 单元测试
@@ -165,7 +165,7 @@ jobs:
           bash tools/fetch_dict.sh data
           bash tools/fetch_rerank.sh data/rerank
       - name: 安装 wasm-tools
-        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: wasm-tools
       - name: 构建官方 guest
