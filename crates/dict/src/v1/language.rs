@@ -1,0 +1,176 @@
+use super::*;
+pub struct Language<'a> {
+    s: Sections<'a>,
+}
+fn hist(row: &[u8]) -> u64 {
+    u(row, 0) as u64 | ((h(row, 4) as u64) << 32)
+}
+fn valid(t: u16) -> bool {
+    matches!(t,1..=5|0x3400..=0x9fff)
+}
+pub fn quantize(q: i16) -> std::result::Result<u8, i16> {
+    if !(-8160..=0).contains(&q) {
+        return Err(q);
+    }
+    Ok((-(q as f32) / 32.).round_ties_even() as u8)
+}
+impl<'a> Language<'a> {
+    pub fn parse(b: &'a [u8]) -> Result<Self> {
+        let m = Self {
+            s: Sections::parse(b, false)?,
+        };
+        let s = &m.s.0;
+        let n = s[22].len() / 12;
+        let e = s[23].len() / 2;
+        require(
+            s[21].len() == 65537 * 4
+                && n >= 2
+                && u(s[21], 0) == 0
+                && u(s[21], 4) == 1
+                && u(s[21], 65536 * 4) == n - 1
+                && u(s[22], 8) == 0
+                && s[22][12 * n - 12..12 * n - 4] == [0; 8]
+                && u(s[22], 12 * n - 4) == e
+                && ((s[24].len() == e && s[27].is_empty())
+                    || (s[27].len() == 2 * e && s[24].is_empty()))
+                && s[25].len() == 131072
+                && s[26] == [0, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0],
+        )?;
+        let mut uni = vec![-10240; 65536];
+        for t in 0..65536 {
+            let r = m.shard(t);
+            require(r.start <= r.end && r.end < n && (r.is_empty() || t == 0 || valid(t as u16)))?;
+            let mut prev = None;
+            for i in r {
+                let k = hist(&s[22][12 * i..]);
+                require(prev.is_none_or(|p| p < k) && (t != 0 || k == 0))?;
+                prev = Some(k);
+                let mut x = k;
+                while x != 0 {
+                    require(valid(x as u16))?;
+                    x >>= 16;
+                }
+                let a = m.range(i);
+                require(a.start <= a.end && a.end <= e && a.len() <= 65535)?;
+                let mut last = 0;
+                for j in a {
+                    let v = h(s[23], 2 * j);
+                    require(valid(v) && v > last)?;
+                    last = v;
+                    if i == 0 {
+                        uni[v as usize] = m.value(j);
+                    }
+                }
+            }
+        }
+        require(
+            uni.iter()
+                .enumerate()
+                .all(|(i, q)| *q == h(s[25], 2 * i) as i16),
+        )?;
+        Ok(m)
+    }
+    fn shard(&self, t: usize) -> std::ops::Range<usize> {
+        let b = self.s.0[21];
+        u(b, 4 * t)..u(b, 4 * t + 4)
+    }
+    fn range(&self, i: usize) -> std::ops::Range<usize> {
+        let b = self.s.0[22];
+        u(b, 12 * i + 8)..u(b, 12 * i + 20)
+    }
+    fn value(&self, j: usize) -> i16 {
+        if self.s.0[27].is_empty() {
+            -32 * self.s.0[24][j] as i16
+        } else {
+            h(self.s.0[27], 2 * j) as i16
+        }
+    }
+    pub fn lookup(&self, key: u64, t: u16) -> Option<(i16, Option<i16>)> {
+        let b = self.s.0[22];
+        let mut r = self.shard(key as u16 as usize);
+        while r.start < r.end {
+            let i = r.start + r.len() / 2;
+            let v = hist(&b[12 * i..]);
+            if v < key >> 16 {
+                r.start = i + 1;
+            } else if v > key >> 16 {
+                r.end = i;
+            } else {
+                let mut a = self.range(i);
+                let back = h(b, 12 * i + 6) as i16;
+                while a.start < a.end {
+                    let j = a.start + a.len() / 2;
+                    let c = h(self.s.0[23], 2 * j);
+                    if c < t {
+                        a.start = j + 1;
+                    } else if c > t {
+                        a.end = j;
+                    } else {
+                        return Some((back, Some(self.value(j))));
+                    }
+                }
+                return Some((back, None));
+            }
+        }
+        None
+    }
+    pub fn score(&self, key: u64, t: u16) -> i32 {
+        let mut q = h(self.s.0[25], 2 * t as usize) as i16 as i32;
+        for i in 0..4 {
+            if key >> (16 * i) == 0 {
+                break;
+            }
+            if let Some((back, val)) = self.lookup(key & (u64::MAX >> (48 - 16 * i)), t) {
+                q = val.map_or(q + back as i32, i32::from)
+            }
+        }
+        q
+    }
+    // Experimental scalar probe: operator, scale, input, expected, calibration.
+    pub fn probe(&self, ops: u32, calibration: u32) -> bool {
+        let b = self.s.0[28];
+        if b.len() != 20 {
+            return false;
+        }
+        let scale = f32::from_le_bytes(b[4..8].try_into().unwrap());
+        let x = u(b, 8) as i32;
+        u(b, 0) == 1
+            && ops & 1 != 0
+            && scale.is_finite()
+            && scale > 0.
+            && i16::try_from(x).is_ok()
+            && (x as f32 * scale).is_finite()
+            && (x as f32 * scale).to_bits() == u(b, 12) as u32
+            && u(b, 16) == calibration as usize
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn no_saturation() {
+        assert_eq!(quantize(-8161), Err(-8161));
+        assert_eq!(quantize(-8160), Ok(255));
+        assert_eq!(quantize(-48), Ok(2));
+        assert_eq!(quantize(1), Err(1));
+    }
+
+    #[test]
+    fn wide_scores_and_invalid_probes() {
+        let mut s = Sections([&[]; 29]);
+        let wide = (-8161i16).to_le_bytes();
+        s.0[27] = &wide;
+        let m = Language { s };
+        assert_eq!(m.value(0), -8161);
+        assert!(!m.probe(1, 42));
+        let mut probe = [0u8; 20];
+        probe[0] = 1;
+        probe[16] = 42;
+        for scale in [f32::NAN, f32::INFINITY, -1., 0.] {
+            probe[4..8].copy_from_slice(&scale.to_le_bytes());
+            let mut s = Sections([&[]; 29]);
+            s.0[28] = &probe;
+            assert!(!Language { s }.probe(1, 42));
+        }
+    }
+}
