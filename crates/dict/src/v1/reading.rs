@@ -1,19 +1,19 @@
 use super::*;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeSet, HashMap},
     ops::Range,
 };
 
 pub struct ReadingIndex<'a> {
     s: Sections<'a>,
     generation: [u8; 16],
-    syllables: BTreeMap<&'a str, u16>,
-    transitions: BTreeMap<(u16, u8), (u16, u16)>,
-    forward: BTreeMap<char, Vec<u16>>,
-    inverse: BTreeMap<u16, Vec<char>>,
+    syllables: HashMap<&'a str, u16>,
+    transitions: HashMap<(u16, u8), (u16, u16)>,
+    forward: HashMap<char, Vec<u16>>,
+    inverse: HashMap<u16, Vec<char>>,
     primary: Vec<u16>,
     explicit: std::collections::HashMap<usize, (&'a [u8], usize)>,
-    segments: BTreeMap<(usize, char), Range<usize>>,
+    segments: HashMap<(usize, char), Range<usize>>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cursor {
@@ -53,13 +53,13 @@ impl<'a> ReadingIndex<'a> {
         let mut m = Self {
             s,
             generation: b[24..40].try_into().unwrap(),
-            syllables: BTreeMap::new(),
-            transitions: BTreeMap::new(),
-            forward: BTreeMap::new(),
-            inverse: BTreeMap::new(),
+            syllables: HashMap::new(),
+            transitions: HashMap::new(),
+            forward: HashMap::new(),
+            inverse: HashMap::new(),
             primary: vec![0; 65536],
             explicit: Default::default(),
-            segments: BTreeMap::new(),
+            segments: HashMap::new(),
         };
         let d = &m.s.0;
         let n = d[2].len() / 4;
@@ -520,13 +520,13 @@ mod tests {
         ReadingIndex {
             s,
             generation: [1; 16],
-            syllables: BTreeMap::from([("yin", 1), ("xing", 2)]),
-            transitions: BTreeMap::new(),
-            forward: BTreeMap::from([('银', vec![1]), ('行', vec![2])]),
-            inverse: BTreeMap::from([(1, vec!['银']), (2, vec!['行'])]),
+            syllables: HashMap::from([("yin", 1), ("xing", 2)]),
+            transitions: HashMap::new(),
+            forward: HashMap::from([('银', vec![1]), ('行', vec![2])]),
+            inverse: HashMap::from([(1, vec!['银']), (2, vec!['行'])]),
             primary: vec![0; 65536],
             explicit: std::collections::HashMap::from([(0, (&[][..], 6))]),
-            segments: BTreeMap::from([((2, '银'), 0..1)]),
+            segments: HashMap::from([((2, '银'), 0..1)]),
         }
     }
     fn one() -> ScanLimit {

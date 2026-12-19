@@ -416,6 +416,20 @@ def summary(tasks, rows):
     result = {}
     for k, items in groups.items():
         abstain = [r for r in items if not r[9]]
+        # Keep the historical counters above for JSON compatibility. These
+        # mutually exclusive counters describe the actual per-sample funnel.
+        # A sample is classified by the first blocking stage that was visible
+        # in the replay row, so aggregate percentages cannot double count it.
+        funnel = collections.Counter()
+        for r in abstain:
+            if r[8] > 0 and r[3] == 0:
+                funnel["filtered_all"] += 1
+            elif r[2] == 0 and r[6] == 5:
+                funnel["short_five"] += 1
+            elif r[4]:
+                funnel["two_prefix"] += 1
+            else:
+                funnel["other"] += 1
         result[k] = {
             "n": len(items),
             "open1": sum(r[0] == 0 for r in items),
@@ -426,6 +440,12 @@ def summary(tasks, rows):
             "long": sum(r[2] for r in items),
             "allLong": sum(r[3] for r in items),
             "abstain": len(abstain),
+            "sample_abstain": len(abstain),
+            "released_exact": sum(bool(r[9]) for r in items),
+            "abstain_filtered_all": funnel["filtered_all"],
+            "abstain_short_five": funnel["short_five"],
+            "abstain_two_prefix": funnel["two_prefix"],
+            "abstain_other": funnel["other"],
             "noProposal": sum(r[8] == 0 for r in items),
             "shortFive": sum(r[2] == 0 and r[6] == 5 for r in items),
             "two": sum(r[4] for r in abstain),
@@ -483,6 +503,17 @@ def compare(root, out):
     result = {}
     for kind, items in groups.items():
         abstain = [r for r in items if not r[1][9]]
+        funnel = collections.Counter()
+        for r in abstain:
+            row = r[1]
+            if row[8] > 0 and row[3] == 0:
+                funnel["filtered_all"] += 1
+            elif row[2] == 0 and row[6] == 5:
+                funnel["short_five"] += 1
+            elif r[4]:
+                funnel["two_prefix"] += 1
+            else:
+                funnel["other"] += 1
         result[kind] = {
             "n": len(items),
             "P1": sum(r[2] == 0 for r in items),
@@ -490,6 +521,12 @@ def compare(root, out):
             "P_long": sum(r[3] for r in items),
             "P_two": sum(r[4] for r in abstain),
             "P_done": sum(r[5] for r in abstain),
+            "sample_abstain": len(abstain),
+            "released_exact": sum(bool(r[1][9]) for r in items),
+            "abstain_filtered_all": funnel["filtered_all"],
+            "abstain_short_five": funnel["short_five"],
+            "abstain_two_prefix": funnel["two_prefix"],
+            "abstain_other": funnel["other"],
             "P_penalized_steps": sum(r[6] if r[5] else 16 for r in abstain),
             "win5": sum(r[1][1] is not None and r[2] is None for r in items),
             "loss5": sum(r[1][1] is None and r[2] is not None for r in items),

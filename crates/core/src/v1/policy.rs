@@ -1,0 +1,100 @@
+//! Frozen V1 score units, budgets, and the cross-language bucket contract.
+use crate::v1::{BucketId, Query};
+
+/// Policy values are part of the V1 ranking contract. Scores use 1/256 nat.
+pub struct V1Policy;
+impl V1Policy {
+    pub const PAGE_LIMIT: usize = 128;
+    pub const ABBREVIATION_PARENT_LIMIT: usize = 4;
+    pub const COLUMN_EXPANSION_LIMIT: usize = 512;
+    pub const GRAPH_VISIT_LIMIT: usize = 256;
+    pub const PREFIX_PROTECTION: i64 = 2048;
+    pub const ABBREVIATION_COST: i32 = 1450;
+    pub const EDIT_OMISSION: i32 = 1700;
+    pub const EDIT_EXTRA: i32 = 2300;
+    pub const UNK_FLOOR: i32 = -10240;
+    pub const TERMINAL_COMPLETE: i32 = 3072;
+    pub const TERMINAL_INCOMPLETE: i32 = -6000;
+    pub const SUFFIX_STEP: i64 = 4096;
+    pub const SUFFIX_SKIP: i64 = Self::SUFFIX_STEP + Self::ABBREVIATION_COST as i64;
+    pub const MARGIN_PROFILE: [f32; 4] = [1., 2048., 4096., 2.];
+    /// Quality bounds in basis points.
+    pub const MIN_GOOD_FLOOR_BP: u16 = 9500;
+    pub const MAX_JUNK_CEIL_BP: u16 = 100;
+}
+
+/// Canonical bucket bit layout shared with `redesign/gpu-kit/v1_contract.py`.
+#[inline]
+pub fn bucket(
+    q: &Query,
+    width: usize,
+    source: u64,
+    complete: bool,
+    approx: bool,
+    edited: bool,
+    alias: bool,
+    english: bool,
+    more: bool,
+) -> BucketId {
+    bucket_with_context(
+        q.grant.context,
+        width,
+        source,
+        complete,
+        approx,
+        edited,
+        alias,
+        english,
+        more,
+    )
+}
+
+#[inline]
+pub fn bucket_with_context(
+    context: bool,
+    width: usize,
+    source: u64,
+    complete: bool,
+    approx: bool,
+    edited: bool,
+    alias: bool,
+    english: bool,
+    more: bool,
+) -> BucketId {
+    let length = match width {
+        0..=4 => 0,
+        5..=8 => 1,
+        _ => 2,
+    };
+    BucketId(
+        source * 1024
+            + length
+            + 4 * (!complete as u64)
+            + 8 * (approx as u64)
+            + 16 * (edited as u64)
+            + 32 * (alias as u64)
+            + 64 * (context as u64)
+            + 128 * (english as u64)
+            + 256 * (more as u64),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bucket_golden_vectors() {
+        assert_eq!(
+            bucket_with_context(false, 3, 0, true, false, false, false, false, false).0,
+            0
+        );
+        assert_eq!(
+            bucket_with_context(false, 5, 1, false, true, false, false, true, true).0,
+            1421
+        );
+        assert_eq!(
+            bucket_with_context(true, 9, 3, true, false, true, true, false, false).0,
+            3186
+        );
+    }
+}

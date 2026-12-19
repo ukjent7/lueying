@@ -111,20 +111,37 @@ fn slot_bytes(p: &Prepared, end: usize) -> &[u8] {
 }
 
 #[inline(always)]
-fn slot_q(p: &Prepared, end: usize) -> [f32; 96] {
-    read_f32_array(&slot_bytes(p, end)[..96 * 4])
+fn slot_f32<const N: usize>(bytes: &[u8]) -> &[f32; N] {
+    #[cfg(target_endian = "little")]
+    {
+        // Slots are appended from `f32::to_le_bytes` at a four-byte boundary.
+        // Every byte pattern is a valid `f32`, so the aligned view is valid.
+        let (head, body, tail) = unsafe { bytes.align_to::<f32>() };
+        assert!(head.is_empty() && tail.is_empty() && body.len() == N);
+        return body.try_into().unwrap();
+    }
+    #[cfg(target_endian = "big")]
+    {
+        let _ = bytes;
+        unreachable!("neural assets require little-endian targets")
+    }
 }
 
 #[inline(always)]
-fn slot_r(p: &Prepared, end: usize, exact: bool, edit: bool) -> [f32; 2] {
+fn slot_q(p: &Prepared, end: usize) -> &[f32; 96] {
+    slot_f32(&slot_bytes(p, end)[..96 * 4])
+}
+
+#[inline(always)]
+fn slot_r(p: &Prepared, end: usize, exact: bool, edit: bool) -> &[f32; 2] {
     let idx = (exact as usize) | ((edit as usize) << 1);
     let off = (96 + 2 * idx) * 4;
-    read_f32_array(&slot_bytes(p, end)[off..off + 8])
+    slot_f32(&slot_bytes(p, end)[off..off + 8])
 }
 
 #[inline(always)]
 fn slot_qual_kc(p: &Prepared, end: usize) -> [f32; 128] {
-    read_f32_array(&slot_bytes(p, end)[(96 + 8) * 4..SLOT_BYTES])
+    *slot_f32(&slot_bytes(p, end)[(96 + 8) * 4..SLOT_BYTES])
 }
 
 #[inline(always)]
