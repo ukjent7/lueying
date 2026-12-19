@@ -1,7 +1,7 @@
 use super::{brain_stat::*, channel::*, solver::CandidateEngine, *};
 use serde_json::json;
 use std::{fs, time::Instant};
-fn query<'a>(raw: &'a str, assets: &'a Assets) -> Query<'a> {
+pub(super) fn query<'a>(raw: &'a str, assets: &'a Assets) -> Query<'a> {
     let grant = Grant {
         select: true,
         learn: true,
@@ -472,36 +472,7 @@ fn installed() {
                     two += 1
                 }
                 let index = p.first_window().iter().position(|x| x == act).unwrap();
-                let mut session = Session::new(p.stamp().clone()).unwrap();
-                session.install(p.clone()).unwrap();
-                let mut dispatcher = Dispatcher::default();
-                let ticket = session.ticket(index).unwrap();
-                dispatcher
-                    .enqueue(
-                        &session,
-                        Event {
-                            request: RequestId(1),
-                            origin: Origin::Keyboard,
-                            vk: 49 + index as u16,
-                            scan: 2,
-                            modifiers: 0,
-                            repeat: 1,
-                            intent: Intent::Select(ticket),
-                        },
-                    )
-                    .unwrap();
-                let Effects::Write(batch) = dispatcher.next(&mut session).unwrap().unwrap() else {
-                    panic!()
-                };
-                assert_eq!(batch.outputs(), std::slice::from_ref(&act.display));
-                let grant = session.stamp().grant;
-                verify(
-                    &mut session,
-                    HostResult::Applied(batch.expected().clone()),
-                    grant,
-                )
-                .unwrap();
-                assert_eq!(&*session.stamp().raw, act.rest(rest).unwrap());
+                select_checked(&p, index, rest);
                 left.push_str(&act.display);
                 selections += 1;
                 steps += 1;
@@ -528,7 +499,7 @@ fn installed() {
 
 // Process CPU in ns and current resident bytes. Run this test in isolation.
 #[cfg(target_os = "linux")]
-fn usage() -> (u64, u64) {
+pub(super) fn usage() -> (u64, u64) {
     unsafe extern "C" {
         fn clock_gettime(id: i32, time: *mut i64) -> i32;
     }
@@ -548,7 +519,7 @@ fn usage() -> (u64, u64) {
     ((t[0] * 1_000_000_000 + t[1]) as u64, kb * 1024)
 }
 #[cfg(windows)]
-fn usage() -> (u64, u64) {
+pub(super) fn usage() -> (u64, u64) {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetProcessTimes(p: isize, a: *mut u64, b: *mut u64, k: *mut u64, u: *mut u64) -> i32;
@@ -853,4 +824,76 @@ fn stage5_profile() {
             assert_eq!(page.items()[0].score - page.items()[1].score, 1024)
         }
     }
+}
+
+pub(super) fn select_checked(p: &FrozenPage, index: usize, rest: &str) {
+    let act = &p.first_window()[index];
+    let mut session = Session::new(p.stamp().clone()).unwrap();
+    session.install(p.clone()).unwrap();
+    let mut dispatcher = Dispatcher::default();
+    let ticket = session.ticket(index).unwrap();
+    dispatcher
+        .enqueue(
+            &session,
+            Event {
+                request: RequestId(1),
+                origin: Origin::Keyboard,
+                vk: 49 + index as u16,
+                scan: 2,
+                modifiers: 0,
+                repeat: 1,
+                intent: Intent::Select(ticket),
+            },
+        )
+        .unwrap();
+    let Effects::Write(batch) = dispatcher.next(&mut session).unwrap().unwrap() else {
+        panic!()
+    };
+    assert_eq!(batch.outputs(), std::slice::from_ref(&act.display));
+    let grant = session.stamp().grant;
+    verify(
+        &mut session,
+        HostResult::Applied(batch.expected().clone()),
+        grant,
+    )
+    .unwrap();
+    assert_eq!(&*session.stamp().raw, act.rest(rest).unwrap());
+}
+
+#[test]
+fn margin_needs_a_distinct_competitor_and_no_context() {
+    let mut b = stat();
+    b.calibration.validated.insert(BucketId(320), [10000, 0, 0]);
+    let e = CandidateEngine::new(
+        Lexicon::small(&[("a", "甲"), ("a", "乙")]),
+        b,
+        Default::default(),
+    );
+    let a = assets();
+    let mut q = query("aaa", &a);
+    let page = e.offline(&q, false, false);
+    let mut pair: Vec<_> = page
+        .items()
+        .iter()
+        .filter(|x| x.quality.estimate.is_some() && visible(&x.display) == 3)
+        .take(2)
+        .cloned()
+        .collect();
+    assert_eq!(pair.len(), 2);
+    pair[0].score = 2048;
+    pair[1].score = 0;
+    let mut duplicate = [pair[0].clone(), pair[0].clone()];
+    duplicate[1].score = 0;
+    restrict_margin(&q, &mut duplicate);
+    assert!(duplicate.iter().all(|x| x.quality.estimate.is_none()));
+    let mut close = pair.clone();
+    close[0].score -= 1;
+    restrict_margin(&q, &mut close);
+    assert!(close.iter().all(|x| x.quality.estimate.is_none()));
+    restrict_margin(&q, &mut pair);
+    assert!(pair[0].quality.estimate.is_some());
+    assert!(pair[1].quality.estimate.is_none());
+    q.context.left = "前文";
+    restrict_margin(&q, &mut pair);
+    assert!(pair[0].quality.estimate.is_none());
 }

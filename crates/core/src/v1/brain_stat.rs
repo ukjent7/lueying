@@ -188,3 +188,35 @@ pub fn paired<'a>(
     }
     Ok((lex, brain))
 }
+
+// Stat-only LYC1 profile. The three bias fields are unused by the statistical
+// scorer. A fixed margin is a selection feature, never a probability.
+impl Calibration {
+    pub(super) fn margin(&self) -> bool {
+        self.params == [1., 2048., 0., 0.]
+    }
+}
+
+pub(super) fn restrict_margin(q: &Query, actions: &mut [Action]) {
+    let complete = |a: &&Action| a.rest(q.raw) == Some("") && !a.alias();
+    let best = actions.iter().filter(complete).max_by_key(|a| a.score);
+    let allowed = best.and_then(|b| {
+        let runner = actions
+            .iter()
+            .filter(complete)
+            .filter(|a| a.effect != b.effect)
+            .map(|a| a.score)
+            .max()?;
+        (b.score - runner >= 2048
+            && q.context.left.is_empty()
+            && q.scheme.0 == 0
+            && q.goal == Goal::Compose)
+            .then(|| b.effect.clone())
+    });
+    for a in actions {
+        if Some(&a.effect) != allowed.as_ref() {
+            a.quality.estimate = None;
+            a.quality.reason = Reason::OutOfDomain;
+        }
+    }
+}

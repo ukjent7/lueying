@@ -333,7 +333,13 @@ def audit(report, config, dest):
 def main():
     if len(sys.argv) >= 3:
         task = "-".join(sys.argv[1:3])
+        if "--clean" in sys.argv and task in {"pack-seed", "pack-release", "pack-reproduce",
+                "update-faults", "train-calibrate", "quality-dev", "quality-legacy", "quality-compare"}:
+            import spec_v1_clean
+            return spec_v1_clean.main()
         import spec_v1_stage5
+        if task == "g6-clean":
+            return spec_v1_stage5.clean_abba()
         if " ".join(sys.argv[1:3]) in spec_v1_stage5.TASKS:
             return spec_v1_stage5.main()
         if task == "profile-migrate-check":

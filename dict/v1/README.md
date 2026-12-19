@@ -88,3 +88,38 @@ A 无校准，B 使用单独的合成 LYC1 压测表，给指定整串桶 10000 
 默认 `Config::Legacy`。仅有文档范围回执的测试宿主可用 `Config::TestV1` 创建一次组合，每次带当前 InputStamp。宿主须提供上一页高水位，切换焦点、权限或资产失信时调用 abort。收到 Resnapshot 必须撤页并重新同步文档，停止当前组合，禁止把未决事件转投旧页。回退时保留删除水位，旧机无法证明水位时关闭个人资料。
 
 独立进程入口 `lueying-server --v1-switchover-test DIR BASE_SHA256 LANGUAGE_SHA256 READINGS_SHA256` 从标准输入读取一段 ASCII 键并返回首窗 JSON。该测试宿主没有文档回执，只能看页，关闭个人资料与学习。退出码 2 表示退旧机，3 表示需重新同步。生产管道默认沿用旧机。
+
+## clean_v1 开发评测
+
+下列命令在仓库根运行。先在有历史源输入的机器上执行第一行，只将生成的 `base.lyb` 和 `seed.json` 与源码同步到语料机的工作目录。示例假设在两端都使用 `runs/dev`，语料机的 `--corpus` 默认为 `/data/workspace/corpus`。同一工作目录可按顺序跑 std 和 lite。
+
+```sh
+python3 tools/spec_v1.py pack seed --root runs/dev --clean std
+python3 tools/spec_v1.py train calibrate --root runs/dev --clean std
+python3 tools/spec_v1.py pack release --root runs/dev --clean std
+python3 tools/spec_v1.py pack reproduce --root runs/dev --clean std
+python3 tools/spec_v1.py update faults --root runs/dev --clean std
+python3 tools/spec_v1.py quality dev --root runs/dev --clean std --reuse
+```
+
+`quality dev` 包含重包、复现、故障、加载、质量与热路径回放。省略 `--reuse` 会重新拟合。只在固定开发集上运行，读音由逐字规范音首项生成，整句迁移题使用原键。留出集的 `hold` 不含上下文，最后一列是二字切点，绝不能直接当老引擎的上下文列。将 `hold` 和两档的 `<档名>/{quality-dev,rows}.json` 传到有旧数据的机器后运行
+
+```sh
+python3 tools/spec_v1.py quality legacy --root runs/dev --clean std
+python3 tools/spec_v1.py quality compare --root runs/dev --clean std
+python3 tools/spec_v1.py quality compare --root runs/dev --clean lite
+```
+
+`quality legacy` 只需一次。它调用统一模型和决策头生产路径，关闭学习。首页固定五槽。二字路径按实际余串继续，每步选首页最长正确前段，最多 16 次。配对前校验留出切片和行摘要。比较结果在 `paired.json`。没有独立人工标注的开发结果只描述单一目标匹配，无法据此判定 G3 放行。
+
+候验包沿用 LYB1 1.1 和 LYM1 1.0。token 摘要依次覆盖段 3、六个特殊项、60 对小端 u32 标量和槽号，以及 (0xffffffff, 0x4dff) 兜底。旧 LYM 只允许固定 provenance 内的两个文件重封装，重写前核对训练摘要、原始读音源和标点顺序。读音摘要统一到 base 的事实表。新代两文件头一致。可选段 28–32 依次为探针、LYC1、LYN1、词表和四组输入。统计包只带段 29。统计 LYC1 头的四个浮点字段为 [1,2048,0,0]，第二个表示完整动作与不同效果次席的最小分差。仅无左文、方案 0、普通组合的非别名首个完整效果可用。每桶至少 100 个拟合样本，计数按目标命中、未标、未命中写入，未命中全部按风险处理。禁止将这种保守代理解释为人工 Junk。所有候验包都用测试密钥，release_allowed 固定为 false。
+
+GPU-kit 的归档未携带词表与完整探针输入。给出同次导出目录（含 vocab.json 和 dev_calib_shard_0000.npz，需要 NumPy），或在导出机器上用 `tools/spec_v1_stage5.py` 的 `probe_inputs` 生成 vocab.bin 与 probes.json。仅后两个小文件需要随模型移动。使用以下命令，产物目录名加 `-neural`。比较时同样传入 `--bundle`。GPU 校准必须独立证明没有使用留出任务，重叠或无法证明时只作功能回归。
+
+```sh
+python3 tools/spec_v1.py quality dev --root runs/dev --clean std --bundle v1_neural_bundle.tar.gz --shards /path/to/matching-export
+```
+
+两档都完成后可运行 `python3 tools/spec_v1.py g6 clean --root runs/dev`。它核验各自签名和已测摘要，按 std、lite、lite、std 顺序在独立进程逐键重放，结果写入 clean-abba.json。每次统计热候选器耗时、进程 CPU、末次驻留字节和首页放行长项数。单个混合键桶只作 Linux 开发诊断。
+
+本地迁移题在切片创建时排除与拟合目标同文的条目。两端比较须保留旧引擎回放生成的 P.tsv 和 pages.json。rows.json 各列依次为关门前目标名次、开门后首页目标名次（均从 0 起，未命中为 null）、首页长项数、普通列表长项数、是否找到正确二字切点、是否完成、首页槽数、已估计动作的桶及标签和基点、关门前长项数、是否有首页长整串、实际选择步数。迁移和多音题未标二字切点，忽略接续字段。P 的 pages.json 依次记录首页完整目标名次、长项数、二字文本匹配、实际首切点、是否完成和步数。

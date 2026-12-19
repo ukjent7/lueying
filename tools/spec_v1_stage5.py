@@ -18,19 +18,24 @@ TASKS = ("windows switchover", "bundle compat", "g6 calibrated-latency")
 
 
 def smoke():
-    import numpy as np
     subprocess.run(["bash", KIT / "colab_kaggle_run.sh", "--mode", "smoke",
                     "--shards-dir", WORK / "shards", "--out-dir", WORK / "out"],
                    cwd=WORK, check=True, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1",
                                                 OMP_NUM_THREADS="1"))
+    vocab, probes = probe_inputs(WORK / "shards")
+    (WORK / "vocab.bin").write_bytes(vocab)
+    (WORK / "probes.json").write_bytes(probes)
+
+
+def probe_inputs(shards):
+    import numpy as np
     # Only keys, context IDs and expected outputs are embedded by GPU-kit.
     fields = ("key_len", "ctx_len", "ctx_type", "cand_ids", "cand_len", "span_ends",
               "neg_cand_ids", "target_pos_idx", "stat_features")
-    with np.load(WORK / "shards/dev_calib_shard_0000.npz") as z:
+    with np.load(shards / "dev_calib_shard_0000.npz") as z:
         probes = [{k: z[k][i].tolist() for k in fields} for i in range(4)]
-    (WORK / "probes.json").write_text(json.dumps(probes))
-    vocab = json.loads((WORK / "shards/vocab.json").read_bytes())
-    (WORK / "vocab.bin").write_bytes(np.array(vocab["id_to_u16"], dtype="<u2").tobytes())
+    vocab = json.loads((shards / "vocab.json").read_bytes())
+    return np.array(vocab["id_to_u16"], dtype="<u2").tobytes(), json.dumps(probes).encode()
 
 
 def test(package, name, ignored=False, **extra):
@@ -140,6 +145,33 @@ def abba(run_hot, root):
                              p99_ms=times[(99*n+99)//100-1]/1e6)
     print(run_hot.__name__, "Release ABBA A=abstain B=synthetic LYC1", metrics)
     return metrics
+
+
+def clean_abba():
+    """Serial Linux diagnostics, separate process and RSS sample per arm."""
+    import argparse
+    from spec_v1_clean import check, dump, rel, replay, sha
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--root", type=Path, required=True)
+    root = parser.parse_args(sys.argv[3:]).root
+    tasks = root / "hold"
+    digest = sha(tasks.read_bytes()).hex()
+    results = []
+    for name in ("std", "lite", "lite", "std"):
+        out = root / name
+        report = json.loads((out / "quality-dev.json").read_bytes())
+        check(report["hold"] == digest, "wrong latency tasks")
+        path = out / "generations" / report["generation"]
+        files = rel.load(path, (out / "test-only.pub").read_bytes())
+        verified = [list(sha(files[k])) for k in (rel.BASE, rel.LM)]
+        check(report["manifest"] == rel.describe((path / "manifest.json").read_bytes()),
+              "wrong latency generation")
+        del files
+        metrics = replay(path, "hot", tasks, verified)[0]
+        results.append(dict(model=name, generation=path.name, **metrics))
+        print(results[-1], flush=True)
+    (root / "clean-abba.json").write_bytes(dump(dict(hold=digest, runs=results)))
 
 
 def main(args=None):

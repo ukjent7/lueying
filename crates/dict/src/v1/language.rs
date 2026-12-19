@@ -300,3 +300,10 @@ fn clean_tokens() {
     assert_eq!(e.iter().filter(|x| x.1 == EOS).count(), 2);
     assert_eq!(e.last(), Some(&(2, '乙' as u16)));
 }
+
+impl<'a> Language<'a> {
+    /// Optional GPU probe, calibration, network, vocabulary and probe inputs.
+    pub fn components(&self) -> [&'a [u8]; 5] {
+        std::array::from_fn(|i| self.s.0[28 + i])
+    }
+}

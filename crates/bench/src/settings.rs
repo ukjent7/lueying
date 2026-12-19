@@ -10,7 +10,7 @@
 use lueying_core::schemes::SchemeId;
 use lueying_ext::manifest::metrics::{ExtMetrics, ExtStat, ExtState};
 use lueying_ext::manifest::{Setting, SettingValue};
-use lueying_server::config::{Channel, Region, UiFont, UiLayout};
+use lueying_server::config::{CANDIDATE_SCALE_MIN, Channel, Region, UiLayout};
 use lueying_settings::settings::model::{self as ui, Id};
 use lueying_settings::settings::view::{Action, PageColors, PageId, ScriptEntry, Settings, ids};
 
@@ -122,9 +122,9 @@ pub fn run(report: &mut String) -> usize {
     // 别的分段组也认自己的下标。
     settings.activate(&Id::new(ids::REGION, 2));
     settings.activate(&Id::new(ids::LAYOUT, 1));
-    settings.activate(&Id::new(ids::FONT, 0));
+    settings.set_slider(ids::CANDIDATE_SCALE, CANDIDATE_SCALE_MIN);
     settings.activate(&Id::new(ids::CHANNEL, 1));
-    check! {checks, "设置各分段组独立", settings.cfg.region == Region::HongKong && settings.cfg.ui_layout == UiLayout::Vertical && settings.cfg.ui_font == UiFont::Small && settings.cfg.update_channel == Channel::Beta, format!("地区={:?} 排列={:?} 字号={:?} 渠道={:?}", settings.cfg.region, settings.cfg.ui_layout, settings.cfg.ui_font, settings.cfg.update_channel)}
+    check! {checks, "设置各分段组独立", settings.cfg.region == Region::HongKong && settings.cfg.ui_layout == UiLayout::Vertical && settings.cfg.ui_candidate_scale == Some(CANDIDATE_SCALE_MIN) && settings.cfg.update_channel == Channel::Beta, format!("地区={:?} 排列={:?} 缩放={:?} 渠道={:?}", settings.cfg.region, settings.cfg.ui_layout, settings.cfg.ui_candidate_scale, settings.cfg.update_channel)}
     // 左右键循环:往后一步,再往前一步回到原处;绕回也停得住。
     let before = settings.cfg.scheme;
     settings.shift(&Id::new(ids::SCHEME, 0), 1);
