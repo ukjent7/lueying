@@ -11,6 +11,10 @@ pub enum Intent {
     Move(usize),
     Delete,
     Literal,
+    Flush {
+        suffix: String,
+        restart: Option<char>,
+    },
     Readings,
     Cancel,
     View(PageTicket),
@@ -231,6 +235,26 @@ pub fn reduce(s: &Session, event: Event, grant: Grant) -> Result<Plan> {
                 Some(a),
                 out,
                 matches!(event.intent, Intent::SelectAndSpace(_)),
+            )?))
+        }
+        Intent::Flush {
+            ref suffix,
+            restart,
+        } => {
+            let out = format!("{}{suffix}", next.raw);
+            if out.is_empty() || suffix.len() > 16 || restart.is_some_and(|c| !c.is_ascii_graphic())
+            {
+                return Err(Stale);
+            }
+            next.raw = restart.into_iter().collect::<String>().into();
+            next.cursor = next.raw.len();
+            next.goal = Goal::Compose;
+            Effects::Write(Box::new(Batch::build(
+                &s.stamp,
+                token,
+                None,
+                out.into(),
+                false,
             )?))
         }
         Intent::Literal => {

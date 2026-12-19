@@ -58,12 +58,24 @@ const MAX_SESSIONS_PER_FACT: usize = 64;
 
 /// Opaque local scope partitioning. Automatic facts in `Domain(id)` never auto-promote
 /// into `Global` or any other `Domain(other)`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum ProfileScope {
     #[default]
     Global,
     /// Opaque local non-zero application/domain identifier.
-    Domain(ScopeId),
+    Domain(#[serde(with = "scope_codec")] ScopeId),
 }
 
 impl ProfileScope {
@@ -107,7 +119,19 @@ impl ProfileScope {
 
 /// Stable fact identifier derived solely from `(scope, kind, canonical_key, canonical_text, prev)`.
 /// Never embeds dictionary or asset package token IDs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub struct FactId(pub u64);
 
 impl FactId {
@@ -338,7 +362,19 @@ pub fn validate_canonical_text(text: &str) -> Result<(), ProfileError> {
 }
 
 /// Language category of a manual record.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum LanguageTag {
     #[default]
     Chinese,
@@ -348,7 +384,9 @@ pub enum LanguageTag {
 }
 
 /// Explicit manual record action (SPEC-V1 §8). Pins never decay.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum ManualKind {
     Pin { order: u32 },
     Binding,
@@ -357,7 +395,7 @@ pub enum ManualKind {
 }
 
 /// Explicit user-managed record separated strictly from automatic facts.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ManualRecord {
     pub canonical_key: String,
     pub canonical_text: String,
@@ -396,7 +434,19 @@ impl ManualKey {
 }
 
 /// Kind of bounded automatic fact stored in the personal profile.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum AutoFactKind {
     #[default]
     Word = 0,
@@ -407,14 +457,16 @@ pub enum AutoFactKind {
 }
 
 /// Single-source origin identity so near-domain and global never double-count.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum SourceOrigin {
     Commit(CommitId),
     StableHash(u64),
 }
 
 /// Single reversible contribution still inside the 2,048-commit recent window.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecentEvidence {
     pub commit: CommitId,
     pub delta: f64,
@@ -424,7 +476,7 @@ pub struct RecentEvidence {
 }
 
 /// Bounded automatic fact stored with stable keys.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AutoFact {
     pub id: FactId,
     pub canonical_key: String,
@@ -521,7 +573,7 @@ impl AutoFact {
 
 /// Entry inside the recent reversible contribution ledger:
 /// `commitId -> [(factId, signedDelta, time, epoch, parents)]`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ContributionRecord {
     pub fact_id: FactId,
     pub signed_delta: f64,
@@ -531,7 +583,7 @@ pub struct ContributionRecord {
 }
 
 /// Tombstones and monotonic durable deletion watermark (SPEC-V1 §8).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeletionTombstones {
     pub revoked_commits: BTreeSet<CommitId>,
     pub deleted_words: BTreeMap<(ProfileScope, String), Epoch>,
@@ -1211,7 +1263,7 @@ pub struct RevocationReceipt {
 }
 
 /// Serializable/portable durable snapshot of profile state for backup/restore checks.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DurableProfileBackup {
     pub profile_id: ProfileId,
     pub revision: Revision,
@@ -1938,6 +1990,7 @@ impl ProfileWriter {
 
         // Tombstones first: never allow deleted words, scopes, cleared epochs, or revoked commits
         // to resurrect from an older backup slot.
+        self.revision = self.revision.max(backup.revision);
         self.tombstones = merged_tombstones;
         self.tombstones.watermark = Epoch(self.tombstones.watermark.0.max(required_watermark.0));
         self.permission_epoch = Epoch(self.permission_epoch.0.max(backup.permission_epoch.0));
@@ -2700,5 +2753,16 @@ mod tests {
             writer.apply_confirmed(b, ctx),
             Err(ProfileError::SensitiveContent)
         );
+    }
+}
+
+mod scope_codec {
+    use super::ScopeId;
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(id: &ScopeId, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u64(id.0)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<ScopeId, D::Error> {
+        u64::deserialize(d).map(ScopeId)
     }
 }

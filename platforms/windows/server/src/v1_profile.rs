@@ -548,6 +548,12 @@ impl ProfileBridge {
         bridge
     }
 
+    /// A session projection is reconstructed only from an authenticated snapshot.
+    pub(crate) fn projection(stamp: &InputStamp, kind: ProfileStateKind) -> Self {
+        let mut bridge = Self::isolated_volatile(stamp);
+        bridge.writer.set_state_kind(kind);
+        bridge
+    }
     /// Create a new bridge while the legacy writer is still active.
     pub fn new_legacy_active(stamp: &InputStamp) -> Self {
         Self::with_scoring(stamp, ScoringParams::default())
@@ -1133,7 +1139,13 @@ mod tests {
     #[test]
     fn migrate_check_untranslatable_auto_quarantine() {
         let dir = tempfile::tempdir().unwrap();
-        let mut store = MemoryStore::new_unprotected_for_test(dir.path());
+        #[cfg(windows)]
+        let mut store = MemoryStore::new(dir.path().join("memory"));
+        #[cfg(not(windows))]
+        let mut store = MemoryStore::with_protector(
+            dir.path().join("memory"),
+            Box::new(crate::memory_store::test_support::envelope(6)),
+        );
         let mut consolidator = Consolidator::new();
 
         // Enqueue mix of translatable (Word, English) and untranslatable (Transition, Constructed,
@@ -1211,12 +1223,15 @@ mod tests {
         }
         consolidator.step(64);
         store.save_at(&consolidator.export_state(), 3).unwrap();
-        let load = store.load();
-
-        let manual_tsv = format!("{EXPLICIT_TSV_HEADER}\np\tshou'gong\t手工\n");
+        let manual_tsv = dir.path().join("user.tsv");
+        std::fs::write(
+            &manual_tsv,
+            format!("{EXPLICIT_TSV_HEADER}\np\tshou'gong\t手工\n"),
+        )
+        .unwrap();
         let mut bridge = ProfileBridge::new_legacy_active(&stamp("ce", ProfileScope::Global, 0, 0));
         let report = bridge
-            .migrate_from_trusted(&manual_tsv, &load, 2000)
+            .migrate_from_paths(&manual_tsv, &store, 2000)
             .unwrap();
 
         assert_eq!(report.manual_migrated, 1, "manual records must be 100% preserved");

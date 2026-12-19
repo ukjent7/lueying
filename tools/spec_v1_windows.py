@@ -65,7 +65,7 @@ def fixture(source, dest, neural):
 
 def run(report, config, dest):
     source = Path(os.environ.get("V1_ASSETS", "/tmp/v1-stage5-smoke"))
-    report.update(expected=12, scope="local service replay", desktop_verified=False,
+    report.update(expected=24, scope="local service replay", desktop_verified=False,
                   unavailable_ids=["native-edit", "office", "browser", "screen-reader", "upgrade", "authorized-history"])
     report["assets"] = {"stat": fixture(source, dest / "stat", False)}
     try:
@@ -84,7 +84,13 @@ def run(report, config, dest):
             report["failed_ids"].append(name)
         else:
             report["passed_ids"].append(name)
-    for case in ("service_matrix", "signed_matrix"):
+    checks = ("interaction_matrix", "rotation_matrix", "restart_matrix")
+    tsf = base[:-1] + ["lueying-tsf", "--lib"]
+    migration = "migrate_check_untranslatable_auto_quarantine"
+    check("linux-migration", base + ["--lib", migration], env)
+    check("linux-disk", base + ["--lib", "durable_matrix"], env)
+    check("linux-acp", tsf + ["acp_matrix"], env)
+    for case in ("service_matrix", "signed_matrix", *checks):
         if case == "signed_matrix" and "neural" not in report["assets"]:
             continue
         check(case, base + ["--lib", case, "--", "--ignored", "--nocapture"], env)
@@ -113,6 +119,20 @@ def run(report, config, dest):
         shutil.copyfile(binaries["lib"], lib)
         shutil.copytree(dest / "stat", Path(folder) / "stat")
         env.update(V1_ASSETS=folder, WSLENV="V1_ASSETS/p")
+        check("windows-migration", [lib, migration, "--nocapture"], env)
+        check("windows-disk", [lib, "durable_matrix", "--nocapture"], env)
+        crt = dict(env, RUSTFLAGS="-C target-feature=+crt-static")
+        ts = subprocess.run(tsf + target + ["--no-run", "--message-format=json"],
+                            cwd=ROOT, env=crt, stdout=subprocess.PIPE)
+        if ts.returncode:
+            report["failed_ids"].append("tsf-build")
+        else:
+            exe = next(r["executable"] for r in map(json.loads, ts.stdout.splitlines()) if r.get("executable"))
+            dll_tests = Path(folder) / "tsf.exe"
+            shutil.copyfile(exe, dll_tests)
+            check("windows-acp", [dll_tests, "acp_matrix"], env)
+        for case in checks:
+            check("windows-" + case, [lib, case, "--ignored", "--nocapture"], env)
         check("windows-service", [lib, "service_matrix", "--ignored", "--nocapture"], env)
         if "neural" in report["assets"]:
             shutil.copytree(dest / "neural", Path(folder) / "neural")

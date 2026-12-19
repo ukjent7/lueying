@@ -1113,6 +1113,10 @@ impl V6Intent {
     /// 从原 Request 推断意图;`Hello` 不能出现在 Dispatch 里。
     pub fn classify(request: &Request) -> Result<Self, V6Rejection> {
         match request {
+            Request::V1 {
+                op: v1::Operation::DeleteAuto | v1::Operation::ProfileStatus,
+                ..
+            } => Ok(Self::Manage),
             Request::Hello { .. } => Err(V6Rejection::InvalidHello),
             Request::V1 {
                 op: v1::Operation::Key { test: true, .. },
@@ -2228,7 +2232,7 @@ pub enum KeyMsg {
 }
 
 /// DLL → Server。
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Request {
     /// 会话上线(会话号 = 宿主进程 id 高 32 位 + 线程 id 低 32 位;
     /// host 为宿主 exe 名,兼容性判断用)。
@@ -2421,6 +2425,10 @@ impl Request {
     /// 请求的特权层级。`TogglePunct` 等是用户按键,都归 [`Privilege::Host`]。
     pub fn privilege(&self) -> Privilege {
         match self {
+            Request::V1 {
+                op: v1::Operation::DeleteAuto | v1::Operation::ProfileStatus,
+                ..
+            } => Privilege::Manage,
             Request::Status => Privilege::Read,
             Request::ReloadConfig
             | Request::ExportUser
@@ -2439,6 +2447,16 @@ impl Request {
     /// 只拿到基础输入时它们只完成安全打字,不会因此被整条拒绝。
     pub fn required_capabilities(&self) -> CapabilitySet {
         match self {
+            Self::V1 {
+                op: v1::Operation::DeleteAuto,
+                ..
+            } => CapabilitySet::BASIC_INPUT
+                .union(CapabilitySet::PERSONAL_WRITE)
+                .union(CapabilitySet::MANAGE),
+            Self::V1 {
+                op: v1::Operation::ProfileStatus,
+                ..
+            } => CapabilitySet::BASIC_INPUT.union(CapabilitySet::MANAGE),
             Self::ExportUser => CapabilitySet::BASIC_INPUT
                 .union(CapabilitySet::PERSONAL_READ)
                 .union(CapabilitySet::MANAGE),
@@ -2865,6 +2883,8 @@ pub mod v1 {
         },
         CancelWrite,
         Undo(RangePart),
+        DeleteAuto,
+        ProfileStatus,
     }
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct RangePart {

@@ -2374,6 +2374,7 @@ dependencies = [
  "lueying-rerank",
  "lueying-win-keys",
  "mimalloc",
+ "postcard",
  "rayon",
  "rune",
  "rune-fx",

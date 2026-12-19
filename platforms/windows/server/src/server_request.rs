@@ -1989,7 +1989,58 @@ fn dispatch_v1(
     req: &Request,
 ) -> Reply {
     use lueying_core::v1::Grant;
-    use lueying_protocol::WirePrivacyState;
+    use lueying_protocol::{WirePrivacyState, v1::Operation};
+    if let Request::V1 {
+        op: op @ (Operation::DeleteAuto | Operation::ProfileStatus),
+        ..
+    } = req
+    {
+        let Some(p) = pinned else {
+            return denied_request_reply(state, req);
+        };
+        let releases = state.v1.as_ref().unwrap();
+        let deleting = matches!(op, Operation::DeleteAuto);
+        let mut watermark = releases.watermark();
+        let mut ok = {
+            let Some(mut owner) = p.handle.lock_live(p.instance) else {
+                return denied_request_reply(state, req);
+            };
+            if !owner.grant.can_manage() {
+                return denied_request_reply(state, req);
+            }
+            let service = owner.v1.as_mut().unwrap();
+            let success = !deleting || service.delete_auto();
+            watermark = watermark.max(service.watermark());
+            success
+        };
+        if deleting {
+            for (_, handle) in state.all_sessions() {
+                let mut s = handle.lock();
+                if s.session != session
+                    && releases.profile_status().0
+                        == lueying_core::v1::profile::ProfileStateKind::Volatile
+                {
+                    ok &= s.v1.as_mut().unwrap().delete_auto();
+                }
+                s.fence_v1();
+                handle.publish(&s);
+            }
+            touch_view(state);
+        }
+        let (kind, level) = releases.profile_status();
+        return Reply {
+            ext: Some(lueying_protocol::ExtReply {
+                ok,
+                error: if ok {
+                    String::new()
+                } else {
+                    "profile unavailable or commit failed".into()
+                },
+                value: serde_json::json!({"state":format!("{kind:?}"),"durability":format!("{level:?}"),"watermark":if ok{watermark}else{0}}),
+            }),
+            ..neutral(state)
+        };
+    }
     match req {
         Request::Focus { focused: true, .. } => state.activate(session),
         Request::Focus { focused: false, .. } => {
@@ -2055,6 +2106,11 @@ fn dispatch_v1(
             ..Default::default()
         };
         let service = s.v1.as_mut().expect("startup switch");
+        service.output_mode(
+            s.view.fullwidth,
+            state.config.read().unwrap().chinese_punct,
+            &s.view.host,
+        );
         service.scheme(scheme);
         let mut r = service.handle(req, access);
         s.private = service.private();
