@@ -52,11 +52,16 @@ impl<'a> StatBrain<'a> {
             calibration: Calibration::default(),
         })
     }
-    pub(crate) fn end_score(&self, history: u64) -> i32 {
-        (self.score(history, 1) - self.score(0, 1)) / 2
+    // UNK is the mass of an entire class. Never assign a run of distinct
+    // extension characters the (often near-certain) UNK -> UNK transition.
+    // Use a single unseen scalar's log floor, retaining the spelling and state.
+    pub(super) fn scalar_score(t: u16, score: i32) -> i32 {
+        if t == 3 { score.min(-10240) } else { score }
     }
     pub fn score(&self, h: u64, t: u16) -> i32 {
-        self.lm.as_ref().map_or(0, |m| m.score(h, t))
+        self.lm
+            .as_ref()
+            .map_or(0, |m| Self::scalar_score(t, m.score(h, t)))
     }
 }
 impl Brain for StatBrain<'_> {
@@ -125,16 +130,15 @@ impl Brain for StatBrain<'_> {
     fn finish_batch(&self, _: &Prepared, ends: &[Terminal], out: &mut [Finish]) {
         assert_eq!(ends.len(), out.len());
         for (e, f) in ends.iter().zip(out) {
-            // Experimental per-key coverage prior for ranking different cuts.
-            // No sentence-end score is applied to a prefix.
-            f.terminal = 850 * e.cut.byte() as i32
-                + if e.complete {
-                    self.end_score(e.state.0)
-                } else if e.continuable {
-                    0
-                } else {
-                    -6000
-                };
+            // A composition is a fragment, even when all keys were consumed.
+            // In particular, never append a fictitious EOS to a dictionary word.
+            f.terminal = if e.complete {
+                3072
+            } else if e.continuable {
+                0
+            } else {
+                -6000
+            };
             f.estimate = self.calibration.estimate(e.bucket);
             f.reason = if f.estimate.is_some() {
                 Reason::Calibrated
@@ -189,15 +193,16 @@ pub fn paired<'a>(
     Ok((lex, brain))
 }
 
-// Stat-only LYC1 profile. The three bias fields are unused by the statistical
-// scorer. A fixed margin is a selection feature, never a probability.
+// Stat-only LYC1 profile: temperature placeholder, entry margin,
+// strong margin and solver revision. Do not reuse pre-revision tables.
+pub(super) const MARGIN_PROFILE: [f32; 4] = [1., 2048., 4096., 2.];
 impl Calibration {
     pub(super) fn margin(&self) -> bool {
-        self.params == [1., 2048., 0., 0.]
+        self.params == MARGIN_PROFILE
     }
 }
 
-pub(super) fn restrict_margin(q: &Query, actions: &mut [Action]) {
+pub(super) fn restrict_margin(q: &Query, actions: &mut [Action], calibration: &Calibration) {
     let complete = |a: &&Action| a.rest(q.raw) == Some("") && !a.alias();
     let best = actions.iter().filter(complete).max_by_key(|a| a.score);
     let allowed = best.and_then(|b| {
@@ -211,12 +216,39 @@ pub(super) fn restrict_margin(q: &Query, actions: &mut [Action]) {
             && q.context.left.is_empty()
             && q.scheme.0 == 0
             && q.goal == Goal::Compose)
-            .then(|| b.effect.clone())
+            .then(|| (b.effect.clone(), b.score - runner >= 4096))
     });
     for a in actions {
-        if Some(&a.effect) != allowed.as_ref() {
+        if Some(&a.effect) != allowed.as_ref().map(|v| &v.0) {
             a.quality.estimate = None;
             a.quality.reason = Reason::OutOfDomain;
+        } else if allowed.as_ref().is_some_and(|v| v.1) && a.flags.exact && visible(&a.display) > 2
+        {
+            // Exact complete effects only. Reconstruct the winning evidence's
+            // key even if the weaker margin stratum lacks support.
+            let source = if a.evidence.len() == 1 {
+                a.evidence[0].source.0
+            } else {
+                0
+            };
+            let english = a.evidence.iter().any(|e| e.source == SourceId(3));
+            let key = solver::bucket(
+                q,
+                visible(&a.display),
+                source,
+                true,
+                false,
+                false,
+                false,
+                english,
+                true,
+            );
+            a.quality.estimate = calibration.estimate(BucketId(key.0 | 512));
+            a.quality.reason = if a.quality.estimate.is_some() {
+                Reason::Calibrated
+            } else {
+                Reason::Missing
+            };
         }
     }
 }

@@ -3,6 +3,7 @@
 use super::*;
 use lueying_dict::v1::ReadingIndex as Base;
 use std::collections::HashMap;
+const ABBREVIATION: i32 = 1450;
 pub const NAMES: &[&str] = &["GitHub", "AI", "C++", "amen", "Rust", "Python", "OpenAI"];
 #[derive(Default, Clone)]
 pub struct Settings {
@@ -157,6 +158,10 @@ pub struct Lexicon<'a> {
     pub(crate) spell: HashMap<String, Vec<Sound>>,
     pairs: HashMap<(u8, String), Vec<u16>>,
     pub(crate) words: Vec<Word>,
+    // Permutation of regular whole readings, grouped by first-letter sequence.
+    initials: Vec<u32>,
+    letters: Vec<u8>,
+    single: Vec<bool>,
 }
 impl<'a> Lexicon<'a> {
     pub fn small(rows: &[(&str, &str)]) -> Self {
@@ -166,6 +171,9 @@ impl<'a> Lexicon<'a> {
             spell: HashMap::new(),
             pairs: HashMap::new(),
             words: vec![],
+            initials: vec![],
+            letters: vec![],
+            single: vec![],
         };
         for (i, &(s, cs)) in rows.iter().enumerate() {
             l.add(s, i as u16 + 1);
@@ -198,7 +206,7 @@ impl<'a> Lexicon<'a> {
             if s.len() > n && (n == 1 || matches!(&s[..2], "zh" | "ch" | "sh")) {
                 self.spell.entry(s[..n].into()).or_default().push(Sound {
                     syl,
-                    cost: 1450,
+                    cost: ABBREVIATION,
                     kind: ChannelKind::Abbreviation,
                 })
             }
@@ -234,6 +242,46 @@ impl<'a> Lexicon<'a> {
         l.base = Some(base);
         Ok(l)
     }
+    fn initial_key(&self, i: u32) -> [u8; 8] {
+        self.words[i as usize].0.map(|id| self.letters[id as usize])
+    }
+    pub(super) fn index_initials(&mut self) {
+        let Some(base) = &self.base else { return };
+        let n = base.syllables().count() + 1;
+        self.letters = vec![0; n];
+        self.single = vec![false; n];
+        for (s, id) in base.syllables() {
+            self.letters[id as usize] = s.as_bytes()[0];
+            self.single[id as usize] = s.len() == 1;
+        }
+        let mut ids: Vec<_> = (0..self.words.len() as u32)
+            .filter(|&i| self.words[i as usize].2 != 2)
+            .collect();
+        ids.sort_unstable_by_key(|&i| {
+            let row = &self.words[i as usize];
+            (self.initial_key(i), std::cmp::Reverse(row.3), row.1, i)
+        });
+        self.initials = ids;
+    }
+    pub(super) fn abbreviated(&self, raw: &[u8]) -> impl Iterator<Item = (&Word, i32)> {
+        let mut key = [0; 8];
+        key[..raw.len()].copy_from_slice(raw);
+        let first = self
+            .initials
+            .partition_point(|&i| self.initial_key(i) < key);
+        self.initials[first..]
+            .iter()
+            .take_while(move |&&i| self.initial_key(i) == key)
+            .filter_map(move |&i| {
+                let row = &self.words[i as usize];
+                let cost = row.0[..raw.len()]
+                    .iter()
+                    .filter(|&&s| !self.single[s as usize])
+                    .count() as i32
+                    * ABBREVIATION;
+                (cost > 0).then_some((row, cost))
+            })
+    }
     pub(crate) fn surface(&self, id: u32) -> &'a str {
         self.base.as_ref().unwrap().word(id as usize).unwrap()
     }
@@ -259,7 +307,7 @@ impl<'a> Lexicon<'a> {
                     } else {
                         Sound {
                             syl,
-                            cost: 1450,
+                            cost: ABBREVIATION,
                             kind: ChannelKind::Completion,
                         }
                     })

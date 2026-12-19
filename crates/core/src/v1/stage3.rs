@@ -326,6 +326,8 @@ fn installed() {
     }
     assert!(pairs.iter().all(|&n| n > 0));
     let a = assets();
+    // The regular index is shared by sessions, but abbreviation evidence
+    // must never bypass the automatic or learning restrictions.
     let cases = [
         ("jiao'se", "角色"),
         ("jiaose", "角色"),
@@ -348,7 +350,31 @@ fn installed() {
     }
     let added = aliases.len();
     assert!(added > 0);
+    let initials = |engine: &CandidateEngine<'_, StatBrain<'_>>| {
+        let raw = "zgrm";
+        let q = query(raw, &a);
+        let page = engine.offline(&q, false, false);
+        let phrase = page
+            .items()
+            .iter()
+            .find(|x| &*x.display == "中国人民" && x.rest(raw) == Some(""))
+            .unwrap();
+        assert!(!phrase.flags.exact && !phrase.flags.automatic);
+        assert!(phrase.learn.iter().all(|l| *l == LearnPolicy::None));
+        page.items()[0].display.clone()
+    };
+    let initial_top = initials(&e);
     e.restore(aliases);
+    assert_eq!(initial_top, initials(&e));
+    for raw in [
+        "yinhang", "zhangda", "chongfu", "changdu", "zgrm", "wsm", "jiao'se",
+    ] {
+        e.clear();
+        for j in 1..=raw.len() {
+            let q = query(&raw[..j], &a);
+            assert_eq!(e.offline(&q, true, true), e.cold_check(&q), "{raw} at {j}");
+        }
+    }
     for (i, (s, w)) in cases.iter().enumerate() {
         let mut q = query(s, &a);
         let p = e.offline(&q, false, true);
@@ -884,16 +910,46 @@ fn margin_needs_a_distinct_competitor_and_no_context() {
     pair[1].score = 0;
     let mut duplicate = [pair[0].clone(), pair[0].clone()];
     duplicate[1].score = 0;
-    restrict_margin(&q, &mut duplicate);
+    restrict_margin(&q, &mut duplicate, &Calibration::default());
     assert!(duplicate.iter().all(|x| x.quality.estimate.is_none()));
     let mut close = pair.clone();
     close[0].score -= 1;
-    restrict_margin(&q, &mut close);
+    restrict_margin(&q, &mut close, &Calibration::default());
     assert!(close.iter().all(|x| x.quality.estimate.is_none()));
-    restrict_margin(&q, &mut pair);
+    let mut strong = pair.clone();
+    strong[0].score = 4096;
+    restrict_margin(&q, &mut strong, &Calibration::default());
+    assert!(
+        strong[0].quality.estimate.is_none(),
+        "no weaker-bucket fallback"
+    );
+    let mut calibration = Calibration::default();
+    calibration.validated.insert(BucketId(832), [160, 0, 0]);
+    restrict_margin(&q, &mut strong, &calibration);
+    assert_eq!(strong[0].quality.estimate.unwrap().bucket, BucketId(832));
+    assert!(strong[1].quality.estimate.is_none());
+    restrict_margin(&q, &mut pair, &Calibration::default());
     assert!(pair[0].quality.estimate.is_some());
     assert!(pair[1].quality.estimate.is_none());
     q.context.left = "前文";
-    restrict_margin(&q, &mut pair);
+    restrict_margin(&q, &mut pair, &Calibration::default());
     assert!(pair[0].quality.estimate.is_none());
+}
+
+#[test]
+fn non_continuable_prefix_pays_suffix_cost() {
+    let lex = Lexicon::small(&[("wo", "我"), ("zui", "最"), ("za", "在"), ("jin", "近")]);
+    let e = CandidateEngine::new(lex, stat(), Default::default());
+    let a = assets();
+    // "woz" splits "zui" and leaves unparseable "uijin". It must still pay for
+    // the remaining keys and rank strictly below valid continuable "wozui" and
+    // the complete write "wozuijin".
+    let raw = "wozuijin";
+    let q = query(raw, &a);
+    let open = e.offline(&q, false, false);
+    assert_eq!(&*open.first_window()[0].display, "我最近");
+    assert_eq!(open.first_window()[0].rest(raw), Some(""));
+    let gated = e.offline(&q, false, true);
+    assert_eq!(&*gated.first_window()[0].display, "我最");
+    assert_eq!(gated.first_window()[0].rest(raw), Some("jin"));
 }

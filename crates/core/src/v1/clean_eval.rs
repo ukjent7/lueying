@@ -16,7 +16,7 @@ fn replay() {
     if mode == "fit" {
         let (lex, mut brain) = paired(&b, &l, [0; 32]).unwrap();
         // Expose bucket IDs through non-admitting estimates for collection only.
-        brain.calibration.params = [1., 2048., 0., 0.];
+        brain.calibration.params = MARGIN_PROFILE;
         for i in 0..6144 {
             brain.calibration.validated.insert(BucketId(i), [1; 3]);
         }
@@ -60,7 +60,15 @@ fn run<'a, B: Proposer>(lex: channel::Lexicon<'a>, brain: B, mode: &str, data: &
             continue;
         }
         let q = query(raw, &assets);
-        let open = e.offline(&q, false, false);
+        let open = if mode == "fit" {
+            // Only the highest-scoring complete effect can receive a label.
+            // Retain its distinct competitor and all winning explanations.
+            let mut actions = e.search(&q, raw, "", false, false, solver::Ends::Margin);
+            restrict_margin(&q, &mut actions, &e.stat_calibration());
+            action::project_inner(q.stamp.clone(), actions, &[], false)
+        } else {
+            e.offline(&q, false, false)
+        };
         let whole = |a: &Action| a.rest(raw) == Some("") && &*a.display == target;
         let rank = open.items().iter().position(whole);
         let labels: Vec<_> = open
