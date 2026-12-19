@@ -123,6 +123,14 @@ pub(crate) fn set_global_mode(
     let mut touched = false;
     for (_, handle) in state.all_sessions() {
         let mut s = handle.lock();
+        if s.v1.is_some() {
+            if s.view.chinese != chinese {
+                s.fence_v1();
+                s.view.chinese = chinese;
+            }
+            touched |= handle.publish(&s);
+            continue;
+        }
         if s.engine.mode() != target {
             // 别的窗口可能正组合着。清掉组合前先整串落定,把上屏文本放进
             // ui_reply,由那个窗口自己的轮询写进文档;否则内联拼音会僵住。

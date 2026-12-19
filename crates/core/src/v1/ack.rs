@@ -46,7 +46,7 @@ impl Batch {
     pub(super) fn build(
         s: &InputStamp,
         plan: PlanToken,
-        a: &Action,
+        a: Option<&Action>,
         out: TextId,
         space: bool,
     ) -> Result<Self, Stale> {
@@ -77,6 +77,7 @@ impl Batch {
         }
         let mut delta = vec![];
         if s.grant.learn
+            && let Some(a) = a
             && matches!(a.effect, Effect::Write { .. })
             && let [policy] = a.learn.as_slice()
             && policy.learns()

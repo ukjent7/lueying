@@ -169,6 +169,10 @@ impl<'a> Language<'a> {
         q
     }
     // Experimental scalar probe: operator, scale, input, expected, calibration.
+    /// Probe, LYN1, LYC1, vocabulary and probe inputs (JSON).
+    pub fn optional_sections(&self) -> [&'a [u8]; 5] {
+        std::array::from_fn(|i| self.s.0[28 + i])
+    }
     pub fn probe(&self, ops: u32, calibration: u32) -> bool {
         Self::probe_bytes(self.s.0[28], ops, calibration)
     }
@@ -201,7 +205,7 @@ mod tests {
 
     #[test]
     fn wide_scores_and_invalid_probes() {
-        let mut s = Sections([&[]; 29]);
+        let mut s = Sections([&[]; 33]);
         let wide = (-8161i16).to_le_bytes();
         s.0[27] = &wide;
         let m = Language {
@@ -215,7 +219,7 @@ mod tests {
         probe[16] = 42;
         for scale in [f32::NAN, f32::INFINITY, -1., 0.] {
             probe[4..8].copy_from_slice(&scale.to_le_bytes());
-            let mut s = Sections([&[]; 29]);
+            let mut s = Sections([&[]; 33]);
             s.0[28] = &probe;
             assert!(
                 !Language {

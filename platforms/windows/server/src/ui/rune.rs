@@ -602,7 +602,17 @@ impl Candidate {
             return;
         }
         let session = self.state.active.get();
-        self.request(Request::Pick { session, slot });
+        if self.state.v1.is_some() {
+            if let Some(last) = &self.fx.last {
+                self.request(Request::PickAt {
+                    session,
+                    slot,
+                    publication_revision: last.view.publication_revision,
+                });
+            }
+        } else {
+            self.request(Request::Pick { session, slot });
+        }
     }
 
     fn pick_index(&mut self, index: usize) {
@@ -610,7 +620,17 @@ impl Candidate {
             return;
         }
         let session = self.state.active.get();
-        self.request(Request::PickIndex { session, index });
+        if self.state.v1.is_some() {
+            if let Some(last) = &self.fx.last {
+                self.request(Request::PickIndexAt {
+                    session,
+                    index,
+                    publication_revision: last.view.publication_revision,
+                });
+            }
+        } else {
+            self.request(Request::PickIndex { session, index });
+        }
     }
 
     fn expand_toggle(&mut self) {

@@ -369,7 +369,8 @@ def main():
     parser.add_argument("action")
     args = parser.parse_args()
     task = args.group + "-" + args.action
-    tasks = {"baseline-capture": baseline, "baseline-verify": baseline,
+    import spec_v1_windows
+    tasks = {"windows-e2e": spec_v1_windows.run, "baseline-capture": baseline, "baseline-verify": baseline,
              "fixtures-build": synthetic, "gates-selftest": synthetic, "split-audit": audit}
     if task not in tasks:
         parser.error("choose " + ", ".join(k.replace("-", " ") for k in tasks))

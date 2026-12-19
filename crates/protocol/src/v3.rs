@@ -403,7 +403,7 @@ impl Request {
                 gidx,
                 publication_revision: _,
             } => V3Request::DemoteIndex { session, gidx },
-            Self::CommitAck(_) => return None,
+            Self::CommitAck(_) | Self::V1 { .. } => return None,
         })
     }
 }

@@ -431,7 +431,7 @@ impl Request {
                 gidx,
                 publication_revision,
             },
-            Self::CommitAck(_) => return None,
+            Self::CommitAck(_) | Self::V1 { .. } => return None,
         })
     }
 }

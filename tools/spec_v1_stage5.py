@@ -14,7 +14,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 WORK = Path("/tmp/v1-stage5-smoke")
 KIT = ROOT.parent / "redesign/gpu-kit"
-TASKS = ("windows e2e", "windows switchover", "bundle compat", "g6 calibrated-latency")
+TASKS = ("windows switchover", "bundle compat", "g6 calibrated-latency")
 
 
 def smoke():
@@ -163,7 +163,7 @@ def main(args=None):
         log = test("core", "v1::stage3::stage5_bundle", True)
         report["bundle"] = re.search(r"LYN1 golden=.*", log)[0]
         print(report["bundle"])
-    if "windows switchover" in tasks or "windows e2e" in tasks:
+    if "windows switchover" in tasks:
         cmd = ["cargo", "run", "--release", "--locked", "--offline", "-q", "-p",
                "lueying-server", "--bin", "lueying-server", "--", "--v1-switchover-test",
                WORK, report["base.lyb"], report["language.lym"],
@@ -173,8 +173,6 @@ def main(args=None):
             raise RuntimeError("unexpected V1 service window")
         test("server", "v1_switch::tests::v1_default_and_corrupt")
         test("core", "v1::stage3::stage5_profile")
-    if "windows e2e" in tasks:
-        test("server", "v1_switch::tests::v1_windows_e2e", True)
     if "g6 calibrated-latency" in tasks:
         report["stat_synthetic_lyc1_abba"] = latency()
     (WORK / "stage5.json").write_text(json.dumps(report, indent=2))

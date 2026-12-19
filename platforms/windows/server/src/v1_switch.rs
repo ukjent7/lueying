@@ -1,5 +1,14 @@
-//! Opt-in service entry for hosts with range receipts. Legacy callers remain
-//! on the old service. Never retry a failed selection against a legacy page.
+//! Process-wide opt-in. Only range-capable hosts can confirm learning.
+//! Never retry a failed selection against a legacy page.
+mod release;
+pub use release::Generation;
+mod service;
+use lueying_core::v1::brain_neural::NeuralBrain;
+pub use service::Service;
+enum Engine<'a> {
+    Stat(CandidateEngine<'a, StatBrain<'a>>),
+    Neural(CandidateEngine<'a, NeuralBrain<'a>>),
+}
 use crate::v1_profile::ProfileBridge;
 use lueying_core::v1::{
     brain_stat::{StatBrain, paired},
@@ -27,7 +36,7 @@ pub enum Stop {
 }
 pub struct Composition<'a> {
     active: Option<Session>,
-    engine: CandidateEngine<'a, StatBrain<'a>>,
+    engine: Engine<'a>,
     dispatch: Dispatcher,
     assets: Assets,
     privacy: PrivacyState,
@@ -68,7 +77,7 @@ impl Config {
         };
         Ok(Composition {
             active: Some(Session::with_watermark(stamp, watermark).map_err(|_| Stop::Legacy)?),
-            engine: CandidateEngine::new(lex, brain, Default::default()),
+            engine: Engine::Stat(CandidateEngine::new(lex, brain, Default::default())),
             dispatch: Default::default(),
             assets,
             privacy,
@@ -86,7 +95,10 @@ impl Composition<'_> {
     pub fn abort(&mut self, bridge: &mut ProfileBridge) -> Stop {
         self.active = None;
         self.dispatch.discard();
-        self.engine.clear();
+        match &self.engine {
+            Engine::Stat(e) => e.clear(),
+            Engine::Neural(e) => e.clear(),
+        }
         bridge.rollback_candidate_engine(false);
         Stop::Resnapshot
     }
@@ -136,7 +148,10 @@ impl Composition<'_> {
             stamp: live.clone(),
         };
         // CandidateEngine dispatches Goal::Readings to its installed ReadingIndex.
-        let page = self.engine.solve_snapshot(q, &view, now);
+        let page = match &self.engine {
+            Engine::Stat(e) => e.solve_snapshot(q, &view, now),
+            Engine::Neural(e) => e.solve_snapshot(q, &view, now),
+        };
         if self.active.as_mut().unwrap().install(page.clone()).is_err() {
             return Err(self.abort(bridge));
         }

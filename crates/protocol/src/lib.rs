@@ -1114,7 +1114,11 @@ impl V6Intent {
     pub fn classify(request: &Request) -> Result<Self, V6Rejection> {
         match request {
             Request::Hello { .. } => Err(V6Rejection::InvalidHello),
-            Request::Key { .. } => Ok(Self::Input),
+            Request::V1 {
+                op: v1::Operation::Key { test: true, .. },
+                ..
+            } => Ok(Self::Control),
+            Request::Key { .. } | Request::V1 { .. } => Ok(Self::Input),
             Request::Sync { .. } => Ok(Self::Sync),
             Request::Context { .. } => Ok(Self::Context),
             Request::Page { .. } | Request::ScrollTo { .. } => Ok(Self::Page),
@@ -2021,6 +2025,19 @@ impl V6Server {
         self.last_ticket
     }
 
+    /// Drop document material without rolling back connection counters.
+    pub fn forget_v1_pages(&mut self) {
+        self.current_page = None;
+        self.pages.clear();
+        self.batches.clear();
+        self.acked_batches.clear();
+    }
+    /// Range receipts are owned by V1 Session. Never keep a second ACK path.
+    pub fn retain_current_v1_page(&mut self) {
+        self.pages.retain(|id, _| Some(*id) == self.current_page);
+        self.batches.clear();
+        self.acked_batches.clear();
+    }
     pub fn current_page(&self) -> Option<&V6PageTable> {
         self.current_page
             .and_then(|page_id| self.pages.get(&page_id))
@@ -2327,6 +2344,8 @@ pub enum Request {
     /// v5 宿主写回证明批次。只含提交身份与状态,不含正文;
     /// 编排与学习事务在 Server 侧(T05),这里先安全应答。
     CommitAck(CommitAckBatch),
+    /// Append-only. Older readers never receive this request.
+    V1 { session: u64, op: v1::Operation },
 }
 
 /// 回落宿主 → 常驻服务的窗口消息:宿主线程当前选中的输入法是否为本产品。
@@ -2395,6 +2414,7 @@ impl Request {
             Self::PinIndexAt { .. } => "PinIndexAt",
             Self::DemoteIndexAt { .. } => "DemoteIndexAt",
             Self::CommitAck(_) => "CommitAck",
+            Self::V1 { .. } => "V1",
         }
     }
 
@@ -2472,6 +2492,7 @@ impl Request {
             | Self::PinIndexAt { session, .. }
             | Self::DemoteIndexAt { session, .. } => Some(*session),
             Self::CommitAck(batch) => Some(batch.session),
+            Self::V1 { session, .. } => Some(*session),
             Self::ReloadConfig
             | Self::TogglePunct
             | Self::ExportUser
@@ -2815,8 +2836,48 @@ mod frame_tests;
 #[path = "compat_tests.rs"]
 mod compat_tests;
 
-/// In-process shadow bridge only. No changes to any negotiated frame.
+/// V1 event extensions. PageTicket stays process-local.
 pub mod v1 {
+    /// v5 Hello has no page. A nonzero marker negotiates paired key events.
+    pub const PAIRED_KEYS: u64 = 0x4c59315f4b455953;
+    use super::*;
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub enum Operation {
+        Snapshot {
+            document: u64,
+            revision: u64,
+            anchor: u64,
+            position: u32,
+        },
+        Readings,
+        Key {
+            test: bool,
+            sequence: u64,
+            vk: u16,
+            scan: u16,
+            modifiers: u16,
+            repeat: u16,
+            key: KeyMsg,
+        },
+        Applied {
+            meta: CommitBatchMeta,
+            parts: Vec<RangePart>,
+        },
+        CancelWrite,
+        Undo(RangePart),
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RangePart {
+        pub id: WireCommitId,
+        pub ordinal: u32,
+        pub utf16_len: u32,
+        pub status: WireWriteProof,
+        pub document: u64,
+        pub revision: u64,
+        pub anchor: u64,
+        pub start: u32,
+        pub end: u32,
+    }
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct PageTicket {
         pub connection: u64,
