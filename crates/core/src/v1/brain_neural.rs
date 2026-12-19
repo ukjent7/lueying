@@ -4,7 +4,7 @@ use brain_stat::StatBrain;
 pub struct NeuralBrain<'a> {
     base: StatBrain<'a>,
     weights: [i8; 3],
-    net: Option<network::Network>,
+    net: Option<network::Network<'a>>,
 }
 impl<'a> NeuralBrain<'a> {
     /// Three signed weights (input, bias, output) and an i32 probe at x=7.
@@ -42,12 +42,12 @@ pub use network::Probe;
 /// External probe inputs omitted by the GPU-kit tensor directory must
 /// accompany the artifact. Digests are supplied by the generation verifier.
 #[derive(Clone, Copy)]
-pub struct Bundle<'a> {
+pub struct Bundle<'a, 'b> {
     pub model: &'a [u8],
-    pub table: &'a [u8],
-    pub section28: &'a [u8],
-    pub vocab: &'a [u8],
-    pub probes: &'a [Probe],
+    pub table: &'b [u8],
+    pub section28: &'b [u8],
+    pub vocab: &'b [u8],
+    pub probes: &'b [Probe],
     pub model_sha: Digest,
     pub table_sha: Digest,
     pub probe_sha: Digest,
@@ -56,7 +56,7 @@ pub struct Bundle<'a> {
 impl<'a> NeuralBrain<'a> {
     pub fn load_bundle(
         mut base: StatBrain<'a>,
-        b: Bundle,
+        b: Bundle<'a, '_>,
     ) -> Result<Self, (&'static str, StatBrain<'a>)> {
         let check = || {
             if sha(b.model) != b.model_sha
@@ -80,20 +80,150 @@ impl<'a> NeuralBrain<'a> {
         })
     }
 }
-// Prepared layout: statistical history + raw, context[96], keys[n][128], n.
-fn vectors(p: &Prepared, end: usize) -> (Vec<f32>, Vec<f32>) {
-    let n = *p.0.last().unwrap() as usize;
-    let data = &p.0[8 + n..];
-    let read = |i: usize, len: usize| {
-        (i..i + len)
-            .map(|j| f32::from_bits(u(data, 4 * j)))
-            .collect()
-    };
-    (read(96 + 128 * (end - 1), 128), read(0, 96))
+
+// Per-position Prepared slot: q[96] + r[4][2] + qual_kc[128] = 232 f32s.
+const SLOT_FLOATS: usize = 96 + 8 + 128;
+const SLOT_BYTES: usize = SLOT_FLOATS * 4;
+const CACHE_MAGIC: &[u8; 4] = b"NCE1";
+
+#[inline(always)]
+fn read_f32_array<const N: usize>(bytes: &[u8]) -> [f32; N] {
+    let mut out = [0f32; N];
+    for (dst, src) in out.iter_mut().zip(bytes.chunks_exact(4)) {
+        *dst = f32::from_le_bytes(src.try_into().unwrap());
+    }
+    out
 }
+
+#[inline(always)]
+fn push_f32_slice(dst: &mut Vec<u8>, src: &[f32]) {
+    dst.reserve(src.len() * 4);
+    for &v in src {
+        dst.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+#[inline(always)]
+fn slot_bytes(p: &Prepared, end: usize) -> &[u8] {
+    let base = u(&p.0, p.0.len() - 4) as usize;
+    let off = base + (end - 1) * SLOT_BYTES;
+    &p.0[off..off + SLOT_BYTES]
+}
+
+#[inline(always)]
+fn slot_q(p: &Prepared, end: usize) -> [f32; 96] {
+    read_f32_array(&slot_bytes(p, end)[..96 * 4])
+}
+
+#[inline(always)]
+fn slot_r(p: &Prepared, end: usize, exact: bool, edit: bool) -> [f32; 2] {
+    let idx = (exact as usize) | ((edit as usize) << 1);
+    let off = (96 + 2 * idx) * 4;
+    read_f32_array(&slot_bytes(p, end)[off..off + 8])
+}
+
+#[inline(always)]
+fn slot_qual_kc(p: &Prepared, end: usize) -> [f32; 128] {
+    read_f32_array(&slot_bytes(p, end)[(96 + 8) * 4..SLOT_BYTES])
+}
+
+#[inline(always)]
 fn units(v: f32) -> i32 {
     (v * 256.).round_ties_even() as i32
 }
+
+struct CachedEncode {
+    ctx_key: [u8; 34],
+    span_c: [f32; 96],
+    qual_c: [f32; 128],
+    keys: network::KeyState,
+    slots: Vec<u8>,
+}
+
+impl CachedEncode {
+    fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() < 4 + 34 + (96 + 128) * 4 + 4 || &buf[..4] != CACHE_MAGIC {
+            return None;
+        }
+        let mut pos = 4;
+        let ctx_key: [u8; 34] = buf[pos..pos + 34].try_into().ok()?;
+        pos += 34;
+        let span_c: [f32; 96] = read_f32_array(&buf[pos..pos + 96 * 4]);
+        pos += 96 * 4;
+        let qual_c: [f32; 128] = read_f32_array(&buf[pos..pos + 128 * 4]);
+        pos += 128 * 4;
+        let raw_len = buf[pos] as usize;
+        let n1 = buf[pos + 1] as usize;
+        let n2 = buf[pos + 2] as usize;
+        let n3 = buf[pos + 3] as usize;
+        pos += 4;
+        let need = raw_len + (n1 + n2 + n3) * 128 * 4 + n3 * SLOT_BYTES;
+        if buf.len() != pos + need {
+            return None;
+        }
+        let raw = buf[pos..pos + raw_len].to_vec();
+        pos += raw_len;
+        let read_vecs = |pos: &mut usize, count: usize| -> Vec<[f32; 128]> {
+            let mut out = Vec::with_capacity(count);
+            for _ in 0..count {
+                out.push(read_f32_array(&buf[*pos..*pos + 128 * 4]));
+                *pos += 128 * 4;
+            }
+            out
+        };
+        let conv1 = read_vecs(&mut pos, n1);
+        let conv2 = read_vecs(&mut pos, n2);
+        let conv3 = read_vecs(&mut pos, n3);
+        let slots = buf[pos..pos + n3 * SLOT_BYTES].to_vec();
+        Some(Self {
+            ctx_key,
+            span_c,
+            qual_c,
+            keys: network::KeyState {
+                raw,
+                conv1,
+                conv2,
+                conv3,
+            },
+            slots,
+        })
+    }
+
+    fn encode(&self, dst: &mut Vec<u8>) {
+        dst.clear();
+        let n1 = self.keys.conv1.len();
+        let n2 = self.keys.conv2.len();
+        let n3 = self.keys.conv3.len();
+        dst.reserve(
+            4 + 34
+                + (96 + 128) * 4
+                + 4
+                + self.keys.raw.len()
+                + (n1 + n2 + n3) * 128 * 4
+                + self.slots.len(),
+        );
+        dst.extend_from_slice(CACHE_MAGIC);
+        dst.extend_from_slice(&self.ctx_key);
+        push_f32_slice(dst, &self.span_c);
+        push_f32_slice(dst, &self.qual_c);
+        dst.push(self.keys.raw.len() as u8);
+        dst.push(n1 as u8);
+        dst.push(n2 as u8);
+        dst.push(n3 as u8);
+        dst.extend_from_slice(&self.keys.raw);
+        for v in &self.keys.conv1 {
+            push_f32_slice(dst, v);
+        }
+        for v in &self.keys.conv2 {
+            push_f32_slice(dst, v);
+        }
+        for v in &self.keys.conv3 {
+            push_f32_slice(dst, v);
+        }
+        dst.extend_from_slice(&self.slots);
+    }
+}
+
 impl Brain for NeuralBrain<'_> {
     fn contract(&self) -> Contract {
         let mut c = self.base.contract();
@@ -108,16 +238,17 @@ impl Brain for NeuralBrain<'_> {
         c
     }
     fn prepare(&self, q: &Query, c: &mut EncodeCache) -> Prepared {
-        let mut p = self.base.prepare(q, c);
+        let mut stat_cache = EncodeCache(Vec::with_capacity(8 + q.raw.len()));
+        let mut p = self.base.prepare(q, &mut stat_cache);
         if let Some(n) = &self.net {
             let left = if q.grant.context { q.context.left } else { "" };
-            let mut ids: Vec<_> = left
-                .chars()
-                .rev()
-                .take(16)
-                .map(|x| n.id(brain_stat::token(x)))
-                .collect();
-            ids.reverse();
+            let mut ids = [0usize; 16];
+            let mut id_len = 0usize;
+            for x in left.chars().rev().take(16) {
+                ids[id_len] = n.id(brain_stat::token(x));
+                id_len += 1;
+            }
+            ids[..id_len].reverse();
             let kind = if !q.grant.context {
                 0
             } else if left.is_empty() {
@@ -127,16 +258,68 @@ impl Brain for NeuralBrain<'_> {
             } else {
                 3
             };
-            let ctx = n.context(&ids, kind);
-            for x in ctx.into_iter().chain(
-                n.keys(q.raw.as_bytes())
-                    .into_iter()
-                    .take(q.raw.len())
-                    .flatten(),
-            ) {
-                p.0.extend(x.to_le_bytes())
+            let mut ctx_key = [0u8; 34];
+            ctx_key[0] = kind as u8;
+            ctx_key[1] = id_len as u8;
+            for i in 0..id_len {
+                let bytes = (ids[i] as u16).to_le_bytes();
+                ctx_key[2 + 2 * i] = bytes[0];
+                ctx_key[2 + 2 * i + 1] = bytes[1];
             }
-            p.0.push(q.raw.len() as u8);
+
+            let mut state = CachedEncode::decode(&c.0).unwrap_or_else(|| CachedEncode {
+                ctx_key: [0xff; 34],
+                span_c: [0.; 96],
+                qual_c: [0.; 128],
+                keys: network::KeyState::default(),
+                slots: Vec::new(),
+            });
+
+            let margin_mode = self.base.calibration.margin();
+            let ctx_same = state.ctx_key == ctx_key;
+            if !ctx_same {
+                let ctx = n.context(&ids[..id_len], kind);
+                state.ctx_key = ctx_key;
+                state.span_c = n.span_c_bias(&ctx);
+                state.qual_c = if margin_mode {
+                    [0.; 128]
+                } else {
+                    n.qual_c_bias(&ctx)
+                };
+            }
+
+            let keep3 = n.encode_keys_incremental(&mut state.keys, q.raw.as_bytes());
+            let raw_len = q.raw.len().min(80);
+            let keep_slots = if ctx_same {
+                keep3.min(state.slots.len() / SLOT_BYTES).min(raw_len)
+            } else {
+                0
+            };
+            state.slots.truncate(keep_slots * SLOT_BYTES);
+            state.slots.reserve((raw_len - keep_slots) * SLOT_BYTES);
+            for i in keep_slots..raw_len {
+                let k = &state.keys.conv3[i];
+                let qv = n.span_q(k, &state.span_c);
+                let rv = n.edge_res_all(&qv, i + 1);
+                push_f32_slice(&mut state.slots, &qv);
+                for pair in &rv {
+                    push_f32_slice(&mut state.slots, pair);
+                }
+                if margin_mode {
+                    state.slots.resize(state.slots.len() + 128 * 4, 0);
+                } else {
+                    let kc = n.qual_kc(k, &state.qual_c);
+                    push_f32_slice(&mut state.slots, &kc);
+                }
+            }
+
+            let pad = (4 - p.0.len() % 4) % 4;
+            p.0.resize(p.0.len() + pad, 0);
+            let base = p.0.len() as u32;
+            p.0.extend_from_slice(&state.slots);
+            p.0.extend_from_slice(&base.to_le_bytes());
+
+            state.encode(&mut c.0);
         } else {
             for x in q.raw.bytes() {
                 p.0.extend(self.encode(x.into()).to_le_bytes())
@@ -147,8 +330,7 @@ impl Brain for NeuralBrain<'_> {
     fn propose(&self, p: &Prepared, l: RawRange, o: &mut ProposalSink) {
         self.base.propose(p, l, o);
         if let Some(n) = &self.net {
-            let (k, c) = vectors(p, l.end().byte());
-            let (q, _) = n.edge(&k, &c, &[1., 0., 0., 0.]);
+            let q = slot_q(p, l.end().byte());
             // Rescore only channel-provided single-token candidates.
             o.sort_by_cached_key(|e| {
                 std::cmp::Reverse(match e.label {
@@ -163,10 +345,10 @@ impl Brain for NeuralBrain<'_> {
         for (x, y) in a.iter().zip(o) {
             let end = x.edge.span.end().byte();
             if let Some(n) = &self.net {
-                let (k, c) = vectors(p, end);
-                let exact = (x.edge.cost == 0) as u8 as f32;
-                let edit = (x.edge.kind == ChannelKind::Correction) as u8 as f32;
-                let (q, r) = n.edge(&k, &c, &[exact, 1. - exact - edit, edit / end as f32, 0.]);
+                let q = slot_q(p, end);
+                let exact = x.edge.cost == 0;
+                let edit = x.edge.kind == ChannelKind::Correction;
+                let r = slot_r(p, end, exact, edit);
                 y.delta.learned = units(n.score(&q, n.id(y.state.0 as u16)) + 0.25 * r[0]);
                 y.keep_hint = units(r[1]);
             } else {
@@ -178,39 +360,41 @@ impl Brain for NeuralBrain<'_> {
     fn finish_batch(&self, p: &Prepared, a: &[Terminal], o: &mut [Finish]) {
         self.base.finish_batch(p, a, o);
         let Some(n) = &self.net else { return };
+        if self.base.calibration.margin() {
+            return;
+        }
         for (t, y) in a.iter().zip(o) {
             let len = t.cut.byte();
-            let (k, c) = vectors(p, len);
-            let ids: Vec<_> = t
-                .text
-                .chars()
-                .take(16)
-                .map(|x| n.id(brain_stat::token(x)))
-                .collect();
+            let kc = slot_qual_kc(p, len);
+            let mut ids = [0usize; 16];
+            let mut id_len = 0usize;
+            for x in t.text.chars().take(16) {
+                ids[id_len] = n.id(brain_stat::token(x));
+                id_len += 1;
+            }
             let b = t.bucket.0;
             let flag = |m: u64| (b & m != 0) as u8 as f32;
             let v = visible(&t.text).max(1) as f32;
-            let mut f = [0.; 16];
+            let inv_v = 1. / v;
+            let mut f = [0f32; 16];
             let mut history = brain_stat::initial(p).0;
             let mut run = 0;
             for x in t.text.chars() {
                 let tok = brain_stat::token(x);
-                let lp = self.base.score(history, tok) as f32 / 512.;
-                f[0] += lp / v;
-                f[1] = f32::min(f[1], lp);
-                if self
+                let (raw_s, bi) = self
                     .base
                     .lm
                     .as_ref()
-                    .and_then(|m| m.lookup(history & 65535, tok))
-                    .and_then(|r| r.1)
-                    .is_some()
-                {
-                    f[2] += 1. / v;
+                    .map_or((0, false), |m| m.score_and_bigram(history, tok));
+                let lp = brain_stat::StatBrain::scalar_score(tok, raw_s) as f32 * (1. / 512.);
+                f[0] += lp * inv_v;
+                f[1] = f32::min(f[1], lp);
+                if bi {
+                    f[2] += inv_v;
                     run = 0
                 } else {
                     run += 1;
-                    f[3] = f32::max(f[3], run as f32 / v)
+                    f[3] = f32::max(f[3], run as f32 * inv_v)
                 }
                 history = history << 16 | tok as u64;
             }
@@ -229,7 +413,7 @@ impl Brain for NeuralBrain<'_> {
                 len as f32 / (4. * v),
                 flag(32),
             ]);
-            let z = n.quality(&k, &c, &ids, &f);
+            let z = n.quality_fast(&kc, &ids[..id_len], &f);
             y.terminal = y.terminal.saturating_add(units(z[3]));
             y.estimate = if t.text.chars().count() > 16 {
                 None
@@ -244,7 +428,104 @@ impl Brain for NeuralBrain<'_> {
         }
     }
 }
+
+impl<'a> NeuralBrain<'a> {
+    pub(super) fn propose_scores_fast(
+        &self,
+        p: &Prepared,
+        end: usize,
+        tokens: &[u16],
+        out: &mut Vec<i32>,
+    ) -> bool {
+        let Some(n) = &self.net else {
+            return false;
+        };
+        let q = slot_q(p, end);
+        let unk = units(n.score(&q, 3));
+        out.clear();
+        out.reserve(tokens.len());
+        for &tok in tokens {
+            let id = n.id(tok);
+            out.push(if id == 3 { unk } else { units(n.score(&q, id)) });
+        }
+        true
+    }
+
+    /// Score all edges ending at `end` once per column, independent of parent.
+    pub(super) fn score_column_edges(
+        &self,
+        p: &Prepared,
+        end: usize,
+        edges: &[(i32, ChannelKind, &str)],
+        out: &mut Vec<(i64, i32)>,
+    ) -> bool {
+        let Some(n) = &self.net else {
+            return false;
+        };
+        let q = slot_q(p, end);
+        let r0 = slot_r(p, end, false, false);
+        let r1 = slot_r(p, end, true, false);
+        let r2 = slot_r(p, end, false, true);
+        let r3 = slot_r(p, end, true, true);
+        let rs = [r0, r1, r2, r3];
+        // Tiny open-addressed stack cache for candidate scores in this column.
+        let mut cache = [(u16::MAX, 0f32); 512];
+        let mut score_id = |id: usize| -> f32 {
+            let slot = id & 511;
+            let key = id as u16;
+            if cache[slot].0 == key {
+                cache[slot].1
+            } else {
+                let s = n.score(&q, id);
+                cache[slot] = (key, s);
+                s
+            }
+        };
+        out.clear();
+        out.reserve(edges.len());
+        for &(cost, kind, text) in edges {
+            let edit = (kind == ChannelKind::Correction) as usize;
+            let mut learned = 0i64;
+            let mut hint = 0i32;
+            for (pos, c) in text.chars().enumerate() {
+                let exact = (pos > 0 || cost == 0) as usize;
+                let r = rs[exact | (edit << 1)];
+                let id = n.id(brain_stat::token(c));
+                learned += i64::from(units(score_id(id) + 0.25 * r[0]));
+                hint = units(r[1]);
+            }
+            out.push((learned, hint));
+        }
+        true
+    }
+    #[cfg(test)]
+    pub(super) fn stat_mut(&mut self) -> &mut StatBrain<'a> {
+        &mut self.base
+    }
+}
+
 impl brain_stat::Proposer for NeuralBrain<'_> {
+    fn has_neural_fast_path(&self) -> bool {
+        self.net.is_some()
+    }
+    fn neural_propose_scores(
+        &self,
+        p: &Prepared,
+        end: usize,
+        tokens: &[u16],
+        out: &mut Vec<i32>,
+    ) -> bool {
+        self.propose_scores_fast(p, end, tokens, out)
+    }
+    fn neural_score_edges(
+        &self,
+        p: &Prepared,
+        end: usize,
+        edges: &[(i32, ChannelKind, &str)],
+        out: &mut Vec<(i64, i32)>,
+    ) -> bool {
+        self.score_column_edges(p, end, edges, out)
+    }
     fn stat(&self) -> &StatBrain<'_> {
         &self.base
     }

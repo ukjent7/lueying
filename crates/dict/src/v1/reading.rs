@@ -251,13 +251,26 @@ impl<'a> ReadingIndex<'a> {
             .find(|v| v[0] == layout && v[4..] == keys)
             .map(|v| h(v, 2))
     }
+    #[inline]
+    pub fn may_conflict(&self, state: &ConflictState) -> bool {
+        let Some((pc, pid)) = state.previous else {
+            return false;
+        };
+        let pu = pc as u32 as usize;
+        self.s.0[12]
+            .chunks_exact(16)
+            .any(|v| u(v, 0) == pu && h(v, 4) == pid)
+    }
+    #[inline]
     pub fn advance(&self, state: &mut ConflictState, c: char, id: u16) -> bool {
-        let prev = state.previous.replace((c, id));
-        self.s.0[12].chunks_exact(16).any(|v| {
-            prev == Some((scalar(v, 0).unwrap(), h(v, 4)))
-                && c == scalar(v, 8).unwrap()
-                && id == h(v, 12)
-        })
+        let Some((pc, pid)) = state.previous.replace((c, id)) else {
+            return false;
+        };
+        let pu = pc as u32 as usize;
+        let cu = c as u32 as usize;
+        self.s.0[12]
+            .chunks_exact(16)
+            .any(|v| u(v, 0) == pu && h(v, 4) == pid && u(v, 8) == cu && h(v, 12) == id)
     }
     // Longest viable cut by default. Explicit apostrophes always delimit a cut.
     pub fn query(&self, snapshot: u64, span: Range<usize>, raw: &str) -> Result<Query> {

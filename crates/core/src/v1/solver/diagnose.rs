@@ -39,7 +39,7 @@ fn losses() {
             let (earlier, here) = live.split_at_mut(j);
             for &end in &here[0] {
                 for edge in &graph[j] {
-                    if let Some(before) = target[..end].strip_suffix(&edge.text) {
+                    if let Some(before) = target[..end].strip_suffix(edge.text.as_str()) {
                         earlier[edge.start].insert(before.len());
                     }
                 }

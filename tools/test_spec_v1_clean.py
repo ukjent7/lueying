@@ -25,3 +25,53 @@ class Contracts(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<Q", new, 16)[0], len(new))
         for i in range(3):
             self.assertEqual(struct.unpack_from("<Q", new, 120 + 32 * i)[0] % 8, 0)
+
+    def test_restamp_neural_updates_calibration_id_only(self):
+        orig_id = bytes(range(32))
+        new_id = bytes(range(32, 64))
+        probe = struct.pack("<IfiII", 1, 0.5, 4, struct.unpack("<I", struct.pack("<f", 2.0))[0], struct.unpack("<I", orig_id[:4])[0])
+        model = b"LYN1" + bytes(92) + orig_id + b"WEIGHTS_AND_PROBES"
+        table = struct.pack("<4sI32s4fI", b"LYC1", 1, new_id, 1.0, 2048.0, 4096.0, 2.0, 0)
+        extra = {28: probe, 29: b"old", 30: model, 31: b"vocab", 32: b"probes"}
+        stamped = clean.restamp_neural(extra, table)
+        self.assertEqual(stamped[28][:16], probe[:16])
+        self.assertEqual(stamped[28][16:20], new_id[:4])
+        self.assertEqual(stamped[30][:96], model[:96])
+        self.assertEqual(stamped[30][96:128], new_id)
+        self.assertEqual(stamped[30][128:], model[128:])
+        self.assertEqual(stamped[29], table)
+
+    def test_export_shards_complete_bit256_and_no_margin_leak(self):
+        import importlib.util
+        import random
+        from pathlib import Path
+
+        kit_dir = Path(__file__).resolve().parents[2] / "redesign/gpu-kit"
+        if not (kit_dir / "export_shards.py").exists():
+            self.skipTest("redesign/gpu-kit not present")
+        spec = importlib.util.spec_from_file_location("export_shards", kit_dir / "export_shards.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        rt = mod.ReadingTable(
+            str(Path(__file__).resolve().parents[1] / "crates/dict/data/readings.tsv"),
+            str(kit_dir / "data/colloquial.tsv"),
+        )
+        lm = mod.LightweightLMStats()
+        lm.observe("你好世界今天天气不错我们一起去公园散步")
+        buf = mod.ShardBuffer()
+        stats = {}
+        import collections
+        stats = collections.Counter()
+        rng = random.Random(123)
+        for _ in range(40):
+            mod.emit_sample(buf, "今天", "天气不错", mod.CTX_TEXT, 7, rt, lm, rng, stats)
+        self.assertGreater(buf.count, 0)
+        complete_count = 0
+        for i in range(buf.count):
+            (bkt,) = struct.unpack_from("<I", buf.bucket_id, 4 * i)
+            feats = struct.unpack_from("<16f", buf.stat_features, 64 * i)
+            self.assertEqual(feats[8], 0.0)
+            if (bkt & 4) == 0:
+                complete_count += 1
+                self.assertEqual(bkt & 256, 256)
+        self.assertGreater(complete_count, 0)

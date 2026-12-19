@@ -68,11 +68,99 @@ struct Path {
     english: bool,
 }
 #[derive(Clone)]
+enum EdgeText {
+    Inline([u8; 22], u8),
+    Heap(String),
+}
+impl EdgeText {
+    #[inline]
+    fn from_char(c: char) -> Self {
+        let mut buf = [0u8; 22];
+        let len = c.encode_utf8(&mut buf).len() as u8;
+        Self::Inline(buf, len)
+    }
+    #[inline]
+    fn from_str(s: &str) -> Self {
+        if s.len() <= 22 {
+            let mut buf = [0u8; 22];
+            buf[..s.len()].copy_from_slice(s.as_bytes());
+            Self::Inline(buf, s.len() as u8)
+        } else {
+            Self::Heap(s.to_owned())
+        }
+    }
+    #[inline]
+    fn from_string(s: String) -> Self {
+        if s.len() <= 22 {
+            Self::from_str(&s)
+        } else {
+            Self::Heap(s)
+        }
+    }
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Inline(buf, len) => std::str::from_utf8(&buf[..*len as usize]).unwrap(),
+            Self::Heap(s) => s.as_str(),
+        }
+    }
+}
+impl std::ops::Deref for EdgeText {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+#[derive(Clone)]
+enum EdgeIds {
+    Inline([u16; 8], u8),
+    Heap(Vec<u16>),
+}
+impl EdgeIds {
+    #[inline]
+    fn empty() -> Self {
+        Self::Inline([0; 8], 0)
+    }
+    #[inline]
+    fn one(id: u16) -> Self {
+        Self::Inline([id, 0, 0, 0, 0, 0, 0, 0], 1)
+    }
+    #[inline]
+    fn from_slice(s: &[u16]) -> Self {
+        if s.len() <= 8 {
+            let mut buf = [0u16; 8];
+            buf[..s.len()].copy_from_slice(s);
+            Self::Inline(buf, s.len() as u8)
+        } else {
+            Self::Heap(s.to_vec())
+        }
+    }
+    #[inline]
+    fn from_vec(v: Vec<u16>) -> Self {
+        if v.len() <= 8 {
+            Self::from_slice(&v)
+        } else {
+            Self::Heap(v)
+        }
+    }
+}
+impl std::ops::Deref for EdgeIds {
+    type Target = [u16];
+    #[inline]
+    fn deref(&self) -> &[u16] {
+        match self {
+            Self::Inline(buf, len) => &buf[..*len as usize],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+#[derive(Clone)]
 struct ArcEdge {
     start: usize,
     end: usize,
-    text: String,
-    ids: Vec<u16>,
+    text: EdgeText,
+    ids: EdgeIds,
     prior: Option<u16>,
     cost: i32,
     kind: ChannelKind,
@@ -106,6 +194,7 @@ struct Cached {
     key: Snapshot,
     raw: String,
     cols: Vec<Column>,
+    abbr: Vec<Vec<ArcEdge>>,
 }
 #[derive(Clone, PartialEq, Eq)]
 enum Resume {
@@ -118,12 +207,58 @@ struct Tickets {
     seq: u64,
     map: HashMap<Cursor, Resume>,
 }
+struct LmStampCache {
+    bi_stamps: Vec<u16>,
+    bi_vals: Vec<i16>,
+    bi_epoch: u16,
+    hi_stamps: Vec<u16>,
+    hi_vals: Vec<i32>,
+    hi_epoch: u16,
+}
+impl Default for LmStampCache {
+    fn default() -> Self {
+        Self {
+            bi_stamps: Vec::new(),
+            bi_vals: Vec::new(),
+            bi_epoch: 0,
+            hi_stamps: Vec::new(),
+            hi_vals: Vec::new(),
+            hi_epoch: 0,
+        }
+    }
+}
+const LM_SLOTS: usize = 6 + (0x9fff - 0x3400 + 1);
+#[inline(always)]
+fn tok_slot(t: u16) -> usize {
+    if t >= 0x3400 && t <= 0x9fff {
+        6 + (t as usize - 0x3400)
+    } else if t <= 5 {
+        t as usize
+    } else {
+        0
+    }
+}
+struct CachedSoundGroup {
+    cost: i32,
+    kind: ChannelKind,
+    rows: Vec<(char, u16)>,
+    single_syl: bool,
+    tail_tokens: Vec<u16>,
+    tail_first_pos: Vec<u16>,
+}
+struct CachedSpell {
+    exact_syls: Vec<u16>,
+    groups: Vec<CachedSoundGroup>,
+}
 pub struct CandidateEngine<'a, B> {
     lex: std::sync::Arc<Lexicon<'a>>,
     brain: std::sync::Arc<B>,
     opt: Settings,
     limits: Vec<Threshold>,
+    spell_cache: std::sync::Arc<HashMap<String, CachedSpell>>,
     cache: RefCell<Option<Cached>>,
+    encode_cache: RefCell<EncodeCache>,
+    lm_scores: RefCell<LmStampCache>,
     tickets: RefCell<Tickets>,
     #[cfg(test)]
     pub(super) scalar_check: std::cell::Cell<bool>,
@@ -218,13 +353,83 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             cs.dedup();
         }
         lex.index_initials();
+        // Pre-sort multi-syllable pinyin keys (e.g. a..z, zh, ch, sh) once so
+        // graph() never rebuilds or re-sorts 2,500-char abbreviation lists per key.
+        let mut spell_cache = HashMap::new();
+        for (key, sounds) in &lex.spell {
+            if sounds.len() <= 1 {
+                continue;
+            }
+            let mut sorted_sounds = sounds.clone();
+            sorted_sounds.sort_by_key(|a| (a.cost, a.syl));
+            let mut exact_syls = Vec::new();
+            let mut map: HashMap<i32, Vec<(char, Sound)>> = HashMap::new();
+            for a in sorted_sounds {
+                if a.cost == 0 {
+                    exact_syls.push(a.syl);
+                }
+                for &c in lex.chars.get(&a.syl).into_iter().flatten() {
+                    map.entry(a.cost).or_default().push((c, a));
+                }
+            }
+            let mut groups: Vec<_> = map.into_iter().collect();
+            groups.sort_by_key(|r| r.0);
+            let mut cached_groups = Vec::with_capacity(groups.len());
+            for (cost, mut rows) in groups {
+                let single_syl = rows.len() == lex.chars[&rows[0].1.syl].len();
+                if !single_syl {
+                    rows.sort_by_key(|&(c, a)| {
+                        (Reverse(brain.stat().score(0, token(c))), c, a.syl)
+                    });
+                }
+                let kind = rows[0].1.kind;
+                let mut tail_tokens = Vec::new();
+                let mut tail_first_pos = Vec::new();
+                if rows.len() > 16 {
+                    tail_tokens.reserve(rows.len() - 8);
+                    for &(c, _) in &rows[8..] {
+                        tail_tokens.push(token(c));
+                    }
+                    if !single_syl {
+                        let mut first = HashMap::with_capacity(rows.len());
+                        for (idx, &(c, _)) in rows.iter().enumerate() {
+                            first.entry(token(c)).or_insert(idx);
+                        }
+                        tail_first_pos.reserve(rows.len() - 8);
+                        for &t in &tail_tokens {
+                            tail_first_pos.push(first[&t] as u16);
+                        }
+                    }
+                }
+                let compact_rows: Vec<(char, u16)> =
+                    rows.into_iter().map(|(c, a)| (c, a.syl)).collect();
+                cached_groups.push(CachedSoundGroup {
+                    cost,
+                    kind,
+                    rows: compact_rows,
+                    single_syl,
+                    tail_tokens,
+                    tail_first_pos,
+                });
+            }
+            spell_cache.insert(
+                key.clone(),
+                CachedSpell {
+                    exact_syls,
+                    groups: cached_groups,
+                },
+            );
+        }
         let limits = brain.stat().calibration.thresholds();
         Self {
             lex: lex.into(),
             brain: brain.into(),
             opt,
             limits,
+            spell_cache: spell_cache.into(),
             cache: Default::default(),
+            encode_cache: RefCell::new(EncodeCache(Vec::new())),
+            lm_scores: Default::default(),
             tickets: Default::default(),
             #[cfg(test)]
             scalar_check: Default::default(),
@@ -242,7 +447,10 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             brain: self.brain.clone(),
             opt: self.opt.clone(),
             limits: self.brain.stat().calibration.thresholds(),
+            spell_cache: self.spell_cache.clone(),
             cache: Default::default(),
+            encode_cache: RefCell::new(EncodeCache(Vec::new())),
+            lm_scores: Default::default(),
             tickets: Default::default(),
             #[cfg(test)]
             scalar_check: Default::default(),
@@ -252,6 +460,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
     }
     pub fn clear(&self) {
         self.cache.replace(None);
+        self.encode_cache.borrow_mut().0.clear();
         let mut t = self.tickets.borrow_mut();
         t.map.clear();
         t.key = None;
@@ -287,9 +496,22 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         exhaustive: bool,
         sealed: usize,
     ) -> Vec<Vec<ArcEdge>> {
+        self.graph_inner(q, p, raw, exhaustive, sealed, None)
+    }
+    fn graph_inner(
+        &self,
+        q: &Query,
+        p: &Prepared,
+        raw: &str,
+        exhaustive: bool,
+        sealed: usize,
+        mut abbr_cache: Option<(&mut Vec<Vec<ArcEdge>>, usize)>,
+    ) -> Vec<Vec<ArcEdge>> {
         let n = raw.len();
         let mut g = vec![vec![]; n + 1];
         let mut exact = vec![vec![]; n + 1];
+        let mut prop_scores = Vec::new();
+        let mut prop_order = Vec::new();
         let mut options = Settings {
             edits: self.opt.edits,
             resync: self.opt.resync,
@@ -304,10 +526,226 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             if raw.as_bytes()[i] == b'\'' {
                 continue;
             }
+            let direct_spell = q.scheme.0 == 0 && !options.edits && !options.fuzzy.contains(&true);
             for j in i + 1..=n.min(i + 8) {
                 let s = &raw[i..j];
                 if !s.bytes().all(|b| b.is_ascii_lowercase() || b == b';') {
                     break;
+                }
+                if self.fast_paths() && direct_spell && !(j == n && s.len() > 1) {
+                    if let Some(cached) = self.spell_cache.get(s) {
+                        for &syl in &cached.exact_syls {
+                            exact[i].push((j, syl));
+                        }
+                        if j <= sealed {
+                            for cg in &cached.groups {
+                                if !g[j]
+                                    .iter()
+                                    .any(|e: &ArcEdge| e.start == i && e.cost == cg.cost)
+                                    && let Some(&(c, syl)) = cg.rows.first()
+                                {
+                                    g[j].push(ArcEdge {
+                                        start: i,
+                                        end: j,
+                                        text: EdgeText::from_char(c),
+                                        ids: EdgeIds::one(syl),
+                                        prior: None,
+                                        cost: cg.cost,
+                                        kind: cg.kind,
+                                        source: 1,
+                                        pin: None,
+                                    });
+                                }
+                            }
+                            continue;
+                        }
+                        for cg in &cached.groups {
+                            if !self.brain.statistical_only()
+                                && cg.rows.len() > 16
+                                && !exhaustive
+                                && self.brain.has_neural_fast_path()
+                            {
+                                for &(c, syl) in &cg.rows[..8] {
+                                    g[j].push(ArcEdge {
+                                        start: i,
+                                        end: j,
+                                        text: EdgeText::from_char(c),
+                                        ids: EdgeIds::one(syl),
+                                        prior: None,
+                                        cost: cg.cost,
+                                        kind: cg.kind,
+                                        source: 1,
+                                        pin: None,
+                                    });
+                                }
+                                if self.brain.neural_propose_scores(
+                                    p,
+                                    j,
+                                    &cg.tail_tokens,
+                                    &mut prop_scores,
+                                ) {
+                                    prop_order.clear();
+                                    prop_order.extend(0..prop_scores.len());
+                                    let take_tail = 504usize.min(prop_order.len());
+                                    if cg.single_syl {
+                                        if take_tail < prop_order.len() {
+                                            prop_order
+                                                .select_nth_unstable_by_key(take_tail, |&k| {
+                                                    (Reverse(prop_scores[k]), k)
+                                                });
+                                            prop_order.truncate(take_tail);
+                                        }
+                                        prop_order.sort_unstable_by_key(|&k| {
+                                            (Reverse(prop_scores[k]), k)
+                                        });
+                                    } else {
+                                        if take_tail < prop_order.len() {
+                                            prop_order.select_nth_unstable_by_key(
+                                                take_tail,
+                                                |&k| {
+                                                    (
+                                                        Reverse(prop_scores[k]),
+                                                        cg.tail_first_pos[k],
+                                                        k,
+                                                    )
+                                                },
+                                            );
+                                            prop_order.truncate(take_tail);
+                                        }
+                                        prop_order.sort_unstable_by_key(|&k| {
+                                            (Reverse(prop_scores[k]), cg.tail_first_pos[k], k)
+                                        });
+                                    }
+                                    for &k in &prop_order {
+                                        let (c, syl) = cg.rows[8 + k];
+                                        g[j].push(ArcEdge {
+                                            start: i,
+                                            end: j,
+                                            text: EdgeText::from_char(c),
+                                            ids: EdgeIds::one(syl),
+                                            prior: None,
+                                            cost: cg.cost,
+                                            kind: cg.kind,
+                                            source: 1,
+                                            pin: None,
+                                        });
+                                    }
+                                    continue;
+                                }
+                            }
+                            for &(c, syl) in
+                                cg.rows
+                                    .iter()
+                                    .take(if exhaustive { usize::MAX } else { 512 })
+                            {
+                                g[j].push(ArcEdge {
+                                    start: i,
+                                    end: j,
+                                    text: EdgeText::from_char(c),
+                                    ids: EdgeIds::one(syl),
+                                    prior: None,
+                                    cost: cg.cost,
+                                    kind: cg.kind,
+                                    source: 1,
+                                    pin: None,
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                    let Some(sounds) = self.lex.spell.get(s) else {
+                        continue;
+                    };
+                    if sounds.len() == 1 {
+                        let a = sounds[0];
+                        if a.cost == 0 {
+                            exact[i].push((j, a.syl));
+                        }
+                        let Some(chars) = self.lex.chars.get(&a.syl) else {
+                            continue;
+                        };
+                        if j <= sealed {
+                            if !g[j]
+                                .iter()
+                                .any(|e: &ArcEdge| e.start == i && e.cost == a.cost)
+                                && let Some(&c) = chars.first()
+                            {
+                                g[j].push(ArcEdge {
+                                    start: i,
+                                    end: j,
+                                    text: EdgeText::from_char(c),
+                                    ids: EdgeIds::one(a.syl),
+                                    prior: None,
+                                    cost: a.cost,
+                                    kind: a.kind,
+                                    source: 1,
+                                    pin: None,
+                                });
+                            }
+                            continue;
+                        }
+                        if !self.brain.statistical_only()
+                            && chars.len() > 16
+                            && !exhaustive
+                            && self.brain.has_neural_fast_path()
+                        {
+                            for &c in &chars[..8] {
+                                g[j].push(ArcEdge {
+                                    start: i,
+                                    end: j,
+                                    text: EdgeText::from_char(c),
+                                    ids: EdgeIds::one(a.syl),
+                                    prior: None,
+                                    cost: a.cost,
+                                    kind: a.kind,
+                                    source: 1,
+                                    pin: None,
+                                });
+                            }
+                            let tokens: Vec<u16> = chars[8..].iter().map(|&c| token(c)).collect();
+                            let mut scores = Vec::with_capacity(tokens.len());
+                            if self.brain.neural_propose_scores(p, j, &tokens, &mut scores) {
+                                let mut order: Vec<usize> = (0..scores.len()).collect();
+                                let take_tail = 504usize.min(order.len());
+                                if take_tail < order.len() {
+                                    order.select_nth_unstable_by_key(take_tail, |&k| {
+                                        (Reverse(scores[k]), k)
+                                    });
+                                    order.truncate(take_tail);
+                                }
+                                order.sort_unstable_by_key(|&k| (Reverse(scores[k]), k));
+                                for k in order {
+                                    let c = chars[8 + k];
+                                    g[j].push(ArcEdge {
+                                        start: i,
+                                        end: j,
+                                        text: EdgeText::from_char(c),
+                                        ids: EdgeIds::one(a.syl),
+                                        prior: None,
+                                        cost: a.cost,
+                                        kind: a.kind,
+                                        source: 1,
+                                        pin: None,
+                                    });
+                                }
+                                continue;
+                            }
+                        }
+                        for &c in chars.iter().take(if exhaustive { usize::MAX } else { 512 }) {
+                            g[j].push(ArcEdge {
+                                start: i,
+                                end: j,
+                                text: EdgeText::from_char(c),
+                                ids: EdgeIds::one(a.syl),
+                                prior: None,
+                                cost: a.cost,
+                                kind: a.kind,
+                                source: 1,
+                                pin: None,
+                            });
+                        }
+                        continue;
+                    }
                 }
                 let row = self.lex.sounds(s, q.scheme.0, j == n, &options);
                 let mut groups: HashMap<i32, Vec<_>> = HashMap::new();
@@ -341,32 +779,98 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                         });
                     }
                     if !self.brain.statistical_only() && row.len() > 16 && !exhaustive {
-                        let span = RawRange::new(raw, i, j).unwrap();
-                        let mut proposals: Vec<_> = row
-                            .iter()
-                            .map(|&(c, a)| Edge {
-                                span,
-                                label: Label::Emit(PieceId(token(c) as u64)),
-                                kind: a.kind,
-                                cost,
-                                evidence: evidence(span, q.stamp.scope, Tier::Regular, 1, None),
-                                legal_cuts: vec![span.end()],
-                            })
-                            .collect();
-                        self.brain.propose(p, span, &mut proposals);
-                        let mut order = HashMap::new();
-                        for (idx, e) in proposals.iter().enumerate() {
-                            if let Label::Emit(PieceId(t)) = e.label {
-                                order.entry(t).or_insert(idx);
+                        if self.fast_paths() && self.brain.has_neural_fast_path() {
+                            let single_syl = row.len() == self.lex.chars[&row[0].1.syl].len();
+                            let tokens: Vec<u16> =
+                                row[8..].iter().map(|&(c, _)| token(c)).collect();
+                            if self
+                                .brain
+                                .neural_propose_scores(p, j, &tokens, &mut prop_scores)
+                            {
+                                prop_order.clear();
+                                prop_order.extend(0..prop_scores.len());
+                                let take_tail = 504usize.min(prop_order.len());
+                                if single_syl {
+                                    if take_tail < prop_order.len() {
+                                        prop_order.select_nth_unstable_by_key(take_tail, |&k| {
+                                            (Reverse(prop_scores[k]), k)
+                                        });
+                                        prop_order.truncate(take_tail);
+                                    }
+                                    prop_order
+                                        .sort_unstable_by_key(|&k| (Reverse(prop_scores[k]), k));
+                                } else {
+                                    let mut first_pos = HashMap::with_capacity(row.len());
+                                    for (idx, &(c, _)) in row.iter().enumerate() {
+                                        first_pos.entry(token(c)).or_insert(idx);
+                                    }
+                                    if take_tail < prop_order.len() {
+                                        prop_order.select_nth_unstable_by_key(take_tail, |&k| {
+                                            (Reverse(prop_scores[k]), first_pos[&tokens[k]], k)
+                                        });
+                                        prop_order.truncate(take_tail);
+                                    }
+                                    prop_order.sort_unstable_by_key(|&k| {
+                                        (Reverse(prop_scores[k]), first_pos[&tokens[k]], k)
+                                    });
+                                }
+                                for &(c, a) in &row[..8] {
+                                    g[j].push(ArcEdge {
+                                        start: i,
+                                        end: j,
+                                        text: EdgeText::from_char(c),
+                                        ids: EdgeIds::one(a.syl),
+                                        prior: None,
+                                        cost,
+                                        kind: a.kind,
+                                        source: 1,
+                                        pin: None,
+                                    });
+                                }
+                                for &k in &prop_order {
+                                    let (c, a) = row[8 + k];
+                                    g[j].push(ArcEdge {
+                                        start: i,
+                                        end: j,
+                                        text: EdgeText::from_char(c),
+                                        ids: EdgeIds::one(a.syl),
+                                        prior: None,
+                                        cost,
+                                        kind: a.kind,
+                                        source: 1,
+                                        pin: None,
+                                    });
+                                }
+                                continue;
                             }
+                        } else {
+                            let span = RawRange::new(raw, i, j).unwrap();
+                            let mut proposals: Vec<_> = row
+                                .iter()
+                                .map(|&(c, a)| Edge {
+                                    span,
+                                    label: Label::Emit(PieceId(token(c) as u64)),
+                                    kind: a.kind,
+                                    cost,
+                                    evidence: evidence(span, q.stamp.scope, Tier::Regular, 1, None),
+                                    legal_cuts: vec![span.end()],
+                                })
+                                .collect();
+                            self.brain.propose(p, span, &mut proposals);
+                            let mut order = HashMap::new();
+                            for (idx, e) in proposals.iter().enumerate() {
+                                if let Label::Emit(PieceId(t)) = e.label {
+                                    order.entry(t).or_insert(idx);
+                                }
+                            }
+                            // Retain half the hot list independently of learned priority.
+                            row[8..].sort_by_key(|(c, _)| {
+                                order
+                                    .get(&(token(*c) as u64))
+                                    .copied()
+                                    .unwrap_or(usize::MAX)
+                            });
                         }
-                        // Retain half the hot list independently of learned priority.
-                        row[8..].sort_by_key(|(c, _)| {
-                            order
-                                .get(&(token(*c) as u64))
-                                .copied()
-                                .unwrap_or(usize::MAX)
-                        });
                     }
                     for (c, a) in row
                         .into_iter()
@@ -375,8 +879,8 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                         g[j].push(ArcEdge {
                             start: i,
                             end: j,
-                            text: c.to_string(),
-                            ids: vec![a.syl],
+                            text: EdgeText::from_char(c),
+                            ids: EdgeIds::one(a.syl),
                             prior: None,
                             cost,
                             kind: a.kind,
@@ -417,8 +921,8 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 g[j].push(ArcEdge {
                     start: i,
                     end: j,
-                    text: name.into(),
-                    ids: vec![],
+                    text: EdgeText::from_str(name),
+                    ids: EdgeIds::empty(),
                     prior: None,
                     cost: if full { 0 } else { 1300 },
                     kind: if full {
@@ -451,24 +955,28 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                     if !words.get(first).is_some_and(|r| r.0.starts_with(&k)) {
                         continue;
                     }
-                    let mut budgets = [0; 2];
-                    for (_, w, src, prior) in words[first..].iter().take_while(|r| r.0 == packed) {
-                        let budget = &mut budgets[(*src == 2) as usize];
-                        if !exhaustive && *budget >= 64 {
-                            continue;
+                    if j > sealed {
+                        let mut budgets = [0; 2];
+                        for (_, w, src, prior) in
+                            words[first..].iter().take_while(|r| r.0 == packed)
+                        {
+                            let budget = &mut budgets[(*src == 2) as usize];
+                            if !exhaustive && *budget >= 64 {
+                                continue;
+                            }
+                            *budget += 1;
+                            g[j].push(ArcEdge {
+                                start: i,
+                                end: j,
+                                text: EdgeText::from_str(self.lex.surface(*w)),
+                                ids: EdgeIds::from_slice(&k),
+                                prior: (*src != 2).then_some(*prior),
+                                cost: 0,
+                                kind: ChannelKind::Exact,
+                                source: if *src == 2 { 5 } else { 2 },
+                                pin: None,
+                            })
                         }
-                        *budget += 1;
-                        g[j].push(ArcEdge {
-                            start: i,
-                            end: j,
-                            text: self.lex.surface(*w).to_string(),
-                            ids: k.clone(),
-                            prior: (*src != 2).then_some(*prior),
-                            cost: 0,
-                            kind: ChannelKind::Exact,
-                            source: if *src == 2 { 5 } else { 2 },
-                            pin: None,
-                        })
                     }
                     let next = j + raw[j..].bytes().take_while(|&b| b == b'\'').count();
                     if next < n && k.len() < 8 {
@@ -481,7 +989,20 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         // enumerate the Cartesian product of possible syllables. Charge the
         // same channel cost as the corresponding character-by-character walk.
         if q.scheme.0 == 0 && self.lex.base.is_some() {
+            if let Some((ref mut cache, _)) = abbr_cache
+                && cache.len() <= n
+            {
+                cache.resize_with(n + 1, Vec::new);
+            }
             for j in sealed + 1..=n {
+                if let Some((ref cache, valid_up_to)) = abbr_cache
+                    && !exhaustive
+                    && j <= valid_up_to
+                {
+                    g[j].extend(cache[j].iter().cloned());
+                    continue;
+                }
+                let start_len = g[j].len();
                 for len in 2..=j.min(8) {
                     let start = j - len;
                     let letters = &raw.as_bytes()[start..j];
@@ -493,8 +1014,8 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                         g[j].push(ArcEdge {
                             start,
                             end: j,
-                            text: self.lex.surface(*w).into(),
-                            ids: key[..len].to_vec(),
+                            text: EdgeText::from_str(self.lex.surface(*w)),
+                            ids: EdgeIds::from_slice(&key[..len]),
                             prior: Some(*prior),
                             cost,
                             kind: ChannelKind::Abbreviation,
@@ -502,6 +1023,12 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                             pin: None,
                         });
                     }
+                }
+                if let Some((ref mut cache, _)) = abbr_cache
+                    && !exhaustive
+                {
+                    cache[j].clear();
+                    cache[j].extend_from_slice(&g[j][start_len..]);
                 }
             }
         }
@@ -534,8 +1061,8 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                                     g[j].push(ArcEdge {
                                         start: i,
                                         end: j,
-                                        text: self.lex.surface(*w).to_string(),
-                                        ids: k.clone(),
+                                        text: EdgeText::from_str(self.lex.surface(*w)),
+                                        ids: EdgeIds::from_slice(&k),
                                         prior: None,
                                         cost: 1900,
                                         kind: ChannelKind::Correction,
@@ -557,8 +1084,8 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 g[j].push(ArcEdge {
                     start: 0,
                     end: j,
-                    text: b.text.clone(),
-                    ids: vec![],
+                    text: EdgeText::from_str(&b.text),
+                    ids: EdgeIds::empty(),
                     prior: None,
                     cost: 0,
                     kind: ChannelKind::Exact,
@@ -714,6 +1241,59 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         }
         a
     }
+    /// Materialize a surviving Han edge whose score and hint are already computed.
+    fn fast_extend(
+        &self,
+        q: &Query,
+        parent: &Path,
+        e: &ArcEdge,
+        score: i64,
+        hint: i32,
+    ) -> Option<Path> {
+        let mut path = parent.clone();
+        if let Some(prev) = path.ev.last_mut() {
+            prev.raw = RawRange::new(q.raw, prev.raw.start().byte(), e.start)?;
+        }
+        path.approx |= e.cost > 0;
+        let span = e.span(q.raw);
+        let mut ev = evidence(
+            span,
+            q.stamp.scope,
+            Tier::Regular,
+            e.source,
+            (!e.ids.is_empty()).then(|| {
+                ReadingSeqId(
+                    e.ids
+                        .iter()
+                        .fold(0u64, |h, &s| h.wrapping_mul(521) + s as u64),
+                )
+            }),
+        );
+        ev.typed = KeySeqId(id(span.slice(q.raw)?));
+        path.alias |= e.source == 5;
+        let mut h = path.h.0;
+        for (i, c) in e.text.chars().enumerate() {
+            if let (Some(base), Some(&t)) = (&self.lex.base, e.ids.get(i)) {
+                path.alias |= base.advance(&mut path.conflict, c, t);
+            } else {
+                path.conflict = Default::default();
+            }
+            h = (h << 16) | token(c) as u64;
+        }
+        path.h = StateRef(h);
+        path.hint = hint;
+        path.g = score;
+        if path.alias {
+            ev.tier = Tier::AuditedAlias;
+        }
+        ev.may_auto_commit = !path.alias && !path.approx && e.source <= 2;
+        path.pin = e.pin;
+        path.source = if path.ev.is_empty() { e.source } else { 0 };
+        path.han_len = parent.han_len.map(|v| v + e.ids.len());
+        path.text.push_str(&e.text);
+        path.ev.push(ev);
+        Some(path)
+    }
     // Return None for unsupported edges or a possible work-limit overflow.
     // The caller then uses the ordinary edge-major path with separate budgets.
     // Score before allocating strings or copying evidence. The final tie breakers
@@ -728,27 +1308,129 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
     ) -> Option<Column> {
         let terminal = mode != Ends::All;
         let lm = self.brain.stat().lm.as_ref()?;
-        if !self.brain.statistical_only()
-            || !self.opt.codes.is_empty()
-            || edges.iter().any(|e| {
-                !matches!(e.source, 1 | 2 | 5)
-                    || e.kind == ChannelKind::Correction
-                    || e.text.chars().count() != e.ids.len()
-                    || !e.text.chars().all(plain_han)
-            })
-        {
+        let stat_only = self.brain.statistical_only();
+        let neural_fast = !stat_only && self.brain.has_neural_fast_path();
+        if (!stat_only && !neural_fast) || !self.opt.codes.is_empty() {
             return None;
         }
-        let mut groups: Vec<Vec<_>> = vec![vec![]; cols.len()];
-        let mut counts = HashMap::new();
+        if edges.is_empty() {
+            return Some(vec![]);
+        }
+        for e in edges {
+            if !matches!(e.source, 1 | 2 | 5) || e.kind == ChannelKind::Correction {
+                return None;
+            }
+            let mut cnt = 0usize;
+            for c in e.text.chars() {
+                if !plain_han(c) {
+                    return None;
+                }
+                cnt += 1;
+            }
+            if cnt != e.ids.len() {
+                return None;
+            }
+        }
+        let mut edge_bonus = Vec::new();
+        if neural_fast {
+            let specs: Vec<_> = edges
+                .iter()
+                .map(|e| (e.cost, e.kind, e.text.as_str()))
+                .collect();
+            if !self
+                .brain
+                .neural_score_edges(p, edges[0].end, &specs, &mut edge_bonus)
+            {
+                return None;
+            }
+        }
+        #[derive(Clone, Copy)]
+        struct FastEdge {
+            idx: usize,
+            one_char: bool,
+            first_tok: u16,
+            first_char: char,
+            first_syl: u16,
+            unigram: i32,
+            delta: i64,
+            hint: i32,
+            parent_limit: usize,
+            len: usize,
+            cost_pos: bool,
+            has_prior: bool,
+            is_alias_src: bool,
+            source: u64,
+        }
+        #[derive(Default)]
+        struct StartGroup {
+            uncond: Vec<FastEdge>,
+            cond_toks: Vec<u16>,
+            cond_edges: Vec<FastEdge>,
+            max_limit: usize,
+        }
+        let mut min_start = usize::MAX;
+        let mut max_start = 0usize;
+        for e in edges {
+            min_start = min_start.min(e.start);
+            max_start = max_start.max(e.start);
+        }
+        let mut groups: Vec<StartGroup> = (min_start..=max_start)
+            .map(|_| StartGroup::default())
+            .collect();
+        // Count source==1 edges per (start, cost) in a tiny stack array (zero HashMap!).
+        let mut s1_counts: [(usize, i32, u16); 32] = [(0, 0, 0); 32];
+        let mut s1_len = 0usize;
         for (i, e) in edges.iter().enumerate() {
-            let count = counts.entry((e.start, e.cost, e.source)).or_insert(0);
-            *count += 1;
-            groups[e.start].push((
-                i,
-                e.source == 1 && *count > 16,
-                token(e.text.chars().next()?),
-            ));
+            let conditional = if e.source == 1 {
+                let mut found = None;
+                for slot in &mut s1_counts[..s1_len] {
+                    if slot.0 == e.start && slot.1 == e.cost {
+                        slot.2 = slot.2.saturating_add(1);
+                        found = Some(slot.2);
+                        break;
+                    }
+                }
+                let cnt = if let Some(c) = found {
+                    c
+                } else if s1_len < s1_counts.len() {
+                    s1_counts[s1_len] = (e.start, e.cost, 1);
+                    s1_len += 1;
+                    1
+                } else {
+                    17
+                };
+                cnt > 16
+            } else {
+                false
+            };
+            let first_char = e.text.chars().next()?;
+            let first_tok = token(first_char);
+            let (learned, hint) = if neural_fast { edge_bonus[i] } else { (0, 0) };
+            let pl = e.parent_limit();
+            let fe = FastEdge {
+                idx: i,
+                one_char: e.ids.len() == 1,
+                first_tok,
+                first_char,
+                first_syl: e.ids[0],
+                unigram: lm.score(0, first_tok),
+                delta: learned - i64::from(e.cost),
+                hint,
+                parent_limit: pl,
+                len: e.ids.len(),
+                cost_pos: e.cost > 0,
+                has_prior: e.prior.is_some(),
+                is_alias_src: e.source == 5,
+                source: e.source,
+            };
+            let g = &mut groups[e.start - min_start];
+            g.max_limit = g.max_limit.max(pl);
+            if conditional {
+                g.cond_toks.push(first_tok);
+                g.cond_edges.push(fe);
+            } else {
+                g.uncond.push(fe);
+            }
         }
         // When long approximate writes have no support, only score those
         // that could duplicate an exact write. Hash the concatenation, not
@@ -758,8 +1440,12 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             text.bytes()
                 .fold(seed, |h, b| h.wrapping_mul(131).wrapping_add(b as u16))
         }
-        let exact_only =
-            mode == Ends::Calibrated && !self.limits.iter().any(|t| t.bucket.0 & 8 != 0);
+        let complete_supported =
+            !terminal || mode == Ends::Margin || self.limits.iter().any(|t| t.bucket.0 & 4 == 0);
+        let short_only = mode == Ends::Short || (terminal && !complete_supported);
+        let exact_only = !short_only
+            && mode == Ends::Calibrated
+            && !self.limits.iter().any(|t| t.bucket.0 & 8 != 0);
         let mut possible = vec![false; if exact_only { 65536 } else { 0 }];
         if exact_only {
             for e in edges.iter().filter(|e| e.cost <= 0) {
@@ -773,21 +1459,53 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         // equality. No per-terminal string or evidence allocation.
         let mut texts = String::new();
         let mut ends = vec![];
+        let mut neural_ends = vec![];
         let mut work = 0;
         let bounded = edges.iter().map(|e| cols[e.start].len()).sum::<usize>()
             <= self.brain.contract().limits.edges as usize;
-        // Stamp each token with its parent to avoid clearing the table per history.
-        let mut scores = vec![(0u32, 0i32); 65536];
-        let mut generation = 0;
+        // Two-level stamp cache: bigram (order 0) is shared across all parents
+        // ending in the same token c0; higher orders (1..=3) are tiny per history.
+        let mut lm_cache = self.lm_scores.borrow_mut();
+        if lm_cache.bi_stamps.is_empty() {
+            lm_cache.bi_stamps.resize(LM_SLOTS, 0u16);
+            lm_cache.bi_vals.resize(LM_SLOTS, 0i16);
+            lm_cache.hi_stamps.resize(LM_SLOTS, 0u16);
+            lm_cache.hi_vals.resize(LM_SLOTS, 0i32);
+        }
+        let LmStampCache {
+            bi_stamps,
+            bi_vals,
+            bi_epoch,
+            hi_stamps,
+            hi_vals,
+            hi_epoch,
+        } = &mut *lm_cache;
         let limits = self.brain.contract().limits;
-        for (start, group) in groups.iter().enumerate().filter(|(_, g)| !g.is_empty()) {
-            let limit = group
-                .iter()
-                .map(|&(i, _, _)| edges[i].parent_limit())
-                .max()?;
-            for (j, parent) in cols[start].iter().take(limit).enumerate() {
+        let neural_needs_all_ends =
+            neural_fast && terminal && !self.brain.stat().calibration.margin();
+        let mut parent_order: Vec<usize> = Vec::new();
+        for (offset, group) in groups
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| !g.uncond.is_empty() || !g.cond_toks.is_empty())
+        {
+            let start = min_start + offset;
+            let limit = group.max_limit.min(cols[start].len());
+            parent_order.clear();
+            parent_order.extend(0..limit);
+            // Group by last token c0 first (shares 90% of LM arcs!), then full history.
+            parent_order.sort_unstable_by_key(|&j| {
+                let h = cols[start][j].h.0;
+                (h as u16, h)
+            });
+            let small_direct = group.cond_toks.is_empty() && group.uncond.len() <= 24;
+            let mut last_bi: Option<(u16, u16, i32)> = None;
+            let mut last_hi: Option<(u64, u16, i32, bool)> = None;
+            let mut last_rows: Option<(u64, [(u32, i16); 4])> = None;
+            for &j in &parent_order {
+                let parent = &cols[start][j];
                 let n = parent.han_len?;
-                if bounded && mode == Ends::Short && n >= 2 {
+                if bounded && short_only && n >= 2 {
                     continue;
                 }
                 let seed = if exact_only {
@@ -795,100 +1513,261 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 } else {
                     0
                 };
-                generation += 1;
-                let back =
-                    lm.conditional_scores(parent.h.0, |t, v| scores[t as usize] = (generation, v));
-                for &(i, conditional, t) in group {
-                    let (stamp, value) = scores[t as usize];
-                    if conditional && stamp != generation {
-                        continue;
-                    }
-                    let e = &edges[i];
-                    if j >= e.parent_limit() {
-                        continue;
-                    }
-                    work += 1;
-                    if work > limits.edges {
-                        return None;
-                    }
-                    if mode == Ends::Short && n + e.ids.len() > 2 {
-                        continue;
-                    }
-                    if exact_only
-                        && (parent.approx || e.cost > 0)
-                        && n + e.ids.len() > 2
-                        && !possible[fingerprint(seed, &e.text) as usize]
-                    {
-                        continue;
-                    }
-                    let local = if stamp == generation {
-                        value
-                    } else {
-                        lm.score(0, t) + back
-                    };
-                    let mut local = i64::from(brain_stat::StatBrain::scalar_score(t, local));
-                    let mut history = parent.h.0;
-                    let mut conflict = parent.conflict.clone();
-                    let mut alias = parent.alias || e.source == 5;
-                    for (pos, c) in e.text.chars().enumerate() {
-                        if let Some(base) = &self.lex.base {
-                            alias |= base.advance(&mut conflict, c, e.ids[pos]);
+                let parent_may_conflict = self
+                    .lex
+                    .base
+                    .as_ref()
+                    .is_some_and(|b| b.may_conflict(&parent.conflict));
+
+                macro_rules! eval_edge {
+                    ($fe:expr, $raw_local:expr) => {{
+                        let fe = $fe;
+                        if j >= fe.parent_limit {
+                            continue;
                         }
-                        let tok = token(c);
-                        if pos > 0 {
-                            local += self.brain.stat().score(history, tok) as i64;
+                        work += 1;
+                        if work > limits.edges {
+                            return None;
                         }
-                        history = (history << 16) | tok as u64;
-                    }
-                    let score = parent.g + local + e.lexical_gain(local) - i64::from(e.cost);
-                    if terminal {
-                        let first = parent.ev.first().map_or(e.source, |ev| ev.source.0);
-                        let width = n + e.ids.len();
-                        let approx = parent.approx || e.cost > 0;
-                        let pass = width <= 2
-                            || mode != Ends::Margin && {
-                                let id = bucket(
-                                    q,
-                                    width,
-                                    if n == 0 { e.source } else { 0 },
-                                    true,
-                                    approx,
-                                    parent.edited,
-                                    alias,
-                                    parent.english,
-                                    true,
-                                );
-                                self.brain
-                                    .stat()
-                                    .calibration
-                                    .estimate(id)
-                                    .is_some_and(|est| {
-                                        action::admission(est, &self.limits).0 == Route::Pass
-                                    })
-                            };
-                        let offset = texts.len();
-                        texts.push_str(&parent.text);
-                        texts.push_str(&e.text);
-                        ends.push((
-                            (alias, Reverse(score), approx),
-                            offset..texts.len(),
-                            (first, i, j),
-                            pass,
+                        let width = n + fe.len;
+                        if short_only && width > 2 {
+                            continue;
+                        }
+                        let approx = parent.approx || fe.cost_pos;
+                        if exact_only
+                            && approx
+                            && width > 2
+                            && !possible[fingerprint(seed, &edges[fe.idx].text) as usize]
+                        {
+                            continue;
+                        }
+                        let mut local = i64::from(brain_stat::StatBrain::scalar_score(
+                            fe.first_tok,
+                            $raw_local,
                         ));
-                        continue;
+                        if neural_needs_all_ends {
+                            if !fe.one_char {
+                                let e = &edges[fe.idx];
+                                let mut history = (parent.h.0 << 16) | fe.first_tok as u64;
+                                for c in e.text.chars().skip(1) {
+                                    let tok = token(c);
+                                    local += self.brain.stat().score(history, tok) as i64;
+                                    history = (history << 16) | tok as u64;
+                                }
+                            }
+                            let gain = if fe.has_prior {
+                                edges[fe.idx].lexical_gain(local)
+                            } else {
+                                0
+                            };
+                            let score = parent.g + local + gain + fe.delta;
+                            neural_ends.push((fe.idx, j, score, fe.hint));
+                            continue;
+                        }
+                        let alias = if fe.one_char {
+                            parent.alias
+                                || fe.is_alias_src
+                                || (parent_may_conflict
+                                    && self.lex.base.as_ref().is_some_and(|b| {
+                                        let mut c = parent.conflict.clone();
+                                        b.advance(&mut c, fe.first_char, fe.first_syl)
+                                    }))
+                        } else {
+                            let e = &edges[fe.idx];
+                            let mut history = parent.h.0;
+                            let mut conflict = parent.conflict.clone();
+                            let mut alias = parent.alias || fe.is_alias_src;
+                            for (pos, c) in e.text.chars().enumerate() {
+                                if let Some(base) = &self.lex.base {
+                                    alias |= base.advance(&mut conflict, c, e.ids[pos]);
+                                }
+                                let tok = token(c);
+                                if pos > 0 {
+                                    local += self.brain.stat().score(history, tok) as i64;
+                                }
+                                history = (history << 16) | tok as u64;
+                            }
+                            alias
+                        };
+                        let gain = if fe.has_prior {
+                            edges[fe.idx].lexical_gain(local)
+                        } else {
+                            0
+                        };
+                        let score = parent.g + local + gain + fe.delta;
+                        let i = fe.idx;
+                        if terminal {
+                            let e = &edges[i];
+                            let first = parent.ev.first().map_or(fe.source, |ev| ev.source.0);
+                            let pass = width <= 2
+                                || mode != Ends::Margin && {
+                                    let id = bucket(
+                                        q,
+                                        width,
+                                        if n == 0 { fe.source } else { 0 },
+                                        true,
+                                        approx,
+                                        parent.edited,
+                                        alias,
+                                        parent.english,
+                                        true,
+                                    );
+                                    self.brain
+                                        .stat()
+                                        .calibration
+                                        .estimate(id)
+                                        .is_some_and(|est| {
+                                            action::admission(est, &self.limits).0 == Route::Pass
+                                        })
+                                };
+                            let offset = texts.len();
+                            texts.push_str(&parent.text);
+                            texts.push_str(&e.text);
+                            ends.push((
+                                (alias, Reverse(score), approx),
+                                offset..texts.len(),
+                                (first, i, j),
+                                pass,
+                            ));
+                            continue;
+                        }
+                        let source = if n == 0 { fe.source } else { 0 };
+                        ranks.push((
+                            alias,
+                            Reverse(score + i64::from(fe.hint)),
+                            approx,
+                            i,
+                            j,
+                            source,
+                            width.min(3),
+                        ));
+                    }};
+                }
+
+                if small_direct {
+                    let rows = if let Some((h, r)) = last_rows
+                        && h == parent.h.0
+                    {
+                        r
+                    } else {
+                        let r = lm.prepare_rows(parent.h.0);
+                        last_rows = Some((parent.h.0, r));
+                        r
+                    };
+                    for fe in &group.uncond {
+                        let raw_local = lm.score_prepared(&rows, fe.first_tok);
+                        eval_edge!(fe, raw_local);
                     }
-                    let source = if n == 0 { e.source } else { 0 };
-                    ranks.push((
-                        alias,
-                        Reverse(score),
-                        parent.approx || e.cost > 0,
-                        i,
-                        j,
-                        source,
-                        (n + e.ids.len()).min(3),
-                    ));
+                    for (k, &tok) in group.cond_toks.iter().enumerate() {
+                        let (raw_local, hit) = lm.score_prepared_cond(&rows, tok);
+                        if !hit {
+                            continue;
+                        }
+                        let fe = &group.cond_edges[k];
+                        eval_edge!(fe, raw_local);
+                    }
+                    continue;
+                }
+
+                let c0 = parent.h.0 as u16;
+                let (bi_gs, bi_back) = if let Some((prev_c0, gs, bk)) = last_bi
+                    && prev_c0 == c0
+                {
+                    (gs, bk)
+                } else {
+                    *bi_epoch = bi_epoch.wrapping_add(1);
+                    if *bi_epoch == 0 {
+                        bi_stamps.fill(0);
+                        *bi_epoch = 1;
+                    }
+                    let gs = *bi_epoch;
+                    let bk = if parent.h.0 == 0 {
+                        0
+                    } else {
+                        lm.scatter_bigram(c0, |t, v| {
+                            let idx = tok_slot(t);
+                            bi_stamps[idx] = gs;
+                            bi_vals[idx] = v as i16;
+                        })
+                    };
+                    last_bi = Some((c0, gs, bk));
+                    (gs, bk)
+                };
+                let (hi_gs, hi_back, hi_any) = if let Some((prev_h, gs, bk, any)) = last_hi
+                    && prev_h == parent.h.0
+                {
+                    (gs, bk, any)
+                } else {
+                    *hi_epoch = hi_epoch.wrapping_add(1);
+                    if *hi_epoch == 0 {
+                        hi_stamps.fill(0);
+                        *hi_epoch = 1;
+                    }
+                    let gs = *hi_epoch;
+                    let mut any = false;
+                    let bk = lm.scatter_higher_orders(parent.h.0, |t, v| {
+                        let idx = tok_slot(t);
+                        hi_stamps[idx] = gs;
+                        hi_vals[idx] = v;
+                        any = true;
+                    });
+                    last_hi = Some((parent.h.0, gs, bk, any));
+                    (gs, bk, any)
+                };
+                let total_back = hi_back + bi_back;
+                if !hi_any {
+                    for fe in &group.uncond {
+                        let t_idx = tok_slot(fe.first_tok);
+                        let raw_local = if bi_stamps[t_idx] == bi_gs {
+                            i32::from(bi_vals[t_idx]) + hi_back
+                        } else {
+                            fe.unigram + total_back
+                        };
+                        eval_edge!(fe, raw_local);
+                    }
+                    for (k, &tok) in group.cond_toks.iter().enumerate() {
+                        let t_idx = tok_slot(tok);
+                        if bi_stamps[t_idx] != bi_gs {
+                            continue;
+                        }
+                        let fe = &group.cond_edges[k];
+                        eval_edge!(fe, i32::from(bi_vals[t_idx]) + hi_back);
+                    }
+                } else {
+                    for fe in &group.uncond {
+                        let t_idx = tok_slot(fe.first_tok);
+                        let raw_local = if hi_stamps[t_idx] == hi_gs {
+                            hi_vals[t_idx]
+                        } else if bi_stamps[t_idx] == bi_gs {
+                            i32::from(bi_vals[t_idx]) + hi_back
+                        } else {
+                            fe.unigram + total_back
+                        };
+                        eval_edge!(fe, raw_local);
+                    }
+                    for (k, &tok) in group.cond_toks.iter().enumerate() {
+                        let t_idx = tok_slot(tok);
+                        let raw_local = if hi_stamps[t_idx] == hi_gs {
+                            hi_vals[t_idx]
+                        } else if bi_stamps[t_idx] == bi_gs {
+                            i32::from(bi_vals[t_idx]) + hi_back
+                        } else {
+                            continue;
+                        };
+                        let fe = &group.cond_edges[k];
+                        eval_edge!(fe, raw_local);
+                    }
                 }
             }
+        }
+        drop(lm_cache);
+        if neural_fast && terminal && !self.brain.stat().calibration.margin() {
+            let mut kept = Vec::with_capacity(neural_ends.len());
+            for (i, j, score, hint) in neural_ends {
+                let e = &edges[i];
+                kept.push(self.fast_extend(q, &cols[e.start][j], e, score, hint)?);
+            }
+            return Some(kept);
         }
         if terminal {
             // Only complete effects compete here. Prefix reservations use other cuts.
@@ -921,7 +1800,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             let mut counts = [0; 2];
             let mut kept = vec![];
             let mut competitors = 0;
-            for ((alias, _, _), range, (_, i, j), pass) in ends {
+            for ((alias, Reverse(score), _), range, (_, i, j), pass) in ends {
                 // Record a losing gate decision too: a weaker explanation
                 // may not rescue this effect. Keep all duplicates of winners.
                 let take = *seen.entry(&texts[range]).or_insert_with(|| {
@@ -938,36 +1817,67 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                     continue;
                 }
                 let e = &edges[i];
-                kept.push(self.extend(q, p, &cols[e.start][j], e, "")?);
+                let hint = if neural_fast { edge_bonus[i].1 } else { 0 };
+                kept.push(self.fast_extend(q, &cols[e.start][j], e, score, hint)?);
             }
             return Some(kept);
         }
-        // Protection is independent of the ordinary beam. Only sort the
-        // beam and class winners, preserving the full scalar tie order.
+        // Protection is independent of the ordinary beam. Partition regular and
+        // alias queues so both use O(N) select_nth instead of sorting 30k+ rows.
         let beam = limits.states as usize;
-        if ranks.len() > beam && !ranks.iter().any(|r| r.0) {
-            ranks.select_nth_unstable(beam);
-            let mut protected = [None; 48];
-            for &rank in &ranks[beam..] {
-                let key = (rank.2 as usize * 6 + rank.5 as usize) * 4 + rank.6;
-                let best = &mut protected[key];
-                if best.is_none_or(|old| rank < old) {
-                    *best = Some(rank);
+        let shrink =
+            |slice: &mut [(bool, Reverse<i64>, bool, usize, usize, u64, usize)],
+             out: &mut Vec<(bool, Reverse<i64>, bool, usize, usize, u64, usize)>| {
+                if slice.len() > beam {
+                    slice.select_nth_unstable(beam);
+                    let mut protected = [None; 48];
+                    for &rank in &slice[beam..] {
+                        let key = (rank.2 as usize * 6 + rank.5 as usize) * 4 + rank.6;
+                        let best = &mut protected[key];
+                        if best.is_none_or(|old| rank < old) {
+                            *best = Some(rank);
+                        }
+                    }
+                    out.extend_from_slice(&slice[..beam]);
+                    out.extend(protected.into_iter().flatten());
+                } else {
+                    out.extend_from_slice(slice);
+                }
+            };
+        if ranks.len() > beam {
+            let mut mid = 0;
+            for idx in 0..ranks.len() {
+                if !ranks[idx].0 {
+                    ranks.swap(mid, idx);
+                    mid += 1;
                 }
             }
-            ranks.truncate(beam);
-            ranks.extend(protected.into_iter().flatten());
+            let (reg, ali) = ranks.split_at_mut(mid);
+            let mut compact = Vec::with_capacity(2 * (beam + 48));
+            shrink(reg, &mut compact);
+            shrink(ali, &mut compact);
+            ranks = compact;
         }
         ranks.sort_unstable();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = [false; 96];
         let mut counts = [0; 2];
         let mut kept = vec![];
-        for (alias, _, approx, i, j, source, width) in ranks {
+        for (alias, Reverse(rank_score), approx, i, j, source, width) in ranks {
             let n = &mut counts[alias as usize];
-            if seen.insert((alias, approx, source, width)) || *n < limits.states {
+            let key = ((alias as usize * 2 + approx as usize) * 6 + source as usize) * 4 + width;
+            let first = !seen[key];
+            seen[key] = true;
+            if first || *n < limits.states {
                 *n += 1;
                 let e = &edges[i];
-                kept.push(self.extend(q, p, &cols[e.start][j], e, "")?);
+                let hint = if neural_fast { edge_bonus[i].1 } else { 0 };
+                kept.push(self.fast_extend(
+                    q,
+                    &cols[e.start][j],
+                    e,
+                    rank_score - i64::from(hint),
+                    hint,
+                )?);
             }
         }
         Some(kept)
@@ -1069,6 +1979,8 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             sub.stamp.raw = raw.into();
             sub.stamp.cursor = sub.cursor.byte();
             self.brain.prepare(&sub, &mut EncodeCache(vec![]))
+        } else if reuse && self.fast_paths() {
+            self.brain.prepare(q, &mut self.encode_cache.borrow_mut())
         } else {
             self.brain.prepare(q, &mut EncodeCache(vec![]))
         };
@@ -1079,19 +1991,41 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             h: initial(&p),
             ..Default::default()
         }]];
+        let mut abbr = Vec::new();
+        let mut abbr_valid = 0usize;
         if reuse
             && let Some(old) = self.cache.take()
             && old.key == key
         {
+            let common = old
+                .raw
+                .bytes()
+                .zip(raw.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
             let safe = reusable(&old.raw, raw, self.brain.contract().dependency)
                 .min(old.raw.len().saturating_sub(1))
                 .min(n.saturating_sub(1));
             cols = old.cols;
             cols.truncate(safe + 1);
+            abbr = old.abbr;
+            abbr_valid = common.min(abbr.len().saturating_sub(1));
+            abbr.truncate(abbr_valid + 1);
             #[cfg(test)]
             self.reused.set(self.reused.get() + safe);
         }
-        let g = self.graph(q, &p, raw, reference, cols.len() - 1);
+        let g = if reuse && !reference {
+            self.graph_inner(
+                q,
+                &p,
+                raw,
+                reference,
+                cols.len() - 1,
+                Some((&mut abbr, abbr_valid)),
+            )
+        } else {
+            self.graph(q, &p, raw, reference, cols.len() - 1)
+        };
         let mut continuation = vec![false; n + 1];
         continuation[n] = true;
         // Compare a prefix to a complete write by charging for the remaining
@@ -1231,6 +2165,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 key,
                 raw: raw.to_string(),
                 cols,
+                abbr,
             }));
         }
         actions
@@ -1331,8 +2266,8 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 let edge = ArcEdge {
                     start: 0,
                     end,
-                    text,
-                    ids,
+                    text: EdgeText::from_string(text),
+                    ids: EdgeIds::from_vec(ids),
                     prior: None,
                     cost: 0,
                     kind: ChannelKind::Exact,
@@ -1496,7 +2431,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 } else {
                     Ends::Short
                 }
-            } else if self.brain.statistical_only()
+            } else if (self.brain.statistical_only() || self.brain.has_neural_fast_path())
                 && raw == q.raw
                 && snapshot.is_none_or(|(snap, _)| snap.exact_keys(raw).is_empty())
             {
@@ -1513,7 +2448,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         if let Some((snap, now)) = snapshot {
             self.personal(q, snap, now, &mut actions)
         }
-        if self.brain.statistical_only() && self.brain.stat().calibration.margin() {
+        if self.brain.stat().calibration.margin() {
             brain_stat::restrict_margin(q, &mut actions, &self.brain.stat().calibration);
         }
         let mut page = action::project_inner(stamp, actions.drain(..), &self.limits, gate);
