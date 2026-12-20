@@ -2,6 +2,7 @@ use super::*;
 use brain_stat::*;
 use serde_json::json;
 use solver::CandidateEngine;
+use solver::policy::V1Policy;
 use stage3::{query, usage};
 use std::{fs, time::Instant};
 
@@ -23,7 +24,7 @@ fn replay() {
             let LoadedBrain::Neural(mut net) = brain else {
                 panic!("expected neural generation for fit");
             };
-            net.stat_mut().calibration.params = MARGIN_PROFILE;
+            net.stat_mut().calibration.params = V1Policy::QUALITY_PROFILE;
             net.stat_mut().calibration.validated.clear();
             net.stat_mut().calibration.bounds.clear();
             for i in 0..6144 {
@@ -36,7 +37,7 @@ fn replay() {
         }
         let (lex, mut brain) = paired(&b, &l, [0; 32]).unwrap();
         // Expose bucket IDs through non-admitting estimates for collection only.
-        brain.calibration.params = MARGIN_PROFILE;
+        brain.calibration.params = V1Policy::QUALITY_PROFILE;
         for i in 0..6144 {
             brain.calibration.validated.insert(BucketId(i), [1; 3]);
         }
@@ -82,8 +83,7 @@ fn run<'a, B: Proposer>(lex: channel::Lexicon<'a>, brain: B, mode: &str, data: &
         let open = if mode == "fit" {
             // Only the highest-scoring complete effect can receive a label.
             // Retain its distinct competitor and all winning explanations.
-            let mut actions = e.search(&q, raw, "", false, false, solver::Ends::Margin);
-            restrict_margin(&q, &mut actions, &e.stat_calibration());
+            let actions = e.search(&q, raw, "", false, false, solver::Ends::Margin);
             action::project_inner(q.stamp.clone(), actions, &[], false)
         } else {
             e.offline(&q, false, false)

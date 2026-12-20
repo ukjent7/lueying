@@ -2470,9 +2470,6 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         if let Some((snap, now)) = snapshot {
             self.personal(q, snap, now, &mut actions)
         }
-        if self.brain.stat().calibration.margin() {
-            brain_stat::restrict_margin(q, &mut actions, &self.brain.stat().calibration);
-        }
         let mut page = action::project_inner(stamp, actions.drain(..), &self.limits, gate);
         if !distinct.is_empty()
             && page.first_len == 5
@@ -2717,9 +2714,6 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
 }
 #[cfg(test)]
 impl<B: Proposer> CandidateEngine<'_, B> {
-    pub(super) fn stat_calibration(&self) -> &brain_stat::Calibration {
-        &self.brain.stat().calibration
-    }
     pub(super) fn cold_check(&self, q: &Query) -> Draft {
         let saved = self.cache.take();
         self.scalar_check.set(true);

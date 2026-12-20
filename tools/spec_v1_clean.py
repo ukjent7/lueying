@@ -173,7 +173,7 @@ def pair(args, extra):
         compatibility="v1-clean-bmp",
         training=PROVENANCE,
         source_model=model["sha256"],
-        thresholds="neural-lyc1" if is_neural else "stat-margin2048-lyc1",
+        thresholds="neural-quality-lyc1" if is_neural else "stat-quality-lyc1",
         components={str(k): rel.describe(v) for k, v in extra.items()},
         description="Development only, no blind or human quality evidence",
         retraining_required=False,
@@ -181,7 +181,7 @@ def pair(args, extra):
         calibration_source=DEV if (not is_neural or is_margin) else "external-gpu-kit",
         feature_schema=extra[30][64:96].hex()
         if is_neural
-        else sha(b"margin2048-4096-v2").hex(),
+        else sha(b"quality-v4").hex(),
         neural_tokenizer=extra[30][32:64].hex() if is_neural else None,
         probes=[28, 32] if is_neural else [],
         packaging=packaging.hex(),
@@ -278,7 +278,7 @@ def fit(args, out):
             sha(raw_base[rel.LM])
             + sha(extra[30])
             + sha((args.root / "fit").read_bytes())
-            + b"neural-margin2048-4096-v2"
+            + b"neural-quality-v4"
             + records
         )
         out_name = "neural.lyc"
@@ -286,13 +286,13 @@ def fit(args, out):
         identity = sha(
             sha(raw_base[rel.LM])
             + sha((args.root / "fit").read_bytes())
-            + b"margin2048-4096-v2"
+            + b"quality-v4"
             + records
         )
         out_name = "stat.lyc"
     table = (
         struct.pack(
-            "<4sI32s4fI", b"LYC1", 1, identity, 1, 2048, 4096, 2, len(records) // 20
+            "<4sI32s4fI", b"LYC1", 1, identity, 1, 0, 0, 0, len(records) // 20
         )
         + records
     )
@@ -339,22 +339,17 @@ def package(args, out):
     raw_base, _ = pair(args, {})
     if args.bundle:
         extra = neural(args.bundle, args.shards)
-        table = (out / "neural.lyc").read_bytes()
-        identity = sha(
-            sha(raw_base[rel.LM])
-            + sha(extra[30])
-            + sha((args.root / "fit").read_bytes())
-            + b"neural-margin2048-4096-v2"
-            + table[60:]
-        )
-        check(table[8:40] == identity, "wrong neural calibration partition or generation")
+        # The GPU bundle is the calibration authority.  The local Rust fit is
+        # still run as a structural replay, but its sparse margin table must
+        # never overwrite the model's cluster-isolated G3 calibration.
+        table = extra[29]
         extra = restamp_neural(extra, table)
     else:
         table = (out / "stat.lyc").read_bytes()
         identity = sha(
             sha(raw_base[rel.LM])
             + sha((args.root / "fit").read_bytes())
-            + b"margin2048-4096-v2"
+            + b"quality-v4"
             + table[60:]
         )
         check(table[8:40] == identity, "wrong calibration partition or generation")

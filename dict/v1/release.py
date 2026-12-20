@@ -126,7 +126,7 @@ def load(path, public):
             and m["isa"] == "scalar"
             and m["state"] == "last4-le-zero-pad"
             and (
-                m["thresholds"] in ("stat-margin2048-lyc1", "neural-lyc1")
+                m["thresholds"] in ("stat-quality-lyc1", "neural-quality-lyc1")
                 if clean
                 else m["thresholds"] == "uncalibrated"
             ),
@@ -154,7 +154,7 @@ def load(path, public):
             if name == LM and clean:
                 kinds = (
                     {29}
-                    if m["thresholds"] == "stat-margin2048-lyc1"
+                    if m["thresholds"] == "stat-quality-lyc1"
                     else set(range(28, 33))
                 )
                 check(set(sections) == set(range(21, 28)) | kinds, "component set")

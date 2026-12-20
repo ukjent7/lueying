@@ -19,6 +19,8 @@ impl V1Policy {
     pub const SUFFIX_STEP: i64 = 4096;
     pub const SUFFIX_SKIP: i64 = Self::SUFFIX_STEP + Self::ABBREVIATION_COST as i64;
     pub const MARGIN_PROFILE: [f32; 4] = [1., 2048., 4096., 2.];
+    /// Neutral temperature/bias profile for the deployed quality head.
+    pub const QUALITY_PROFILE: [f32; 4] = [1., 0., 0., 0.];
     /// Quality bounds in basis points.
     pub const MIN_GOOD_FLOOR_BP: u16 = 9500;
     pub const MAX_JUNK_CEIL_BP: u16 = 100;

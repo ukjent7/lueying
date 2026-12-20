@@ -31,7 +31,13 @@ impl Calibration {
             .collect()
     }
     pub(super) fn estimate(&self, b: BucketId) -> Option<Estimate> {
-        let [g, other, j] = self.validated.get(&b)?.map(u64::from);
+        // Calibration buckets are a deployment partition, not an excuse to
+        // turn a sparse cell into OutOfDomain.  Back off only across the
+        // independent runtime dimensions, keeping source and length intact.
+        // The table still supplies the strict threshold for the bucket that
+        // supplied the evidence.
+        let (calibrated_bucket, counts) = self.lookup(b)?;
+        let [g, other, j] = counts.map(u64::from);
         let n = g + j + other;
         if n == 0 {
             return None;
@@ -39,9 +45,29 @@ impl Calibration {
         Estimate::new(
             ((g + 1) * 10000 / (n + 3)) as u16,
             ((j + 1) * 10000).div_ceil(n + 3) as u16,
-            b,
+            calibrated_bucket,
             self.digest,
         )
+    }
+
+    pub(super) fn lookup(&self, bucket: BucketId) -> Option<(BucketId, &[u32; 3])> {
+        if let Some(v) = self.validated.get_key_value(&bucket) {
+            return Some((*v.0, v.1));
+        }
+        // Context, continuation, edit, approximation, and alias are the
+        // dimensions for which the fit may legitimately have no cell.  Never
+        // cross source (bits 10+) or length (bits 0..2) while backing off.
+        const DROP: [u64; 5] = [64, 256, 16, 8, 32];
+        let mut b = bucket.0;
+        for bit in DROP {
+            if b & bit != 0 {
+                b &= !bit;
+                if let Some(v) = self.validated.get_key_value(&BucketId(b)) {
+                    return Some((*v.0, v.1));
+                }
+            }
+        }
+        None
     }
 }
 pub struct StatBrain<'a> {

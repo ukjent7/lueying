@@ -128,8 +128,9 @@ bash gpu_kit/colab_kaggle_run.sh \
 
 ## Runtime calibration boundary
 
-GPU 训练负责共享编码、边排序和终点 utility 预训练。部署前必须使用 Rust
-`clean_eval` 的 `quality dev` 回放，在真实候选和同键竞争上生成最终
-`neural.lyc`。该 LYC1 文件才是生产准入依据。不要用 `dev_logits.npz` 或
-合成 `margin` 字段替代真实 Rust 回放，也不要因为某个桶样本不足而放宽
-`good >= 9500 bp` / `junk <= 100 bp`。
+GPU 训练负责共享编码、边排序、终点 utility 和质量校准。`clean_eval fit`
+只做 Rust 候选链路的结构回放，不能再把稀疏的本地 margin 表覆盖 GPU 的
+cluster-isolated G3 `calibration_table.bin`。打包时直接携带并校验 GPU 的
+LYC1 表，运行时仍执行唯一的 `good >= 9500 bp` / `junk <= 100 bp` 准入。
+不要用 `dev_logits.npz` 或合成 `margin` 字段替代校准表，也不要因为某个桶
+样本不足而放宽门禁。

@@ -59,7 +59,7 @@ impl brain_stat::Calibration {
         Ok(c)
     }
     pub(super) fn neural(&self, b: BucketId, logits: &[f32]) -> Option<Estimate> {
-        self.bounds.get(&b)?;
+        let (calibrated_bucket, _) = self.lookup(b)?;
         let z: [f32; 3] = std::array::from_fn(|i| logits[i] / self.params[0] + self.params[i + 1]);
         let max = z.into_iter().reduce(f32::max)?;
         let p = z.map(|v| (v - max).exp());
@@ -70,7 +70,7 @@ impl brain_stat::Calibration {
         // Contract rounds against admission on both sides of the gate.
         let junk = (p[2] / sum * 10000.).ceil() as u16;
         let good = (p[0] / sum * 10000.).floor() as u16;
-        Estimate::new(good.min(10000 - junk), junk, b, self.digest)
+        Estimate::new(good.min(10000 - junk), junk, calibrated_bucket, self.digest)
     }
 }
 
@@ -127,5 +127,22 @@ mod tests {
             bad[offset] = value;
             assert!(parse(&bad).is_err(), "{offset}");
         }
+    }
+
+    #[test]
+    fn quality_profile_accepts_parent_bucket_backoff() {
+        let mut b = [0u8; 80];
+        b[..4].copy_from_slice(b"LYC1");
+        b[4] = 1;
+        b[8..40].fill(9);
+        b[40..44].copy_from_slice(&1f32.to_le_bytes());
+        b[56] = 1;
+        b[64..66].copy_from_slice(&9900u16.to_le_bytes());
+        b[66] = 1;
+        b[68..72].copy_from_slice(&200u32.to_le_bytes());
+        let c = Calibration::parse(&b, sha(&b), [9; 32]).unwrap();
+        assert!(!c.margin());
+        let e = c.neural(BucketId(320), &[12., 0., -12.]).unwrap();
+        assert_eq!(e.bucket, BucketId(0));
     }
 }
