@@ -13,7 +13,7 @@ fn replay() {
     let l = fs::read(root.join("language.lym")).unwrap();
     let mode = std::env::var("RUN_MODE").unwrap();
     let data = fs::read_to_string(std::env::var_os("TASKS").unwrap()).unwrap();
-    if mode == "fit" || mode == "conf" {
+    if mode == "fit" || mode == "conf" || mode == "kbest" {
         if let Ok(raw_sha) = std::env::var("VERIFIED_SHA")
             && raw_sha != "null"
         {
@@ -105,6 +105,41 @@ fn run<'a, B: Proposer>(lex: channel::Lexicon<'a>, brain: B, mode: &str, data: &
             continue;
         }
         let q = query(raw, &assets);
+        if mode == "kbest" {
+            // Diagnostic only: distinct complete effects ranked by best score.
+            let ends = match std::env::var("KB_ENDS").as_deref() {
+                Ok("margin") => solver::Ends::Margin,
+                Ok("cal") => solver::Ends::Calibrated,
+                _ => solver::Ends::All,
+            };
+            let actions = e.search(&q, raw, "", false, false, ends);
+            let mut best: Vec<(i64, &Action)> = vec![];
+            for a in actions.iter().filter(|a| a.rest(raw) == Some("") && !a.alias()) {
+                if let Some(v) = best.iter_mut().find(|v| v.1.display == a.display) {
+                    if a.score > v.0 {
+                        *v = (a.score, a);
+                    }
+                } else {
+                    best.push((a.score, a));
+                }
+            }
+            best.sort_by(|x, y| y.0.cmp(&x.0).then_with(|| x.1.display.cmp(&y.1.display)));
+            let top = best.first().map(|v| v.0).unwrap_or(0);
+            println!(
+                "ROW {}",
+                json!([
+                    fields[0],
+                    target,
+                    best.iter().position(|v| &*v.1.display == target),
+                    best.len(),
+                    best.iter().take(32).map(|v| top - v.0).collect::<Vec<_>>(),
+                    best.iter().take(32).map(|v| &*v.1.display).collect::<Vec<_>>(),
+                    best.iter().take(32).map(|v| v.1.flags.exact).collect::<Vec<_>>(),
+                    best.iter().take(32).map(|v| v.1.evidence.len()).collect::<Vec<_>>()
+                ])
+            );
+            continue;
+        }
         if mode == "conf" {
             // Diagnostic only: score geometry of complete effects, no gate.
             let actions = e.search(&q, raw, "", false, false, solver::Ends::Margin);
