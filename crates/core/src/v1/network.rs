@@ -252,6 +252,49 @@ fn dot_i8_96(avx2: bool, q: &[f32; 96], row: &[u8]) -> f32 {
     s
 }
 
+/// Exact i8 x i8 dot product of length 96.  Row bytes are clamped to
+/// [-127, 127] (the exporter's symmetric range) in both kernels so the AVX2
+/// sign trick and the scalar loop agree on every input.
+#[inline(always)]
+fn idot_i8_96(avx2: bool, q: &[i8; 96], row: &[u8]) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    if avx2 {
+        return unsafe { idot_i8_96_avx2(q, row) };
+    }
+    let _ = avx2;
+    let mut s = 0i32;
+    for i in 0..96 {
+        s += i32::from(q[i]) * i32::from((row[i] as i8).max(-127));
+    }
+    s
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn idot_i8_96_avx2(q: &[i8; 96], row: &[u8]) -> i32 {
+    use std::arch::x86_64::*;
+    assert!(row.len() >= 96);
+    let ones = _mm256_set1_epi16(1);
+    let floor = _mm256_set1_epi8(-127);
+    let mut acc = _mm256_setzero_si256();
+    for k in 0..3 {
+        let qv = _mm256_loadu_si256(q.as_ptr().add(32 * k) as *const __m256i);
+        let rv = _mm256_max_epi8(
+            _mm256_loadu_si256(row.as_ptr().add(32 * k) as *const __m256i),
+            floor,
+        );
+        // |q| * (row * sign(q)): u8 x i8 pairs, |pair sum| <= 2 * 127 * 127.
+        let p = _mm256_maddubs_epi16(_mm256_sign_epi8(qv, qv), _mm256_sign_epi8(rv, qv));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p, ones));
+    }
+    let lo = _mm256_castsi256_si128(acc);
+    let hi = _mm256_extracti128_si256(acc, 1);
+    let x = _mm_add_epi32(lo, hi);
+    let x = _mm_add_epi32(x, _mm_shuffle_epi32(x, 0b01_00_11_10));
+    let x = _mm_add_epi32(x, _mm_shuffle_epi32(x, 0b10_11_00_01));
+    _mm_cvtsi128_si32(x)
+}
+
 #[inline(always)]
 fn gelu(x: f32) -> f32 {
     // erf approximation with maximum absolute error 1.5e-7.
@@ -1002,13 +1045,34 @@ impl<'a> Network<'a> {
         out
     }
 
-    /// Largest candidate logit over the whole vocabulary.  Computed once per
-    /// key position in `prepare`, so the fast column path and the scalar
+    /// Largest candidate logit over the whole vocabulary, used as the
+    /// per-position normalizer of the learned ranking term.  Computed once
+    /// per key position in `prepare`, so the fast column path and the scalar
     /// path read the same stored value.
+    ///
+    /// The query is quantized to i8 once and every row dot product is an
+    /// exact i32, so the AVX2 and scalar kernels agree bit for bit.  The
+    /// normalizer is only an offset shared by every character at the
+    /// position; its quantization error (~1e-3 nat) never reorders
+    /// hypotheses that place characters at the same positions.
     pub fn max_logit(&self, q: &[f32; 96]) -> f32 {
-        (0..self.cand_emb_s.len())
-            .map(|i| self.score(q, i))
-            .fold(f32::NEG_INFINITY, f32::max)
+        let amax = q.iter().fold(0f32, |m, v| m.max(v.abs()));
+        if !(amax.is_finite() && amax > 0.) {
+            return (0..self.cand_emb_s.len())
+                .map(|i| self.score(q, i))
+                .fold(f32::NEG_INFINITY, f32::max);
+        }
+        let inv = 127. / amax;
+        let mut qi = [0i8; 96];
+        for (d, &v) in qi.iter_mut().zip(q) {
+            *d = (v * inv).round_ties_even().clamp(-127., 127.) as i8;
+        }
+        let mut best = f32::NEG_INFINITY;
+        for (i, &s) in self.cand_emb_s.iter().enumerate() {
+            let acc = idot_i8_96(self.avx2, &qi, &self.cand_emb_q[i * 96..i * 96 + 96]);
+            best = best.max(acc as f32 * s);
+        }
+        best * (amax / 127.) * INV_SQRT_96
     }
 
     #[inline(always)]
@@ -1068,5 +1132,30 @@ impl<'a> Network<'a> {
         }
         gelu_slice(self.avx2, &mut y);
         std::array::from_fn(|o| self.qual_out_b[o] + dot(self.avx2, &self.qual_out_w[o], &y))
+    }
+}
+
+#[cfg(test)]
+mod kernel_tests {
+    #[test]
+    fn integer_dot_kernels_agree() {
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..4000 {
+            let mut q = [0i8; 96];
+            let mut row = [0u8; 96];
+            for j in 0..96 {
+                q[j] = ((next() % 255) as i32 - 127) as i8;
+                row[j] = next() as u8;
+            }
+            let scalar = super::idot_i8_96(false, &q, &row);
+            let fast = super::idot_i8_96(super::has_avx2(), &q, &row);
+            assert_eq!(scalar, fast);
+        }
     }
 }
