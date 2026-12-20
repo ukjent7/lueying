@@ -1,7 +1,9 @@
 """Run from the repository root with python3 -m unittest discover -s tools -p test_spec_v1_clean.py."""
 
 import struct
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import spec_v1_clean as clean
@@ -68,6 +70,12 @@ class Contracts(unittest.TestCase):
         self.assertFalse(clean.strict_pass(60, 0))
         self.assertTrue(clean.strict_pass(97, 0))
         self.assertFalse(clean.strict_pass(96, 0))
+
+    def test_phrase_asset_isolated_in_optional_section(self):
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(b"PGR1" + bytes(28))
+            f.flush()
+            self.assertEqual(clean.phrase(Path(f.name))[32][:4], b"PGR1")
 
     def test_export_shards_complete_bit256_and_no_margin_leak(self):
         import importlib.util

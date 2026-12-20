@@ -67,6 +67,7 @@ struct Path {
     ev: Vec<Evidence>,
     g: i64,
     h: StateRef,
+    brain_state: BrainState,
     hint: i32,
     conflict: dict::ConflictState,
     alias: bool,
@@ -292,6 +293,7 @@ pub struct CandidateEngine<'a, B> {
 fn blank() -> Next {
     Next {
         state: StateRef(0),
+        brain_state: BrainState::default(),
         delta: Parts {
             channel: 0,
             local: 0,
@@ -1220,11 +1222,13 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 p,
                 &[ParentEdge {
                     parent: path.h,
+                    brain_state: path.brain_state,
                     edge,
                 }],
                 std::slice::from_mut(&mut next),
             );
             path.h = next.state;
+            path.brain_state = next.brain_state;
             path.hint = next.keep_hint;
             let d = next.delta;
             local += i64::from(d.local);
@@ -2051,6 +2055,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         let mut cols = vec![vec![Path {
             han_len: Some(0),
             h: initial(&p),
+            brain_state: self.brain.initial_state(q),
             ..Default::default()
         }]];
         let mut abbr = Vec::new();
@@ -2352,6 +2357,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 };
                 let parent = Path {
                     h: initial(p),
+                    brain_state: self.brain.initial_state(q),
                     ..Default::default()
                 };
                 if let Some(mut path) = self.extend(q, p, &parent, &edge, "") {

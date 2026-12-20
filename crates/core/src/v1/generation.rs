@@ -2,6 +2,7 @@
 //! the actual buffers used by the engines, including embedded GPU-kit inputs.
 use super::{
     brain_neural::{Bundle, NeuralBrain, Probe},
+    brain_phrase::PhraseBrain,
     brain_stat::{Calibration, StatBrain, paired},
     calibration::sha,
     channel::Lexicon,
@@ -11,6 +12,7 @@ use super::{
 pub enum LoadedBrain<'a> {
     Stat(StatBrain<'a>),
     Neural(Box<NeuralBrain<'a>>),
+    Phrase(Box<PhraseBrain<'a>>),
 }
 
 pub fn load_generation<'a>(
@@ -35,12 +37,19 @@ pub fn load_generation<'a>(
         .unwrap();
     let table_sha = sha(table);
     if model.is_empty() {
-        if !section28.is_empty() || !vocab.is_empty() || !inputs.is_empty() {
+        if !section28.is_empty() || !vocab.is_empty() {
             return Err("partial neural generation");
         }
         brain.calibration = Calibration::parse(table, table_sha, calibration)?;
         if !brain.calibration.margin() || brain.calibration.validated.is_empty() {
             return Err("unknown statistical calibration");
+        }
+        if inputs.starts_with(b"PGR1") {
+            let phrase = PhraseBrain::load(brain, inputs).map_err(|x| x.0)?;
+            return Ok((lex, LoadedBrain::Phrase(Box::new(phrase))));
+        }
+        if !inputs.is_empty() {
+            return Err("partial neural generation");
         }
         return Ok((lex, LoadedBrain::Stat(brain)));
     }

@@ -20,21 +20,56 @@ fn replay() {
             use generation::{LoadedBrain, load_generation};
             let expected: [Digest; 2] = serde_json::from_str(&raw_sha).unwrap();
             let (lex, brain) = load_generation(&b, &l, expected).unwrap();
-            let LoadedBrain::Neural(mut net) = brain else {
-                panic!("expected neural generation for fit");
+            match brain {
+                LoadedBrain::Neural(mut net) => {
+                    net.stat_mut().calibration.params = MARGIN_PROFILE;
+                    net.stat_mut().calibration.validated.clear();
+                    net.stat_mut().calibration.bounds.clear();
+                    for i in collection_buckets() {
+                        net.stat_mut()
+                            .calibration
+                            .validated
+                            .insert(BucketId(i), [1; 3]);
+                    }
+                    return run(lex, *net, &mode, &data);
+                }
+                LoadedBrain::Phrase(mut brain) => {
+                    brain.stat_mut().calibration.params = MARGIN_PROFILE;
+                    brain.stat_mut().calibration.validated.clear();
+                    brain.stat_mut().calibration.bounds.clear();
+                    for i in collection_buckets() {
+                        brain
+                            .stat_mut()
+                            .calibration
+                            .validated
+                            .insert(BucketId(i), [1; 3]);
+                    }
+                    return run(lex, *brain, &mode, &data);
+                }
+                LoadedBrain::Stat(_) => panic!("expected signed learned generation for fit"),
+            }
+        }
+        let (lex, mut brain) = paired(&b, &l, [0; 32]).unwrap();
+        let phrase_bytes = brain
+            .lm
+            .as_ref()
+            .map(|lm| lm.components()[4])
+            .filter(|bytes| bytes.starts_with(b"PGR1"));
+        if let Some(bytes) = phrase_bytes {
+            let mut phrase = match brain_phrase::PhraseBrain::load(brain, bytes) {
+                Ok(phrase) => phrase,
+                Err((error, _)) => panic!("invalid phrase diagnostic asset: {error}"),
             };
-            net.stat_mut().calibration.params = MARGIN_PROFILE;
-            net.stat_mut().calibration.validated.clear();
-            net.stat_mut().calibration.bounds.clear();
+            phrase.stat_mut().calibration.params = MARGIN_PROFILE;
             for i in collection_buckets() {
-                net.stat_mut()
+                phrase
+                    .stat_mut()
                     .calibration
                     .validated
                     .insert(BucketId(i), [1; 3]);
             }
-            return run(lex, *net, &mode, &data);
+            return run(lex, phrase, &mode, &data);
         }
-        let (lex, mut brain) = paired(&b, &l, [0; 32]).unwrap();
         // Expose bucket IDs through non-admitting estimates for collection only.
         brain.calibration.params = MARGIN_PROFILE;
         for i in collection_buckets() {
@@ -49,6 +84,7 @@ fn replay() {
     match brain {
         LoadedBrain::Stat(stat) => run(lex, stat, &mode, &data),
         LoadedBrain::Neural(net) => run(lex, *net, &mode, &data),
+        LoadedBrain::Phrase(brain) => run(lex, *brain, &mode, &data),
     }
 }
 /// Every structural bucket plus every margin-ladder level of bit-512 groups.

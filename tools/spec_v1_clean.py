@@ -160,7 +160,7 @@ def pair(args, extra):
         name: b[:24] + header + b[104:] for name, b in [(rel.BASE, base), (rel.LM, lm)]
     }
     is_neural = 30 in extra
-    is_margin = bool(extra) and struct.unpack_from("<4f", extra[29], 40) == LADDER
+    is_margin = 29 in extra and struct.unpack_from("<4f", extra[29], 40) == LADDER
     seed.update(
         generation=gen.hex(),
         token=td.hex(),
@@ -172,7 +172,7 @@ def pair(args, extra):
         components={str(k): rel.describe(v) for k, v in extra.items()},
         description="Development only, no blind or human quality evidence",
         retraining_required=False,
-        calibration_id=extra[29][8:40].hex() if extra else None,
+        calibration_id=extra[29][8:40].hex() if 29 in extra else None,
         calibration_source=DEV if (not is_neural or is_margin) else "external-gpu-kit",
         feature_schema=extra[30][64:96].hex()
         if is_neural
@@ -294,6 +294,13 @@ def fit(args, out):
         extra = neural(args.bundle, args.shards)
         files, _ = pair(args, extra)
         verified = [list(sha(files[k])) for k in (rel.BASE, rel.LM)]
+    elif args.phrase_model:
+        extra = phrase(args.phrase_model)
+        files, _ = pair(args, extra)
+        # Fit collection intentionally uses the unsigned path, just like the
+        # statistical baseline.  The diagnostic loader still instantiates the
+        # PGR1 brain, but calibration is supplied by the collection harness.
+        verified = None
     else:
         extra = None
         files = raw_base
@@ -341,6 +348,7 @@ def fit(args, out):
             sha(raw_base[rel.LM])
             + sha((args.root / "fit").read_bytes())
             + LADDER_ID
+            + (sha(extra[32]) + b"phrase-pgr1" if extra else b"")
             + records
         )
         out_name = "stat.lyc"
@@ -389,6 +397,15 @@ def neural(bundle, shards):
     return {28: probe, 29: table, 30: model, 31: vocab, 32: probes}
 
 
+def phrase(path):
+    data = path.read_bytes()
+    check(
+        data.startswith(b"PGR1") and 32 <= len(data) <= 64 * 1024**2,
+        "invalid phrase brain",
+    )
+    return {32: data}
+
+
 def package(args, out):
     raw_base, _ = pair(args, {})
     if args.bundle:
@@ -409,10 +426,14 @@ def package(args, out):
             sha(raw_base[rel.LM])
             + sha((args.root / "fit").read_bytes())
             + LADDER_ID
+            + (sha(phrase(args.phrase_model)[32]) + b"phrase-pgr1"
+               if args.phrase_model else b"")
             + table[60:]
         )
         check(table[8:40] == identity, "wrong calibration partition or generation")
         extra = {29: table}
+        if args.phrase_model:
+            extra.update(phrase(args.phrase_model))
     files, raw = pair(args, extra)
     if args.command in ("pack reproduce", "quality dev"):
         check((files, raw) == pair(args, extra), "reproduce")
@@ -666,10 +687,13 @@ def main():
     )
     parser.add_argument("--bundle", type=Path)
     parser.add_argument("--shards", type=Path)
+    parser.add_argument("--phrase-model", type=Path)
     args = parser.parse_args(sys.argv[3:])
+    if args.bundle and args.phrase_model:
+        parser.error("--bundle and --phrase-model are mutually exclusive")
     args.command = " ".join(sys.argv[1:3])
     args.root.mkdir(exist_ok=True, parents=True)
-    out = args.root / (args.clean + ("-neural" if args.bundle else ""))
+    out = args.root / (args.clean + ("-neural" if args.bundle else "-phrase" if args.phrase_model else ""))
     out.mkdir(exist_ok=True)
     if args.command == "pack seed":
         build.facts(args.root)

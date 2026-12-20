@@ -30,8 +30,19 @@ pub struct Parts {
     pub learned: i32,
     pub personal: i32,
 }
+/// Small causal state carried by a path between columns.
+///
+/// The statistical brain ignores it. Path brains use it as an explicit finite
+/// state instead of smuggling history through a global cache. Keeping this
+/// value in the path is what makes fast and cold evaluation observe the same
+/// model state.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct BrainState {
+    pub state: u32,
+}
 pub struct Next {
     pub state: StateRef,
+    pub brain_state: BrainState,
     pub delta: Parts,
     pub keep_hint: i32,
 }
@@ -45,6 +56,7 @@ pub struct Prepared(pub Vec<u8>);
 pub type ProposalSink = Vec<Edge>;
 pub struct ParentEdge {
     pub parent: StateRef,
+    pub brain_state: BrainState,
     pub edge: Edge,
 }
 pub struct Terminal {
@@ -58,6 +70,9 @@ pub struct Terminal {
 pub trait Brain {
     fn contract(&self) -> Contract;
     fn prepare(&self, q: &Query, cache: &mut EncodeCache) -> Prepared;
+    fn initial_state(&self, _q: &Query) -> BrainState {
+        BrainState::default()
+    }
     fn propose(&self, p: &Prepared, loc: RawRange, out: &mut ProposalSink);
     fn advance_batch(&self, p: &Prepared, legal: &[ParentEdge], out: &mut [Next]);
     fn finish_batch(&self, p: &Prepared, ends: &[Terminal], out: &mut [Finish]);

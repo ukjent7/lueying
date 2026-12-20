@@ -13,6 +13,7 @@ pub use brain::*;
 pub use session::*;
 pub use types::*;
 pub mod brain_neural;
+pub mod brain_phrase;
 pub mod brain_stat;
 pub mod calibration;
 pub mod channel;
