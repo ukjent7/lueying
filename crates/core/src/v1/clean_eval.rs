@@ -72,6 +72,24 @@ fn run<'a, B: Proposer>(lex: channel::Lexicon<'a>, brain: B, mode: &str, data: &
         let fields: Vec<_> = line.split('\t').collect();
         let (raw, target) = (fields[2], fields[3]);
         e.clear();
+        if mode == "prefix" {
+            // Diagnostic only: >2-grapheme first-window passes while typing.
+            // A pass is on-target if it spells a prefix of the target and
+            // consumes every key typed so far.
+            let (mut n, mut ok) = (0, 0);
+            for i in 1..=raw.len() {
+                let q = query(&raw[..i], &assets);
+                let p = e.offline(&q, true, true);
+                for a in p.first_window() {
+                    if a.quality.route == Route::Pass && visible(&a.display) > 2 {
+                        n += 1;
+                        ok += (target.starts_with(&*a.display) && a.rest(&raw[..i]) == Some("")) as u32;
+                    }
+                }
+            }
+            println!("ROW {}", json!([fields[0], n, ok]));
+            continue;
+        }
         if mode == "hot" {
             for i in 1..=raw.len() {
                 let q = query(&raw[..i], &assets);
