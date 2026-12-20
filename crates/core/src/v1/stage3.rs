@@ -928,11 +928,26 @@ fn margin_needs_a_distinct_competitor_and_no_context() {
     restrict_margin(&q, &mut strong, &calibration);
     assert_eq!(strong[0].quality.estimate.unwrap().bucket, BucketId(832));
     assert!(strong[1].quality.estimate.is_none());
+    // An eligible winner lives only on its margin ladder: without a fitted
+    // cell it stays unestimated instead of inheriting an ordinary bucket.
     restrict_margin(&q, &mut pair, &Calibration::default());
+    assert!(pair[0].quality.estimate.is_none());
+    assert!(pair[1].quality.estimate.is_none());
+    // A tail cell fitted at level 8 (margin >= 4096) admits margin 4096 and
+    // never reaches down to margin 2048.
+    let mut high = Calibration::default();
+    high.validated.insert(BucketId(832 | 8 << 13), [160, 0, 0]);
+    restrict_margin(&q, &mut pair, &high);
+    assert!(pair[0].quality.estimate.is_none(), "no upward borrowing");
+    let mut strong = pair.clone();
+    strong[0].score = 4096;
+    restrict_margin(&q, &mut strong, &high);
+    assert_eq!(strong[0].quality.estimate.unwrap().bucket, BucketId(832 | 8 << 13));
+    restrict_margin(&q, &mut pair, &calibration);
     assert!(pair[0].quality.estimate.is_some());
     assert!(pair[1].quality.estimate.is_none());
     q.context.left = "前文";
-    restrict_margin(&q, &mut pair, &Calibration::default());
+    restrict_margin(&q, &mut pair, &calibration);
     assert!(pair[0].quality.estimate.is_none());
 }
 

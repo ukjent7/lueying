@@ -160,12 +160,7 @@ def pair(args, extra):
         name: b[:24] + header + b[104:] for name, b in [(rel.BASE, base), (rel.LM, lm)]
     }
     is_neural = 30 in extra
-    is_margin = bool(extra) and struct.unpack_from("<4f", extra[29], 40) == (
-        1.0,
-        2048.0,
-        4096.0,
-        2.0,
-    )
+    is_margin = bool(extra) and struct.unpack_from("<4f", extra[29], 40) == LADDER
     seed.update(
         generation=gen.hex(),
         token=td.hex(),
@@ -173,7 +168,7 @@ def pair(args, extra):
         compatibility="v1-clean-bmp",
         training=PROVENANCE,
         source_model=model["sha256"],
-        thresholds="neural-quality-lyc1" if is_neural else "stat-quality-lyc1",
+        thresholds="neural-lyc1" if is_neural else "stat-ladder2048-lyc1",
         components={str(k): rel.describe(v) for k, v in extra.items()},
         description="Development only, no blind or human quality evidence",
         retraining_required=False,
@@ -181,7 +176,7 @@ def pair(args, extra):
         calibration_source=DEV if (not is_neural or is_margin) else "external-gpu-kit",
         feature_schema=extra[30][64:96].hex()
         if is_neural
-        else sha(b"quality-v4").hex(),
+        else sha(LADDER_ID).hex(),
         neural_tokenizer=extra[30][32:64].hex() if is_neural else None,
         probes=[28, 32] if is_neural else [],
         packaging=packaging.hex(),
@@ -225,6 +220,61 @@ def replay(path, mode, tasks, verified=None):
     return rows
 
 
+# Margin ladder (must match V1Policy::MARGIN_PROFILE and restrict_margin):
+# temperature, eligibility margin, ladder step, ladder levels.  A winning
+# exact >2-grapheme complete effect at margin d >= 2048 lands on level
+# min(15, (d - 2048) // 256) of its width-pooled structural group (bit 512).
+LADDER = (1.0, 2048.0, 256.0, 16.0)
+LADDER_ID = b"margin-ladder-2048-256x16-v3"
+LADDER_SHIFT = 13
+
+
+def strict_pass(good, junk):
+    """Exactly the Rust Calibration::estimate rounding and the release floors."""
+    n = good + junk
+    return (
+        n > 0
+        and (good + 1) * 10000 // (n + 3) >= 9500
+        and -(-((junk + 1) * 10000) // (n + 3)) <= 100
+    )
+
+
+def ladder(counts):
+    """Collapse per-level margin counts into one nested tail cell per group.
+
+    Level l of a group is the event "margin >= 2048 + 256 l".  The tail
+    counts of the lowest level that clears the strict gate are stored at that
+    level; the runtime looks downward from a candidate's own level, so every
+    candidate at or above the selected threshold receives the estimate of the
+    whole released tail, and nothing below it is released.  A group without a
+    passing tail keeps its level-0 tail, which the gate rejects.
+    """
+    out = {}
+    groups = collections.defaultdict(lambda: [[0, 0, 0] for _ in range(int(LADDER[3]))])
+    for k, v in counts.items():
+        k = int(k)
+        if k & 512:
+            groups[k & ((1 << LADDER_SHIFT) - 1)][k >> LADDER_SHIFT] = list(v)
+        else:
+            out[k] = list(v)
+    for g, levels in groups.items():
+        tails, acc = [], [0, 0, 0]
+        for v in reversed(levels):
+            acc = [a + b for a, b in zip(acc, v)]
+            tails.append(acc)
+        tails.reverse()
+        chosen = next(
+            (
+                l
+                for l, t in enumerate(tails)
+                if sum(t) >= 100 and t[1] == 0 and strict_pass(t[0], t[2])
+            ),
+            0,
+        )
+        out[g | chosen << LADDER_SHIFT] = tails[chosen]
+    return out
+
+
 def restamp_neural(extra, table):
     cal_id = table[8:40]
     check(len(cal_id) == 32 and len(extra[28]) == 20 and len(extra[30]) >= 128, "restamp")
@@ -256,12 +306,7 @@ def fit(args, out):
             task = Path(d) / f"fit-{i}"
             task.write_bytes(b"".join(lines[i : i + size]))
             shards.append(task)
-        # NeuralBrain maps the int8 model and allocates per-process caches.
-        # Four concurrent replays exceed the 8 GiB cloud worker even though a
-        # single replay is bounded.  Keep statistical fitting parallel, and
-        # serialize neural fitting to make the memory contract explicit.
-        workers = 1 if args.bundle else 4
-        with ThreadPoolExecutor(max_workers=workers) as pool:
+        with ThreadPoolExecutor(max_workers=4) as pool:
             rows = [
                 r
                 for part in pool.map(lambda t: replay(d, "fit", t, verified), shards)
@@ -274,7 +319,7 @@ def fit(args, out):
     print(counts, flush=True)
     records = b"".join(
         struct.pack("<IHHIII", k, 9500, 100, *v)
-        for k, v in sorted(counts.items())
+        for k, v in sorted(ladder(counts).items())
         if sum(v) >= 100
     )
     check(records, "no supported buckets")
@@ -283,7 +328,7 @@ def fit(args, out):
             sha(raw_base[rel.LM])
             + sha(extra[30])
             + sha((args.root / "fit").read_bytes())
-            + b"neural-quality-v4"
+            + b"neural-" + LADDER_ID
             + records
         )
         out_name = "neural.lyc"
@@ -291,13 +336,13 @@ def fit(args, out):
         identity = sha(
             sha(raw_base[rel.LM])
             + sha((args.root / "fit").read_bytes())
-            + b"quality-v4"
+            + LADDER_ID
             + records
         )
         out_name = "stat.lyc"
     table = (
         struct.pack(
-            "<4sI32s4fI", b"LYC1", 1, identity, 1, 0, 0, 0, len(records) // 20
+            "<4sI32s4fI", b"LYC1", 1, identity, *LADDER, len(records) // 20
         )
         + records
     )
@@ -344,26 +389,22 @@ def package(args, out):
     raw_base, _ = pair(args, {})
     if args.bundle:
         extra = neural(args.bundle, args.shards)
-        # The neural model is a ranking/utility component.  Exact-target
-        # admission is fitted by the Rust replay on the same clean corpus and
-        # must remain the release authority.  GPU G3 labels have a different
-        # Good/Other/Junk semantic and cannot gate clean_eval delivery.
         table = (out / "neural.lyc").read_bytes()
         identity = sha(
             sha(raw_base[rel.LM])
             + sha(extra[30])
             + sha((args.root / "fit").read_bytes())
-            + b"neural-quality-v4"
+            + b"neural-" + LADDER_ID
             + table[60:]
         )
-        check(table[8:40] == identity, "wrong neural exact-target calibration")
+        check(table[8:40] == identity, "wrong neural calibration partition or generation")
         extra = restamp_neural(extra, table)
     else:
         table = (out / "stat.lyc").read_bytes()
         identity = sha(
             sha(raw_base[rel.LM])
             + sha((args.root / "fit").read_bytes())
-            + b"quality-v4"
+            + LADDER_ID
             + table[60:]
         )
         check(table[8:40] == identity, "wrong calibration partition or generation")

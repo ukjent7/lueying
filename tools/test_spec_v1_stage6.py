@@ -58,7 +58,7 @@ def make_signed_release_dir(
         "retraining_required": experimental,
         "release_allowed": release_allowed,
         "dependencies": {"language.lym": ["base.lyb"]},
-        "thresholds": "stat-quality-lyc1",
+        "thresholds": "stat-ladder2048-lyc1",
         "licenses": {"clean_corpus": {"distribution": distribution}},
         "build": s6.sha256_bytes(b"unit-test-build"),
         "generation": gen.hex(),

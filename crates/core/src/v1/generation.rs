@@ -39,7 +39,7 @@ pub fn load_generation<'a>(
             return Err("partial neural generation");
         }
         brain.calibration = Calibration::parse(table, table_sha, calibration)?;
-        if brain.calibration.validated.is_empty() {
+        if !brain.calibration.margin() || brain.calibration.validated.is_empty() {
             return Err("unknown statistical calibration");
         }
         return Ok((lex, LoadedBrain::Stat(brain)));

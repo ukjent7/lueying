@@ -18,9 +18,13 @@ impl V1Policy {
     pub const TERMINAL_INCOMPLETE: i32 = -6000;
     pub const SUFFIX_STEP: i64 = 4096;
     pub const SUFFIX_SKIP: i64 = Self::SUFFIX_STEP + Self::ABBREVIATION_COST as i64;
-    pub const MARGIN_PROFILE: [f32; 4] = [1., 2048., 4096., 2.];
-    /// Neutral temperature/bias profile for the deployed quality head.
-    pub const QUALITY_PROFILE: [f32; 4] = [1., 0., 0., 0.];
+    /// LYC1 margin-ladder profile: temperature, eligibility margin, ladder
+    /// step and ladder levels.  Must match `tools/spec_v1_clean.py` LADDER.
+    pub const MARGIN_PROFILE: [f32; 4] = [1., 2048., 256., 16.];
+    pub const MARGIN_STEP: i64 = 256;
+    pub const MARGIN_LEVELS: u64 = 16;
+    /// Ladder level bits of a margin (bit 512) calibration bucket.
+    pub const MARGIN_LEVEL_SHIFT: u64 = 13;
     /// Quality bounds in basis points.
     pub const MIN_GOOD_FLOOR_BP: u16 = 9500;
     pub const MAX_JUNK_CEIL_BP: u16 = 100;

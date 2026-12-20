@@ -1,4 +1,5 @@
 use super::*;
+use super::solver::policy::V1Policy;
 use sha2::{Digest as _, Sha256};
 pub fn sha(bytes: &[u8]) -> Digest {
     Sha256::digest(bytes).into()
@@ -45,8 +46,10 @@ impl brain_stat::Calibration {
                 || j > 100
                 || counts == [0; 3]
                 || key.0 & 3 == 3
-                || c.margin() && key.0 & 512 != 0 && key.0 & (4 | 8 | 16 | 32) == 0
-                || key.0 >> 10 > 5
+                || key.0 & 512 != 0 && (!c.margin() || key.0 & (3 | 4 | 8 | 16 | 32) != 0)
+                || key.0 & 512 == 0 && key.0 >> V1Policy::MARGIN_LEVEL_SHIFT != 0
+                || key.0 >> 10 & 7 > 5
+                || key.0 >> V1Policy::MARGIN_LEVEL_SHIFT >= V1Policy::MARGIN_LEVELS
                 || c.validated
                     .last_key_value()
                     .is_some_and(|(&prev, _)| prev >= key)
@@ -59,7 +62,7 @@ impl brain_stat::Calibration {
         Ok(c)
     }
     pub(super) fn neural(&self, b: BucketId, logits: &[f32]) -> Option<Estimate> {
-        let (calibrated_bucket, _) = self.lookup(b)?;
+        self.bounds.get(&b)?;
         let z: [f32; 3] = std::array::from_fn(|i| logits[i] / self.params[0] + self.params[i + 1]);
         let max = z.into_iter().reduce(f32::max)?;
         let p = z.map(|v| (v - max).exp());
@@ -70,7 +73,7 @@ impl brain_stat::Calibration {
         // Contract rounds against admission on both sides of the gate.
         let junk = (p[2] / sum * 10000.).ceil() as u16;
         let good = (p[0] / sum * 10000.).floor() as u16;
-        Estimate::new(good.min(10000 - junk), junk, calibrated_bucket, self.digest)
+        Estimate::new(good.min(10000 - junk), junk, b, self.digest)
     }
 }
 
@@ -98,13 +101,24 @@ mod tests {
         let mut old = b;
         old[44..48].copy_from_slice(&2048f32.to_le_bytes());
         assert!(parse(&old).is_err());
+        // The single-threshold v2 margin profile is obsolete: its bit-512
+        // cells are not ladder tails and must not load.
+        let mut v2 = old;
+        v2[48..52].copy_from_slice(&4096f32.to_le_bytes());
+        v2[52..56].copy_from_slice(&2f32.to_le_bytes());
+        v2[60..64].copy_from_slice(&832u32.to_le_bytes());
+        assert!(parse(&v2).is_err());
         let mut revised = old;
-        revised[48..52].copy_from_slice(&4096f32.to_le_bytes());
-        revised[52..56].copy_from_slice(&2f32.to_le_bytes());
+        revised[48..52].copy_from_slice(&256f32.to_le_bytes());
+        revised[52..56].copy_from_slice(&16f32.to_le_bytes());
         revised[60..64].copy_from_slice(&832u32.to_le_bytes());
         assert!(parse(&revised).unwrap().margin());
-        revised[60..64].copy_from_slice(&840u32.to_le_bytes());
-        assert!(parse(&revised).is_err());
+        revised[60..64].copy_from_slice(&(832u32 | 15 << 13).to_le_bytes());
+        assert!(parse(&revised).unwrap().margin());
+        for bad in [840u32, 833, 832 | 16 << 13, 320 | 1 << 13, 832 | 6 << 10] {
+            revised[60..64].copy_from_slice(&bad.to_le_bytes());
+            assert!(parse(&revised).is_err(), "{bad}");
+        }
         let c = parse(&b).unwrap();
         let t = c.thresholds();
         assert_eq!((t[0].min_good, t[0].max_junk), (9900, 5));
@@ -127,22 +141,5 @@ mod tests {
             bad[offset] = value;
             assert!(parse(&bad).is_err(), "{offset}");
         }
-    }
-
-    #[test]
-    fn quality_profile_accepts_parent_bucket_backoff() {
-        let mut b = [0u8; 80];
-        b[..4].copy_from_slice(b"LYC1");
-        b[4] = 1;
-        b[8..40].fill(9);
-        b[40..44].copy_from_slice(&1f32.to_le_bytes());
-        b[56] = 1;
-        b[64..66].copy_from_slice(&9900u16.to_le_bytes());
-        b[66] = 1;
-        b[68..72].copy_from_slice(&200u32.to_le_bytes());
-        let c = Calibration::parse(&b, sha(&b), [9; 32]).unwrap();
-        assert!(!c.margin());
-        let e = c.neural(BucketId(320), &[12., 0., -12.]).unwrap();
-        assert_eq!(e.bucket, BucketId(0));
     }
 }

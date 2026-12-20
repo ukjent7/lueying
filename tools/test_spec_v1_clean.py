@@ -41,7 +41,7 @@ class Contracts(unittest.TestCase):
         new_id = bytes(range(32, 64))
         probe = struct.pack("<IfiII", 1, 0.5, 4, struct.unpack("<I", struct.pack("<f", 2.0))[0], struct.unpack("<I", orig_id[:4])[0])
         model = b"LYN1" + bytes(92) + orig_id + b"WEIGHTS_AND_PROBES"
-        table = struct.pack("<4sI32s4fI", b"LYC1", 1, new_id, 1.0, 2048.0, 4096.0, 2.0, 0)
+        table = struct.pack("<4sI32s4fI", b"LYC1", 1, new_id, *clean.LADDER, 0)
         extra = {28: probe, 29: b"old", 30: model, 31: b"vocab", 32: b"probes"}
         stamped = clean.restamp_neural(extra, table)
         self.assertEqual(stamped[28][:16], probe[:16])
@@ -50,6 +50,24 @@ class Contracts(unittest.TestCase):
         self.assertEqual(stamped[30][96:128], new_id)
         self.assertEqual(stamped[30][128:], model[128:])
         self.assertEqual(stamped[29], table)
+
+    def test_margin_ladder_selects_lowest_strict_tail(self):
+        s = clean.LADDER_SHIFT
+        # Group 832: the whole level-0 tail (450 hits, 1 miss) clears the
+        # strict gate ((1+1)/454 -> 45 bp), so level 0 stores the full tail.
+        counts = {832: [300, 0, 1], 832 | 9 << s: [150, 0, 0], 320: [5, 0, 5]}
+        out = clean.ladder(counts)
+        self.assertEqual(out, {320: [5, 0, 5], 832: [450, 0, 1]})
+        # Ten misses at level 0 sink it; levels >= 1 hold 150 clean labels.
+        counts = {832: [300, 0, 10], 832 | 1 << s: [50, 0, 0], 832 | 15 << s: [100, 0, 0]}
+        out = clean.ladder(counts)
+        self.assertEqual(out, {832 | 1 << s: [150, 0, 0]})
+        # Too little evidence anywhere keeps the rejected level-0 tail.
+        out = clean.ladder({2880: [60, 0, 0]})
+        self.assertEqual(out, {2880: [60, 0, 0]})
+        self.assertFalse(clean.strict_pass(60, 0))
+        self.assertTrue(clean.strict_pass(97, 0))
+        self.assertFalse(clean.strict_pass(96, 0))
 
     def test_export_shards_complete_bit256_and_no_margin_leak(self):
         import importlib.util
