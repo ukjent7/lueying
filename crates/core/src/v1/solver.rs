@@ -208,13 +208,12 @@ impl ArcEdge {
             .map_or(0, |q| (Self::log_prior(q) - local).max(0) / 2)
     }
 
-    // Bound phrase proposals separately from character successors.
+    // Abbreviation words extend every surviving parent, like any other edge.
+    // A fixed top-4 parent cut dropped the right left context before the
+    // language model could see it (fit: 31% of initial tasks whose words
+    // are all proposed still missed the pool).
     fn parent_limit(&self) -> usize {
-        if self.source == 2 && self.kind == ChannelKind::Abbreviation {
-            V1Policy::ABBREVIATION_PARENT_LIMIT
-        } else {
-            usize::MAX
-        }
+        usize::MAX
     }
     fn span(&self, raw: &str) -> RawRange {
         RawRange::new(raw, self.start, self.end).unwrap()

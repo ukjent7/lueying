@@ -21,7 +21,6 @@ impl V1Policy {
     // Protect the leading group of shorts at the same cut.
     pub const INITIAL_SHORT_GAP: i64 = 512;
     pub const INITIAL_RESERVE_GAP: i64 = 1536;
-    pub const ABBREVIATION_PARENT_LIMIT: usize = 4;
     pub const COLUMN_EXPANSION_LIMIT: usize = 512;
     pub const GRAPH_VISIT_LIMIT: usize = 256;
     // Rerank distinct complete texts, never partial beam states.
