@@ -2440,27 +2440,30 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             // Use the full calibrated pool whenever they can participate.
             // Keep all intermediate paths for competition, continuation and reuse.
             // Margin calibration needs competing complete effects before admission.
-            let mode = if !self.fast_paths()
-                || !gate
-                || !aux.is_empty()
-                || reference
-                || !self.opt.bindings.is_empty()
-            {
+            let calibrated = !self.limits.is_empty()
+                && (self.brain.statistical_only() || self.brain.has_neural_fast_path())
+                && raw == q.raw
+                && snapshot.is_none_or(|(snap, _)| snap.exact_keys(raw).is_empty());
+            let mode = if !gate || !aux.is_empty() || reference || !self.opt.bindings.is_empty() {
+                Ends::All
+            } else if calibrated && !self.brain.stat().calibration.margin() {
+                // Quality admission must be deterministic across the fast and
+                // scalar implementations.  Generate the same complete pool
+                // for both paths and let projection apply the sole gate.
+                Ends::All
+            } else if calibrated {
+                if self.brain.stat().calibration.margin() {
+                    Ends::Margin
+                } else {
+                    Ends::Calibrated
+                }
+            } else if !self.fast_paths() {
                 Ends::All
             } else if self.limits.is_empty() {
                 if self.brain.statistical_only() && self.brain.stat().lm.is_some() {
                     Ends::Margin
                 } else {
                     Ends::Short
-                }
-            } else if (self.brain.statistical_only() || self.brain.has_neural_fast_path())
-                && raw == q.raw
-                && snapshot.is_none_or(|(snap, _)| snap.exact_keys(raw).is_empty())
-            {
-                if self.brain.stat().calibration.margin() {
-                    Ends::Margin
-                } else {
-                    Ends::Calibrated
                 }
             } else {
                 Ends::All
@@ -2470,6 +2473,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         if let Some((snap, now)) = snapshot {
             self.personal(q, snap, now, &mut actions)
         }
+        brain_stat::promote_margin(q, &mut actions, &self.brain.stat().calibration);
         let mut page = action::project_inner(stamp, actions.drain(..), &self.limits, gate);
         if !distinct.is_empty()
             && page.first_len == 5
@@ -2714,6 +2718,9 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
 }
 #[cfg(test)]
 impl<B: Proposer> CandidateEngine<'_, B> {
+    pub(super) fn stat_calibration(&self) -> &brain_stat::Calibration {
+        &self.brain.stat().calibration
+    }
     pub(super) fn cold_check(&self, q: &Query) -> Draft {
         let saved = self.cache.take();
         self.scalar_check.set(true);

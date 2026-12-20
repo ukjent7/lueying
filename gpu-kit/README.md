@@ -128,9 +128,9 @@ bash gpu_kit/colab_kaggle_run.sh \
 
 ## Runtime calibration boundary
 
-GPU 训练负责共享编码、边排序、终点 utility 和质量校准。`clean_eval fit`
-只做 Rust 候选链路的结构回放，不能再把稀疏的本地 margin 表覆盖 GPU 的
-cluster-isolated G3 `calibration_table.bin`。打包时直接携带并校验 GPU 的
-LYC1 表，运行时仍执行唯一的 `good >= 9500 bp` / `junk <= 100 bp` 准入。
-不要用 `dev_logits.npz` 或合成 `margin` 字段替代校准表，也不要因为某个桶
-样本不足而放宽门禁。
+GPU 训练负责共享编码、边排序、终点 utility 和质量预训练。`clean_eval fit`
+在真实 Rust 候选链路上拟合 exact-target 交付表。GPU G3 的 Good/Other/Junk
+语义用于模型诊断，不能直接替代 clean_eval 的目标命中门禁。运行时仍执行
+唯一的 `good >= 9500 bp` / `junk <= 100 bp` 准入。不要用 `dev_logits.npz`
+或合成 `margin` 字段替代 exact-target 表，也不要因为某个桶样本不足而放宽
+门禁。

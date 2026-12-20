@@ -311,3 +311,60 @@ pub(super) fn restrict_margin(q: &Query, actions: &mut [Action], calibration: &C
         }
     }
 }
+
+/// Apply the strong-margin calibration stratum without deleting the ordinary
+/// pool.  Margin is evidence for the winning complete effect, not a second
+/// admission gate.  Keeping the other estimates lets the shared quality gate
+/// make the final fail-closed decision and keeps scalar and fast paths aligned.
+pub(super) fn promote_margin(q: &Query, actions: &mut [Action], calibration: &Calibration) {
+    let complete = |a: &&Action| a.rest(q.raw) == Some("") && !a.alias();
+    let Some(best) = actions.iter().filter(complete).max_by_key(|a| a.score) else {
+        return;
+    };
+    let best_effect = best.effect.clone();
+    let Some(runner) = actions
+        .iter()
+        .filter(complete)
+        .filter(|a| a.effect != best_effect)
+        .map(|a| a.score)
+        .max()
+    else {
+        return;
+    };
+    if best.score - runner < V1Policy::PREFIX_PROTECTION
+        || !q.context.left.is_empty()
+        || q.scheme.0 != 0
+        || q.goal != Goal::Compose
+        || best.score - runner < V1Policy::SUFFIX_STEP
+    {
+        return;
+    }
+    for a in actions.iter_mut().filter(|a| a.effect == best_effect) {
+        if !a.flags.exact || visible(&a.display) <= 2 {
+            continue;
+        }
+        let source = if a.evidence.len() == 1 {
+            a.evidence[0].source.0
+        } else {
+            0
+        };
+        let english = a.evidence.iter().any(|e| e.source == SourceId(3));
+        let key = solver::bucket(
+            q,
+            visible(&a.display),
+            source,
+            true,
+            false,
+            false,
+            false,
+            english,
+            true,
+        );
+        a.quality.estimate = calibration.estimate(BucketId(key.0 | 512));
+        a.quality.reason = if a.quality.estimate.is_some() {
+            Reason::Calibrated
+        } else {
+            Reason::Missing
+        };
+    }
+}

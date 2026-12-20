@@ -256,7 +256,12 @@ def fit(args, out):
             task = Path(d) / f"fit-{i}"
             task.write_bytes(b"".join(lines[i : i + size]))
             shards.append(task)
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        # NeuralBrain maps the int8 model and allocates per-process caches.
+        # Four concurrent replays exceed the 8 GiB cloud worker even though a
+        # single replay is bounded.  Keep statistical fitting parallel, and
+        # serialize neural fitting to make the memory contract explicit.
+        workers = 1 if args.bundle else 4
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             rows = [
                 r
                 for part in pool.map(lambda t: replay(d, "fit", t, verified), shards)
@@ -339,10 +344,19 @@ def package(args, out):
     raw_base, _ = pair(args, {})
     if args.bundle:
         extra = neural(args.bundle, args.shards)
-        # The GPU bundle is the calibration authority.  The local Rust fit is
-        # still run as a structural replay, but its sparse margin table must
-        # never overwrite the model's cluster-isolated G3 calibration.
-        table = extra[29]
+        # The neural model is a ranking/utility component.  Exact-target
+        # admission is fitted by the Rust replay on the same clean corpus and
+        # must remain the release authority.  GPU G3 labels have a different
+        # Good/Other/Junk semantic and cannot gate clean_eval delivery.
+        table = (out / "neural.lyc").read_bytes()
+        identity = sha(
+            sha(raw_base[rel.LM])
+            + sha(extra[30])
+            + sha((args.root / "fit").read_bytes())
+            + b"neural-quality-v4"
+            + table[60:]
+        )
+        check(table[8:40] == identity, "wrong neural exact-target calibration")
         extra = restamp_neural(extra, table)
     else:
         table = (out / "stat.lyc").read_bytes()

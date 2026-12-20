@@ -45,7 +45,7 @@ impl brain_stat::Calibration {
                 || j > 100
                 || counts == [0; 3]
                 || key.0 & 3 == 3
-                || key.0 & 512 != 0 && (!c.margin() || key.0 & (4 | 8 | 16 | 32) != 0)
+                || c.margin() && key.0 & 512 != 0 && key.0 & (4 | 8 | 16 | 32) == 0
                 || key.0 >> 10 > 5
                 || c.validated
                     .last_key_value()
