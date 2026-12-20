@@ -763,13 +763,19 @@ def emit_sample(
         complete = False
         continuable = rng.random() < 0.88
 
-    # Construct candidate text & 3-class Good / Other / Junk label
+    # Construct candidate text & 3-class Good / Other / Junk label.  For the
+    # observed-competition views retain both sides of a real same-key pair.
+    # The previous exporter replaced the target with its competitor, so the
+    # quality head still saw an overwhelmingly synthetic all-positive stream
+    # and never learned the deployed question "which complete effect wins?".
+    paired_target: Optional[str] = None
     if view_type in (4, 5):
         observed = candidate_pool.sample(cand_text, syllables, rt, rng) if candidate_pool is not None else None
         # Do not create a label for a candidate that was not observed.  This
         # keeps calibration honest when a small smoke corpus lacks rivals.
         if observed is None:
             return
+        paired_target = cand_text
         cand_text, qlabel = observed
     else:
         qlabel = CLS_GOOD
@@ -784,6 +790,13 @@ def emit_sample(
     # Step-level positive & hard-negative candidate tokens for advance_batch
     tpos = rng.randrange(len(cand_text))
     neg_ids = sample_neg_tokens(cand_text[tpos], syllables[tpos], rt, rng, k=8)
+    if paired_target is not None:
+        # Put the actual target tokens first in the competitor's sampled
+        # negative set. The edge hinge can then compare the two observed
+        # same-key effects directly instead of relying only on random tokens.
+        pair_ids = [rt.encode_char(c) for c in paired_target]
+        neg_ids = (pair_ids + [x for x in neg_ids if x not in pair_ids])[:8]
+        neg_ids += [0] * (8 - len(neg_ids))
 
     # Compute LM & channel statistical features (16-dim, SPEC §4.3)
     mean_lp, min_lp, bi_cov, max_run = lm.score_sequence(left_ch, cand_text)
@@ -797,9 +810,10 @@ def emit_sample(
     abbr_ratio = 1.0 if view_type == 1 else (0.5 if view_type == 2 else 0.0)
     edit_rate = (1.0 / max(1, len(raw_keys))) if edited else 0.0
 
-    # Keep competitor margin neutral (0.0) to match Rust finish_batch and prevent
-    # synthetic qlabel leakage into input features. Real margin gating is calibrated
-    # directly on Rust solver outputs over the fit partition.
+    # The Rust runtime currently supplies no candidate-relative feature to the
+    # neural quality head. Keep this slot neutral for every exported row. The
+    # paired target/competitor signal is carried by the class label and the
+    # edge-ranking loss, which are both present at inference time.
     margin = 0.0
 
     # 2-char continuation availability (SPEC §5 G3: >=95% on abstained S>=3)
@@ -870,6 +884,56 @@ def emit_sample(
     if any(ambig_mask):
         stats_counter["with_polyphone_marked"] += 1
 
+    # Emit the target half of an observed same-key pair as an explicit positive
+    # row.  Keep the exact key, context, and channel view identical so the
+    # training task differs only in candidate text and its structural scores.
+    if paired_target is not None and paired_target != cand_text:
+        t_mean, t_min, t_bi, t_run = lm.score_sequence(left_ch, paired_target)
+        t_vis = visible_len(paired_target)
+        t_feats = list(stat_feats)
+        t_feats[0] = t_mean
+        t_feats[1] = t_min
+        t_feats[2] = t_bi
+        t_feats[3] = t_run / max(1.0, float(t_vis))
+        t_feats[5] = exact_ratio
+        t_feats[6] = abbr_ratio
+        t_feats[8] = 0.0
+        t_feats[9] = float(t_vis) / 16.0
+        t_feats[14] = float(len(raw_keys)) / max(1.0, float(t_vis) * 4.0)
+        t_ids = [rt.encode_char(c) for c in paired_target]
+        if t_ids:
+            target_neg_ids = [rt.encode_char(c) for c in cand_text]
+            target_neg_ids += sample_neg_tokens(paired_target[0], syllables[0], rt, rng, k=8)
+            target_neg_ids = target_neg_ids[:8]
+            target_neg_ids += [0] * (8 - len(target_neg_ids))
+            buf.append(
+                raw_keys=raw_keys,
+                ctx_ids=ctx_ids,
+                ctx_type=eff_ctx_type,
+                cand_ids=t_ids,
+                span_ends=span_ends,
+                ambig_mask=ambig_mask,
+                neg_ids=target_neg_ids,
+                target_pos=0,
+                view_type=view_type,
+                quality_label=CLS_GOOD,
+                bucket_id=compute_bucket_id(
+                    vis_len=t_vis, source=source, complete=complete,
+                    approx=approx, edited=edited, alias=alias,
+                    context=grant_context, english=False,
+                    continuable=continuable,
+                ),
+                stat_feats=t_feats,
+                keep_hint=1.0 if (complete or continuable) else 0.25,
+                terminal_target=1.0 if (complete or continuable) else -0.5,
+                has_2char_prefix=has_2char,
+                cluster_hash=cluster_hash,
+            )
+            stats_counter["total"] += 1
+            stats_counter[f"view_{view_type}"] += 1
+            stats_counter["paired_target"] += 1
+            stats_counter["cls_0"] += 1
+
 
 def is_hold_doc(doc_id: str, modulus: int = 5, residue: int = 0) -> bool:
     """Return the sealed hold partition assignment used by the corpus build."""
@@ -925,7 +989,7 @@ def export_split(
         for left_text, target, ctype in spans:
             before = buf.count
             emit_sample(buf, left_text, target, ctype, chash, rt, lm, rng, stats_counter, candidate_pool)
-            total_emitted += int(buf.count > before)
+            total_emitted += buf.count - before
             if buf.count >= shard_size:
                 sp = os.path.join(out_dir, f"{split_name}_shard_{shard_idx:04d}.npz")
                 buf.flush(sp)

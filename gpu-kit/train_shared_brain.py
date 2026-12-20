@@ -45,6 +45,7 @@ if SCRIPT_DIR not in sys.path:
 
 from v1_contract import (
     ALL_NEURAL_OPS,
+    CLS_GOOD,
     DTYPE_FLOAT32,
     DTYPE_INT32,
     DTYPE_INT8,
@@ -652,11 +653,23 @@ def main() -> int:
                     b["target_pos_idx"],
                     b["stat_features"],
                 )
-                # 1. Sparse candidate edge ranking loss (softened on polyphone-ambiguous positions)
+                # 1. Sparse candidate edge ranking loss. Good rows train the
+                # target edge against sampled token negatives. Observed
+                # same-key competitor rows carry Other/Junk labels, so train
+                # them with the opposite pairwise hinge instead of pretending
+                # that the competitor is another positive target. This keeps
+                # the training objective aligned with the deployed edge score
+                # while leaving quality feature 8 neutral at runtime.
                 edge_target = torch.zeros(b["key_len"].size(0), dtype=torch.long, device=device)
                 pos_ambig = b["ambiguous_mask"].gather(1, b["target_pos_idx"].unsqueeze(1)).squeeze(1)
                 edge_weight = torch.where(pos_ambig > 0.5, 0.5, 1.0)
-                loss_edge = (F.cross_entropy(out["edge_logits"], edge_target, reduction="none") * edge_weight).mean()
+                edge_ce = F.cross_entropy(out["edge_logits"], edge_target, reduction="none")
+                negative_best = out["edge_logits"][:, 1:].max(dim=1).values
+                edge_hinge = F.relu(out["edge_logits"][:, 0] - negative_best + 0.5)
+                good = (b["quality_label"] == CLS_GOOD).float()
+                loss_edge = (
+                    good * edge_ce * edge_weight + (1.0 - good) * edge_hinge
+                ).mean()
 
                 # 2. Keep-hint regression loss for pre-pruning beam retention
                 loss_hint = F.smooth_l1_loss(out["keep_hint"], b["keep_hint_target"])

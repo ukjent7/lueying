@@ -20,12 +20,17 @@ Strictly implements `redesign/SPEC-V1.md` (§3.2, §4, §5, §7.2–§7.3) and m
 | `colab_kaggle_run.sh` | One-command launcher (`--mode smoke | gpu8g | gpu16g`) that produces `v1_neural_bundle.tar.gz` | Bash |
 | `data/{readings,colloquial,conflicts}.tsv` | Canonical reading tables (8,105 chars, 2,120 polyphones) & audited colloquial aliases | — |
 
-The quality feature vector is runtime-closed.  Feature 8 (`margin`) and feature
-13 (polyphone ratio) are neutral because the deployed Rust terminal does not
-carry either signal.  `calibrate_g3.py` fails before writing artifacts if a
-complete long-candidate bucket with enough selection samples is absent.  This
-prevents a bit-256 exporter regression from turning every full composition into
-an out-of-domain estimate.
+The quality feature vector is runtime-closed. Feature 8 (`competitor_margin`)
+and feature 13 (polyphone ratio) are neutral in both export and Rust inference.
+Observed same-key target/competitor pairs are represented by their Good/Other/
+Junk labels. Their edge-ranking rows use a positive loss for the target and an
+opposite pairwise hinge for the competitor, so the model can learn competition
+without inventing a runtime-only feature. The current Rust release still uses
+the statistical margin ladder for long-candidate admission and does not consume
+a neural quality estimate in that mode. `calibrate_g3.py` fails before writing
+artifacts if a complete long-candidate bucket with enough selection samples is
+absent. This prevents a bit-256 exporter regression from turning every full
+composition into an out-of-domain estimate.
 
 ---
 
