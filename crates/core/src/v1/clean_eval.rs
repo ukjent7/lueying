@@ -112,7 +112,9 @@ fn run<'a, B: Proposer>(lex: channel::Lexicon<'a>, brain: B, mode: &str, data: &
                 Ok("cal") => solver::Ends::Calibrated,
                 _ => solver::Ends::All,
             };
-            let actions = e.search(&q, raw, "", false, false, ends);
+            // KB_REF=1: exhaustive reference traversal (no shortlist, no beam).
+            let reference = std::env::var_os("KB_REF").is_some();
+            let actions = e.search(&q, raw, "", false, reference, ends);
             let mut best: Vec<(i64, &Action)> = vec![];
             for a in actions.iter().filter(|a| a.rest(raw) == Some("") && !a.alias()) {
                 if let Some(v) = best.iter_mut().find(|v| v.1.display == a.display) {
