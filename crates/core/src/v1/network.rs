@@ -272,27 +272,29 @@ fn idot_i8_96(avx2: bool, q: &[i8; 96], row: &[u8]) -> i32 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn idot_i8_96_avx2(q: &[i8; 96], row: &[u8]) -> i32 {
-    use std::arch::x86_64::*;
-    assert!(row.len() >= 96);
-    let ones = _mm256_set1_epi16(1);
-    let floor = _mm256_set1_epi8(-127);
-    let mut acc = _mm256_setzero_si256();
-    for k in 0..3 {
-        let qv = _mm256_loadu_si256(q.as_ptr().add(32 * k) as *const __m256i);
-        let rv = _mm256_max_epi8(
-            _mm256_loadu_si256(row.as_ptr().add(32 * k) as *const __m256i),
-            floor,
-        );
-        // |q| * (row * sign(q)): u8 x i8 pairs, |pair sum| <= 2 * 127 * 127.
-        let p = _mm256_maddubs_epi16(_mm256_sign_epi8(qv, qv), _mm256_sign_epi8(rv, qv));
-        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p, ones));
+    unsafe {
+        use std::arch::x86_64::*;
+        assert!(row.len() >= 96);
+        let ones = _mm256_set1_epi16(1);
+        let floor = _mm256_set1_epi8(-127);
+        let mut acc = _mm256_setzero_si256();
+        for k in 0..3 {
+            let qv = _mm256_loadu_si256(q.as_ptr().add(32 * k) as *const __m256i);
+            let rv = _mm256_max_epi8(
+                _mm256_loadu_si256(row.as_ptr().add(32 * k) as *const __m256i),
+                floor,
+            );
+            // |q| * (row * sign(q)): u8 x i8 pairs, |pair sum| <= 2 * 127 * 127.
+            let p = _mm256_maddubs_epi16(_mm256_sign_epi8(qv, qv), _mm256_sign_epi8(rv, qv));
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p, ones));
+        }
+        let lo = _mm256_castsi256_si128(acc);
+        let hi = _mm256_extracti128_si256(acc, 1);
+        let x = _mm_add_epi32(lo, hi);
+        let x = _mm_add_epi32(x, _mm_shuffle_epi32(x, 0b01_00_11_10));
+        let x = _mm_add_epi32(x, _mm_shuffle_epi32(x, 0b10_11_00_01));
+        _mm_cvtsi128_si32(x)
     }
-    let lo = _mm256_castsi256_si128(acc);
-    let hi = _mm256_extracti128_si256(acc, 1);
-    let x = _mm_add_epi32(lo, hi);
-    let x = _mm_add_epi32(x, _mm_shuffle_epi32(x, 0b01_00_11_10));
-    let x = _mm_add_epi32(x, _mm_shuffle_epi32(x, 0b10_11_00_01));
-    _mm_cvtsi128_si32(x)
 }
 
 #[inline(always)]
