@@ -23,7 +23,15 @@ PROVENANCE = "09ee4a5a30bc6f688e0d685f94e86091f781f62a2082a508e187cb5fd7eeaba5"
 READINGS = Path("crates/dict/data/readings.tsv")
 
 
-def split(corpus, root):
+def split(corpus, root, version="v1"):
+    """Write the fit/hold task files.  v1 is frozen byte-for-byte; v2 lives in
+    tools/evalset_v2.py (context readings, typing-like fragments, separate
+    polyphone reachability group)."""
+    if version == "v2":
+        import evalset_v2
+
+        return evalset_v2.split(corpus, root)
+    check(version == "v1", "unknown evalset version")
     dev = (corpus / "train_clean/dev_calib.jsonl").read_bytes()
     check(sha(dev).hex() == DEV, "dev identity")
     readings = {
@@ -688,6 +696,7 @@ def main():
     parser.add_argument("--bundle", type=Path)
     parser.add_argument("--shards", type=Path)
     parser.add_argument("--phrase-model", type=Path)
+    parser.add_argument("--evalset", choices=["v1", "v2"], default="v1")
     args = parser.parse_args(sys.argv[3:])
     if args.bundle and args.phrase_model:
         parser.error("--bundle and --phrase-model are mutually exclusive")
@@ -719,7 +728,7 @@ def main():
         check=True,
     )
     if args.command in ("quality dev", "train calibrate"):
-        split(args.corpus, args.root)
+        split(args.corpus, args.root, args.evalset)
         if not args.reuse:
             fit(args, out)
         if args.command == "train calibrate":
