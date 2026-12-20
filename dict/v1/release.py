@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import struct
 import subprocess
 import tempfile
 from contextlib import contextmanager
@@ -152,9 +153,13 @@ def load(path, public):
                     kind, _, off, size = struct.unpack_from("<IIQQ", b, 112 + 32 * i)
                     sections[kind] = memoryview(b)[off : off + size]
             if name == LM and clean:
+                stat = m["thresholds"] == "stat-ladder2048-lyc1"
+                # A statistical generation carries LYC1 (29) and, only when the
+                # signed manifest declares it, one PGR1 phrase brain (32).  Any
+                # undeclared, missing or neural section still fails below.
                 kinds = (
-                    {29}
-                    if m["thresholds"] == "stat-ladder2048-lyc1"
+                    {29} | ({32} if "32" in m["components"] else set())
+                    if stat
                     else set(range(28, 33))
                 )
                 check(set(sections) == set(range(21, 28)) | kinds, "component set")
@@ -162,6 +167,8 @@ def load(path, public):
                     {str(k): describe(sections[k]) for k in kinds} == m["components"],
                     "component digest",
                 )
+                if stat and 32 in kinds:
+                    check(phrase_brain(bytes(sections[32])), "phrase brain")
                 table = sections[29]
                 check(
                     bytes(table[:8]) == b"LYC1\x01\x00\x00\x00"
@@ -184,6 +191,21 @@ def load(path, public):
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
         pass
     return files
+
+
+def phrase_brain(b):
+    """Structural PGR1 contract: 32-byte header, then 12-byte nodes and edges."""
+    if len(b) < 32 or len(b) > 64 * 1024**2 or b[:4] != b"PGR1":
+        return False
+    version, order, reserved, nodes, edges = struct.unpack_from("<HBBII", b, 4)
+    return (
+        version == 1
+        and order >= 1
+        and reserved == 0
+        and nodes >= 1
+        and b[24:32] == bytes(8)
+        and len(b) == 32 + 12 * (nodes + edges)
+    )
 
 
 def persist(path, b):

@@ -77,6 +77,27 @@ class Contracts(unittest.TestCase):
             f.flush()
             self.assertEqual(clean.phrase(Path(f.name))[32][:4], b"PGR1")
 
+    def test_release_phrase_brain_structure_is_fail_closed(self):
+        head = bytearray(32)
+        head[:4] = b"PGR1"
+        struct.pack_into("<HBBIIii", head, 4, 1, 8, 0, 2, 3, 128, -9000)
+        good = bytes(head) + bytes(12 * (2 + 3))
+        self.assertTrue(clean.rel.phrase_brain(good))
+        bad = [
+            b"",
+            good[:31],
+            good[:-1],
+            good + b"\0",
+            b"PGR2" + good[4:],
+            good[:4] + struct.pack("<H", 2) + good[6:],
+            good[:6] + b"\0" + good[7:],
+            good[:7] + b"\1" + good[8:],
+            good[:8] + struct.pack("<I", 0) + good[12:],
+            good[:24] + b"\1" + good[25:],
+        ]
+        for b in bad:
+            self.assertFalse(clean.rel.phrase_brain(b), b[:32])
+
     def test_export_shards_complete_bit256_and_no_margin_leak(self):
         import importlib.util
         import random
