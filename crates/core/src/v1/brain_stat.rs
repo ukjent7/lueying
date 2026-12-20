@@ -182,7 +182,7 @@ pub trait Proposer: Brain {
         &self,
         _p: &Prepared,
         _end: usize,
-        _edges: &[(i32, ChannelKind, &str)],
+        _edges: &[(i32, ChannelKind, &str, [u8; 8])],
         _out: &mut Vec<(i64, i32)>,
     ) -> bool {
         false

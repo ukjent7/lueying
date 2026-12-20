@@ -81,8 +81,8 @@ impl<'a> NeuralBrain<'a> {
     }
 }
 
-// Per-position Prepared slot: q[96] + r[4][2] + qual_kc[128] = 232 f32s.
-const SLOT_FLOATS: usize = 96 + 8 + 128;
+// Per-position Prepared slot: q[96] + r[4][2] + qual_kc[128] + top[1] = 233 f32s.
+const SLOT_FLOATS: usize = 96 + 8 + 128 + 1;
 const SLOT_BYTES: usize = SLOT_FLOATS * 4;
 const CACHE_MAGIC: &[u8; 4] = b"NCE1";
 
@@ -141,7 +141,38 @@ fn slot_r(p: &Prepared, end: usize, exact: bool, edit: bool) -> &[f32; 2] {
 
 #[inline(always)]
 fn slot_qual_kc(p: &Prepared, end: usize) -> &[f32; 128] {
-    slot_f32(&slot_bytes(p, end)[(96 + 8) * 4..SLOT_BYTES])
+    slot_f32(&slot_bytes(p, end)[(96 + 8) * 4..(96 + 8 + 128) * 4])
+}
+
+/// Largest candidate logit over the whole vocabulary at this key position.
+#[inline(always)]
+fn slot_top(p: &Prepared, end: usize) -> f32 {
+    let b = &slot_bytes(p, end)[(96 + 8 + 128) * 4..SLOT_BYTES];
+    f32::from_le_bytes(b.try_into().unwrap())
+}
+
+/// Learned per-character ranking term in 1/256 nat, evaluated at the
+/// character's own reading end: `logit(c) - max_v logit(v)` over the whole
+/// vocabulary, i.e. the log-softmax of `c` plus the per-position constant
+/// `logsumexp - max >= 0`.
+///
+/// * It is invariant to the per-position offset that a softmax-trained head
+///   leaves free.  The former `logit + 0.25 * residual` term added that
+///   arbitrary offset (and a residual that training only ever added to the
+///   positive slot) once per character, so every extra character was a
+///   bonus: fit replays of neural_v4 chose more characters than the target
+///   in 6,926 of 21,272 full tasks (stat: 41) and complete-effect top-1 fell
+///   from 60.5% to 41.7%.
+/// * It is <= 0, and exactly 0 where the path agrees with the head's own
+///   best character, so it charges only disagreement.  A plain log-softmax
+///   (<= 0 everywhere) instead charges every character its cross-entropy
+///   and pushed complete compositions below short prefixes in the open page
+///   (local std-neural full open1 233 -> 184).
+/// Differences between hypotheses with the same character positions are
+/// exactly log-softmax differences, which is what gpu-kit trains.
+#[inline(always)]
+fn char_term(score: f32, top: f32) -> i32 {
+    units(score - top)
 }
 
 #[inline(always)]
@@ -328,6 +359,7 @@ impl Brain for NeuralBrain<'_> {
                     let kc = n.qual_kc(k, &state.qual_c);
                     push_f32_slice(&mut state.slots, &kc);
                 }
+                push_f32_slice(&mut state.slots, &[n.max_logit(&qv)]);
             }
 
             let pad = (4 - p.0.len() % 4) % 4;
@@ -366,7 +398,7 @@ impl Brain for NeuralBrain<'_> {
                 let exact = x.edge.cost == 0;
                 let edit = x.edge.kind == ChannelKind::Correction;
                 let r = slot_r(p, end, exact, edit);
-                y.delta.learned = units(n.score(&q, n.id(y.state.0 as u16)) + 0.25 * r[0]);
+                y.delta.learned = char_term(n.score(&q, n.id(y.state.0 as u16)), slot_top(p, end));
                 y.keep_hint = units(r[1]);
             } else {
                 let i = 8 + (p.0.len() - 8) / 5 + 4 * (end - 1);
@@ -488,13 +520,14 @@ impl<'a> NeuralBrain<'a> {
         &self,
         p: &Prepared,
         end: usize,
-        edges: &[(i32, ChannelKind, &str)],
+        edges: &[(i32, ChannelKind, &str, [u8; 8])],
         out: &mut Vec<(i64, i32)>,
     ) -> bool {
         let Some(n) = &self.net else {
             return false;
         };
         let q = slot_q(p, end);
+        let lse = slot_top(p, end);
         let r0 = slot_r(p, end, false, false);
         let r1 = slot_r(p, end, true, false);
         let r2 = slot_r(p, end, false, true);
@@ -543,16 +576,25 @@ impl<'a> NeuralBrain<'a> {
         };
         out.clear();
         out.reserve(edges.len());
-        for &(cost, kind, text) in edges {
+        for &(cost, kind, text, ends) in edges {
             let edit = (kind == ChannelKind::Correction) as usize;
             let mut learned = 0i64;
             let mut hint = 0i32;
             for (pos, c) in text.chars().enumerate() {
                 let exact = (pos > 0 || cost == 0) as usize;
-                let r = rs[exact | (edit << 1)];
                 let id = n.id(brain_stat::token(c));
-                learned += i64::from(units(score_id(id) + 0.25 * r[0]));
-                hint = units(r[1]);
+                // Same per-character contract as `advance_batch`: score each
+                // character at its own reading end when the channel knows it.
+                let own = ends.get(pos).map_or(end, |&v| if v == 0 { end } else { v as usize });
+                if own == end {
+                    let r = rs[exact | (edit << 1)];
+                    learned += i64::from(char_term(score_id(id), lse));
+                    hint = units(r[1]);
+                } else {
+                    let r = slot_r(p, own, exact != 0, edit != 0);
+                    learned += i64::from(char_term(n.score(slot_q(p, own), id), slot_top(p, own)));
+                    hint = units(r[1]);
+                }
             }
             out.push((learned, hint));
         }
@@ -581,7 +623,7 @@ impl brain_stat::Proposer for NeuralBrain<'_> {
         &self,
         p: &Prepared,
         end: usize,
-        edges: &[(i32, ChannelKind, &str)],
+        edges: &[(i32, ChannelKind, &str, [u8; 8])],
         out: &mut Vec<(i64, i32)>,
     ) -> bool {
         self.score_column_edges(p, end, edges, out)

@@ -1002,6 +1002,15 @@ impl<'a> Network<'a> {
         out
     }
 
+    /// Largest candidate logit over the whole vocabulary.  Computed once per
+    /// key position in `prepare`, so the fast column path and the scalar
+    /// path read the same stored value.
+    pub fn max_logit(&self, q: &[f32; 96]) -> f32 {
+        (0..self.cand_emb_s.len())
+            .map(|i| self.score(q, i))
+            .fold(f32::NEG_INFINITY, f32::max)
+    }
+
     #[inline(always)]
     pub fn score(&self, q: &[f32; 96], i: usize) -> f32 {
         // Keep only the quantized embedding and its per-row scale.  The old

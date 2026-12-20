@@ -176,8 +176,22 @@ struct ArcEdge {
     kind: ChannelKind,
     source: u64,
     pin: Option<u32>,
+    /// Absolute raw end of every character's own reading, when the channel
+    /// knows it (exact syllable walks and one-letter abbreviations).  Zero
+    /// means unknown: that character is attributed to the whole edge end.
+    /// Learned per-character scores are conditioned on this position, which
+    /// is the position the GPU exporter trains each character at.
+    ends: [u8; 8],
 }
+const NO_ENDS: [u8; 8] = [0; 8];
 impl ArcEdge {
+    #[inline]
+    fn char_end(&self, i: usize) -> usize {
+        match self.ends.get(i) {
+            Some(&v) if v != 0 => v as usize,
+            _ => self.end,
+        }
+    }
     // PYD4 stores 255 * ln(freq) / ln(max_freq). In clean LYM units
     // (512/nat) the historical unigram log prior is ~36*q - 10800.
     // Shrink a backed-off word toward that prior once, never add both
@@ -566,6 +580,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                                         kind: cg.kind,
                                         source: 1,
                                         pin: None,
+                                        ends: NO_ENDS,
                                     });
                                 }
                             }
@@ -588,6 +603,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                                         kind: cg.kind,
                                         source: 1,
                                         pin: None,
+                                        ends: NO_ENDS,
                                     });
                                 }
                                 if self.brain.neural_propose_scores(
@@ -640,6 +656,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                                             kind: cg.kind,
                                             source: 1,
                                             pin: None,
+                                            ends: NO_ENDS,
                                         });
                                     }
                                     continue;
@@ -660,6 +677,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                                     kind: cg.kind,
                                     source: 1,
                                     pin: None,
+                                    ends: NO_ENDS,
                                 });
                             }
                         }
@@ -692,6 +710,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                                     kind: a.kind,
                                     source: 1,
                                     pin: None,
+                                    ends: NO_ENDS,
                                 });
                             }
                             continue;
@@ -712,6 +731,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                                     kind: a.kind,
                                     source: 1,
                                     pin: None,
+                                    ends: NO_ENDS,
                                 });
                             }
                             let tokens: Vec<u16> = chars[8..].iter().map(|&c| token(c)).collect();
@@ -738,6 +758,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                                         kind: a.kind,
                                         source: 1,
                                         pin: None,
+                                        ends: NO_ENDS,
                                     });
                                 }
                                 continue;
@@ -758,6 +779,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                                 kind: a.kind,
                                 source: 1,
                                 pin: None,
+                                ends: NO_ENDS,
                             });
                         }
                         continue;
@@ -841,6 +863,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                                         kind: a.kind,
                                         source: 1,
                                         pin: None,
+                                        ends: NO_ENDS,
                                     });
                                 }
                                 for &k in &prop_order {
@@ -855,6 +878,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                                         kind: a.kind,
                                         source: 1,
                                         pin: None,
+                                        ends: NO_ENDS,
                                     });
                                 }
                                 continue;
@@ -903,6 +927,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                             kind: a.kind,
                             source: 1,
                             pin: None,
+                            ends: NO_ENDS,
                         });
                     }
                 }
@@ -949,6 +974,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                     },
                     source: 3,
                     pin: None,
+                    ends: NO_ENDS,
                 });
             }
         }
@@ -956,9 +982,10 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         for i in 0..n {
             // Visit earlier endpoints first so future keys cannot spend a
             // prefix's traversal allowance before it has been sealed.
-            let mut stack = std::collections::BinaryHeap::from([Reverse((i, Vec::new()))]);
+            let mut stack =
+                std::collections::BinaryHeap::from([Reverse((i, Vec::new(), Vec::<u8>::new()))]);
             let mut visits = 0;
-            while let Some(Reverse((at, key))) = stack.pop() {
+            while let Some(Reverse((at, key, cuts))) = stack.pop() {
                 visits += 1;
                 if !exhaustive && visits > V1Policy::GRAPH_VISIT_LIMIT {
                     break;
@@ -966,6 +993,8 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 for &(j, t) in &exact[at] {
                     let mut k = key.clone();
                     k.push(t);
+                    let mut c = cuts.clone();
+                    c.push(j as u8);
                     let words = &self.lex.words;
                     let packed = padded(&k);
                     let first = words.partition_point(|r| r.0 < packed);
@@ -981,22 +1010,28 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                                 continue;
                             }
                             *budget += 1;
+                            let surface = self.lex.surface(word_id(row));
+                            let mut ends = NO_ENDS;
+                            if surface.chars().count() == c.len() && c.len() <= 8 {
+                                ends[..c.len()].copy_from_slice(&c);
+                            }
                             g[j].push(ArcEdge {
                                 start: i,
                                 end: j,
-                                text: EdgeText::from_str(self.lex.surface(word_id(row))),
+                                text: EdgeText::from_str(surface),
                                 ids: EdgeIds::from_slice(&k),
                                 prior: (src != 2).then_some(word_prior(row)),
                                 cost: 0,
                                 kind: ChannelKind::Exact,
                                 source: if src == 2 { 5 } else { 2 },
                                 pin: None,
+                                ends,
                             })
                         }
                     }
                     let next = j + raw[j..].bytes().take_while(|&b| b == b'\'').count();
                     if next < n && k.len() < 8 {
-                        stack.push(Reverse((next, k)))
+                        stack.push(Reverse((next, k, c)))
                     }
                 }
             }
@@ -1027,16 +1062,24 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                     }
                     let limit = if exhaustive { usize::MAX } else { 16 };
                     for (row, cost) in self.lex.abbreviated(letters).take(limit) {
+                        let surface = self.lex.surface(word_id(row));
+                        let mut ends = NO_ENDS;
+                        if surface.chars().count() == len {
+                            for (x, e) in ends[..len].iter_mut().enumerate() {
+                                *e = (start + x + 1) as u8;
+                            }
+                        }
                         g[j].push(ArcEdge {
                             start,
                             end: j,
-                            text: EdgeText::from_str(self.lex.surface(word_id(row))),
+                            text: EdgeText::from_str(surface),
                             ids: EdgeIds::from_slice(&row.0[..len]),
                             prior: (word_src(row) != 2).then_some(word_prior(row)),
                             cost,
                             kind: ChannelKind::Abbreviation,
                             source: 2,
                             pin: None,
+                            ends,
                         });
                     }
                 }
@@ -1084,6 +1127,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                                         kind: ChannelKind::Correction,
                                         source: 2,
                                         pin: None,
+                                        ends: NO_ENDS,
                                     })
                                 }
                             }
@@ -1107,6 +1151,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                     kind: ChannelKind::Exact,
                     source: 4,
                     pin: b.pin,
+                    ends: NO_ENDS,
                 });
             }
         }
@@ -1160,8 +1205,10 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             if let Some(code) = self.opt.codes.get(&c) {
                 path.aux = aux_step(path.aux, aux, code)
             }
+            // The brain sees each character at its own reading end.
+            let own = RawRange::new(q.raw, span.start().byte(), e.char_end(i)).unwrap_or(span);
             let edge = Edge {
-                span,
+                span: own,
                 label: Label::Emit(PieceId(token(c) as u64)),
                 kind: e.kind,
                 cost: if i == 0 { e.cost } else { 0 },
@@ -1351,7 +1398,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         if neural_fast {
             let specs: Vec<_> = edges
                 .iter()
-                .map(|e| (e.cost, e.kind, e.text.as_str()))
+                .map(|e| (e.cost, e.kind, e.text.as_str(), e.ends))
                 .collect();
             if !self
                 .brain
@@ -2301,6 +2348,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                         2
                     },
                     pin: hit.score.pin_order,
+                    ends: NO_ENDS,
                 };
                 let parent = Path {
                     h: initial(p),

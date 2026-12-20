@@ -135,7 +135,10 @@ fn run<'a, B: Proposer>(lex: channel::Lexicon<'a>, brain: B, mode: &str, data: &
                     top,
                     best.get(1).map(|v| visible(&v.1.display)),
                     best.first().map(|v| v.1.evidence.iter().filter(|e| e.ambiguous).count()),
-                    best.first().map(|v| v.1.evidence.iter().map(|e| e.tier as u8).collect::<Vec<_>>())
+                    best.first().map(|v| v.1.evidence.iter().map(|e| e.tier as u8).collect::<Vec<_>>()),
+                    best.first().map(|v| &*v.1.display),
+                    best.get(1).map(|v| &*v.1.display),
+                    target
                 ])
             );
             continue;

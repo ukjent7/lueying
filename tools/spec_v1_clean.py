@@ -226,6 +226,10 @@ def replay(path, mode, tasks, verified=None):
 # min(15, (d - 2048) // 256) of its width-pooled structural group (bit 512).
 LADDER = (1.0, 2048.0, 256.0, 16.0)
 LADDER_ID = b"margin-ladder-2048-256x16-v3"
+# Neural ranking term (brain_neural.rs `char_term`): full-vocabulary log
+# softmax of each character at its own reading end.  Tables fitted under the
+# former unnormalized per-character term must not be reused.
+NEURAL_TERM_ID = b"neural-char-logsoftmax-own-end-v1"
 LADDER_SHIFT = 13
 
 
@@ -328,7 +332,7 @@ def fit(args, out):
             sha(raw_base[rel.LM])
             + sha(extra[30])
             + sha((args.root / "fit").read_bytes())
-            + b"neural-" + LADDER_ID
+            + b"neural-" + NEURAL_TERM_ID + LADDER_ID
             + records
         )
         out_name = "neural.lyc"
@@ -394,7 +398,7 @@ def package(args, out):
             sha(raw_base[rel.LM])
             + sha(extra[30])
             + sha((args.root / "fit").read_bytes())
-            + b"neural-" + LADDER_ID
+            + b"neural-" + NEURAL_TERM_ID + LADDER_ID
             + table[60:]
         )
         check(table[8:40] == identity, "wrong neural calibration partition or generation")

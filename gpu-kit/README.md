@@ -23,9 +23,20 @@ Strictly implements `redesign/SPEC-V1.md` (§3.2, §4, §5, §7.2–§7.3) and m
 The quality feature vector is runtime-closed. Feature 8 (`competitor_margin`)
 and feature 13 (polyphone ratio) are neutral in both export and Rust inference.
 Observed same-key target/competitor pairs are represented by their Good/Other/
-Junk labels. Their edge-ranking rows use a positive loss for the target and an
-opposite pairwise hinge for the competitor, so the model can learn competition
-without inventing a runtime-only feature. The current Rust release still uses
+Junk labels and supervise only the quality head.
+
+The edge-ranking loss is exactly the deployed Rust ranking term
+(`brain_neural.rs::char_term`): each target character contributes its log
+softmax over the **whole vocabulary**, evaluated at the character's own
+reading end (`span_ends`).  Rust passes every character of a multi-character
+lexicon edge at its own reading end as well (`ArcEdge::ends`), so training
+and inference condition on the same key position.  Only rows whose candidate
+is the user's text train this loss.  The learned residual is not part of the
+ranking term (it is kept only in the frozen LYN1 probe view).  The former
+9-way loss added the residual to the positive slot only, which made
+`dev_edge_top1` trivially ~1.0 and turned the residual plus the softmax's
+free per-position offset into an unbounded per-character bonus at runtime.
+The current Rust release still uses
 the statistical margin ladder for long-candidate admission and does not consume
 a neural quality estimate in that mode. `calibrate_g3.py` fails before writing
 artifacts if a complete long-candidate bucket with enough selection samples is

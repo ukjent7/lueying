@@ -254,9 +254,15 @@ class SharedNeuralBrain(nn.Module):
         edge_out = self.edge_res_fc2(F.relu(self.edge_res_fc1(edge_in)))
         learned_res = edge_out[:, 0]
         keep_hint = edge_out[:, 1]
-        # Add learned residual to positive candidate logit (calibration-neutral offset)
+        # Golden-probe view kept for the frozen LYN1 tensor contract only.
+        # The deployed ranking term no longer uses the residual (see below).
         edge_logits = dot_scores.clone()
         edge_logits[:, 0] = edge_logits[:, 0] + 0.25 * learned_res
+        # Deployed ranking term (brain_neural.rs `char_term`): every character
+        # contributes log softmax over the WHOLE vocabulary at its own reading
+        # end, i.e. score(q, c) - logsumexp_v score(q, v).  It is length
+        # neutral (<= 0 per character) and has no positive-slot residual.
+        vocab_logits = q_vec @ self.cand_emb.weight.t() / math.sqrt(self.d_ctx)
 
         # Pool terminal key representation & candidate embedding (`finish_batch`)
         last_k = (key_len.clamp(min=1) - 1).view(bsz, 1, 1).expand(bsz, 1, self.d_model)
@@ -278,6 +284,8 @@ class SharedNeuralBrain(nn.Module):
 
         return {
             "edge_logits": edge_logits,
+            "vocab_logits": vocab_logits,
+            "pos_tok": pos_tok.squeeze(1),
             "learned_res": learned_res,
             "keep_hint": keep_hint,
             "qual_logits": qual_logits,
@@ -356,9 +364,13 @@ def evaluate_logits(
             )
             all_logits.append(out["qual_logits"].cpu().numpy())
             all_hints.append(out["keep_hint"].cpu().numpy())
-            edge_pred = out["edge_logits"].argmax(dim=-1)
-            edge_correct += int((edge_pred == 0).sum().item())
-            edge_total += edge_pred.numel()
+            # Full-vocabulary top-1 of the true target character on rows whose
+            # candidate is the user's text.  The old 9-way metric was always
+            # ~1.0 because the residual was added to the positive slot only.
+            good = b["quality_label"] == CLS_GOOD
+            edge_pred = out["vocab_logits"].argmax(dim=-1)
+            edge_correct += int(((edge_pred == out["pos_tok"]) & good).sum().item())
+            edge_total += int(good.sum().item())
             q_pred = out["qual_logits"].argmax(dim=-1)
             qual_correct += int((q_pred == b["quality_label"]).sum().item())
             qual_total += q_pred.numel()
@@ -653,23 +665,31 @@ def main() -> int:
                     b["target_pos_idx"],
                     b["stat_features"],
                 )
-                # 1. Sparse candidate edge ranking loss. Good rows train the
-                # target edge against sampled token negatives. Observed
-                # same-key competitor rows carry Other/Junk labels, so train
-                # them with the opposite pairwise hinge instead of pretending
-                # that the competitor is another positive target. This keeps
-                # the training objective aligned with the deployed edge score
-                # while leaving quality feature 8 neutral at runtime.
-                edge_target = torch.zeros(b["key_len"].size(0), dtype=torch.long, device=device)
+                # 1. Edge ranking loss == the deployed per-character term.
+                # Runtime adds log softmax over the whole vocabulary of the
+                # character at its own reading end (brain_neural.rs
+                # `char_term`).  Train exactly that quantity with full
+                # softmax cross-entropy, only on rows whose candidate is the
+                # user's text.  Competitor / junk rows carry no character
+                # target and only supervise the quality head.  The previous
+                # 9-way loss added the residual to the positive slot only
+                # (label leak, unbounded per-character bonus at runtime) and
+                # the reversed hinge pushed target characters from OTHER
+                # positions above the competitor, blurring position.
                 pos_ambig = b["ambiguous_mask"].gather(1, b["target_pos_idx"].unsqueeze(1)).squeeze(1)
                 edge_weight = torch.where(pos_ambig > 0.5, 0.5, 1.0)
-                edge_ce = F.cross_entropy(out["edge_logits"], edge_target, reduction="none")
-                negative_best = out["edge_logits"][:, 1:].max(dim=1).values
-                edge_hinge = F.relu(out["edge_logits"][:, 0] - negative_best + 0.5)
+                vocab_logits = out["vocab_logits"].float()
+                edge_ce = F.cross_entropy(vocab_logits, out["pos_tok"], reduction="none")
                 good = (b["quality_label"] == CLS_GOOD).float()
-                loss_edge = (
-                    good * edge_ce * edge_weight + (1.0 - good) * edge_hinge
-                ).mean()
+                loss_edge = (good * edge_ce * edge_weight).sum() / good.sum().clamp(min=1.0)
+                # Self-normalization (log Z -> 0).  Rust computes the exact
+                # partition, so this is not needed for correctness; it makes
+                # a later term revision that skips the partition cheap to audit.
+                log_z = torch.logsumexp(vocab_logits, dim=-1)
+                loss_edge = loss_edge + 0.1 * (good * log_z.pow(2)).sum() / good.sum().clamp(min=1.0)
+                # The residual is unused by the deployed ranking term; keep it
+                # near zero so the frozen probe view stays well conditioned.
+                loss_edge = loss_edge + 1e-3 * out["learned_res"].float().pow(2).mean()
 
                 # 2. Keep-hint regression loss for pre-pruning beam retention
                 loss_hint = F.smooth_l1_loss(out["keep_hint"], b["keep_hint_target"])
