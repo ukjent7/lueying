@@ -189,9 +189,10 @@ def split(corpus, root):
             if len(syl) != len(target) or not all(re.fullmatch("[a-z]+", x) for x in syl):
                 continue
             seen.add(target)
-            cut = str(len("".join(syl[:2])))
             for kind, seq in [("full", syl), ("initial", [x[0] for x in syl])]:
-                rows[part].append([kind, key[:16], "".join(seq), target, cut])
+                rows[part].append(
+                    [kind, key[:16], "".join(seq), target, str(len("".join(seq[:2])))]
+                )
                 ctx[part].append(
                     {
                         "kind": kind,
