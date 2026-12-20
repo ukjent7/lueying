@@ -1,4 +1,5 @@
 use super::*;
+use super::solver::policy::V1Policy;
 use sha2::{Digest as _, Sha256};
 pub fn sha(bytes: &[u8]) -> Digest {
     Sha256::digest(bytes).into()
@@ -45,8 +46,10 @@ impl brain_stat::Calibration {
                 || j > 100
                 || counts == [0; 3]
                 || key.0 & 3 == 3
-                || key.0 & 512 != 0 && (!c.margin() || key.0 & (4 | 8 | 16 | 32) != 0)
-                || key.0 >> 10 > 5
+                || key.0 & 512 != 0 && (!c.margin() || key.0 & (3 | 4 | 8 | 16 | 32) != 0)
+                || key.0 & 512 == 0 && key.0 >> V1Policy::MARGIN_LEVEL_SHIFT != 0
+                || key.0 >> 10 & 7 > 5
+                || key.0 >> V1Policy::MARGIN_LEVEL_SHIFT >= V1Policy::MARGIN_LEVELS
                 || c.validated
                     .last_key_value()
                     .is_some_and(|(&prev, _)| prev >= key)
@@ -98,13 +101,24 @@ mod tests {
         let mut old = b;
         old[44..48].copy_from_slice(&2048f32.to_le_bytes());
         assert!(parse(&old).is_err());
+        // The single-threshold v2 margin profile is obsolete: its bit-512
+        // cells are not ladder tails and must not load.
+        let mut v2 = old;
+        v2[48..52].copy_from_slice(&4096f32.to_le_bytes());
+        v2[52..56].copy_from_slice(&2f32.to_le_bytes());
+        v2[60..64].copy_from_slice(&832u32.to_le_bytes());
+        assert!(parse(&v2).is_err());
         let mut revised = old;
-        revised[48..52].copy_from_slice(&4096f32.to_le_bytes());
-        revised[52..56].copy_from_slice(&2f32.to_le_bytes());
+        revised[48..52].copy_from_slice(&256f32.to_le_bytes());
+        revised[52..56].copy_from_slice(&16f32.to_le_bytes());
         revised[60..64].copy_from_slice(&832u32.to_le_bytes());
         assert!(parse(&revised).unwrap().margin());
-        revised[60..64].copy_from_slice(&840u32.to_le_bytes());
-        assert!(parse(&revised).is_err());
+        revised[60..64].copy_from_slice(&(832u32 | 15 << 13).to_le_bytes());
+        assert!(parse(&revised).unwrap().margin());
+        for bad in [840u32, 833, 832 | 16 << 13, 320 | 1 << 13, 832 | 6 << 10] {
+            revised[60..64].copy_from_slice(&bad.to_le_bytes());
+            assert!(parse(&revised).is_err(), "{bad}");
+        }
         let c = parse(&b).unwrap();
         let t = c.thresholds();
         assert_eq!((t[0].min_good, t[0].max_junk), (9900, 5));

@@ -13,7 +13,7 @@ fn replay() {
     let l = fs::read(root.join("language.lym")).unwrap();
     let mode = std::env::var("RUN_MODE").unwrap();
     let data = fs::read_to_string(std::env::var_os("TASKS").unwrap()).unwrap();
-    if mode == "fit" {
+    if mode == "fit" || mode == "conf" {
         if let Ok(raw_sha) = std::env::var("VERIFIED_SHA")
             && raw_sha != "null"
         {
@@ -26,7 +26,7 @@ fn replay() {
             net.stat_mut().calibration.params = MARGIN_PROFILE;
             net.stat_mut().calibration.validated.clear();
             net.stat_mut().calibration.bounds.clear();
-            for i in 0..6144 {
+            for i in collection_buckets() {
                 net.stat_mut()
                     .calibration
                     .validated
@@ -37,7 +37,7 @@ fn replay() {
         let (lex, mut brain) = paired(&b, &l, [0; 32]).unwrap();
         // Expose bucket IDs through non-admitting estimates for collection only.
         brain.calibration.params = MARGIN_PROFILE;
-        for i in 0..6144 {
+        for i in collection_buckets() {
             brain.calibration.validated.insert(BucketId(i), [1; 3]);
         }
         return run(lex, brain, &mode, &data);
@@ -50,6 +50,14 @@ fn replay() {
         LoadedBrain::Stat(stat) => run(lex, stat, &mode, &data),
         LoadedBrain::Neural(net) => run(lex, *net, &mode, &data),
     }
+}
+/// Every structural bucket plus every margin-ladder level of bit-512 groups.
+fn collection_buckets() -> impl Iterator<Item = u64> {
+    use solver::policy::V1Policy;
+    (0..6144u64).flat_map(|i| {
+        let levels = if i & 512 != 0 { V1Policy::MARGIN_LEVELS } else { 1 };
+        (0..levels).map(move |l| i | l << V1Policy::MARGIN_LEVEL_SHIFT)
+    })
 }
 fn run<'a, B: Proposer>(lex: channel::Lexicon<'a>, brain: B, mode: &str, data: &str) {
     let assets = Assets {
@@ -64,6 +72,24 @@ fn run<'a, B: Proposer>(lex: channel::Lexicon<'a>, brain: B, mode: &str, data: &
         let fields: Vec<_> = line.split('\t').collect();
         let (raw, target) = (fields[2], fields[3]);
         e.clear();
+        if mode == "prefix" {
+            // Diagnostic only: >2-grapheme first-window passes while typing.
+            // A pass is on-target if it spells a prefix of the target and
+            // consumes every key typed so far.
+            let (mut n, mut ok) = (0, 0);
+            for i in 1..=raw.len() {
+                let q = query(&raw[..i], &assets);
+                let p = e.offline(&q, true, true);
+                for a in p.first_window() {
+                    if a.quality.route == Route::Pass && visible(&a.display) > 2 {
+                        n += 1;
+                        ok += (target.starts_with(&*a.display) && a.rest(&raw[..i]) == Some("")) as u32;
+                    }
+                }
+            }
+            println!("ROW {}", json!([fields[0], n, ok]));
+            continue;
+        }
         if mode == "hot" {
             for i in 1..=raw.len() {
                 let q = query(&raw[..i], &assets);
@@ -79,6 +105,41 @@ fn run<'a, B: Proposer>(lex: channel::Lexicon<'a>, brain: B, mode: &str, data: &
             continue;
         }
         let q = query(raw, &assets);
+        if mode == "conf" {
+            // Diagnostic only: score geometry of complete effects, no gate.
+            let actions = e.search(&q, raw, "", false, false, solver::Ends::Margin);
+            let mut best: Vec<(i64, &Action)> = vec![];
+            for a in actions.iter().filter(|a| a.rest(raw) == Some("") && !a.alias()) {
+                if let Some(v) = best.iter_mut().find(|v| v.1.effect == a.effect) {
+                    if a.score > v.0 {
+                        *v = (a.score, a);
+                    }
+                } else {
+                    best.push((a.score, a));
+                }
+            }
+            best.sort_by(|x, y| y.0.cmp(&x.0));
+            let top = best.first().map(|v| v.0).unwrap_or(0);
+            let ok = q.context.left.is_empty() && q.scheme.0 == 0 && q.goal == Goal::Compose;
+            println!(
+                "ROW {}",
+                json!([
+                    fields[0],
+                    target.chars().count(),
+                    best.iter().position(|v| &*v.1.display == target),
+                    best.first().map(|v| visible(&v.1.display)),
+                    best.first().map(|v| v.1.flags.exact),
+                    best.iter().take(6).map(|v| top - v.0).collect::<Vec<_>>(),
+                    ok,
+                    best.first().map(|v| v.1.evidence.iter().map(|e| e.source.0).collect::<Vec<_>>()),
+                    top,
+                    best.get(1).map(|v| visible(&v.1.display)),
+                    best.first().map(|v| v.1.evidence.iter().filter(|e| e.ambiguous).count()),
+                    best.first().map(|v| v.1.evidence.iter().map(|e| e.tier as u8).collect::<Vec<_>>())
+                ])
+            );
+            continue;
+        }
         let open = if mode == "fit" {
             // Only the highest-scoring complete effect can receive a label.
             // Retain its distinct competitor and all winning explanations.

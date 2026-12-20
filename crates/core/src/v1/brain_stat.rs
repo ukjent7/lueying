@@ -249,16 +249,24 @@ pub(super) fn restrict_margin(q: &Query, actions: &mut [Action], calibration: &C
             && q.context.left.is_empty()
             && q.scheme.0 == 0
             && q.goal == Goal::Compose)
-            .then(|| (b.effect.clone(), b.score - runner >= V1Policy::SUFFIX_STEP))
+            .then(|| (b.effect.clone(), b.score - runner))
     });
     for a in actions {
         if Some(&a.effect) != allowed.as_ref().map(|v| &v.0) {
             a.quality.estimate = None;
             a.quality.reason = Reason::OutOfDomain;
-        } else if allowed.as_ref().is_some_and(|v| v.1) && a.flags.exact && visible(&a.display) > 2
+        } else if let Some((_, margin)) = allowed.as_ref()
+            && a.flags.exact
+            && visible(&a.display) > 2
         {
             // Exact complete effects only. Reconstruct the winning evidence's
-            // key even if the weaker margin stratum lacks support.
+            // key, pool the width classes and place the candidate on its
+            // margin ladder level.  Level l means "margin >= 2048 + 256 l".
+            // The fitted table stores one nested tail cell per group at the
+            // lowest level whose whole tail clears the strict gate, so look
+            // downward: a candidate at or above that threshold receives the
+            // estimate of the entire released tail, one below it receives
+            // nothing.  No fallback to an unlabelled or non-margin bucket.
             let source = if a.evidence.len() == 1 {
                 a.evidence[0].source.0
             } else {
@@ -276,7 +284,12 @@ pub(super) fn restrict_margin(q: &Query, actions: &mut [Action], calibration: &C
                 english,
                 true,
             );
-            a.quality.estimate = calibration.estimate(BucketId(key.0 | 512));
+            let level = ((margin - V1Policy::PREFIX_PROTECTION) / V1Policy::MARGIN_STEP)
+                .min(V1Policy::MARGIN_LEVELS as i64 - 1) as u64;
+            let group = key.0 & !3 | 512;
+            a.quality.estimate = (0..=level)
+                .rev()
+                .find_map(|l| calibration.estimate(BucketId(group | l << V1Policy::MARGIN_LEVEL_SHIFT)));
             a.quality.reason = if a.quality.estimate.is_some() {
                 Reason::Calibrated
             } else {
