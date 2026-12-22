@@ -10,14 +10,13 @@ impl V1Policy {
     // PYD4 log-frequency codes. Three initials have much denser collisions.
     pub const INITIAL_PRIOR_THREE: u16 = 120;
     pub const INITIAL_PRIOR_LONGER: u16 = 105;
-    // The modal prior is shared by much of the tail. Only accept it
-    // with continuous, longest-order support in the isolated word.
+    pub const INITIAL_PRIOR_FIVE_PLUS: u16 = 90;
+    // 82 is the modal tail. Reserve it for longer, more specific inputs.
     pub const INITIAL_MODAL_PRIOR: u16 = 82;
     pub const INITIAL_ISOLATED_COST: i32 = 8704; // four characters
     pub const INITIAL_EXTRA_COST: i32 = 512;
-    // Complete-effect margins for three keys. Each additional initial
-    // reduces ambiguity. Always require a strictly positive lead for space.
-    pub const INITIAL_MARGIN_STEP: i64 = 512;
+    pub const INITIAL_CONTEXT_GAIN: i32 = 1024;
+    // Margins against a distinct complete effect, in graph score units.
     pub const INITIAL_MAX_DEFICIT: i64 = 1024;
     pub const INITIAL_FIRST_MARGIN: i64 = 1024;
     pub const INITIAL_FIRST_WITHOUT_CONTEXT: i64 = 1536;

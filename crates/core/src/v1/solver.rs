@@ -196,11 +196,15 @@ impl ArcEdge {
     }
     // PYD4 stores 255 * ln(freq) / ln(max_freq). In clean LYM units
     // (512/nat) the historical unigram log prior is ~36*q - 10800.
+    fn log_prior(q: u16) -> i64 {
+        36 * i64::from(q) - 10800
+    }
+
     // Shrink a backed-off word toward that prior once, never add both
     // likelihoods or penalize stronger contextual evidence.
     fn lexical_gain(&self, local: i64) -> i64 {
         self.prior
-            .map_or(0, |q| (36 * i64::from(q) - 10800 - local).max(0) / 2)
+            .map_or(0, |q| (Self::log_prior(q) - local).max(0) / 2)
     }
 
     // Bound phrase proposals separately from character successors.
