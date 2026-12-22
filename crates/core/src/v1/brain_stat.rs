@@ -386,39 +386,6 @@ pub(super) fn admit_compositions(q: &Query, actions: &mut [Action], lm: Option<&
     }
 }
 
-/// Abbreviation searches can return a long tail of unrelated dictionary words.
-/// Keep at most the top abbreviated lexical word.  This preserves a useful
-/// dictionary lookup while removing the unrelated tail from the first page.
-/// Exact full-spelling dictionary words are intentionally outside this filter.
-pub(super) fn restrict_abbreviated_dictionary(raw: &str, actions: &mut [Action]) {
-    let abbreviated_input = raw.len() <= 5 && !raw.contains('\'');
-    if !abbreviated_input {
-        return;
-    }
-    let mut complete: Vec<(usize, i64)> = actions
-        .iter()
-        .enumerate()
-        // The cap is for abbreviated dictionary words. A higher-scoring
-        // composed or short explanation must not make every lexical word
-        // lose its independent dictionary admission.
-        .filter(|(_, a)| a.rest(raw) == Some("") && a.trusted_lexical_long())
-        .map(|(i, a)| (i, a.score))
-        .collect();
-    complete.sort_unstable_by_key(|(_, score)| std::cmp::Reverse(*score));
-    let Some(&(winner, _)) = complete.first() else { return };
-    for (i, a) in actions.iter_mut().enumerate() {
-        if a.trusted_lexical_long() {
-            if i == winner {
-                // Clear the internal abbreviation marker so normal lexical
-                // admission can accept the single trusted winner.
-                a.quality.reason = Reason::Missing;
-            } else {
-                a.quality.reason = Reason::OutOfDomain;
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

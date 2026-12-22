@@ -981,7 +981,7 @@ fn non_continuable_prefix_pays_suffix_cost() {
 
 /// Build the smallest dictionary and statistical model needed to exercise
 /// both the indexed initial lookup and the batched LM traversal.
-fn tiny_assets() -> (Vec<u8>, Vec<u8>) {
+fn tiny_assets(prior: u8) -> (Vec<u8>, Vec<u8>) {
     fn file(magic: &[u8; 4], version: u32, first: u32, sections: &[(u32, &[u8])]) -> Vec<u8> {
         let mut bytes = vec![0; 112 + sections.len() * 32];
         bytes[..4].copy_from_slice(magic);
@@ -1023,7 +1023,7 @@ fn tiny_assets() -> (Vec<u8>, Vec<u8>) {
                 include_bytes!("../../../../extensions/shuangpin/layouts.json"),
             ),
             (0, &[]),
-            (1, &[200]),
+            (1, &[prior]),
             (16, &[3, c, 0, 1].map(u32::to_le_bytes).concat()),
             (4, &[]),
             (16, &[]),
@@ -1057,8 +1057,32 @@ fn tiny_assets() -> (Vec<u8>, Vec<u8>) {
 }
 
 #[test]
+fn initial_frequency_floor_does_not_apply_to_full_spellings() {
+    let floor = solver::policy::V1Policy::INITIAL_PRIOR_THREE as u8;
+    let assets = assets();
+    for prior in [floor - 1, floor] {
+        let (base, lm) = tiny_assets(prior);
+        let engine = CandidateEngine::new(
+            Lexicon::load(&base).unwrap(),
+            StatBrain::load(&lm).unwrap(),
+            Default::default(),
+        );
+        for raw in ["hhh", "hahaha", "ha'ha'ha"] {
+            let q = query(raw, &assets);
+            let page = engine.offline(&q, true, true);
+            assert_eq!(page, engine.cold_check(&q));
+            assert_eq!(
+                page.items().iter().any(Action::trusted_lexical_long),
+                raw != "hhh" || prior >= floor,
+                "{raw} at {prior}"
+            );
+        }
+    }
+}
+
+#[test]
 fn cold_check_matches_long_dictionary_real_search() {
-    let (base, lm) = tiny_assets();
+    let (base, lm) = tiny_assets(200);
     let engine = CandidateEngine::new(
         Lexicon::load(&base).unwrap(),
         StatBrain::load(&lm).unwrap(),

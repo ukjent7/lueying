@@ -1,5 +1,6 @@
 #[path = "policy.rs"]
 pub(crate) mod policy;
+mod initials;
 use self::policy::V1Policy;
 use super::{
     brain_stat::{Proposer, initial, token},
@@ -1063,7 +1064,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                     if !letters.iter().all(u8::is_ascii_lowercase) {
                         break;
                     }
-                    let limit = if exhaustive { usize::MAX } else { 16 };
+                    let limit = if exhaustive { usize::MAX } else { V1Policy::INITIAL_READINGS };
                     for (row, cost) in self.lex.abbreviated(letters).take(limit) {
                         let surface = self.lex.surface(word_id(row));
                         let mut ends = NO_ENDS;
@@ -2561,7 +2562,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         if let Some((snap, now)) = snapshot {
             self.personal(q, snap, now, &mut actions)
         }
-        brain_stat::restrict_abbreviated_dictionary(raw, &mut actions);
+        initials::restrict(q, raw, &self.lex, &mut actions);
         if self.brain.stat().calibration.margin() {
             brain_stat::restrict_margin(q, &mut actions, &self.brain.stat().calibration);
         }

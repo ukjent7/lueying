@@ -6,6 +6,15 @@ use crate::v1::{BucketId, Query};
 pub struct V1Policy;
 impl V1Policy {
     pub const PAGE_LIMIT: usize = 128;
+    pub const INITIAL_READINGS: usize = 16;
+    // PYD4 log-frequency codes. Three initials have much denser collisions.
+    pub const INITIAL_PRIOR_THREE: u16 = 120;
+    pub const INITIAL_PRIOR_LONGER: u16 = 105;
+    // Compare complete effects in native LYM units. A small deficit is
+    // acceptable for display. Space requires a positive lead.
+    pub const INITIAL_MAX_DEFICIT: i64 = 1024;
+    pub const INITIAL_FIRST_MARGIN: i64 = 1024;
+    pub const INITIAL_FIRST_WITHOUT_CONTEXT: i64 = 1536;
     pub const ABBREVIATION_PARENT_LIMIT: usize = 4;
     pub const COLUMN_EXPANSION_LIMIT: usize = 512;
     pub const GRAPH_VISIT_LIMIT: usize = 256;

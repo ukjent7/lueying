@@ -106,6 +106,27 @@ fn composed_action(raw: &str, score: i64) -> Action {
 }
 
 #[test]
+fn later_dictionary_word_cannot_inherit_space_from_a_duplicate() {
+    let raw = "abc";
+    let mut word = action(raw, 3, "甲乙丙", 20);
+    word.flags.exact = false;
+    word.flags.lexical_dictionary = true;
+    word.evidence[0].source = SourceId(2);
+    word.quality.reason = Reason::DictionaryLater;
+    assert!(action::project(stamp(raw), [word.clone()], &[]).items().is_empty());
+
+    let short = action(raw, 2, "甲乙", 30);
+    let duplicate = composed_action(raw, 40);
+    let page = action::project(stamp(raw), [duplicate, word, short], &[]);
+    let slots = page.first_window();
+    assert_eq!(slots.len(), 2);
+    assert_eq!(&*slots[0].display, "甲乙");
+    assert_eq!(slots[1].quality.route, Route::PassLater);
+    assert!(slots[1].trusted_lexical_long());
+    assert!(!slots[1].flags.automatic);
+}
+
+#[test]
 fn rejected_prefix_cannot_promote_a_dictionary_word() {
     // A complete write competes with other complete effects at its best
     // score. For a prefix the lexical explanation must stand on its own.

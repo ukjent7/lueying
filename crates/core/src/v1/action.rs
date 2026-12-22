@@ -38,6 +38,7 @@ pub enum Route {
 pub enum Reason {
     Short,
     Dictionary,
+    DictionaryLater,
     Heuristic,
     HeuristicFirst,
     Calibrated,
@@ -248,6 +249,8 @@ impl Action {
             // Enforce this even when no complete dictionary word was found.
             if s.goal == Goal::Compose && !self.flags.exact && self.rest(&s.raw) != Some("") {
                 (Route::Abstain, Reason::OutOfDomain)
+            } else if self.quality.reason == Reason::DictionaryLater {
+                (Route::PassLater, Reason::DictionaryLater)
             } else {
                 (Route::Pass, Reason::Dictionary)
             }
@@ -365,6 +368,24 @@ pub(super) fn project_inner(
     let is_phrase = |a: &Action| {
         matches!(a.quality.reason, Reason::HeuristicFirst | Reason::Heuristic)
     };
+    // A later-only dictionary effect can inherit the rank of a stronger
+    // duplicate. Enforce its placement after deduplication and before slot
+    // reservations so the ordinary leader is protected even on a full page.
+    if let Some(i) = pool
+        .iter()
+        .position(|a| a.quality.reason == Reason::DictionaryLater)
+    {
+        let leader = pool
+            .iter()
+            .position(|a| !a.alias() && !is_phrase(a) && a.quality.route != Route::PassLater);
+        match leader {
+            Some(j) if i < j => pool[i..=j].rotate_left(1),
+            None => {
+                pool.remove(i);
+            }
+            _ => {}
+        }
+    }
     let mut chosen = vec![false; pool.len()];
     let mut slots = 5;
     let fallback = pool.iter().position(|a| !a.alias() && !is_phrase(a));
