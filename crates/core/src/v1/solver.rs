@@ -1407,6 +1407,17 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         if edges.is_empty() {
             return Some(vec![]);
         }
+        // Direct dictionary long words are admitted as lexical facts. Their
+        // complete candidate pool must use the same edge-major traversal as
+        // the independent scalar check, since statistical terminal pruning
+        // is intentionally allowed to discard only composed guesses.
+        if cols[0].first().is_some_and(|root| {
+            edges
+                .iter()
+                .any(|e| direct_dictionary_long(e, root, false))
+        }) {
+            return None;
+        }
         for e in edges {
             if !matches!(e.source, 1 | 2 | 5) || e.kind == ChannelKind::Correction {
                 return None;
@@ -2536,8 +2547,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             // Use the full calibrated pool whenever they can participate.
             // Keep all intermediate paths for competition, continuation and reuse.
             // Margin calibration needs competing complete effects before admission.
-            let mode = if !self.fast_paths()
-                || !gate
+            let mode = if !gate
                 || !aux.is_empty()
                 || reference
                 || !self.opt.bindings.is_empty()

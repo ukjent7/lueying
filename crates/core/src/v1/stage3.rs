@@ -978,3 +978,18 @@ fn non_continuable_prefix_pays_suffix_cost() {
     assert_eq!(&*gated.first_window()[0].display, "我最");
     assert_eq!(gated.first_window()[0].rest(raw), Some("jin"));
 }
+
+#[test]
+#[ignore = "requires stage2 assets"]
+fn cold_check_matches_long_dictionary_real_search() {
+    let path = std::path::PathBuf::from(std::env::var("V1_ASSETS").unwrap());
+    let bytes = fs::read(path.join("base.lyb")).unwrap();
+    let lm = fs::read(path.join("language.lym")).unwrap();
+    let lex = Lexicon::load(&bytes).unwrap();
+    let engine = CandidateEngine::new(lex, StatBrain::load(&lm).unwrap(), Default::default());
+    let assets = assets();
+    for raw in ["btey", "jjwh", "wczh", "zgsh"] {
+        let q = query(raw, &assets);
+        assert_eq!(engine.offline(&q, false, true), engine.cold_check(&q), "{raw}");
+    }
+}
