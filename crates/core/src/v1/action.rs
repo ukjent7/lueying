@@ -375,6 +375,11 @@ pub(super) fn project_inner(
     let is_phrase = |a: &Action| {
         matches!(a.quality.reason, Reason::HeuristicFirst | Reason::Heuristic)
     };
+    // A deferred dictionary word remains available on the page, but it must
+    // not consume an ordinary first-window slot while short candidates are
+    // still competing.  Selecting it here would make the later grouping
+    // unable to restore the displaced short item.
+    let is_deferred_dictionary = |a: &Action| a.quality.reason.deferred_dictionary();
     // A later-only dictionary effect can inherit the rank of a stronger
     // duplicate. Enforce its placement after deduplication and before slot
     // reservations so the ordinary leader is protected even on a full page.
@@ -423,7 +428,9 @@ pub(super) fn project_inner(
     }
     let mut chosen = vec![false; pool.len()];
     let mut slots = 5;
-    let fallback = pool.iter().position(|a| !a.alias() && !is_phrase(a));
+    let fallback = pool
+        .iter()
+        .position(|a| !a.alias() && !is_phrase(a) && !is_deferred_dictionary(a));
     if let Some(i) = fallback {
         chosen[i] = true;
         slots -= 1;
@@ -459,12 +466,21 @@ pub(super) fn project_inner(
         slots -= 1
     }
     let mut replaceable = None;
-    for (i, a) in pool.iter().enumerate() {
-        if slots > 0 && !chosen[i] && !a.alias() && !is_phrase(a) {
-            chosen[i] = true;
-            slots -= 1;
-            if a.quality.route == Route::Short {
-                replaceable = Some(i);
+    // Fill remaining ordinary slots in two passes.  Deferred dictionary
+    // entries may use genuine spare capacity, after all ordinary choices.
+    for include_deferred in [false, true] {
+        for (i, a) in pool.iter().enumerate() {
+            if slots > 0
+                && !chosen[i]
+                && !a.alias()
+                && !is_phrase(a)
+                && is_deferred_dictionary(a) == include_deferred
+            {
+                chosen[i] = true;
+                slots -= 1;
+                if a.quality.route == Route::Short {
+                    replaceable = Some(i);
+                }
             }
         }
     }
@@ -488,7 +504,7 @@ pub(super) fn project_inner(
         if take || a.flags.pin.is_some() {
             items.push(a)
         } else {
-            groups[if a.alias() {
+            groups[if a.alias() || is_deferred_dictionary(&a) {
                 2
             } else {
                 usize::from(prefix(&a))
