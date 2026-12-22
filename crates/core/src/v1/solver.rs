@@ -2562,7 +2562,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         if let Some((snap, now)) = snapshot {
             self.personal(q, snap, now, &mut actions)
         }
-        initials::restrict(q, raw, &self.lex, &mut actions);
+        initials::restrict(q, raw, &self.lex, self.brain.stat().lm.as_ref(), &mut actions);
         if self.brain.stat().calibration.margin() {
             brain_stat::restrict_margin(q, &mut actions, &self.brain.stat().calibration);
         }
