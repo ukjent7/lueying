@@ -305,12 +305,42 @@ pub(super) fn restrict_margin(q: &Query, actions: &mut [Action], calibration: &C
     }
 }
 
-/// Label-free phrase admission.  This is deliberately structural and
-/// conservative.  Every segment must be an exact ordinary dictionary edge,
-/// and a phrase must stay close to the best complete effect.  A large lead is
-/// required before a phrase may occupy the first slot.  Near ties are omitted
-/// entirely because score proximity does not provide a semantic guarantee.
-pub(super) fn admit_compositions(q: &Query, actions: &mut [Action]) {
+/// Each internal boundary must be spanned by a stored 3–5 gram. A hit
+/// ending later can cover earlier boundaries, independent of segmentation.
+/// Score the fragment in isolation: the authorized left context already
+/// participates in the search margin, but cannot certify a weak join.
+fn supported(steps: impl Iterator<Item = (i32, usize)>) -> bool {
+    let mut gaps = 0u128;
+    let mut total = 0;
+    let mut len = 0;
+    for (score, matched) in steps {
+        // An ordinary edge consumes at least one key per Han scalar.
+        if len >= 80 || (len > 0 && score < V1Policy::COMPOSED_MIN_TRANSITION) {
+            return false;
+        }
+        if len > 0 {
+            gaps = (gaps << 1) | 1;
+            if matched >= 2 {
+                gaps &= !((1u128 << matched) - 1);
+            }
+        }
+        total += score;
+        len += 1;
+    }
+    len >= 3 && gaps == 0 && total >= V1Policy::COMPOSED_MIN_MEAN * len
+}
+
+fn supported_text(lm: &Language<'_>, text: &str) -> bool {
+    let mut history = 0;
+    supported(text.chars().map(|c| {
+        let t = token(c);
+        let (score, matched) = lm.score_with_match(history, t);
+        history = (history << 16) | u64::from(t);
+        (StatBrain::scalar_score(t, score), matched)
+    }))
+}
+
+pub(super) fn admit_compositions(q: &Query, actions: &mut [Action], lm: Option<&Language<'_>>) {
     // Compare complete effects only. Prefix terminals are useful for typing
     // continuation, but are not competitors for a complete phrase.
     let complete = actions.iter().filter(|a| {
@@ -327,12 +357,31 @@ pub(super) fn admit_compositions(q: &Query, actions: &mut [Action]) {
     else {
         return;
     };
-    if best.saturating_sub(runner) < V1Policy::COMPOSED_FIRST_MARGIN {
+    let margin = best.saturating_sub(runner);
+    let reason = if let Some(lm) = lm {
+        if margin < V1Policy::COMPOSED_MARGIN || !winner.composed_long() {
+            return;
+        }
+        // A fitted margin cell alone must not bypass the text check.
+        if !supported_text(lm, &winner.display) {
+            Reason::OutOfDomain
+        } else if margin >= V1Policy::COMPOSED_FIRST_MARGIN {
+            Reason::HeuristicFirst
+        } else {
+            Reason::Heuristic
+        }
+    } else if margin >= V1Policy::LEGACY_COMPOSED_MARGIN {
+        Reason::HeuristicFirst
+    } else {
         return;
-    }
+    };
     for a in actions {
-        if a.score == best && a.rest(q.raw) == Some("") && a.composed_long() {
-            a.quality.reason = Reason::HeuristicFirst;
+        if a.score == best
+            && a.rest(q.raw) == Some("")
+            && a.composed_long()
+            && (lm.is_some() || a.evidence.iter().all(|e| e.source == SourceId(2)))
+        {
+            a.quality.reason = reason;
         }
     }
 }
@@ -367,5 +416,30 @@ pub(super) fn restrict_abbreviated_dictionary(raw: &str, actions: &mut [Action])
                 a.quality.reason = Reason::OutOfDomain;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supported_requires_connected_ngrams_and_local_strength() {
+        let start = (-4000, 0);
+        let pair = (-2000, 1);
+        let triple = (-1000, 2);
+        let check = |steps: &[(i32, usize)]| supported(steps.iter().copied());
+        assert!(check(&[start, pair, triple, pair, triple]));
+        // Two familiar triples with nothing spanning their join.
+        assert!(!check(&[start, pair, triple, pair, pair, triple]));
+        assert!(!check(&[start, pair, triple, pair]));
+        // A longer hit can bridge the gap, but not rescue a locally bad step.
+        assert!(check(&[start, pair, triple, pair, pair, (-1000, 3)]));
+        let floor = V1Policy::COMPOSED_MIN_TRANSITION;
+        assert!(check(&[start, pair, triple, (floor, 2), triple]));
+        assert!(!check(&[start, pair, triple, (floor - 1, 2), triple]));
+        let mean = V1Policy::COMPOSED_MIN_MEAN;
+        assert!(check(&[(mean, 0), (mean, 1), (mean, 2)]));
+        assert!(!check(&[(mean - 1, 0), (mean, 1), (mean, 2)]));
     }
 }

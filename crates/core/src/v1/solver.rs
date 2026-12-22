@@ -2565,7 +2565,14 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         if self.brain.stat().calibration.margin() {
             brain_stat::restrict_margin(q, &mut actions, &self.brain.stat().calibration);
         }
-        brain_stat::admit_compositions(q, &mut actions);
+        let stat = self.brain.stat();
+        let phrase_lm = (self.brain.statistical_only()
+            && q.goal == Goal::Compose
+            && q.scheme.0 == 0
+            && (self.limits.is_empty() || stat.calibration.margin()))
+            .then_some(stat.lm.as_ref())
+            .flatten();
+        brain_stat::admit_compositions(q, &mut actions, phrase_lm);
         let mut page = action::project_inner(stamp, actions.drain(..), &self.limits, gate);
         if !distinct.is_empty()
             && page.first_len == 5

@@ -128,25 +128,91 @@ fn composed_phrase_is_rejected_without_a_clear_lead() {
     let q = stage3::query("abc", &assets);
     let mut phrase = composed_action("abc", 1200);
     let short = action("abc", 3, "甲", 0);
-    brain_stat::admit_compositions(&q, std::slice::from_mut(&mut phrase));
+    brain_stat::admit_compositions(&q, std::slice::from_mut(&mut phrase), None);
     let page = action::project(q.stamp, [phrase, short], &[]);
     assert_eq!(page.first_window()[0].display.as_ref(), "甲");
     assert!(!page.items().iter().any(|a| a.display.as_ref() == "甲乙丙"));
 }
 
 #[test]
-fn heuristic_phrase_can_lead_only_with_a_large_score_margin() {
+fn legacy_dictionary_only_phrase_can_lead_with_a_large_margin() {
     let assets = stage3::assets();
     let q = stage3::query("abc", &assets);
     let phrase = composed_action("abc", 5000);
     let short = action("abc", 3, "甲", 0);
     let mut actions = [phrase, short];
-    brain_stat::admit_compositions(&q, &mut actions);
+    brain_stat::admit_compositions(&q, &mut actions, None);
     let page = action::project(q.stamp, actions, &[]);
     assert_eq!(page.first_window()[0].display.as_ref(), "甲乙丙");
     assert_eq!(page.first_window()[0].quality.route, Route::Pass);
     assert!(page.items().iter().any(|a| a.display.as_ref() == "甲乙丙"));
 }
+
+#[test]
+fn later_phrase_needs_a_fallback_and_preserves_the_ordinary_window() {
+    let raw = "abc";
+    let mut phrase = composed_action(raw, 5000);
+    phrase.evidence[0].source = SourceId(1);
+    phrase.quality.reason = Reason::Heuristic;
+    assert!(action::project(stamp(raw), [phrase.clone()], &[]).items().is_empty());
+
+    let mut word = action(raw, 3, "甲乙丁", 1);
+    word.flags.lexical_dictionary = true;
+    word.evidence[0].source = SourceId(2);
+    let ordinary = [
+        action(raw, 2, "甲乙", 100),
+        action(raw, 1, "甲", 90),
+        action(raw, 1, "乙", 80),
+        action(raw, 1, "丙", 70),
+        word.clone(),
+    ];
+    let page = action::project(stamp(raw), ordinary.into_iter().chain([phrase.clone()]), &[]);
+    let texts: Vec<_> = page.first_window().iter().map(|a| &*a.display).collect();
+    assert_eq!(texts, ["甲乙", "甲乙丙", "甲", "乙", "甲乙丁"]);
+    assert_eq!(page.first_window()[1].quality.route, Route::PassLater);
+    assert!(!page.first_window()[1].flags.automatic);
+    assert_eq!(&*page.items()[5].display, "丙");
+
+    phrase.quality.reason = Reason::HeuristicFirst;
+    let page = action::project(stamp(raw), [phrase, word], &[]);
+    assert_eq!(page.first_window()[0].quality.reason, Reason::Dictionary);
+}
+
+#[test]
+fn a_full_window_of_reserved_slots_leaves_no_room_for_a_phrase() {
+    let mut phrase = composed_action("abc", 5000);
+    phrase.quality.reason = Reason::HeuristicFirst;
+    let mut input = vec![phrase, action("abc", 1, "甲", 90), action("abc", 2, "甲乙", 80)];
+    for text in ["乙丙丁", "戊己庚", "庚辛壬"] {
+        let mut word = action("abc", 3, text, 50);
+        word.flags.lexical_dictionary = true;
+        word.evidence[0].source = SourceId(2);
+        input.push(word);
+    }
+    let page = action::project(stamp("abc"), input, &[]);
+    assert_eq!(page.first_window().len(), 5);
+    assert_eq!(page.items().len(), 5);
+    assert_eq!(page.items().iter().filter(|a| a.trusted_lexical_long()).count(), 3);
+}
+
+#[test]
+fn phrase_requires_complete_exact_unambiguous_chinese_evidence() {
+    let mut a = composed_action("abc", 5000);
+    a.quality.reason = Reason::HeuristicFirst;
+    assert!(action::project(stamp("abcd"), [a.clone()], &[]).items().is_empty());
+    for change in 0..5 {
+        let mut rejected = a.clone();
+        match change {
+            0 => rejected.flags.exact = false,
+            1 => rejected.evidence[0].source = SourceId(3),
+            2 => rejected.evidence[0].ambiguous = true,
+            3 => rejected.evidence[0].may_auto_commit = false,
+            _ => rejected.evidence[0].tier = Tier::AuditedAlias,
+        }
+        assert!(action::project(stamp("abc"), [rejected], &[]).items().is_empty());
+    }
+}
+
 fn legacy(raw: &str) -> crate::Engine {
     let (d, bad) = lueying_dict::Dictionary::from_text(
         "你\t9000\tni\n好\t8000\thao\n你好\t10000\tni'hao\n西\t9000\txi\n安\t7000\tan\n门\t5000\tmen\n西安\t8000\txi'an\n我\t9000\two\n在\t9000\tzai\n用\t9000\tyong\n",

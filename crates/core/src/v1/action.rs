@@ -166,7 +166,7 @@ impl Action {
             && self
                 .evidence
                 .iter()
-                .all(|e| e.source == SourceId(2) && e.may_auto_commit && !e.ambiguous)
+                .all(|e| matches!(e.source, SourceId(1 | 2)) && e.may_auto_commit && !e.ambiguous)
     }
     pub fn valid(&self, s: &InputStamp) -> bool {
         if !s.grant.select
@@ -251,10 +251,15 @@ impl Action {
             } else {
                 (Route::Pass, Reason::Dictionary)
             }
-        } else if self.quality.reason == Reason::HeuristicFirst && self.composed_long() {
-            (Route::Pass, Reason::HeuristicFirst)
-        } else if self.quality.reason == Reason::Heuristic && self.composed_long() {
-            (Route::PassLater, Reason::Heuristic)
+        } else if matches!(self.quality.reason, Reason::HeuristicFirst | Reason::Heuristic)
+            && self.rest(&s.raw) == Some("")
+            && self.composed_long()
+        {
+            if self.quality.reason == Reason::HeuristicFirst {
+                (Route::Pass, Reason::HeuristicFirst)
+            } else {
+                (Route::PassLater, Reason::Heuristic)
+            }
         } else if let Some(est) = self.quality.estimate {
             quality::admit(est, limits)
         } else {
@@ -355,12 +360,15 @@ pub(super) fn project_inner(
     if gate {
         pool.retain(|a| a.quality.route != Route::Abstain);
     }
+    // Build the ordinary window first. A composition may replace one
+    // unreserved short slot, never a dictionary word, pin or fallback.
+    let is_phrase = |a: &Action| {
+        matches!(a.quality.reason, Reason::HeuristicFirst | Reason::Heuristic)
+    };
     let mut chosen = vec![false; pool.len()];
     let mut slots = 5;
-    if let Some(i) = pool
-        .iter()
-        .position(|a| !a.alias() && a.quality.route != Route::PassLater)
-    {
+    let fallback = pool.iter().position(|a| !a.alias() && !is_phrase(a));
+    if let Some(i) = fallback {
         chosen[i] = true;
         slots -= 1;
     }
@@ -394,30 +402,33 @@ pub(super) fn project_inner(
         chosen[i] = true;
         slots -= 1
     }
+    let mut replaceable = None;
     for (i, a) in pool.iter().enumerate() {
-        if slots > 0 && !chosen[i] && !a.alias() && a.quality.route != Route::PassLater {
+        if slots > 0 && !chosen[i] && !a.alias() && !is_phrase(a) {
             chosen[i] = true;
-            slots -= 1
+            slots -= 1;
+            if a.quality.route == Route::Short {
+                replaceable = Some(i);
+            }
         }
     }
-    // Later-only composed candidates are still useful in the first window,
-    // provided a short candidate has already claimed a slot. They must never
-    // become the first displayed item or displace the short fallback.
-    let has_short = pool
-        .iter()
-        .enumerate()
-        .any(|(i, a)| chosen[i] && visible(&a.display) <= 2);
-    if has_short {
-        for (i, a) in pool.iter().enumerate() {
-            if slots > 0 && !chosen[i] && !a.alias() && a.quality.route == Route::PassLater {
-                chosen[i] = true;
-                slots -= 1
-            }
+    if let Some(i) = pool.iter().position(is_phrase)
+        && (pool[i].quality.route == Route::Pass || fallback.is_some())
+    {
+        if slots > 0 {
+            slots -= 1;
+            chosen[i] = true;
+        } else if let Some(j) = replaceable {
+            chosen[j] = false;
+            chosen[i] = true;
         }
     }
     let mut items = vec![];
     let mut groups: [std::collections::VecDeque<Action>; 3] = Default::default();
     for (a, take) in pool.into_iter().zip(chosen) {
+        if !take && gate && is_phrase(&a) {
+            continue;
+        }
         if take || a.flags.pin.is_some() {
             items.push(a)
         } else {
@@ -434,13 +445,18 @@ pub(super) fn project_inner(
             items.extend(g.pop_front())
         }
     }
-    // Keep later-only candidates visible after the short fallback even when
-    // their score would otherwise place them earlier in the ranked pool.
+    // Preserve score order except that space must choose an ordinary
+    // fallback ahead of a later-only phrase.
     let first_len = 5 - slots;
-    items[..first_len].sort_by_key(|a| a.quality.route == Route::PassLater);
+    if first_len >= 2
+        && is_phrase(&items[0])
+        && (items[0].quality.route == Route::PassLater || items[1].trusted_lexical_long())
+    {
+        items.swap(0, 1);
+    }
     FrozenPage {
         stamp,
-        first_len: 5 - slots,
+        first_len,
         items: items.into(),
     }
 }

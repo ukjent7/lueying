@@ -10,10 +10,14 @@ impl V1Policy {
     pub const COLUMN_EXPANSION_LIMIT: usize = 512;
     pub const GRAPH_VISIT_LIMIT: usize = 256;
     pub const PREFIX_PROTECTION: i64 = 2048;
-    /// Composed candidates are admitted only when they are the unique complete
-    /// winner by this margin.  Near ties remain available through short
-    /// candidates and are deliberately omitted from the long-candidate pool.
-    pub const COMPOSED_FIRST_MARGIN: i64 = 4096;
+    // Statistical full spelling, in native LYM score units. These are
+    // selection thresholds, not estimates of semantic acceptability.
+    pub const COMPOSED_MARGIN: i64 = 1024;
+    pub const COMPOSED_FIRST_MARGIN: i64 = 2560;
+    pub const COMPOSED_MIN_TRANSITION: i32 = -3840;
+    pub const COMPOSED_MIN_MEAN: i32 = -2560;
+    // Preserve the previous dictionary-edge rule for other score profiles.
+    pub const LEGACY_COMPOSED_MARGIN: i64 = 4096;
     pub const ABBREVIATION_COST: i32 = 1450;
     pub const EDIT_OMISSION: i32 = 1700;
     pub const EDIT_EXTRA: i32 = 2300;

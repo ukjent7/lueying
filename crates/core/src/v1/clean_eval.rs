@@ -104,10 +104,11 @@ fn run<'a, B: Proposer>(lex: channel::Lexicon<'a>, brain: B, mode: &str, data: &
     if mode == "long" {
         return run_long(&e, &assets, data);
     }
+    let contexts = contexts(data);
     let mut times = vec![];
     let mut passed = 0;
     let start = usage().0;
-    for line in data.lines() {
+    for (line_no, line) in data.lines().enumerate() {
         let fields: Vec<_> = line.split('\t').collect();
         let (raw, target) = (fields[2], fields[3]);
         e.clear();
@@ -131,7 +132,10 @@ fn run<'a, B: Proposer>(lex: channel::Lexicon<'a>, brain: B, mode: &str, data: &
         }
         if mode == "hot" {
             for i in 1..=raw.len() {
-                let q = query(&raw[..i], &assets);
+                let mut q = query(&raw[..i], &assets);
+                if let Some(ctx) = &contexts {
+                    q.context.left = &ctx[line_no];
+                }
                 let t = Instant::now();
                 let p = e.offline(&q, true, true);
                 times.push(t.elapsed().as_nanos() as u64);
@@ -316,7 +320,7 @@ fn run<'a, B: Proposer>(lex: channel::Lexicon<'a>, brain: B, mode: &str, data: &
     }
 }
 
-fn run_long<B: Proposer>(e: &CandidateEngine<'_, B>, assets: &Assets, data: &str) {
+fn contexts(data: &str) -> Option<Vec<String>> {
     let contexts: Option<Vec<String>> = std::env::var_os("LONG_CONTEXT").map(|path| {
         fs::read_to_string(path)
             .expect("LONG_CONTEXT")
@@ -334,6 +338,11 @@ fn run_long<B: Proposer>(e: &CandidateEngine<'_, B>, assets: &Assets, data: &str
     if let Some(contexts) = &contexts {
         assert_eq!(contexts.len(), data.lines().count(), "LONG_CONTEXT row count");
     }
+    contexts
+}
+
+fn run_long<B: Proposer>(e: &CandidateEngine<'_, B>, assets: &Assets, data: &str) {
+    let contexts = contexts(data);
     for (line_no, line) in data.lines().enumerate() {
         let fields: Vec<_> = line.split('\t').collect();
         assert!(fields.len() >= 4, "long task columns");
@@ -353,7 +362,12 @@ fn run_long<B: Proposer>(e: &CandidateEngine<'_, B>, assets: &Assets, data: &str
                 .position(|a| complete(a) && &*a.display == target)
         };
         let dictionary = complete_longs.iter().filter(|a| a.trusted_lexical_long()).count();
-        let composed = complete_longs.iter().filter(|a| a.composed_long()).count();
+        // Deduplication can mark evidence ambiguous after admission.
+        let composed = complete_longs
+            .iter()
+            .filter(|a| matches!(a.quality.reason, Reason::HeuristicFirst | Reason::Heuristic)
+                || a.composed_long())
+            .count();
         let wrong = complete_longs.iter().filter(|a| &*a.display != target).count();
         println!(
             "ROW {}",
@@ -363,6 +377,9 @@ fn run_long<B: Proposer>(e: &CandidateEngine<'_, B>, assets: &Assets, data: &str
                 "raw": raw,
                 "target": target,
                 "left": q.context.left,
+                "window": page.first_window().iter().map(|a| (
+                    &*a.display, a.cut().unwrap().byte(), format!("{:?}", a.quality.reason)
+                )).collect::<Vec<_>>(),
                 "first5": page
                     .first_window()
                     .iter()
@@ -379,6 +396,9 @@ fn run_long<B: Proposer>(e: &CandidateEngine<'_, B>, assets: &Assets, data: &str
                     .any(|a| complete(a) && &*a.display == target),
                 "target_any": page.items().iter().any(|a| complete(a) && &*a.display == target),
                 "long_count": longs.len(),
+                "target_dictionary": complete_longs.iter().any(|a| {
+                    a.trusted_lexical_long() && &*a.display == target
+                }),
                 "dictionary_long": dictionary,
                 "composed_long": composed,
                 "wrong_long_strict": wrong,

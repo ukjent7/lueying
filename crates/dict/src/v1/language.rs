@@ -258,17 +258,30 @@ impl<'a> Language<'a> {
         }
         Some((back, None))
     }
+    #[inline]
     pub fn score(&self, key: u64, t: u16) -> i32 {
+        self.score_with_match(key, t).0
+    }
+    /// Return the usual backed-off score and the longest *explicitly stored*
+    /// matching history length (0 for unigram only). A backoff is not a hit.
+    #[inline]
+    pub fn score_with_match(&self, key: u64, t: u16) -> (i32, usize) {
+        let mut matched = 0;
         let mut q = h(self.s.0[25], 2 * t as usize) as i16 as i32;
         for i in 0..4 {
             if key >> (16 * i) == 0 {
                 break;
             }
             if let Some((back, val)) = self.lookup(key & (u64::MAX >> (48 - 16 * i)), t) {
-                q = val.map_or(q + back as i32, i32::from)
+                if let Some(v) = val {
+                    q = i32::from(v);
+                    matched = i + 1;
+                } else {
+                    q += i32::from(back);
+                }
             }
         }
-        q
+        (q, matched)
     }
     /// Pre-resolve the up-to-4 history rows once so small edge groups can score
     /// individual tokens without scattering every outgoing arc.
