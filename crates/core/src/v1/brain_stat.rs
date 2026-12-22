@@ -351,7 +351,10 @@ pub(super) fn restrict_abbreviated_dictionary(raw: &str, actions: &mut [Action])
     let mut complete: Vec<(usize, i64)> = actions
         .iter()
         .enumerate()
-        .filter(|(_, a)| a.rest(raw) == Some(""))
+        // The cap is for abbreviated dictionary words. A higher-scoring
+        // composed or short explanation must not make every lexical word
+        // lose its independent dictionary admission.
+        .filter(|(_, a)| a.rest(raw) == Some("") && a.trusted_lexical_long())
         .map(|(i, a)| (i, a.score))
         .collect();
     complete.sort_unstable_by_key(|(_, score)| std::cmp::Reverse(*score));
