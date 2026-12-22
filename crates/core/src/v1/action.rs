@@ -48,6 +48,13 @@ pub enum Reason {
     OutOfDomain,
     Protected,
     Direct,
+    /// A complete dictionary match deferred behind up to three choices.
+    DictionaryReserve,
+}
+impl Reason {
+    fn deferred_dictionary(self) -> bool {
+        matches!(self, Self::DictionaryLater | Self::DictionaryReserve)
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Quality {
@@ -249,8 +256,8 @@ impl Action {
             // Enforce this even when no complete dictionary word was found.
             if s.goal == Goal::Compose && !self.flags.exact && self.rest(&s.raw) != Some("") {
                 (Route::Abstain, Reason::OutOfDomain)
-            } else if self.quality.reason == Reason::DictionaryLater {
-                (Route::PassLater, Reason::DictionaryLater)
+            } else if self.quality.reason.deferred_dictionary() {
+                (Route::PassLater, self.quality.reason)
             } else {
                 (Route::Pass, Reason::Dictionary)
             }
@@ -373,7 +380,7 @@ pub(super) fn project_inner(
     // reservations so the ordinary leader is protected even on a full page.
     if let Some(i) = pool
         .iter()
-        .position(|a| a.quality.reason == Reason::DictionaryLater)
+        .position(|a| a.quality.reason.deferred_dictionary())
     {
         let leader = pool
             .iter()
@@ -474,6 +481,12 @@ pub(super) fn project_inner(
         && (items[0].quality.route == Route::PassLater || items[1].trusted_lexical_long())
     {
         items.swap(0, 1);
+    }
+    // Defer weaker words until after the first three choices. Do this
+    // after reservations so it cannot change which short items survive.
+    let front = &mut items[..first_len.min(4)];
+    if let Some(i) = front.iter().position(|a| a.quality.reason == Reason::DictionaryReserve) {
+        front[i..].rotate_left(1);
     }
     FrozenPage {
         stamp,

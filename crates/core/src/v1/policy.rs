@@ -11,7 +11,7 @@ impl V1Policy {
     pub const INITIAL_PRIOR_THREE: u16 = 120;
     pub const INITIAL_PRIOR_LONGER: u16 = 105;
     pub const INITIAL_PRIOR_FIVE_PLUS: u16 = 90;
-    // 82 is the modal tail. Reserve it for longer, more specific inputs.
+    // 82 is the modal tail. Require full-order model support.
     pub const INITIAL_MODAL_PRIOR: u16 = 82;
     pub const INITIAL_ISOLATED_COST: i32 = 8704; // four characters
     pub const INITIAL_EXTRA_COST: i32 = 512;

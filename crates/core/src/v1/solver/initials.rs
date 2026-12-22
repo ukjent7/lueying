@@ -27,6 +27,7 @@ struct Support {
     cost: i32,
     gain: i32,
     continuous: bool,
+    full_order: bool,
 }
 
 impl Support {
@@ -34,6 +35,7 @@ impl Support {
         let mut h = 0;
         let mut s = Self {
             continuous: true,
+            full_order: true,
             ..Self::default()
         };
         for (i, c) in text.chars().enumerate() {
@@ -42,6 +44,7 @@ impl Support {
             let base = brain_stat::StatBrain::scalar_score(t, score);
             s.cost -= base;
             s.continuous &= order >= i.min(2);
+            s.full_order &= order == i.min(4);
             if left != h {
                 s.gain += brain_stat::StatBrain::scalar_score(t, lm.score(left, t)) - base;
             }
@@ -62,32 +65,46 @@ fn frequency_floor(len: usize) -> u16 {
     }
 }
 
+// Page admission answers "is this a familiar unit?" independently of
+// space selection. A strong context may resolve ambiguity but cannot make
+// a rare string common. Missing model evidence only supports the prior tier.
 fn placement(len: usize, prior: u16, support: &Support, lead: Option<i64>) -> Reason {
-    let strong = prior >= frequency_floor(len);
-    let supported = support.gain >= V1Policy::INITIAL_CONTEXT_GAIN;
+    let common = prior >= frequency_floor(len);
+    let contextual = support.gain >= V1Policy::INITIAL_CONTEXT_GAIN;
     let budget = V1Policy::INITIAL_ISOLATED_COST + (len as i32 - 4) * V1Policy::INITIAL_EXTRA_COST;
-    // With only three initials rely on the high frequency floor. For
-    // longer words cap isolated cost even when the context fits well.
-    if (len > 3 || !strong) && support.cost > budget {
+    if !common {
+        // At the frequency pile-up require explicit longest-order matches
+        // throughout. Three keys collide often even with full trigram support.
+        let dense = len == 3 || prior == V1Policy::INITIAL_MODAL_PRIOR;
+        let limit = if dense {
+            budget - V1Policy::INITIAL_EXTRA_COST
+        } else {
+            budget
+        };
+        if !support.continuous
+            || support.cost > limit
+            || (dense && !support.full_order)
+            || (len == 3
+                && !contextual
+                && !lead.is_some_and(|m| m >= V1Policy::INITIAL_FIRST_MARGIN))
+        {
+            return Reason::OutOfDomain;
+        }
+        return Reason::DictionaryReserve;
+    }
+    if len > 3 && support.cost > budget {
         return Reason::OutOfDomain;
     }
-    // A marginal reading must win on its own graph score. For dense
-    // initials also require independent evidence from the left context.
-    if !strong {
-        return if support.continuous && lead.is_some_and(|m| m > 0) && (len >= 5 || supported) {
-            Reason::DictionaryLater
-        } else {
-            Reason::OutOfDomain
-        };
-    }
-    let first = if supported {
+    // High-frequency longer words are more specific even without context.
+    // No margin, or a losing graph path, never buys space via the prior.
+    let first = if contextual || (len >= 4 && prior >= V1Policy::INITIAL_PRIOR_THREE) {
         V1Policy::INITIAL_FIRST_MARGIN
     } else {
         V1Policy::INITIAL_FIRST_WITHOUT_CONTEXT
     };
     match lead {
-        Some(m) if m < -V1Policy::INITIAL_MAX_DEFICIT => Reason::OutOfDomain,
         Some(m) if m >= first => Reason::Dictionary,
+        Some(m) if m < 0 && !contextual => Reason::DictionaryReserve,
         _ => Reason::DictionaryLater,
     }
 }
@@ -164,16 +181,16 @@ pub(super) fn restrict(
                 *best = Some(i);
             }
         }
-        let minimum = match len {
-            3 => V1Policy::INITIAL_PRIOR_LONGER,
-            4 => V1Policy::INITIAL_MODAL_PRIOR + 1,
-            _ => V1Policy::INITIAL_MODAL_PRIOR,
+        let minimum = if len == 3 || lm.is_none() {
+            V1Policy::INITIAL_PRIOR_LONGER
+        } else {
+            V1Policy::INITIAL_MODAL_PRIOR
         };
         let lead = competition(raw, actions);
         let mut winner = None;
         for (text, prior, index) in readings {
             let Some(i) = index else { continue };
-            if prior < minimum || (len < 5 && left == 0 && prior < frequency_floor(len)) {
+            if prior < minimum {
                 continue;
             }
             let a = &actions[i];
@@ -186,8 +203,7 @@ pub(super) fn restrict(
                 continue;
             }
             let support = match lm {
-                None if prior < V1Policy::INITIAL_PRIOR_LONGER => continue,
-                _ if len == 3 && left == 0 => Support::default(),
+                _ if len == 3 && left == 0 && prior >= frequency_floor(len) => Support::default(),
                 Some(model) => Support::measure(model, text, left),
                 None => Support::default(),
             };
@@ -225,26 +241,27 @@ mod tests {
         assert!(rank(-300, 120) > rank(0, 105));
         assert!(rank(-900, 120) < rank(0, 105));
         let s = Support::default();
-        assert_eq!(placement(4, 120, &s, Some(-300)), Reason::DictionaryLater);
+        assert_eq!(placement(4, 120, &s, Some(-300)), Reason::DictionaryReserve);
         assert_eq!(placement(4, 120, &s, None), Reason::DictionaryLater);
         assert_eq!(placement(5, 120, &s, Some(1)), Reason::DictionaryLater);
-        assert_eq!(placement(4, 120, &s, Some(-1025)), Reason::OutOfDomain);
+        assert_eq!(placement(4, 120, &s, Some(1024)), Reason::Dictionary);
     }
 
     #[test]
-    fn weak_words_need_corroboration_and_never_take_space() {
-        let mut s = Support {
-            continuous: true,
-            ..Support::default()
-        };
+    fn lower_frequency_requires_independent_support_and_never_takes_space() {
+        let mut s = Support::default();
         assert_eq!(placement(4, 100, &s, Some(2000)), Reason::OutOfDomain);
-        assert_eq!(placement(5, 82, &s, Some(2000)), Reason::DictionaryLater);
+        s.continuous = true;
+        assert_eq!(placement(4, 100, &s, Some(-300)), Reason::DictionaryReserve);
+        assert_eq!(placement(4, 82, &s, Some(2000)), Reason::OutOfDomain);
+        s.full_order = true;
+        assert_eq!(placement(4, 82, &s, Some(2000)), Reason::DictionaryReserve);
+        assert_eq!(placement(3, 110, &s, Some(0)), Reason::OutOfDomain);
         s.gain = V1Policy::INITIAL_CONTEXT_GAIN;
-        assert_eq!(placement(4, 100, &s, Some(2000)), Reason::DictionaryLater);
-        assert_eq!(placement(4, 100, &s, Some(0)), Reason::OutOfDomain);
-        s.continuous = false;
-        assert_eq!(placement(4, 100, &s, Some(2000)), Reason::OutOfDomain);
-        s.cost = V1Policy::INITIAL_ISOLATED_COST + 1;
+        assert_eq!(placement(3, 110, &s, Some(0)), Reason::DictionaryReserve);
+        s.cost = V1Policy::INITIAL_ISOLATED_COST;
+        assert_eq!(placement(4, 82, &s, Some(2000)), Reason::OutOfDomain);
+        s.cost += 1;
         assert_eq!(placement(4, 130, &s, Some(2000)), Reason::OutOfDomain);
     }
 
@@ -264,9 +281,9 @@ mod tests {
     fn actual_gain_reduces_space_margin() {
         let mut s = Support::default();
         let margin = Some(V1Policy::INITIAL_FIRST_MARGIN);
-        assert_eq!(placement(4, 120, &s, margin), Reason::DictionaryLater);
+        assert_eq!(placement(3, 120, &s, margin), Reason::DictionaryLater);
         s.gain = V1Policy::INITIAL_CONTEXT_GAIN;
-        assert_eq!(placement(4, 120, &s, margin), Reason::Dictionary);
+        assert_eq!(placement(3, 120, &s, margin), Reason::Dictionary);
     }
 
     #[test]

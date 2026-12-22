@@ -127,6 +127,31 @@ fn later_dictionary_word_cannot_inherit_space_from_a_duplicate() {
 }
 
 #[test]
+fn reserve_word_keeps_short_order_even_with_a_higher_scoring_duplicate() {
+    let raw = "abc";
+    let mut word = action(raw, 3, "甲乙丙", 20);
+    word.flags.exact = false;
+    word.flags.lexical_dictionary = true;
+    word.evidence[0].source = SourceId(2);
+    word.quality.reason = Reason::DictionaryReserve;
+    for count in 0..=4 {
+        let shorts = ["甲乙", "丙丁", "戊己", "甲"];
+        let input = [composed_action(raw, 50), word.clone()].into_iter().chain(
+            shorts[..count].iter().enumerate().map(|(i, text)| {
+                action(raw, text.chars().count(), text, 10 - i as i64)
+            }),
+        );
+        let page = action::project(stamp(raw), input, &[]);
+        let mut expected = shorts[..count].to_vec();
+        if count > 0 {
+            expected.insert(count.min(3), "甲乙丙");
+        }
+        let shown: Vec<_> = page.first_window().iter().map(|a| &*a.display).collect();
+        assert_eq!(shown, expected);
+    }
+}
+
+#[test]
 fn rejected_prefix_cannot_promote_a_dictionary_word() {
     // A complete write competes with other complete effects at its best
     // score. For a prefix the lexical explanation must stand on its own.
