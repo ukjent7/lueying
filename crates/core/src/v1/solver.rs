@@ -77,7 +77,6 @@ struct Path {
     source: u64,
     pin: Option<u32>,
     english: bool,
-    abbreviation: bool,
 }
 #[derive(Clone)]
 enum EdgeText {
@@ -216,23 +215,6 @@ impl ArcEdge {
     }
 }
 
-#[inline]
-fn direct_dictionary_long(edge: &ArcEdge, parent: &Path, alias: bool) -> bool {
-    parent.ev.is_empty()
-        && edge.start == 0
-        && edge.source == 2
-        && !alias
-        && edge.text.chars().count() > 2
-        && edge.text.chars().all(plain_han)
-}
-
-#[inline]
-fn composed_dictionary_edge(edge: &ArcEdge, parent: &Path) -> bool {
-    edge.source == 2
-        && !parent.ev.is_empty()
-        && parent.ev.iter().all(|ev| ev.source == SourceId(2))
-        && edge.text.chars().all(plain_han)
-}
 type Column = Vec<Path>;
 struct Cached {
     key: Snapshot,
@@ -1261,7 +1243,6 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         }
         ev.may_auto_commit = !path.alias && !path.approx && e.source <= 2;
         path.english |= e.source == 3;
-        path.abbreviation |= e.kind == ChannelKind::Abbreviation;
         path.pin = e.pin;
         path.source = if path.ev.is_empty() { e.source } else { 0 };
         path.han_len = parent
@@ -1308,10 +1289,6 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             std::slice::from_mut(&mut f),
         );
         a.score = a.score.checked_add(i64::from(f.terminal)).unwrap();
-        if path.abbreviation {
-            a.quality.reason = Reason::OutOfDomain;
-        }
-
         a.flags = Flags {
             exact: !path.approx,
             automatic: true,
@@ -1406,17 +1383,6 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         }
         if edges.is_empty() {
             return Some(vec![]);
-        }
-        // Direct dictionary long words are admitted as lexical facts. Their
-        // complete candidate pool must use the same edge-major traversal as
-        // the independent scalar check, since statistical terminal pruning
-        // is intentionally allowed to discard only composed guesses.
-        if cols[0].first().is_some_and(|root| {
-            edges
-                .iter()
-                .any(|e| direct_dictionary_long(e, root, false))
-        }) {
-            return None;
         }
         for e in edges {
             if !matches!(e.source, 1 | 2 | 5) || e.kind == ChannelKind::Correction {
@@ -1547,8 +1513,22 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         let short_only = matches!(mode, Ends::Short) || (terminal && !complete_supported);
         let exact_only =
             !short_only && mode.calibrated() && !self.limits.iter().any(|t| t.bucket.0 & 8 != 0);
+        // Dictionary admission is independent of calibration and the short
+        // queue. Keep every explanation of these complete effects: projection
+        // ranks by the best explanation, then prefers dictionary evidence.
+        let mut lexical = std::collections::HashSet::new();
+        if terminal {
+            for e in edges {
+                if e.start == 0 && e.source == 2 && e.ids.len() > 2 {
+                    lexical.insert(e.text.as_str());
+                }
+            }
+        }
         let mut possible = vec![false; if exact_only { 65536 } else { 0 }];
         if exact_only {
+            for text in &lexical {
+                possible[fingerprint(0, text) as usize] = true;
+            }
             for e in edges.iter().filter(|e| e.cost <= 0) {
                 for parent in cols[e.start].iter().filter(|p| !p.approx) {
                     possible[fingerprint(fingerprint(0, &parent.text), &e.text) as usize] = true;
@@ -1631,7 +1611,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                             return None;
                         }
                         let width = n + fe.len;
-                        if short_only && width > 2 {
+                        if short_only && width > 2 && !(start == 0 && fe.source == 2) {
                             continue;
                         }
                         let approx = parent.approx || fe.cost_pos;
@@ -1700,13 +1680,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                         if terminal {
                             let e = &edges[i];
                             let first = parent.ev.first().map_or(fe.source, |ev| ev.source.0);
-                            // A direct exact dictionary edge is a lexical
-                            // fact, not a composed-phrase guess.  Keep it in
-                            // the terminal pool even when the phrase table
-                            // has no long-candidate estimate.
-                            let lexical = n == 0 && direct_dictionary_long(e, parent, alias);
                             let pass = width <= 2
-                                || lexical
                                 || !mode.measures_margin() && {
                                     let id = bucket(
                                         q,
@@ -1894,14 +1868,9 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 };
                 let winner = best(None);
                 let runner = best(winner);
-                ends.retain(|(_, range, (_, edge, parent), short)| {
-                    let parent_path = &cols[edges[*edge].start][*parent];
-                    let lexical = direct_dictionary_long(&edges[*edge], parent_path, false);
-                    let composed = composed_dictionary_edge(&edges[*edge], parent_path);
-                    *short
-                        || lexical
-                        || composed
-                        || [winner, runner].contains(&Some(&texts[range.clone()]))
+                ends.retain(|(_, range, _, short)| {
+                    let text = &texts[range.clone()];
+                    *short || [winner, runner].contains(&Some(text)) || lexical.contains(text)
                 });
             }
             ends.sort_unstable_by(|a, b| {
@@ -1911,12 +1880,16 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             });
             let mut seen = HashMap::with_capacity(ends.len());
             let mut counts = [0; 2];
-            let mut kept = vec![];
+            let mut selected = vec![];
             let mut competitors = 0;
             for ((alias, Reverse(score), _), range, (_, i, j), pass) in ends {
                 // Record a losing gate decision too: a weaker explanation
                 // may not rescue this effect. Keep all duplicates of winners.
-                let take = *seen.entry(&texts[range]).or_insert_with(|| {
+                let text = &texts[range];
+                let take = *seen.entry(text).or_insert_with(|| {
+                    if lexical.contains(text) {
+                        return true;
+                    }
                     let count = &mut counts[alias as usize];
                     // Two distinct non-alias winners suffice to measure the
                     // score gap. Keep short effects independently of that gap.
@@ -1926,9 +1899,16 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                     *count += usize::from(take);
                     compete || take
                 });
-                if !take {
-                    continue;
+                if take {
+                    selected.push((i, j, score));
                 }
+            }
+            // The abbreviation cap breaks score ties in graph order.
+            if lexical.len() > 1 {
+                selected.sort_unstable_by_key(|&(i, j, _)| (i, j));
+            }
+            let mut kept = Vec::with_capacity(selected.len());
+            for (i, j, score) in selected {
                 let e = &edges[i];
                 let hint = if neural_fast { edge_bonus[i].1 } else { 0 };
                 kept.push(self.fast_extend(q, &cols[e.start][j], e, score, hint)?);
@@ -2023,7 +2003,11 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             let han = e.text.chars().all(plain_han);
             let width = e.text.chars().count();
             for (parent, mask) in parents.iter().take(e.parent_limit()).zip(masks) {
-                if short_end && han && parent.han_len.is_some_and(|v| v + width > 2) {
+                if short_end
+                    && han
+                    && !(e.start == 0 && e.source == 2)
+                    && parent.han_len.is_some_and(|v| v + width > 2)
+                {
                     continue;
                 }
                 if e.source == 1 && *count > 16 {
@@ -2227,8 +2211,8 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 cols.push(if j == n { row } else { self.prune(row) })
             }
         }
-        // If no prefix bucket exists, no explanation of a long Han
-        // prefix can pass. Keep the open paths intact for later keys.
+        // Exact dictionary prefixes do not need a calibration bucket.
+        // Approximate dictionary words must consume the whole input.
         let short_prefix = mode.protects_short()
             || mode.calibrated() && !self.limits.iter().any(|t| t.bucket.0 & 4 != 0);
         let mut actions = vec![];
@@ -2239,7 +2223,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             for path in &cols[j] {
                 let lexical = path.ev.len() == 1
                     && path.ev[0].source == SourceId(2)
-                    && !path.approx
+                    && (j == n || !path.approx)
                     && !path.alias
                     && path.ev[0].raw.start().byte() == 0;
                 if ((matches!(mode, Ends::Short) || j < n && short_prefix)
@@ -2547,7 +2531,8 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             // Use the full calibrated pool whenever they can participate.
             // Keep all intermediate paths for competition, continuation and reuse.
             // Margin calibration needs competing complete effects before admission.
-            let mode = if !gate
+            let mode = if !self.fast_paths()
+                || !gate
                 || !aux.is_empty()
                 || reference
                 || !self.opt.bindings.is_empty()

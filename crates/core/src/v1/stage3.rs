@@ -979,9 +979,115 @@ fn non_continuable_prefix_pays_suffix_cost() {
     assert_eq!(gated.first_window()[0].rest(raw), Some("jin"));
 }
 
+/// Build the smallest dictionary and statistical model needed to exercise
+/// both the indexed initial lookup and the batched LM traversal.
+fn tiny_assets() -> (Vec<u8>, Vec<u8>) {
+    fn file(magic: &[u8; 4], version: u32, first: u32, sections: &[(u32, &[u8])]) -> Vec<u8> {
+        let mut bytes = vec![0; 112 + sections.len() * 32];
+        bytes[..4].copy_from_slice(magic);
+        bytes[4..8].copy_from_slice(&version.to_le_bytes());
+        bytes[8..12].copy_from_slice(&0x01020304u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&(sections.len() as u32).to_le_bytes());
+        bytes[104..108].copy_from_slice(&512u32.to_le_bytes());
+        for (i, &(stride, data)) in sections.iter().enumerate() {
+            bytes.resize(bytes.len().next_multiple_of(8), 0);
+            let offset = bytes.len() as u64;
+            let d = &mut bytes[112 + i * 32..][..32];
+            d[0..4].copy_from_slice(&(first + i as u32).to_le_bytes());
+            d[4..8].copy_from_slice(&1u32.to_le_bytes());
+            d[8..16].copy_from_slice(&offset.to_le_bytes());
+            d[16..24].copy_from_slice(&(data.len() as u64).to_le_bytes());
+            d[24..28].copy_from_slice(&(data.len() as u32 / stride.max(1)).to_le_bytes());
+            d[28..32].copy_from_slice(&stride.to_le_bytes());
+            bytes.extend_from_slice(data);
+        }
+        let len = bytes.len() as u64;
+        bytes[16..24].copy_from_slice(&len.to_le_bytes());
+        bytes
+    }
+    let c = '哈' as u32;
+    let reading = [c, 1 | (3 << 16)].map(u32::to_le_bytes).concat();
+    let base = file(
+        b"LYB1",
+        0x10001,
+        1,
+        &[
+            (0, "哈哈哈".as_bytes()),
+            (4, &[0, 9].map(u32::to_le_bytes).concat()),
+            (8, &[c, c].map(u32::to_le_bytes).concat()),
+            (8, b"ha\0\0\0\0\0\0"),
+            (8, &reading),
+            (8, &reading),
+            (
+                0,
+                include_bytes!("../../../../extensions/shuangpin/layouts.json"),
+            ),
+            (0, &[]),
+            (1, &[200]),
+            (16, &[3, c, 0, 1].map(u32::to_le_bytes).concat()),
+            (4, &[]),
+            (16, &[]),
+            (6, &[]),
+            (
+                8,
+                &[0, b'h' as u16, 1, 0, 1, b'a' as u16, 2, 1]
+                    .map(u16::to_le_bytes)
+                    .concat(),
+            ),
+        ],
+    );
+    // One empty unigram row, so all tokens use the same backoff floor.
+    let mut shards = 1u32.to_le_bytes().repeat(65537);
+    shards[..4].fill(0);
+    let lm = file(
+        b"LYM1",
+        1,
+        21,
+        &[
+            (4, &shards),
+            (12, &[0; 24]),
+            (2, &[]),
+            (1, &[]),
+            (2, &(-10240i16).to_le_bytes().repeat(65536)),
+            (2, &[0, 1, 2, 3, 4, 5].map(u16::to_le_bytes).concat()),
+            (2, &[]),
+        ],
+    );
+    (base, lm)
+}
+
+#[test]
+fn cold_check_matches_long_dictionary_real_search() {
+    let (base, lm) = tiny_assets();
+    let engine = CandidateEngine::new(
+        Lexicon::load(&base).unwrap(),
+        StatBrain::load(&lm).unwrap(),
+        Default::default(),
+    );
+    let assets = assets();
+    for (raw, expected) in [
+        ("hhhh", None),
+        ("hhh", Some("")),
+        ("hahaha", Some("")),
+        ("hahahaha", Some("ha")),
+    ] {
+        let q = query(raw, &assets);
+        let page = engine.offline(&q, false, true);
+        assert_eq!(page, engine.cold_check(&q), "{raw}");
+        assert_eq!(
+            page.items()
+                .iter()
+                .find(|a| a.trusted_lexical_long())
+                .and_then(|a| a.rest(raw)),
+            expected,
+            "{raw}"
+        );
+    }
+}
+
 #[test]
 #[ignore = "requires stage2 assets"]
-fn cold_check_matches_long_dictionary_real_search() {
+fn cold_check_matches_installed_dictionary() {
     let path = std::path::PathBuf::from(std::env::var("V1_ASSETS").unwrap());
     let bytes = fs::read(path.join("base.lyb")).unwrap();
     let lm = fs::read(path.join("language.lym")).unwrap();

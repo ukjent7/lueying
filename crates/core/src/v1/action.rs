@@ -150,8 +150,8 @@ impl Action {
     /// whose labels describe composed text and are invalid when context
     /// changes.
     pub(super) fn trusted_lexical_long(&self) -> bool {
-        visible(&self.display) > 2
-            && self.flags.lexical_dictionary
+        self.flags.lexical_dictionary
+            && visible(&self.display) > 2
             && !self.alias()
             && self.evidence.len() == 1
             && self.evidence[0].source == SourceId(2)
@@ -243,8 +243,14 @@ impl Action {
             (Route::Short, Reason::Short)
         } else if self.quality.reason == Reason::OutOfDomain {
             (Route::Abstain, Reason::OutOfDomain)
-        } else if self.trusted_lexical_long() && self.quality.reason != Reason::OutOfDomain {
-            (Route::Pass, Reason::Dictionary)
+        } else if self.trusted_lexical_long() {
+            // Initials are too ambiguous to admit a partial dictionary hit.
+            // Enforce this even when no complete dictionary word was found.
+            if s.goal == Goal::Compose && !self.flags.exact && self.rest(&s.raw) != Some("") {
+                (Route::Abstain, Reason::OutOfDomain)
+            } else {
+                (Route::Pass, Reason::Dictionary)
+            }
         } else if self.quality.reason == Reason::HeuristicFirst && self.composed_long() {
             (Route::Pass, Reason::HeuristicFirst)
         } else if self.quality.reason == Reason::Heuristic && self.composed_long() {
@@ -317,14 +323,18 @@ pub(super) fn project_inner(
     let mut pool: Vec<Action> = vec![];
     let mut seen = std::collections::HashMap::<Effect, usize>::new();
     for a in ranked {
-        if let Some(&i) = seen.get(&a.effect) {
-            let old = &mut pool[i];
+        if let Some(i) = seen.get_mut(&a.effect) {
+            let old = &mut pool[*i];
             if a.trusted_lexical_long() && !old.trusted_lexical_long() {
-                // A scalar traversal may also produce a composed explanation
-                // for the same text. Replace that explanation with the
-                // authenticated dictionary one instead of marking the lexical
-                // result ambiguous.
-                *old = a;
+                // Complete effects compete at their best score. A rejected
+                // prefix cannot lend its rank to a dictionary word: leave it
+                // for the gate to discard and index the word at its own rank.
+                if gate && old.quality.route == Route::Abstain && a.rest(&stamp.raw) != Some("") {
+                    *i = pool.len();
+                    pool.push(a);
+                } else {
+                    *old = a;
+                }
             } else if old.trusted_lexical_long() {
                 // Losing non-lexical explanations must not contaminate a
                 // directly authenticated dictionary word.

@@ -313,27 +313,25 @@ pub(super) fn restrict_margin(q: &Query, actions: &mut [Action], calibration: &C
 pub(super) fn admit_compositions(q: &Query, actions: &mut [Action]) {
     // Compare complete effects only. Prefix terminals are useful for typing
     // continuation, but are not competitors for a complete phrase.
-    let mut by_effect = std::collections::HashMap::<Effect, i64>::new();
-    for a in actions.iter().filter(|a| {
+    let complete = actions.iter().filter(|a| {
         a.rest(q.raw) == Some("") && !a.alias() && a.quality.route != Route::Explicit
-    }) {
-        by_effect
-            .entry(a.effect.clone())
-            .and_modify(|score| *score = (*score).max(a.score))
-            .or_insert(a.score);
-    }
-    let mut scores: Vec<(Effect, i64)> = by_effect.into_iter().collect();
-    if scores.is_empty() {
+    });
+    let Some(winner) = complete.clone().max_by_key(|a| a.score) else {
+        return;
+    };
+    let best = winner.score;
+    let Some(runner) = complete
+        .filter(|a| a.effect != winner.effect)
+        .map(|a| a.score)
+        .max()
+    else {
+        return;
+    };
+    if best.saturating_sub(runner) < V1Policy::COMPOSED_FIRST_MARGIN {
         return;
     }
-    scores.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-    let best = scores[0].1;
-    let runner = scores.get(1).map_or(best, |v| v.1);
     for a in actions {
-        if !a.composed_long() || a.rest(q.raw) != Some("") {
-            continue;
-        }
-        if a.score == best && a.score.saturating_sub(runner) >= V1Policy::COMPOSED_FIRST_MARGIN {
+        if a.score == best && a.rest(q.raw) == Some("") && a.composed_long() {
             a.quality.reason = Reason::HeuristicFirst;
         }
     }

@@ -106,6 +106,23 @@ fn composed_action(raw: &str, score: i64) -> Action {
 }
 
 #[test]
+fn rejected_prefix_cannot_promote_a_dictionary_word() {
+    // A complete write competes with other complete effects at its best
+    // score. For a prefix the lexical explanation must stand on its own.
+    for (raw, first) in [("abcx", "甲乙"), ("abc", "甲乙丙")] {
+        let composed = composed_action("abc", 30);
+        let short = action(raw, 2, "甲乙", 20);
+        let mut word = action(raw, 3, "甲乙丙", 10);
+        word.evidence[0].source = SourceId(2);
+        word.flags.lexical_dictionary = true;
+        let page = action::project(stamp(raw), [composed, short, word], &[]);
+        assert_eq!(page.items().len(), 2);
+        assert_eq!(&*page.first_window()[0].display, first);
+        assert!(page.items().iter().any(Action::trusted_lexical_long));
+    }
+}
+
+#[test]
 fn composed_phrase_is_rejected_without_a_clear_lead() {
     let assets = stage3::assets();
     let q = stage3::query("abc", &assets);
