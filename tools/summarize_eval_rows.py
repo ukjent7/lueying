@@ -14,7 +14,9 @@ def main(path):
         # clean_eval's stable eval row schema
         out["target_top1"] += int(row[1] == 0)
         out["target_top5"] += int(row[1] is not None and row[1] < 5)
-        out["target_any"] += int(row[9])
+        # row[1] is the target rank in the open page.  row[9] records whether
+        # any complete long candidate exists and is unrelated to target hit.
+        out["target_any"] += int(row[1] is not None)
         out["long_first_window"] += int(row[2] > 0)
         out["long_any"] += int(row[3] > 0)
         out["long_count_first_window"] += row[2]

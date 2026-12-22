@@ -375,6 +375,21 @@ pub(super) fn project_inner(
             slots -= 1
         }
     }
+    // Later-only composed candidates are still useful in the first window,
+    // provided a short candidate has already claimed a slot. They must never
+    // become the first displayed item or displace the short fallback.
+    let has_short = pool
+        .iter()
+        .enumerate()
+        .any(|(i, a)| chosen[i] && visible(&a.display) <= 2);
+    if has_short {
+        for (i, a) in pool.iter().enumerate() {
+            if slots > 0 && !chosen[i] && !a.alias() && a.quality.route == Route::PassLater {
+                chosen[i] = true;
+                slots -= 1
+            }
+        }
+    }
     let mut items = vec![];
     let mut groups: [std::collections::VecDeque<Action>; 3] = Default::default();
     for (a, take) in pool.into_iter().zip(chosen) {
@@ -394,6 +409,10 @@ pub(super) fn project_inner(
             items.extend(g.pop_front())
         }
     }
+    // Keep later-only candidates visible after the short fallback even when
+    // their score would otherwise place them earlier in the ranked pool.
+    let first_len = 5 - slots;
+    items[..first_len].sort_by_key(|a| a.quality.route == Route::PassLater);
     FrozenPage {
         stamp,
         first_len: 5 - slots,

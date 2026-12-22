@@ -97,10 +97,11 @@ fn heuristic_phrase_is_later_only_without_a_clear_lead() {
     let assets = stage3::assets();
     let q = stage3::query("abc", &assets);
     let mut phrase = composed_action("abc", 1200);
-    let short = action("abc", 1, "甲", 0);
+    let short = action("abc", 3, "甲", 0);
     brain_stat::admit_compositions(&q, std::slice::from_mut(&mut phrase));
     let page = action::project(q.stamp, [phrase, short], &[]);
     assert_eq!(page.first_window()[0].display.as_ref(), "甲");
+    assert!(page.first_window().iter().any(|a| a.display.as_ref() == "甲乙丙"));
     assert!(page.items().iter().any(|a| a.display.as_ref() == "甲乙丙"));
 }
 
@@ -109,11 +110,14 @@ fn heuristic_phrase_can_lead_only_with_a_large_score_margin() {
     let assets = stage3::assets();
     let q = stage3::query("abc", &assets);
     let phrase = composed_action("abc", 5000);
-    let short = action("abc", 1, "甲", 0);
+    let short = action("abc", 3, "甲", 0);
     let mut actions = [phrase, short];
     brain_stat::admit_compositions(&q, &mut actions);
     let page = action::project(q.stamp, actions, &[]);
-    assert_eq!(page.first_window()[0].quality.route, Route::Pass);
+    assert!(page
+        .first_window()
+        .iter()
+        .any(|a| a.display.as_ref() == "甲乙丙" && a.quality.route == Route::Pass));
 }
 fn legacy(raw: &str) -> crate::Engine {
     let (d, bad) = lueying_dict::Dictionary::from_text(

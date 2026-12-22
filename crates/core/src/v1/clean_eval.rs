@@ -331,6 +331,9 @@ fn run_long<B: Proposer>(e: &CandidateEngine<'_, B>, assets: &Assets, data: &str
             })
             .collect()
     });
+    if let Some(contexts) = &contexts {
+        assert_eq!(contexts.len(), data.lines().count(), "LONG_CONTEXT row count");
+    }
     for (line_no, line) in data.lines().enumerate() {
         let fields: Vec<_> = line.split('\t').collect();
         assert!(fields.len() >= 4, "long task columns");
