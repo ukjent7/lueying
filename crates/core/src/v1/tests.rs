@@ -64,6 +64,19 @@ fn direct_dictionary_long_candidate_survives_without_calibration() {
 }
 
 #[test]
+fn lexical_explanation_wins_duplicate_effects() {
+    let raw = "jisuanji";
+    let mut composed = action(raw, raw.len(), "计算机", 10);
+    composed.evidence[0].source = SourceId(1);
+    let mut lexical = action(raw, raw.len(), "计算机", 10);
+    lexical.evidence[0].source = SourceId(2);
+    lexical.flags.lexical_dictionary = true;
+    let page = action::project(stamp(raw), [composed, lexical], &[]);
+    assert_eq!(page.first_window()[0].quality.route, Route::Pass);
+    assert!(page.first_window()[0].flags.lexical_dictionary);
+}
+
+#[test]
 fn dictionary_long_abbreviation_survives_without_calibration() {
     let mut a = action("jsj", 3, "计算机", 10);
     a.flags.exact = false;
@@ -113,10 +126,9 @@ fn heuristic_phrase_can_lead_only_with_a_large_score_margin() {
     let mut actions = [phrase, short];
     brain_stat::admit_compositions(&q, &mut actions);
     let page = action::project(q.stamp, actions, &[]);
-    assert!(page
-        .first_window()
-        .iter()
-        .any(|a| a.display.as_ref() == "甲乙丙" && a.quality.route == Route::Pass));
+    assert_eq!(page.first_window()[0].display.as_ref(), "甲乙丙");
+    assert_eq!(page.first_window()[0].quality.route, Route::Pass);
+    assert!(page.items().iter().any(|a| a.display.as_ref() == "甲乙丙"));
 }
 fn legacy(raw: &str) -> crate::Engine {
     let (d, bad) = lueying_dict::Dictionary::from_text(

@@ -300,6 +300,10 @@ pub(super) fn project_inner(
             a.flags.pin.is_none(),
             a.flags.pin,
             Reverse(a.score),
+            // When independent traversals produce the same effect, preserve
+            // the lexical dictionary explanation.  It carries an admission
+            // guarantee that a competing composed explanation does not.
+            !a.trusted_lexical_long(),
             !a.flags.exact,
             Reverse(a.cut()),
         )
@@ -315,7 +319,16 @@ pub(super) fn project_inner(
     for a in ranked {
         if let Some(&i) = seen.get(&a.effect) {
             let old = &mut pool[i];
-            if old.evidence != a.evidence || old.canonical != a.canonical || old.learn != a.learn {
+            if a.trusted_lexical_long() && !old.trusted_lexical_long() {
+                // A scalar traversal may also produce a composed explanation
+                // for the same text. Replace that explanation with the
+                // authenticated dictionary one instead of marking the lexical
+                // result ambiguous.
+                *old = a;
+            } else if old.trusted_lexical_long() {
+                // Losing non-lexical explanations must not contaminate a
+                // directly authenticated dictionary word.
+            } else if old.evidence != a.evidence || old.canonical != a.canonical || old.learn != a.learn {
                 old.flags.automatic = false;
                 for e in &mut old.evidence {
                     e.ambiguous = true

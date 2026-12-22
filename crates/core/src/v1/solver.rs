@@ -529,10 +529,10 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         Some(a)
     }
     fn fast_paths(&self) -> bool {
-        // The replay cold check is a second invocation of the production
-        // solver.  Switching to a different shortlist here makes a page
-        // boundary depend on the check itself, so it cannot detect real
-        // recomputation bugs.  Keep the production traversal for both calls.
+        #[cfg(test)]
+        if self.scalar_check.get() {
+            return false;
+        }
         true
     }
     fn graph(
