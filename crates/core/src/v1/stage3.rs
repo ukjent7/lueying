@@ -48,7 +48,7 @@ fn stat() -> StatBrain<'static> {
         calibration: Default::default(),
     }
 }
-fn assets() -> Assets {
+pub(super) fn assets() -> Assets {
     Assets {
         digest: [0; 32],
         brain: stat().contract(),

@@ -2294,6 +2294,7 @@ mod tests {
                 pin: None,
                 continuable: true,
                 automatic: false,
+                lexical_dictionary: false,
             },
         };
         let limits = [Threshold {

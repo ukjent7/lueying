@@ -101,6 +101,9 @@ fn run<'a, B: Proposer>(lex: channel::Lexicon<'a>, brain: B, mode: &str, data: &
         brain: brain.contract(),
     };
     let e = CandidateEngine::new(lex, brain, Default::default());
+    if mode == "long" {
+        return run_long(&e, &assets, data);
+    }
     let mut times = vec![];
     let mut passed = 0;
     let start = usage().0;
@@ -309,6 +312,66 @@ fn run<'a, B: Proposer>(lex: channel::Lexicon<'a>, brain: B, mode: &str, data: &
         println!(
             "ROW {}",
             json!({"keys":n,"passes":passed,"cpu_ns":(cpu-start)/n as u64,"rss":rss,"p50":times[n/2],"p95":times[n*95/100],"p99":times[n*99/100]})
+        );
+    }
+}
+
+fn run_long<B: Proposer>(e: &CandidateEngine<'_, B>, assets: &Assets, data: &str) {
+    let contexts: Option<Vec<String>> = std::env::var_os("LONG_CONTEXT").map(|path| {
+        fs::read_to_string(path)
+            .expect("LONG_CONTEXT")
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line)
+                    .expect("context json")
+                    .get("left_doc")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned()
+            })
+            .collect()
+    });
+    for (line_no, line) in data.lines().enumerate() {
+        let fields: Vec<_> = line.split('\t').collect();
+        assert!(fields.len() >= 4, "long task columns");
+        let (raw, target) = (fields[2], fields[3]);
+        let mut q = query(raw, assets);
+        if let Some(ctx) = &contexts {
+            q.context.left = ctx.get(line_no).map_or("", String::as_str);
+        }
+        e.clear();
+        let page = e.offline(&q, false, true);
+        assert_eq!(page, e.cold_check(&q), "{raw}");
+        let complete = |a: &Action| a.rest(raw) == Some("");
+        let longs: Vec<_> = page.items().iter().filter(|a| visible(&a.display) > 2).collect();
+        let complete_longs: Vec<_> = page.items().iter().filter(|a| complete(a)).filter(|a| visible(&a.display) > 2).collect();
+        let target_at = |xs: &[&Action]| {
+            xs.iter()
+                .position(|a| complete(a) && &*a.display == target)
+        };
+        let dictionary = complete_longs.iter().filter(|a| a.trusted_lexical_long()).count();
+        let composed = complete_longs.iter().filter(|a| a.composed_long()).count();
+        let wrong = complete_longs.iter().filter(|a| &*a.display != target).count();
+        println!(
+            "ROW {}",
+            json!({
+                "doc": fields[1],
+                "kind": fields[0],
+                "long_first_window": page.first_window().iter().any(|a| visible(&a.display) > 2),
+                "long_any": !longs.is_empty(),
+                "target_first": target_at(&page.first_window().iter().collect::<Vec<_>>()),
+                "target_top5": page
+                    .first_window()
+                    .iter()
+                    .take(5)
+                    .any(|a| complete(a) && &*a.display == target),
+                "target_any": page.items().iter().any(|a| complete(a) && &*a.display == target),
+                "long_count": longs.len(),
+                "dictionary_long": dictionary,
+                "composed_long": composed,
+                "wrong_long_strict": wrong,
+                "left_context": contexts.as_ref().and_then(|v| v.get(line_no)).is_some_and(|s| !s.is_empty())
+            })
         );
     }
 }

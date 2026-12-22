@@ -29,6 +29,7 @@ impl Estimate {
 pub enum Route {
     Short,
     Pass,
+    PassLater,
     Abstain,
     Explicit,
     Outside,
@@ -36,6 +37,9 @@ pub enum Route {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
     Short,
+    Dictionary,
+    Heuristic,
+    HeuristicFirst,
     Calibrated,
     Missing,
     LowGood,
@@ -91,6 +95,7 @@ pub struct Flags {
     pub pin: Option<u32>,
     pub continuable: bool,
     pub automatic: bool,
+    pub lexical_dictionary: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Action {
@@ -146,12 +151,22 @@ impl Action {
     /// changes.
     pub(super) fn trusted_lexical_long(&self) -> bool {
         visible(&self.display) > 2
-            && self.flags.automatic
+            && self.flags.lexical_dictionary
             && !self.alias()
             && self.evidence.len() == 1
             && self.evidence[0].source == SourceId(2)
             && self.evidence[0].raw.start().byte() == 0
             && self.evidence[0].raw.end().byte() == self.cut().map_or(usize::MAX, |p| p.byte())
+    }
+    pub(super) fn composed_long(&self) -> bool {
+        visible(&self.display) > 2
+            && self.flags.exact
+            && !self.alias()
+            && self.evidence.len() > 1
+            && self
+                .evidence
+                .iter()
+                .all(|e| e.source == SourceId(2) && e.may_auto_commit && !e.ambiguous)
     }
     pub fn valid(&self, s: &InputStamp) -> bool {
         if !s.grant.select
@@ -227,7 +242,11 @@ impl Action {
         } else if n <= 2 {
             (Route::Short, Reason::Short)
         } else if self.trusted_lexical_long() {
-            (Route::Pass, Reason::Calibrated)
+            (Route::Pass, Reason::Dictionary)
+        } else if self.quality.reason == Reason::HeuristicFirst && self.composed_long() {
+            (Route::Pass, Reason::HeuristicFirst)
+        } else if self.quality.reason == Reason::Heuristic && self.composed_long() {
+            (Route::PassLater, Reason::Heuristic)
         } else if let Some(est) = self.quality.estimate {
             quality::admit(est, limits)
         } else {
@@ -313,8 +332,15 @@ pub(super) fn project_inner(
     }
     let mut chosen = vec![false; pool.len()];
     let mut slots = 5;
+    if let Some(i) = pool
+        .iter()
+        .position(|a| !a.alias() && a.quality.route != Route::PassLater)
+    {
+        chosen[i] = true;
+        slots -= 1;
+    }
     for (i, a) in pool.iter().enumerate() {
-        if slots > 0 && !a.alias() && (i == 0 || a.flags.pin.is_some()) {
+        if slots > 0 && !chosen[i] && !a.alias() && a.flags.pin.is_some() {
             chosen[i] = true;
             slots -= 1
         }
@@ -344,7 +370,7 @@ pub(super) fn project_inner(
         slots -= 1
     }
     for (i, a) in pool.iter().enumerate() {
-        if slots > 0 && !chosen[i] && !a.alias() {
+        if slots > 0 && !chosen[i] && !a.alias() && a.quality.route != Route::PassLater {
             chosen[i] = true;
             slots -= 1
         }

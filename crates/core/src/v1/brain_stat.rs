@@ -304,3 +304,35 @@ pub(super) fn restrict_margin(q: &Query, actions: &mut [Action], calibration: &C
         }
     }
 }
+
+/// Label-free phrase admission.  This is deliberately structural and
+/// conservative.  Every segment must be an exact ordinary dictionary edge,
+/// and a phrase must stay close to the best complete effect.  A large lead is
+/// required before a phrase may occupy the first slot.  Smaller leads are
+/// visible only after a short candidate, so Space never commits them.
+pub(super) fn admit_compositions(q: &Query, actions: &mut [Action]) {
+    const FIRST_MARGIN: i64 = 4096;
+    const LATER_MARGIN: i64 = 1536;
+    let mut scores: Vec<i64> = actions
+        .iter()
+        .filter(|a| !a.alias() && a.quality.route != Route::Explicit)
+        .map(|a| a.score)
+        .collect();
+    if scores.is_empty() {
+        return;
+    }
+    scores.sort_unstable_by(|a, b| b.cmp(a));
+    let best = scores[0];
+    let runner = scores.get(1).copied().unwrap_or(best);
+    for a in actions {
+        if !a.composed_long() || a.rest(q.raw) != Some("") {
+            continue;
+        }
+        let gap = best.saturating_sub(a.score);
+        if a.score == best && a.score.saturating_sub(runner) >= FIRST_MARGIN {
+            a.quality.reason = Reason::HeuristicFirst;
+        } else if gap <= LATER_MARGIN {
+            a.quality.reason = Reason::Heuristic;
+        }
+    }
+}

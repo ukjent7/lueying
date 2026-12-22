@@ -28,6 +28,7 @@ fn action(raw: &str, cut: usize, text: &str, score: i64) -> Action {
             continuable: true,
             automatic: true,
             pin: None,
+            lexical_dictionary: false,
         },
         quality: Quality {
             estimate: None,
@@ -53,6 +54,7 @@ fn action(raw: &str, cut: usize, text: &str, score: i64) -> Action {
 fn direct_dictionary_long_candidate_survives_without_calibration() {
     let mut a = action("jisuanji", 8, "计算机", 10);
     a.evidence[0].source = SourceId(2);
+    a.flags.lexical_dictionary = true;
     let mut s = stamp("jisuanji");
     s.grant.context = true;
     let page = action::project(s, [a], &[]);
@@ -66,6 +68,7 @@ fn dictionary_long_abbreviation_survives_without_calibration() {
     let mut a = action("jsj", 3, "计算机", 10);
     a.flags.exact = false;
     a.evidence[0].source = SourceId(2);
+    a.flags.lexical_dictionary = true;
     let page = action::project(stamp("jsj"), [a], &[]);
     assert_eq!(&*page.first_window()[0].display, "计算机");
 }
@@ -75,6 +78,42 @@ fn composed_long_candidate_still_requires_calibration() {
     let a = action("abc", 3, "甲乙丙", 10);
     let page = action::project(stamp("abc"), [a], &[]);
     assert!(page.items().is_empty());
+}
+
+fn composed_action(raw: &str, score: i64) -> Action {
+    let mut a = action(raw, raw.len(), "甲乙丙", score);
+    a.evidence = vec![
+        Evidence { raw: RawRange::new(raw, 0, 1).unwrap(), ..a.evidence[0].clone() },
+        Evidence { raw: RawRange::new(raw, 1, raw.len()).unwrap(), ..a.evidence[0].clone() },
+    ];
+    a.learn = vec![LearnPolicy::Chinese; 2];
+    a.evidence[0].source = SourceId(2);
+    a.evidence[1].source = SourceId(2);
+    a
+}
+
+#[test]
+fn heuristic_phrase_is_later_only_without_a_clear_lead() {
+    let assets = stage3::assets();
+    let q = stage3::query("abc", &assets);
+    let mut phrase = composed_action("abc", 1200);
+    let short = action("abc", 1, "甲", 0);
+    brain_stat::admit_compositions(&q, std::slice::from_mut(&mut phrase));
+    let page = action::project(q.stamp, [phrase, short], &[]);
+    assert_eq!(page.first_window()[0].display.as_ref(), "甲");
+    assert!(page.items().iter().any(|a| a.display.as_ref() == "甲乙丙"));
+}
+
+#[test]
+fn heuristic_phrase_can_lead_only_with_a_large_score_margin() {
+    let assets = stage3::assets();
+    let q = stage3::query("abc", &assets);
+    let phrase = composed_action("abc", 5000);
+    let short = action("abc", 1, "甲", 0);
+    let mut actions = [phrase, short];
+    brain_stat::admit_compositions(&q, &mut actions);
+    let page = action::project(q.stamp, actions, &[]);
+    assert_eq!(page.first_window()[0].quality.route, Route::Pass);
 }
 fn legacy(raw: &str) -> crate::Engine {
     let (d, bad) = lueying_dict::Dictionary::from_text(

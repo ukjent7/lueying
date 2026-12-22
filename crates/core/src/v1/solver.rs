@@ -214,6 +214,24 @@ impl ArcEdge {
         RawRange::new(raw, self.start, self.end).unwrap()
     }
 }
+
+#[inline]
+fn direct_dictionary_long(edge: &ArcEdge, parent: &Path, alias: bool) -> bool {
+    parent.ev.is_empty()
+        && edge.start == 0
+        && edge.source == 2
+        && !alias
+        && edge.text.chars().count() > 2
+        && edge.text.chars().all(plain_han)
+}
+
+#[inline]
+fn composed_dictionary_edge(edge: &ArcEdge, parent: &Path) -> bool {
+    edge.source == 2
+        && !parent.ev.is_empty()
+        && parent.ev.iter().all(|ev| ev.source == SourceId(2))
+        && edge.text.chars().all(plain_han)
+}
 type Column = Vec<Path>;
 struct Cached {
     key: Snapshot,
@@ -1294,6 +1312,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             automatic: true,
             continuable: more,
             pin: path.pin,
+            lexical_dictionary: path.source == 2 && path.ev.len() == 1 && !path.alias,
         };
         a.quality.estimate = f.estimate;
         a.quality.reason = f.reason;
@@ -1669,11 +1688,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                             // fact, not a composed-phrase guess.  Keep it in
                             // the terminal pool even when the phrase table
                             // has no long-candidate estimate.
-                            let lexical = n == 0
-                                && e.source == 2
-                                && !alias
-                                && e.text.chars().all(plain_han)
-                                && width > 2;
+                            let lexical = n == 0 && direct_dictionary_long(e, parent, alias);
                             let pass = width <= 2
                                 || lexical
                                 || !mode.measures_margin() && {
@@ -1864,12 +1879,13 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 let winner = best(None);
                 let runner = best(winner);
                 ends.retain(|(_, range, (_, edge, parent), short)| {
-                    let lexical = *parent == 0
-                        && edges[*edge].start == 0
-                        && edges[*edge].source == 2
-                        && edges[*edge].text.chars().count() > 2
-                        && edges[*edge].text.chars().all(plain_han);
-                    *short || lexical || [winner, runner].contains(&Some(&texts[range.clone()]))
+                    let parent_path = &cols[edges[*edge].start][*parent];
+                    let lexical = direct_dictionary_long(&edges[*edge], parent_path, false);
+                    let composed = composed_dictionary_edge(&edges[*edge], parent_path);
+                    *short
+                        || lexical
+                        || composed
+                        || [winner, runner].contains(&Some(&texts[range.clone()]))
                 });
             }
             ends.sort_unstable_by(|a, b| {
@@ -2548,6 +2564,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         if self.brain.stat().calibration.margin() {
             brain_stat::restrict_margin(q, &mut actions, &self.brain.stat().calibration);
         }
+        brain_stat::admit_compositions(q, &mut actions);
         let mut page = action::project_inner(stamp, actions.drain(..), &self.limits, gate);
         if !distinct.is_empty()
             && page.first_len == 5
