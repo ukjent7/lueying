@@ -241,7 +241,9 @@ impl Action {
             return false;
         } else if n <= 2 {
             (Route::Short, Reason::Short)
-        } else if self.trusted_lexical_long() {
+        } else if self.quality.reason == Reason::OutOfDomain {
+            (Route::Abstain, Reason::OutOfDomain)
+        } else if self.trusted_lexical_long() && self.quality.reason != Reason::OutOfDomain {
             (Route::Pass, Reason::Dictionary)
         } else if self.quality.reason == Reason::HeuristicFirst && self.composed_long() {
             (Route::Pass, Reason::HeuristicFirst)

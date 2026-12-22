@@ -10,11 +10,10 @@ impl V1Policy {
     pub const COLUMN_EXPANSION_LIMIT: usize = 512;
     pub const GRAPH_VISIT_LIMIT: usize = 256;
     pub const PREFIX_PROTECTION: i64 = 2048;
-    /// Composed candidates may occupy the first window only with this lead
-    /// over their distinct complete runner.  Later-only candidates use the
-    /// smaller, fit-derived proximity gate below.
+    /// Composed candidates are admitted only when they are the unique complete
+    /// winner by this margin.  Near ties remain available through short
+    /// candidates and are deliberately omitted from the long-candidate pool.
     pub const COMPOSED_FIRST_MARGIN: i64 = 4096;
-    pub const COMPOSED_LATER_MARGIN: i64 = 512;
     pub const ABBREVIATION_COST: i32 = 1450;
     pub const EDIT_OMISSION: i32 = 1700;
     pub const EDIT_EXTRA: i32 = 2300;

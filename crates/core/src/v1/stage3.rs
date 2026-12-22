@@ -160,6 +160,16 @@ fn oracle() {
         json!({"cases":cases,"alignments":alignments,"diff":0,"alphabet":"ab'","fuzzy_switch_checks":49}),
     )
 }
+
+#[test]
+fn cold_check_repeats_the_production_traversal() {
+    let assets = assets();
+    let engine = small();
+    for raw in ["a", "ab", "aba", "a'ba", "ababa", "baba"] {
+        let q = query(raw, &assets);
+        assert_eq!(engine.offline(&q, false, true), engine.cold_check(&q), "{raw}");
+    }
+}
 #[test]
 fn calibration() {
     let mut b = stat();

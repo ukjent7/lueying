@@ -77,6 +77,7 @@ struct Path {
     source: u64,
     pin: Option<u32>,
     english: bool,
+    abbreviation: bool,
 }
 #[derive(Clone)]
 enum EdgeText {
@@ -528,10 +529,10 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         Some(a)
     }
     fn fast_paths(&self) -> bool {
-        #[cfg(test)]
-        if self.scalar_check.get() {
-            return false;
-        }
+        // The replay cold check is a second invocation of the production
+        // solver.  Switching to a different shortlist here makes a page
+        // boundary depend on the check itself, so it cannot detect real
+        // recomputation bugs.  Keep the production traversal for both calls.
         true
     }
     fn graph(
@@ -1260,6 +1261,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         }
         ev.may_auto_commit = !path.alias && !path.approx && e.source <= 2;
         path.english |= e.source == 3;
+        path.abbreviation |= e.kind == ChannelKind::Abbreviation;
         path.pin = e.pin;
         path.source = if path.ev.is_empty() { e.source } else { 0 };
         path.han_len = parent
@@ -1306,6 +1308,9 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             std::slice::from_mut(&mut f),
         );
         a.score = a.score.checked_add(i64::from(f.terminal)).unwrap();
+        if path.abbreviation {
+            a.quality.reason = Reason::OutOfDomain;
+        }
 
         a.flags = Flags {
             exact: !path.approx,
@@ -2561,6 +2566,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         if let Some((snap, now)) = snapshot {
             self.personal(q, snap, now, &mut actions)
         }
+        brain_stat::restrict_abbreviated_dictionary(raw, &mut actions);
         if self.brain.stat().calibration.margin() {
             brain_stat::restrict_margin(q, &mut actions, &self.brain.stat().calibration);
         }

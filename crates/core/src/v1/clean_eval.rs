@@ -360,6 +360,15 @@ fn run_long<B: Proposer>(e: &CandidateEngine<'_, B>, assets: &Assets, data: &str
             json!({
                 "doc": fields[1],
                 "kind": fields[0],
+                "raw": raw,
+                "target": target,
+                "left": q.context.left,
+                "first5": page
+                    .first_window()
+                    .iter()
+                    .take(5)
+                    .map(|a| &*a.display)
+                    .collect::<Vec<_>>(),
                 "long_first_window": page.first_window().iter().any(|a| visible(&a.display) > 2),
                 "long_any": !longs.is_empty(),
                 "target_first": target_at(&page.first_window().iter().collect::<Vec<_>>()),

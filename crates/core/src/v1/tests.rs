@@ -93,7 +93,7 @@ fn composed_action(raw: &str, score: i64) -> Action {
 }
 
 #[test]
-fn heuristic_phrase_is_later_only_without_a_clear_lead() {
+fn composed_phrase_is_rejected_without_a_clear_lead() {
     let assets = stage3::assets();
     let q = stage3::query("abc", &assets);
     let mut phrase = composed_action("abc", 1200);
@@ -101,8 +101,7 @@ fn heuristic_phrase_is_later_only_without_a_clear_lead() {
     brain_stat::admit_compositions(&q, std::slice::from_mut(&mut phrase));
     let page = action::project(q.stamp, [phrase, short], &[]);
     assert_eq!(page.first_window()[0].display.as_ref(), "甲");
-    assert!(page.first_window().iter().any(|a| a.display.as_ref() == "甲乙丙"));
-    assert!(page.items().iter().any(|a| a.display.as_ref() == "甲乙丙"));
+    assert!(!page.items().iter().any(|a| a.display.as_ref() == "甲乙丙"));
 }
 
 #[test]

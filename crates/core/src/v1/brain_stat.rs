@@ -308,8 +308,8 @@ pub(super) fn restrict_margin(q: &Query, actions: &mut [Action], calibration: &C
 /// Label-free phrase admission.  This is deliberately structural and
 /// conservative.  Every segment must be an exact ordinary dictionary edge,
 /// and a phrase must stay close to the best complete effect.  A large lead is
-/// required before a phrase may occupy the first slot.  Smaller leads are
-/// visible only after a short candidate, so Space never commits them.
+/// required before a phrase may occupy the first slot.  Near ties are omitted
+/// entirely because score proximity does not provide a semantic guarantee.
 pub(super) fn admit_compositions(q: &Query, actions: &mut [Action]) {
     // Compare complete effects only. Prefix terminals are useful for typing
     // continuation, but are not competitors for a complete phrase.
@@ -333,11 +333,38 @@ pub(super) fn admit_compositions(q: &Query, actions: &mut [Action]) {
         if !a.composed_long() || a.rest(q.raw) != Some("") {
             continue;
         }
-        let gap = best.saturating_sub(a.score);
         if a.score == best && a.score.saturating_sub(runner) >= V1Policy::COMPOSED_FIRST_MARGIN {
             a.quality.reason = Reason::HeuristicFirst;
-        } else if gap <= V1Policy::COMPOSED_LATER_MARGIN {
-            a.quality.reason = Reason::Heuristic;
+        }
+    }
+}
+
+/// Abbreviation searches can return a long tail of unrelated dictionary words.
+/// Keep at most the top abbreviated lexical word.  This preserves a useful
+/// dictionary lookup while removing the unrelated tail from the first page.
+/// Exact full-spelling dictionary words are intentionally outside this filter.
+pub(super) fn restrict_abbreviated_dictionary(raw: &str, actions: &mut [Action]) {
+    let abbreviated_input = raw.len() <= 5 && !raw.contains('\'');
+    if !abbreviated_input {
+        return;
+    }
+    let mut complete: Vec<(usize, i64)> = actions
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.rest(raw) == Some(""))
+        .map(|(i, a)| (i, a.score))
+        .collect();
+    complete.sort_unstable_by_key(|(_, score)| std::cmp::Reverse(*score));
+    let Some(&(winner, _)) = complete.first() else { return };
+    for (i, a) in actions.iter_mut().enumerate() {
+        if a.trusted_lexical_long() {
+            if i == winner {
+                // Clear the internal abbreviation marker so normal lexical
+                // admission can accept the single trusted winner.
+                a.quality.reason = Reason::Missing;
+            } else {
+                a.quality.reason = Reason::OutOfDomain;
+            }
         }
     }
 }
