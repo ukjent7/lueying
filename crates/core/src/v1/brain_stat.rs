@@ -252,6 +252,12 @@ pub(super) fn restrict_margin(q: &Query, actions: &mut [Action], calibration: &C
             .then(|| (b.effect.clone(), b.score - runner))
     });
     for a in actions {
+        // Lexical dictionary words are independently trusted and must remain
+        // visible even when margin calibration selects a different winner.
+        // They do not lend confidence to composed phrases.
+        if a.trusted_lexical_long() {
+            continue;
+        }
         if Some(&a.effect) != allowed.as_ref().map(|v| &v.0) {
             a.quality.estimate = None;
             a.quality.reason = Reason::OutOfDomain;

@@ -48,6 +48,34 @@ fn action(raw: &str, cut: usize, text: &str, score: i64) -> Action {
         }],
     }
 }
+
+#[test]
+fn direct_dictionary_long_candidate_survives_without_calibration() {
+    let mut a = action("jisuanji", 8, "计算机", 10);
+    a.evidence[0].source = SourceId(2);
+    let mut s = stamp("jisuanji");
+    s.grant.context = true;
+    let page = action::project(s, [a], &[]);
+    assert_eq!(page.first_window().len(), 1);
+    assert_eq!(&*page.first_window()[0].display, "计算机");
+    assert_eq!(page.first_window()[0].quality.route, Route::Pass);
+}
+
+#[test]
+fn dictionary_long_abbreviation_survives_without_calibration() {
+    let mut a = action("jsj", 3, "计算机", 10);
+    a.flags.exact = false;
+    a.evidence[0].source = SourceId(2);
+    let page = action::project(stamp("jsj"), [a], &[]);
+    assert_eq!(&*page.first_window()[0].display, "计算机");
+}
+
+#[test]
+fn composed_long_candidate_still_requires_calibration() {
+    let a = action("abc", 3, "甲乙丙", 10);
+    let page = action::project(stamp("abc"), [a], &[]);
+    assert!(page.items().is_empty());
+}
 fn legacy(raw: &str) -> crate::Engine {
     let (d, bad) = lueying_dict::Dictionary::from_text(
         "你\t9000\tni\n好\t8000\thao\n你好\t10000\tni'hao\n西\t9000\txi\n安\t7000\tan\n门\t5000\tmen\n西安\t8000\txi'an\n我\t9000\two\n在\t9000\tzai\n用\t9000\tyong\n",

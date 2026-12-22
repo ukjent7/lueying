@@ -138,6 +138,21 @@ impl Action {
     pub fn alias(&self) -> bool {
         self.evidence.iter().any(|e| e.tier == Tier::AuditedAlias)
     }
+
+    /// A direct dictionary word has an independently authenticated lexical
+    /// identity.  This includes its abbreviation spelling.  It is safe to
+    /// expose this class without borrowing the phrase calibration table,
+    /// whose labels describe composed text and are invalid when context
+    /// changes.
+    pub(super) fn trusted_lexical_long(&self) -> bool {
+        visible(&self.display) > 2
+            && self.flags.automatic
+            && !self.alias()
+            && self.evidence.len() == 1
+            && self.evidence[0].source == SourceId(2)
+            && self.evidence[0].raw.start().byte() == 0
+            && self.evidence[0].raw.end().byte() == self.cut().map_or(usize::MAX, |p| p.byte())
+    }
     pub fn valid(&self, s: &InputStamp) -> bool {
         if !s.grant.select
             || !s.raw.is_char_boundary(s.cursor)
@@ -211,6 +226,8 @@ impl Action {
             return false;
         } else if n <= 2 {
             (Route::Short, Reason::Short)
+        } else if self.trusted_lexical_long() {
+            (Route::Pass, Reason::Calibrated)
         } else if let Some(est) = self.quality.estimate {
             quality::admit(est, limits)
         } else {

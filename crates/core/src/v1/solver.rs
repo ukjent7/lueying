@@ -1665,7 +1665,17 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                         if terminal {
                             let e = &edges[i];
                             let first = parent.ev.first().map_or(fe.source, |ev| ev.source.0);
+                            // A direct exact dictionary edge is a lexical
+                            // fact, not a composed-phrase guess.  Keep it in
+                            // the terminal pool even when the phrase table
+                            // has no long-candidate estimate.
+                            let lexical = n == 0
+                                && e.source == 2
+                                && !alias
+                                && e.text.chars().all(plain_han)
+                                && width > 2;
                             let pass = width <= 2
+                                || lexical
                                 || !mode.measures_margin() && {
                                     let id = bucket(
                                         q,
@@ -1853,8 +1863,13 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 };
                 let winner = best(None);
                 let runner = best(winner);
-                ends.retain(|(_, range, _, short)| {
-                    *short || [winner, runner].contains(&Some(&texts[range.clone()]))
+                ends.retain(|(_, range, (_, edge, parent), short)| {
+                    let lexical = *parent == 0
+                        && edges[*edge].start == 0
+                        && edges[*edge].source == 2
+                        && edges[*edge].text.chars().count() > 2
+                        && edges[*edge].text.chars().all(plain_han);
+                    *short || lexical || [winner, runner].contains(&Some(&texts[range.clone()]))
                 });
             }
             ends.sort_unstable_by(|a, b| {
@@ -2190,8 +2205,14 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 continue;
             }
             for path in &cols[j] {
+                let lexical = path.ev.len() == 1
+                    && path.ev[0].source == SourceId(2)
+                    && !path.approx
+                    && !path.alias
+                    && path.ev[0].raw.start().byte() == 0;
                 if ((matches!(mode, Ends::Short) || j < n && short_prefix)
-                    && path.han_len.is_some_and(|v| v > 2))
+                    && path.han_len.is_some_and(|v| v > 2)
+                    && !lexical)
                     || path.aux != aux.len()
                 {
                     continue;
