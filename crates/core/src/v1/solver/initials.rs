@@ -69,43 +69,50 @@ fn frequency_floor(len: usize) -> u16 {
 // space selection. A strong context may resolve ambiguity but cannot make
 // a rare string common. Missing model evidence only supports the prior tier.
 fn placement(len: usize, prior: u16, support: &Support, lead: Option<i64>) -> Reason {
-    let common = prior >= frequency_floor(len);
+    let floor = frequency_floor(len);
+    let common = prior >= floor;
     let contextual = support.gain >= V1Policy::INITIAL_CONTEXT_GAIN;
     let budget = V1Policy::INITIAL_ISOLATED_COST + (len as i32 - 4) * V1Policy::INITIAL_EXTRA_COST;
+    // A weaker dictionary prior must be matched by a stronger standalone
+    // likelihood, in the same log units. At the modal code there is no
+    // useful frequency resolution left, so require every history to match.
+    let surplus = ArcEdge::log_prior(prior) - ArcEdge::log_prior(floor);
+    let margin = lead.unwrap_or_default();
     if !common {
-        // At the frequency pile-up require explicit longest-order matches
-        // throughout. Three keys collide often even with full trigram support.
-        let dense = len == 3 || prior == V1Policy::INITIAL_MODAL_PRIOR;
-        let limit = if dense {
-            budget - V1Policy::INITIAL_EXTRA_COST
-        } else {
-            budget
-        };
-        if !support.continuous
-            || support.cost > limit
-            || (dense && !support.full_order)
-            || (len == 3
-                && !contextual
-                && !lead.is_some_and(|m| m >= V1Policy::INITIAL_FIRST_MARGIN))
+        // A graph deficit consumes the remaining budget. Backoff alone
+        // cannot rescue a losing word, even when its characters are cheap.
+        let deficit = margin.min(0);
+        let headroom = i64::from(budget - support.cost) + surplus;
+        // Three initials have many unrelated readings. Require enough
+        // positive evidence to offset the prior shortfall as well.
+        if (len == 3 && !contextual && margin < -surplus)
+            || !support.continuous
+            || ((prior == V1Policy::INITIAL_MODAL_PRIOR || deficit < 0) && !support.full_order)
+            || headroom + deficit < 0
         {
             return Reason::OutOfDomain;
         }
-        return Reason::DictionaryReserve;
-    }
-    if len > 3 && support.cost > budget {
+    } else if len > 3 && support.cost > budget {
         return Reason::OutOfDomain;
     }
-    // High-frequency longer words are more specific even without context.
-    // No margin, or a losing graph path, never buys space via the prior.
+
+    // The graph already includes the left context. Don't add its gain
+    // again. Only a common word with an independent lead may take space.
     let first = if contextual || (len >= 4 && prior >= V1Policy::INITIAL_PRIOR_THREE) {
         V1Policy::INITIAL_FIRST_MARGIN
     } else {
         V1Policy::INITIAL_FIRST_WITHOUT_CONTEXT
     };
-    match lead {
-        Some(m) if m >= first => Reason::Dictionary,
-        Some(m) if m < 0 && !contextual => Reason::DictionaryReserve,
-        _ => Reason::DictionaryLater,
+    if common && lead.is_some_and(|m| m >= first) {
+        return Reason::Dictionary;
+    }
+
+    // Use the same prior adjustment as word selection, centered at the
+    // length-specific floor.
+    if margin.saturating_add(surplus) >= 0 || contextual {
+        Reason::DictionaryLater
+    } else {
+        Reason::DictionaryReserve
     }
 }
 
@@ -241,7 +248,7 @@ mod tests {
         assert!(rank(-300, 120) > rank(0, 105));
         assert!(rank(-900, 120) < rank(0, 105));
         let s = Support::default();
-        assert_eq!(placement(4, 120, &s, Some(-300)), Reason::DictionaryReserve);
+        assert_eq!(placement(4, 120, &s, Some(-300)), Reason::DictionaryLater);
         assert_eq!(placement(4, 120, &s, None), Reason::DictionaryLater);
         assert_eq!(placement(5, 120, &s, Some(1)), Reason::DictionaryLater);
         assert_eq!(placement(4, 120, &s, Some(1024)), Reason::Dictionary);
@@ -252,17 +259,31 @@ mod tests {
         let mut s = Support::default();
         assert_eq!(placement(4, 100, &s, Some(2000)), Reason::OutOfDomain);
         s.continuous = true;
-        assert_eq!(placement(4, 100, &s, Some(-300)), Reason::DictionaryReserve);
+        assert_eq!(placement(4, 100, &s, Some(-300)), Reason::OutOfDomain);
         assert_eq!(placement(4, 82, &s, Some(2000)), Reason::OutOfDomain);
         s.full_order = true;
-        assert_eq!(placement(4, 82, &s, Some(2000)), Reason::DictionaryReserve);
+        assert_eq!(placement(4, 82, &s, Some(2000)), Reason::DictionaryLater);
         assert_eq!(placement(3, 110, &s, Some(0)), Reason::OutOfDomain);
         s.gain = V1Policy::INITIAL_CONTEXT_GAIN;
-        assert_eq!(placement(3, 110, &s, Some(0)), Reason::DictionaryReserve);
+        assert_eq!(placement(3, 110, &s, Some(0)), Reason::DictionaryLater);
         s.cost = V1Policy::INITIAL_ISOLATED_COST;
         assert_eq!(placement(4, 82, &s, Some(2000)), Reason::OutOfDomain);
         s.cost += 1;
         assert_eq!(placement(4, 130, &s, Some(2000)), Reason::OutOfDomain);
+    }
+
+    #[test]
+    fn lost_graph_score_spends_isolated_support_once() {
+        let mut s = Support {
+            cost: V1Policy::INITIAL_ISOLATED_COST - 5 * 36 - 300,
+            continuous: true,
+            full_order: true,
+            ..Default::default()
+        };
+        assert_eq!(placement(4, 100, &s, Some(-300)), Reason::DictionaryReserve);
+        assert_eq!(placement(4, 100, &s, Some(-301)), Reason::OutOfDomain);
+        s.gain = V1Policy::INITIAL_CONTEXT_GAIN;
+        assert_eq!(placement(4, 99, &s, Some(-300)), Reason::OutOfDomain);
     }
 
     #[test]

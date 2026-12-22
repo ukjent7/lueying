@@ -17,6 +17,9 @@ impl V1Policy {
     pub const INITIAL_EXTRA_COST: i32 = 512;
     pub const INITIAL_CONTEXT_GAIN: i32 = 1024;
     // Margins against a distinct complete effect, in graph score units.
+    // Protect short alternatives within this distance of the best short.
+    pub const INITIAL_SHORT_GAP: i64 = 512;
+    pub const INITIAL_RESERVE_GAP: i64 = 1536;
     pub const INITIAL_MAX_DEFICIT: i64 = 1024;
     pub const INITIAL_FIRST_MARGIN: i64 = 1024;
     pub const INITIAL_FIRST_WITHOUT_CONTEXT: i64 = 1536;

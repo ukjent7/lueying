@@ -48,7 +48,7 @@ pub enum Reason {
     OutOfDomain,
     Protected,
     Direct,
-    /// A complete dictionary match deferred behind up to three choices.
+    /// Weaker match that yields to a wider band of short alternatives.
     DictionaryReserve,
 }
 impl Reason {
@@ -385,12 +385,40 @@ pub(super) fn project_inner(
         let leader = pool
             .iter()
             .position(|a| !a.alias() && !is_phrase(a) && a.quality.route != Route::PassLater);
-        match leader {
-            Some(j) if i < j => pool[i..=j].rotate_left(1),
-            None => {
-                pool.remove(i);
+        if let Some(j) = leader {
+            use super::solver::policy::V1Policy;
+            // Prefix scores include the price of the remaining input. Compare
+            // shorts with each other, never directly with a complete write.
+            // Move only the dictionary word, before allocating scarce slots.
+            let gap = if pool[i].quality.reason == Reason::DictionaryReserve {
+                V1Policy::INITIAL_RESERVE_GAP
+            } else {
+                V1Policy::INITIAL_SHORT_GAP
+            };
+            let short = |a: &Action| !a.alias() && a.quality.route == Route::Short;
+            // Protect a distinct leading group, not a flat list of ties.
+            // Compare adjacent alternatives consuming the same input: a
+            // reserved single-character fallback can be far below all pairs.
+            let mut shorts = pool.iter().enumerate().filter(|(_, a)| short(a));
+            let mut end = j;
+            if let Some((k, best)) = shorts.next() {
+                let mut previous = (k, best);
+                for (index, next) in shorts.filter(|(_, a)| a.cut() == best.cut()).take(5) {
+                    if previous.1.score.saturating_sub(next.score) >= V1Policy::INITIAL_SHORT_GAP {
+                        end = end.max(previous.0);
+                        break;
+                    }
+                    if best.score.saturating_sub(next.score) > gap {
+                        break;
+                    }
+                    previous = (index, next);
+                }
             }
-            _ => {}
+            if i < end {
+                pool[i..=end].rotate_left(1);
+            }
+        } else {
+            pool.remove(i);
         }
     }
     let mut chosen = vec![false; pool.len()];
@@ -481,12 +509,6 @@ pub(super) fn project_inner(
         && (items[0].quality.route == Route::PassLater || items[1].trusted_lexical_long())
     {
         items.swap(0, 1);
-    }
-    // Defer weaker words until after the first three choices. Do this
-    // after reservations so it cannot change which short items survive.
-    let front = &mut items[..first_len.min(4)];
-    if let Some(i) = front.iter().position(|a| a.quality.reason == Reason::DictionaryReserve) {
-        front[i..].rotate_left(1);
     }
     FrozenPage {
         stamp,

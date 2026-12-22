@@ -144,10 +144,44 @@ fn reserve_word_keeps_short_order_even_with_a_higher_scoring_duplicate() {
         let page = action::project(stamp(raw), input, &[]);
         let mut expected = shorts[..count].to_vec();
         if count > 0 {
-            expected.insert(count.min(3), "甲乙丙");
+            expected.insert(1, "甲乙丙");
         }
         let shown: Vec<_> = page.first_window().iter().map(|a| &*a.display).collect();
         assert_eq!(shown, expected);
+    }
+}
+
+#[test]
+fn dictionary_competes_before_short_slots_are_allocated() {
+    let raw = "abc";
+    let mut word = action(raw, 3, "甲乙丙", 5000);
+    word.flags.exact = false;
+    word.flags.lexical_dictionary = true;
+    word.evidence[0].source = SourceId(2);
+    let shorts = ["甲乙", "丙丁", "戊己", "庚辛", "甲"];
+    for (reason, costs, position) in [
+        (Reason::DictionaryReserve, [0, 100, 200, 300, 400], Some(1)),
+        (Reason::DictionaryReserve, [0, 400, 800, 1500, 3000], Some(3)),
+        (Reason::DictionaryReserve, [0, 400, 1200, 1500, 3000], Some(2)),
+        (Reason::DictionaryLater, [0, 400, 800, 1500, 3000], Some(1)),
+        (Reason::DictionaryReserve, [0, 100, 200, 300, 1000], None),
+    ] {
+        word.quality.reason = reason;
+        let input = std::iter::once(word.clone()).chain(
+            shorts.iter().zip(costs).map(|(text, cost)| {
+                action(raw, text.chars().count(), text, -cost)
+            }),
+        );
+        let input = input.chain([action(raw, 2, "壬癸", -costs[4] - 100)]);
+        let page = action::project(stamp(raw), input, &[]);
+        let mut expected = shorts.to_vec();
+        if let Some(i) = position {
+            expected.remove(3);
+            expected.insert(i, "甲乙丙");
+        }
+        let shown: Vec<_> = page.first_window().iter().map(|a| &*a.display).collect();
+        assert_eq!(shown, expected);
+        assert_eq!(page.items().len(), 7);
     }
 }
 
