@@ -7,22 +7,16 @@ pub struct V1Policy;
 impl V1Policy {
     pub const PAGE_LIMIT: usize = 128;
     pub const INITIAL_READINGS: usize = 16;
+    pub const INITIAL_DICTIONARY_CANDIDATES: usize = 4;
     // PYD4 log-frequency codes. Three initials have much denser collisions.
     pub const INITIAL_PRIOR_THREE: u16 = 120;
     pub const INITIAL_PRIOR_LONGER: u16 = 105;
     pub const INITIAL_PRIOR_FIVE_PLUS: u16 = 90;
-    // 82 is the modal tail. Require full-order model support.
-    pub const INITIAL_MODAL_PRIOR: u16 = 82;
-    pub const INITIAL_ISOLATED_COST: i32 = 8704; // four characters
-    pub const INITIAL_EXTRA_COST: i32 = 512;
-    pub const INITIAL_CONTEXT_GAIN: i32 = 1024;
     // Margins against a distinct complete effect, in graph score units.
     // Protect short alternatives within this distance of the best short.
     pub const INITIAL_SHORT_GAP: i64 = 512;
     pub const INITIAL_RESERVE_GAP: i64 = 1536;
-    pub const INITIAL_MAX_DEFICIT: i64 = 1024;
     pub const INITIAL_FIRST_MARGIN: i64 = 1024;
-    pub const INITIAL_FIRST_WITHOUT_CONTEXT: i64 = 1536;
     pub const ABBREVIATION_PARENT_LIMIT: usize = 4;
     pub const COLUMN_EXPANSION_LIMIT: usize = 512;
     pub const GRAPH_VISIT_LIMIT: usize = 256;

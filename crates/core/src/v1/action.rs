@@ -423,13 +423,13 @@ pub(super) fn project_inner(
     }
     let mut chosen = vec![false; pool.len()];
     let mut slots = 5;
-    // A reserve-tier dictionary word is recall material, but its score is not
+    // Deferred dictionary words are recall material, but their score is not
     // sufficient evidence for an implicit first choice. Keep the first slot
     // available to a short candidate or a fully admitted dictionary winner.
     let fallback = pool.iter().position(|a| {
         !a.alias()
             && !is_phrase(a)
-            && a.quality.reason != Reason::DictionaryReserve
+            && !a.quality.reason.deferred_dictionary()
     });
     if let Some(i) = fallback {
         chosen[i] = true;
