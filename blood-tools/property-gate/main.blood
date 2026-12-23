@@ -479,7 +479,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         return usage_error("unrecognized arguments: ${arg}")
     }
     let _done: u64 = idx
-    let found_root: str = find_root("tools/property_gate.py")
+    let found_root: str = find_root("Cargo.toml")
     let root_result: std.Result<str, std.sys.IoError> = try {
         std.Result.Ok(std.path.resolve(found_root)?)
     } catch {

@@ -666,7 +666,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
     if runs < 1i64 {
         return usage_error("--runs must be >= 1")
     }
-    let found_root: str = find_root("tools/workflow_bench.py")
+    let found_root: str = find_root("Cargo.toml")
     let root_result: std.Result<str, std.sys.IoError> = try {
         std.Result.Ok(std.path.resolve(found_root)?)
     } catch {

@@ -76,7 +76,12 @@ pub fn normalize(path: str) -> str {
 }
 
 priv fn is_docs(path: str) -> bool {
-    path == "README.md" || path == "ARCHITECTURE.md" || (path.starts_with("docs/") && path.ends_with(".md"))
+    path == "README.md"
+        || path == "ARCHITECTURE.md"
+        || path == "dict/v1/README.md"
+        || path == "gpu-kit/README.md"
+        || path == "spec-v1/README.md"
+        || (path.starts_with("docs/") && path.ends_with(".md"))
 }
 
 priv fn is_global(path: str) -> bool {
@@ -92,24 +97,36 @@ priv fn is_global(path: str) -> bool {
 }
 
 priv fn core_tools() -> Vec<str> {
-    let base: Vec<str> = [
-        "tools/bench_accuracy.py",
+    [
         "tools/bench_data_manifest.json",
-        "tools/bench_shared.py",
         "tools/bench_shard.sh",
-        "tools/check_bench_data.py",
+        "tools/evalset_v2.py",
         "tools/fetch_dict.sh",
         "tools/fetch_ppocr.sh",
         "tools/fetch_rerank.sh",
-        "tools/freeze_accuracy_base.py",
-        "tools/make_dev_v4.py",
-        "tools/make_eval_v3.py",
         "tools/property-gate.tsv",
-        "tools/property_gate.py",
+        "tools/ranking/train_phrase_brain.py",
+        "tools/spec_v1.py",
+        "tools/spec_v1_clean.py",
+        "tools/spec_v1_stage1.py",
+        "tools/spec_v1_stage2.py",
+        "tools/spec_v1_stage3.py",
+        "tools/spec_v1_stage4.py",
+        "tools/spec_v1_stage5.py",
+        "tools/spec_v1_stage6.py",
+        "tools/spec_v1_windows.py",
+        "tools/summarize_eval_rows.py",
+        "tools/summarize_long_eval.py",
+        "tools/test_spec_v1_clean.py",
+        "tools/test_spec_v1_stage6.py",
+        "tools/test_train_phrase_brain.py",
         "tools/accuracy-base-nightly.json.gz",
         "tools/accuracy-base-release.json.gz",
     ]
-    base
+}
+
+priv fn v1_known_prefixes() -> Vec<str> {
+    ["dict/v1/", "gpu-kit/", "spec-v1/"]
 }
 
 priv fn ui_files() -> Vec<str> {
@@ -117,7 +134,6 @@ priv fn ui_files() -> Vec<str> {
         "crates/bench/examples/ui-order-eval.rs",
         "dicts/eval-shared-v1.tsv",
         "tools/bench_ui_baseline.json",
-        "tools/bench_ui_cost.py",
         "tools/fetch_dict.sh",
     ]
 }
@@ -165,7 +181,7 @@ priv fn is_known(path: str) -> bool {
     if in_list(core_tools(), path) || in_list(ui_files(), path) || in_list(windows_tools(), path) {
         return true
     }
-    if starts_with_any(path, blood_known_prefixes()) {
+    if starts_with_any(path, blood_known_prefixes()) || starts_with_any(path, v1_known_prefixes()) {
         return true
     }
     if path.starts_with("crates/") {
@@ -214,7 +230,7 @@ pub fn classify(paths: Vec<str>, baseline_missing: bool, reason: str) -> Flags {
     for path in normalized.view_of() {
         if starts_with_any(
             path,
-            ["crates/bench/", "crates/core/", "crates/dict/", "crates/memory/", "crates/protocol/", "crates/ranking/", "crates/rerank/", "dicts/"],
+            ["crates/bench/", "crates/core/", "crates/dict/", "crates/memory/", "crates/protocol/", "crates/ranking/", "crates/rerank/", "dicts/", "dict/v1/"],
         ) || in_list(core_tools(), path) || starts_with_any(path, blood_core_prefixes()) {
             core = true
         }
@@ -648,6 +664,24 @@ test "parse diff z" {
 test "classify reason is retained" {
     let flags: Flags = classify(["README.md"], false, "1 changed file(s)")
     assert flags.reason == "1 changed file(s)"
+}
+
+test "v1 candidate pipeline paths avoid forced full" {
+    for path in ["dict/v1/README.md", "gpu-kit/README.md", "spec-v1/README.md"] {
+        let doc: Flags = classify([path.clone()], false, "")
+        assert doc.docs_only
+        assert !doc.full
+    }
+    for path in ["dict/v1/release.py", "tools/spec_v1_clean.py", "tools/evalset_v2.py", "tools/ranking/train_phrase_brain.py", "tools/test_spec_v1_stage6.py"] {
+        let flags: Flags = classify([path.clone()], false, "")
+        assert flags.core
+        assert !flags.full
+    }
+    for path in ["gpu-kit/train_shared_brain.py", "spec-v1/run.json"] {
+        let flags: Flags = classify([path.clone()], false, "")
+        assert !flags.full
+        assert !flags.docs_only
+    }
 }
 
 test "render flags uses github booleans" {

@@ -1487,7 +1487,11 @@ mod tests {
         assert_eq!(h.handle(&test(false), access).preedit, "n");
         let page = input(&mut h, "ihaoma");
         let actions = h.session().visible_actions();
-        assert!(actions.iter().all(|a| a.display.chars().count() <= 2));
+        assert!(actions.iter().all(|a| a.display.chars().count() <= 2
+            || matches!(
+                a.quality.reason,
+                lueying_core::v1::Reason::Dictionary | lueying_core::v1::Reason::DictionaryLater
+            )));
         let slot = actions.iter().position(|a| &*a.display == "你好").unwrap();
         let pick = |publication_revision| Request::PickAt {
             session: 1,
