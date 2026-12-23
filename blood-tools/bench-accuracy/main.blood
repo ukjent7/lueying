@@ -4,7 +4,6 @@ namespace bench_accuracy
 pub struct ArmData { pub binary: str, pub seconds: f64, pub rows: Map<str, ArmRow>, pub cached: bool }
 
 
-@derive(Copy)
 pub struct ArmRow {
     pub rank: i64, pub rank_8m: i64, pub rank_settled: i64,
     pub strict_rank: i64, pub strict_rank_8m: i64, pub strict_rank_settled: i64,

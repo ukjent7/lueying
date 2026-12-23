@@ -1,0 +1,108 @@
+// freeze-accuracy-base: regenerate frozen accuracy-base-<suite>.json.gz snapshots.
+namespace freeze_accuracy_base
+
+priv fn find_opt(s: str, needle: str) -> Option<u64> {
+    match try { std.text.find(s, needle)? } catch { std.NotFound { .. } => return .None } { v => .Some(v) }
+}
+priv fn print_err(text: str) needs { std.sys.Stdio } {
+    let s: str = text.clone(); s.push("\n")
+    let _ok: bool = match try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(s).view_of())?; true } catch { std.sys.IoError { .. } => false } { v => v }
+}
+priv fn print_line(text: str) needs { std.sys.Stdio } {
+    let s: str = text.clone(); s.push("\n")
+    let _ok: bool = match try { std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?; true } catch { std.sys.IoError { .. } => false } { v => v }
+}
+priv fn row_json(r: bench_accuracy.ArmRow) -> std.json.Value {
+    let o = std.json.object()
+    o.push("rank", std.json.Value.from_i64(r.rank))
+    o.push("rank_8m", std.json.Value.from_i64(r.rank_8m))
+    o.push("rank_settled", std.json.Value.from_i64(r.rank_settled))
+    o.push("strict_rank", std.json.Value.from_i64(r.strict_rank))
+    o.push("strict_rank_8m", std.json.Value.from_i64(r.strict_rank_8m))
+    o.push("strict_rank_settled", std.json.Value.from_i64(r.strict_rank_settled))
+    o.push("picks", std.json.Value.from_i64(r.picks))
+    o.push("pages", std.json.Value.from_i64(r.pages))
+    o.push("error_pos", std.json.Value.from_i64(r.error_pos))
+    std.json.ObjectBuilder.finish(move o)
+}
+pub fn rows_to_value(rows: Map<str, bench_accuracy.ArmRow>) -> std.json.Value {
+    let keys: Vec<str> = rows.keys(); keys.sort()
+    let o = std.json.object()
+    for k in keys {
+        let r: bench_accuracy.ArmRow = match rows.lookup_str(k.clone()) { .Some(v) => v, .None => bench_accuracy.ArmRow {
+            rank: -1i64, rank_8m: -1i64, rank_settled: -1i64, strict_rank: -1i64,
+            strict_rank_8m: -1i64, strict_rank_settled: -1i64, picks: -1i64, pages: 0i64, error_pos: -1i64,
+        } }
+        o.push(k, row_json(r))
+    }
+    std.json.ObjectBuilder.finish(move o)
+}
+pub fn freeze_payload(suite: str, rows: Map<str, bench_accuracy.ArmRow>) -> std.json.Value {
+    let root = std.json.object()
+    root.push("schema", std.json.Value.Str { value: "accuracy-base-v1" })
+    root.push("suite", std.json.Value.Str { value: suite.clone() })
+    root.push("protocol", std.json.Value.Str { value: bench_accuracy.PROTOCOL.clone() })
+    root.push("revision", std.json.Value.Str { value: bench_accuracy.BASE_REV.clone() })
+    root.push("manifest", std.json.Value.Str { value: bench_accuracy.manifest_of(suite) })
+    root.push("rows", rows_to_value(rows))
+    std.json.ObjectBuilder.finish(move root)
+}
+priv fn freeze(base_bin: str, data: str, suite: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let ch: bench_accuracy.ChooseData = match bench_accuracy.choose(suite) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let assets: Map<str, str> = match bench_accuracy.assets(data) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let contract: bench_accuracy.Contract = bench_accuracy.make_contract(suite, assets, bench_accuracy.manifest_of(suite))
+    let inputs: str = bench_accuracy.payload(ch.cases)
+    let got: bench_accuracy.ArmData = match bench_accuracy.run_arm(base_bin, data, inputs, ch.cases, suite, contract, 0u64, 1u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let out: str = "tools/accuracy-base-"; out.push(suite); out.push(".json.gz")
+    let payload: std.json.Value = freeze_payload(suite, got.rows)
+    let text: str = std.json.encode(payload)
+    let gz: Vec<u8> = std.compress.gzip.compress_level(std.bytes.of_str(text).view_of(), 9u8)
+    match try { std.sys.Fs.write_atomic(out, gz.view_of())? } catch { std.sys.IoError { .. } => return .Err("cannot write ${out}") } { _ => {} }
+    let msg: str = suite.clone(); msg.push(": "); msg.push_u64(got.rows.len()); msg.push(" rows, "); msg.push(out)
+    print_line(msg)
+    .Ok(())
+}
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let args: Vec<str> = std.os.args()
+    let base_bin: str = ""
+    let data: str = "data"
+    let suite_opt: str = "both"
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a: str = args[idx].clone()
+        if a == "--base-bin" && idx + 1u64 < args.len() { base_bin = args[idx + 1u64].clone(); idx += 2u64; continue }
+        if a == "--data" && idx + 1u64 < args.len() { data = args[idx + 1u64].clone(); idx += 2u64; continue }
+        if a == "--suite" && idx + 1u64 < args.len() { suite_opt = args[idx + 1u64].clone(); idx += 2u64; continue }
+        let msg: str = "error: unrecognized argument "; msg.push(a); print_err(msg); return 2u8
+    }
+    if base_bin.len() == 0u64 { print_err("error: --base-bin is required"); return 2u8 }
+    if suite_opt != "nightly" && suite_opt != "release" && suite_opt != "both" {
+        print_err("error: --suite must be nightly, release or both"); return 2u8
+    }
+    let suites: Vec<str> = Vec.new()
+    if suite_opt == "both" { suites.push("nightly"); suites.push("release") } else { suites.push(suite_opt) }
+    for suite in suites {
+        match freeze(base_bin, data, suite) {
+            .Ok(()) => {},
+            .Err(e) => { print_err(e); return 1u8 },
+        }
+    }
+    0u8
+}
+
+test "freeze payload has required schema fields and sorted rows" {
+    let rows: Map<str, bench_accuracy.ArmRow> = Map.new()
+    rows.insert("b", bench_accuracy.ArmRow { rank: 1i64, rank_8m: 2i64, rank_settled: 3i64, strict_rank: 4i64, strict_rank_8m: 5i64, strict_rank_settled: 6i64, picks: 7i64, pages: 8i64, error_pos: 9i64 })
+    rows.insert("a", bench_accuracy.ArmRow { rank: -1i64, rank_8m: -1i64, rank_settled: -1i64, strict_rank: -1i64, strict_rank_8m: -1i64, strict_rank_settled: -1i64, picks: -1i64, pages: 0i64, error_pos: -1i64 })
+    let payload: std.json.Value = freeze_payload("nightly", rows)
+    let text: str = std.json.encode(payload)
+    assert text.contains("\"schema\":\"accuracy-base-v1\"")
+    assert text.contains("\"protocol\":\"accuracy-v2\"")
+    assert text.contains("\"suite\":\"nightly\"")
+    let apos: u64 = match find_opt(text, "\"a\"") { .Some(v) => v, .None => 0u64 }
+    let bpos: u64 = match find_opt(text, "\"b\"") { .Some(v) => v, .None => 0u64 }
+    assert apos > 0u64 && bpos > apos
+}
