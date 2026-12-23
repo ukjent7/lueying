@@ -612,10 +612,35 @@ fn event(intent: Intent) -> Event {
         intent,
     }
 }
+// Explicit synthetic channel facts for the transaction tests. Keep their
+// syllables independent of the generated raw input (which may be Unicode).
+pub(super) fn with_reading(mut a: Action, raw: &str, rows: &[(&str, u8)]) -> Action {
+    let e = &mut a.evidence[0];
+    e.source = SourceId(if rows.len() == 1 { 1 } else { 2 });
+    e.typed = KeySeqId(channel::id(&raw[..usize::from(rows.last().unwrap().1)]));
+    e.reading = Some(ReadingEvidence {
+        id: ReadingSeqId(1),
+        aligned: Some(Arc::new(AlignedReading {
+            scheme: SchemeId(0),
+            typed: e.typed,
+            rows: a
+                .display
+                .chars()
+                .zip(rows)
+                .map(|(ch, &(syllable, end))| AlignedChar {
+                    ch,
+                    syllable: syllable.into(),
+                    end,
+                })
+                .collect(),
+        })),
+    });
+    a
+}
 fn ready() -> Session {
     let mut s = Session::new(stamp("xi'an")).unwrap();
-    s.install(project(s.stamp.clone(), [action("xi'an", 3, "西", 1)], &[]))
-        .unwrap();
+    let west = with_reading(action("xi'an", 3, "西", 1), "xi'an", &[("xi", 2)]);
+    s.install(project(s.stamp.clone(), [west], &[])).unwrap();
     s
 }
 fn queue(d: &mut Dispatcher, s: &mut Session, intent: Intent) -> Result<Effects, Stale> {
@@ -844,12 +869,20 @@ fn session_fuzz() {
                 .unwrap()
                 .0;
             let cut = if cut == 0 { expected.len() } else { cut };
-            let a = action(&expected, cut, "𠀀", 1);
+            let a = with_reading(
+                action(&expected, cut, "𠀀", 1),
+                &expected,
+                &[("he", cut as u8)],
+            );
             // Vary the proposal order and include a higher-scoring
             // uncalibrated long item. The cold reference expects exactly
             // the two short actions, including their consumption policies.
             let backup = action(&expected, expected.len(), "备选", 0);
-            let mut proposals = [a, backup.clone(), action(&expected, cut, "低置信", 99)];
+            let mut proposals = [
+                a.clone(),
+                backup.clone(),
+                action(&expected, cut, "低置信", 99),
+            ];
             proposals.rotate_left(trace % 3);
             let page = project(s.stamp.clone(), proposals, &[]);
             assert_eq!(page.items().len(), 2, "trace {trace}");
@@ -859,11 +892,7 @@ fn session_fuzz() {
             let mut cold = s.stamp.clone();
             cold.raw = expected.as_str().into();
             cold.cursor = expected.len();
-            assert_eq!(
-                page,
-                project(cold, [action(&expected, cut, "𠀀", 1), backup], &[]),
-                "trace {trace}"
-            );
+            assert_eq!(page, project(cold, [a, backup], &[]), "trace {trace}");
             s.install(page).unwrap();
             let old = s.ticket(0).unwrap();
             queue(&mut d, &mut s, Intent::View(old)).unwrap();

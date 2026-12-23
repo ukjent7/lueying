@@ -166,12 +166,32 @@ pub enum Tier {
     Manual,
     Direct,
 }
+/// The sequence ID is useful for comparing paths, but is neither reversible
+/// nor a stable profile key. Only the channel can supply the aligned spelling.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadingEvidence {
+    pub id: ReadingSeqId,
+    pub(super) aligned: Option<Arc<AlignedReading>>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AlignedReading {
+    pub scheme: SchemeId,
+    pub typed: KeySeqId,
+    pub rows: Box<[AlignedChar]>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AlignedChar {
+    pub ch: char,
+    pub syllable: TextId,
+    /// Absolute end of the actual syllable, before separators or auxiliary keys.
+    pub end: u8,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Evidence {
     pub raw: RawRange,
     pub align: AlignId,
     pub typed: KeySeqId,
-    pub reading: Option<ReadingSeqId>,
+    pub reading: Option<ReadingEvidence>,
     pub scope: Scope,
     pub source: SourceId,
     pub tier: Tier,

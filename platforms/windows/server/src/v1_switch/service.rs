@@ -102,7 +102,7 @@ impl Service {
     pub fn output_mode(&mut self, full: bool, chinese: bool, host: &str) {
         self.full = full;
         self.chinese_punct = chinese;
-        self.domain = Scope(
+        let domain = Scope(
             u64::from_le_bytes(
                 sha(&[self.releases.personal.salt.as_slice(), host.as_bytes()].concat())[..8]
                     .try_into()
@@ -110,6 +110,12 @@ impl Service {
             )
             .max(1),
         );
+        if self.domain != domain {
+            if self.ranges || self.stamp().grant.context {
+                self.fence();
+            }
+            self.domain = domain;
+        }
     }
     fn refresh(&mut self, st: &mut InputStamp) {
         use profile::ProfileStateKind as Kind;
@@ -404,6 +410,10 @@ impl Service {
         };
         let mut s = self.stamp();
         if grant.learn
+            && grant.personal
+            && grant.context
+            && !self.c.privacy.is_restricted()
+            && before.scope == self.domain
             && ctx.explicit_selection
             && self
                 .bridge
@@ -488,6 +498,11 @@ impl Service {
         let mut wire_sequence = 0;
         let mut weak = false;
         let s = self.stamp();
+        let revoked = (s.grant.personal && !access.personal)
+            || (s.grant.learn && !access.learn)
+            || (s.grant.context && !access.context)
+            || (!access.select
+                && (self.pending.is_some() || s.grant.context || self.draft.is_some()));
         match req {
             Request::Focus { focused, .. } => {
                 self.quotes = (false, false);
@@ -506,13 +521,17 @@ impl Service {
             Request::Context { payload: p, .. } => {
                 let seq = (p.epoch, p.sequence);
                 if seq <= self.context && p.privacy == WirePrivacyState::Normal {
+                    if revoked {
+                        self.fence();
+                    }
                     return self.view();
                 }
                 let same_epoch = p.epoch == self.context.0;
                 self.context = self.context.max(seq);
                 // A late non-sensitive probe cannot replace a draft already owned
                 // by this composition. Never widen its original grant.
-                if same_epoch
+                if !revoked
+                    && same_epoch
                     && (!s.raw.is_empty() || self.draft.is_some())
                     && self.pending.is_none()
                     && p.privacy != WirePrivacyState::Private
@@ -533,7 +552,7 @@ impl Service {
                     WirePrivacyState::Unknown => PrivacyState::Unknown,
                     WirePrivacyState::Normal => PrivacyState::Normal,
                 };
-                if !self.c.privacy.is_restricted() && access.context {
+                if !self.c.privacy.is_restricted() && access.select && access.context {
                     self.left = p
                         .left
                         .text()
@@ -555,6 +574,19 @@ impl Service {
             }
             _ => {}
         }
+        if revoked {
+            self.fence();
+        }
+        if self.c.privacy == PrivacyState::Private || !access.select {
+            return Reply {
+                passthrough: true,
+                chinese: true,
+                ..Default::default()
+            };
+        }
+        if revoked {
+            return self.view();
+        }
         if s.grant.personal
             && (!self.releases.profile_status().0.allows_projection()
                 || self
@@ -567,21 +599,12 @@ impl Service {
             self.fence();
             return self.view();
         }
-        if self.c.privacy == PrivacyState::Private || !access.select {
-            return Reply {
-                passthrough: true,
-                chinese: true,
-                ..Default::default()
-            };
-        }
-        if (s.grant.personal && !access.personal)
-            || (s.grant.learn && !access.learn)
-            || (s.grant.context && !access.context)
-        {
-            self.fence();
-            return self.view();
-        }
         match op {
+            Some(Op::Snapshot { .. }) if self.pending.is_some() => {
+                // A new host observation cannot authorize a previous range.
+                self.fence();
+                return self.view();
+            }
             Some(Op::Snapshot {
                 document,
                 revision,
@@ -834,9 +857,10 @@ impl Service {
                     batch_id: receipt.batch.0,
                 };
                 if self.ranges {
-                    let cut = s.raw.len().saturating_sub(self.stamp().raw.len());
+                    // The verified batch owns the selected reading and alignment.
+                    // Session metadata must never supply a spelling from raw keys.
                     let mut ctx = ConfirmContext::explicit_word(
-                        &s.raw[..cut],
+                        "",
                         self.nonce,
                         crate::commit_coordinator::now_secs(),
                     );
@@ -1214,6 +1238,148 @@ mod tests {
         panic!("西安 unreachable via Request::Page");
     }
     #[test]
+    #[ignore = "V1_READINGS_FIXTURE=signed generation with test.pub"]
+    fn selected_reading_requires_current_range_and_permission() {
+        let path = std::path::PathBuf::from(std::env::var_os("V1_READINGS_FIXTURE").unwrap());
+        let g = Releases::test_fixture(&path).unwrap();
+        let access = Grant {
+            select: true,
+            context: true,
+            personal: true,
+            learn: true,
+            ..Default::default()
+        };
+        let key = |key| Request::Key { session: 1, key };
+        let op = |op| Request::V1 { session: 1, op };
+        let context = |privacy, sequence| Request::Context {
+            session: 1,
+            payload: ContextPayload {
+                privacy,
+                sequence,
+                epoch: 1,
+                anchor_revision: 9,
+                ..Default::default()
+            },
+        };
+        let snapshot = op(Op::Snapshot {
+            document: 8,
+            anchor: 9,
+            position: 11,
+            revision: 20,
+        });
+        for case in [
+            "accepted", "word", "phrase", "space", "partial", "cancel", "focus", "learn",
+            "personal", "stale", "unknown", "private", "reprobe", "domain",
+        ] {
+            let mut h = Service::new(&g, 1, 2, 3);
+            h.output_mode(false, true, "one");
+            h.handle(&context(WirePrivacyState::Normal, 1), access);
+            h.handle(&snapshot, access);
+            let (raw, text, reading) = if case == "phrase" {
+                (
+                    "jintiantianqihenhao",
+                    "今天天气很好",
+                    "jin'tian'tian'qi'hen'hao",
+                )
+            } else if case == "word" {
+                ("nihaoma", "你好吗", "ni'hao'ma")
+            } else {
+                ("nihao", "你好", "ni'hao")
+            };
+            for c in raw.chars() {
+                h.handle(&key(K::Letter(c)), access);
+            }
+            let slot = h
+                .view()
+                .candidates
+                .iter()
+                .position(|s| s == text)
+                .unwrap_or_else(|| panic!("{raw}: {:?}", h.view().candidates));
+            if case == "phrase" {
+                let a = &h.session().visible_actions()[slot];
+                assert!(a.evidence.len() > 1, "{a:?}");
+            }
+            let len = text.encode_utf16().count() as u32;
+            let choose = if case == "space" {
+                K::Space
+            } else {
+                K::Digit(slot as u8 + 1)
+            };
+            let r = h.handle(&key(choose), access);
+            assert_eq!(r.commits, [text]);
+            assert_eq!(h.facts(), 0);
+            let part = RangePart {
+                id: r.commit_parts[0].commit_id,
+                ordinal: 0,
+                utf16_len: len,
+                status: if case == "partial" {
+                    WireWriteProof::AppliedPartial
+                } else {
+                    WireWriteProof::Applied
+                },
+                document: 8,
+                revision: 21,
+                anchor: 9,
+                start: 11,
+                end: 11 + len,
+            };
+            let ack = op(Op::Applied {
+                meta: r.commit_batch.unwrap(),
+                parts: vec![part.clone()],
+            });
+            let mut live = access;
+            match case {
+                "focus" => live.select = false,
+                "learn" => live.learn = false,
+                "personal" => live.personal = false,
+                "stale" => {
+                    h.handle(
+                        &context(WirePrivacyState::Normal, 1),
+                        Grant {
+                            learn: false,
+                            ..access
+                        },
+                    );
+                }
+                "cancel" => {
+                    h.handle(&op(Op::CancelWrite), access);
+                }
+                "unknown" => {
+                    h.handle(&context(WirePrivacyState::Unknown, 2), access);
+                }
+                "private" => {
+                    h.handle(&context(WirePrivacyState::Private, 2), access);
+                }
+                "reprobe" => {
+                    h.handle(&snapshot, access);
+                }
+                "domain" => h.output_mode(false, true, "two"),
+                _ => {}
+            }
+            h.handle(&ack, live);
+            h.handle(&ack, access);
+            assert!(h.pending.is_none());
+            let accepted = matches!(case, "accepted" | "word" | "phrase");
+            assert_eq!(h.facts(), usize::from(accepted), "{case}");
+            if accepted {
+                let backup = h.bridge.export_backup();
+                assert_eq!(backup.auto_facts[0].canonical_key, reading);
+                assert_eq!(
+                    backup.auto_facts[0].kind == profile::AutoFactKind::Phrase,
+                    case == "phrase"
+                );
+                assert_eq!(backup.auto_facts[0].count, 1);
+                let mut foreign = part.clone();
+                foreign.anchor += 1;
+                h.handle(&op(Op::Undo(foreign)), access);
+                assert_eq!(h.facts(), 1);
+                h.handle(&op(Op::Undo(part)), access);
+                h.handle(&ack, access);
+                assert_eq!(h.facts(), 0);
+            }
+        }
+    }
+    #[test]
     #[ignore = "signed local fixture"]
     fn service_matrix() {
         let path = std::path::PathBuf::from(std::env::var_os("V1_ASSETS").unwrap()).join("stat");
@@ -1534,3 +1700,6 @@ mod tests {
         assert_eq!(r.preedit, "z");
     }
 }
+
+#[cfg(all(test, debug_assertions))]
+mod c3_tests;

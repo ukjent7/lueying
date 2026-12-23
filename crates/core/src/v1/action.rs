@@ -158,6 +158,69 @@ impl Action {
         self.evidence.iter().any(|e| e.tier == Tier::AuditedAlias)
     }
 
+    // Compare attribution per character, independent of lexical edge grouping.
+    // The graph owns the syllable boundaries. A separator or auxiliary suffix
+    // can extend consumption, but can never supply a missing syllable.
+    pub(super) fn chinese_alignment<'a>(
+        &'a self,
+        s: &InputStamp,
+    ) -> Option<impl Iterator<Item = &'a AlignedChar>> {
+        if !self.flags.exact
+            || self.canonical.as_ref() != Some(&self.display)
+            || self.learn.iter().any(|l| *l != LearnPolicy::Chinese)
+        {
+            return None;
+        }
+        let mut chars = self.display.chars();
+        for e in &self.evidence {
+            if e.ambiguous || e.tier != Tier::Regular || !matches!(e.source, SourceId(1 | 2)) {
+                return None;
+            }
+            let proof = e.reading.as_ref()?.aligned.as_deref()?;
+            if proof.scheme != s.scheme || proof.typed != e.typed {
+                return None;
+            }
+            let rows = &proof.rows;
+            let start = e.raw.start().byte();
+            let mut end = start;
+            for row in rows {
+                if chars.next()? != row.ch || usize::from(row.end) <= end {
+                    return None;
+                }
+                end = usize::from(row.end);
+            }
+            let suffix = s.raw.get(end..e.raw.end().byte())?.trim_start_matches('\'');
+            if rows.is_empty()
+                || e.typed != KeySeqId(channel::id(s.raw.get(start..end)?))
+                || !(suffix.is_empty()
+                    || e.raw.end().byte() == s.raw.len()
+                        && suffix.strip_prefix('`').is_some_and(|aux| {
+                            (1..=2).contains(&aux.len())
+                                && aux.bytes().all(|b| b.is_ascii_lowercase())
+                        }))
+            {
+                return None;
+            }
+        }
+        if chars.next().is_some() {
+            return None;
+        }
+        Some(self.evidence.iter().flat_map(|e| {
+            e.reading
+                .as_ref()
+                .and_then(|r| r.aligned.as_ref())
+                .map(|proof| proof.rows.as_ref())
+                .unwrap_or_default()
+        }))
+    }
+
+    fn same_chinese_alignment(&self, other: &Self, s: &InputStamp) -> bool {
+        match (self.chinese_alignment(s), other.chinese_alignment(s)) {
+            (Some(a), Some(b)) => a.eq(b),
+            _ => false,
+        }
+    }
+
     /// A direct dictionary word has an independently authenticated lexical
     /// identity.  This includes its abbreviation spelling.  It is safe to
     /// expose this class without borrowing the phrase calibration table,
@@ -343,7 +406,7 @@ pub(super) fn project_inner(
     });
     let mut pool: Vec<Action> = vec![];
     let mut seen = std::collections::HashMap::<Effect, usize>::new();
-    for a in ranked {
+    for mut a in ranked {
         if let Some(i) = seen.get_mut(&a.effect) {
             let old = &mut pool[*i];
             if a.trusted_lexical_long() && !old.trusted_lexical_long() {
@@ -353,14 +416,20 @@ pub(super) fn project_inner(
                 if gate && old.quality.route == Route::Abstain && a.rest(&stamp.raw) != Some("") {
                     *i = pool.len();
                     pool.push(a);
+                    continue;
                 } else {
-                    *old = a;
+                    std::mem::swap(old, &mut a);
                 }
-            } else if old.trusted_lexical_long() {
-                // Losing non-lexical explanations must not contaminate a
-                // directly authenticated dictionary word.
-            } else if old.evidence != a.evidence || old.canonical != a.canonical || old.learn != a.learn {
+            }
+            if (old.evidence != a.evidence || old.canonical != a.canonical || old.learn != a.learn)
+                && (!old.trusted_lexical_long() || stamp.grant.learn && a.flags.exact && !a.alias())
+            {
+                // Admission remains independent of attribution. Even a trusted
+                // dictionary word cannot resolve two conflicting exact readings.
                 old.flags.automatic = false;
+                if old.same_chinese_alignment(&a, &stamp) {
+                    continue;
+                }
                 for e in &mut old.evidence {
                     e.ambiguous = true
                 }

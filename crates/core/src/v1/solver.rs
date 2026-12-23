@@ -103,14 +103,6 @@ impl EdgeText {
         }
     }
     #[inline]
-    fn from_string(s: String) -> Self {
-        if s.len() <= 22 {
-            Self::from_str(&s)
-        } else {
-            Self::Heap(s)
-        }
-    }
-    #[inline]
     fn as_str(&self) -> &str {
         match self {
             Self::Inline(buf, len) => std::str::from_utf8(&buf[..*len as usize]).unwrap(),
@@ -149,14 +141,6 @@ impl EdgeIds {
             Self::Heap(s.to_vec())
         }
     }
-    #[inline]
-    fn from_vec(v: Vec<u16>) -> Self {
-        if v.len() <= 8 {
-            Self::from_slice(&v)
-        } else {
-            Self::Heap(v)
-        }
-    }
 }
 impl std::ops::Deref for EdgeIds {
     type Target = [u16];
@@ -188,6 +172,66 @@ struct ArcEdge {
 }
 const NO_ENDS: [u8; 8] = [0; 8];
 impl ArcEdge {
+    fn evidence(&self, q: &Query, lex: &Lexicon) -> Option<Evidence> {
+        let span = self.span(q.raw);
+        let typed = KeySeqId(id(span.slice(q.raw)?));
+        let reading = (!self.ids.is_empty()).then(|| ReadingEvidence {
+            id: ReadingSeqId(
+                self.ids
+                    .iter()
+                    .fold(0u64, |h, &s| h.wrapping_mul(521) + s as u64),
+            ),
+            aligned: self.alignment(q, lex, typed).map(Into::into),
+        });
+        let tier = if self.source == 4 {
+            Tier::Manual
+        } else {
+            Tier::Regular
+        };
+        let mut ev = evidence(span, q.stamp.scope, tier, self.source, reading);
+        ev.typed = typed;
+        Some(ev)
+    }
+
+    fn alignment(&self, q: &Query, lex: &Lexicon, typed: KeySeqId) -> Option<AlignedReading> {
+        if !q.grant.learn
+            || !matches!(self.source, 1 | 2)
+            || self.kind != ChannelKind::Exact
+            || self.cost != 0
+            || self.ids.len() != self.text.chars().count()
+        {
+            return None;
+        }
+        let mut start = self.start;
+        let mut rows = Vec::with_capacity(self.ids.len());
+        for (i, (ch, &syl)) in self.text.chars().zip(self.ids.iter()).enumerate() {
+            // Single-character edges prove their own end. Multi-character
+            // edges need every walk endpoint, never char_end's scoring fallback.
+            let end = if self.ids.len() == 1 {
+                u8::try_from(self.end).ok()?
+            } else {
+                *self.ends.get(i)?
+            };
+            let syllable = lex.canonical.get(usize::from(syl))?;
+            if usize::from(end) <= start || syllable.is_empty() {
+                return None;
+            }
+            rows.push(AlignedChar {
+                ch,
+                syllable: syllable.clone(),
+                end,
+            });
+            start = usize::from(end);
+        }
+        if start != self.end {
+            return None;
+        }
+        Some(AlignedReading {
+            scheme: q.scheme,
+            typed,
+            rows: rows.into_boxed_slice(),
+        })
+    }
     #[inline]
     fn char_end(&self, i: usize) -> usize {
         match self.ends.get(i) {
@@ -373,6 +417,91 @@ fn support_prefixes(q: &Query, actions: &mut [Action], prefix: Option<[char; 2]>
                 .max((a.score + V1Policy::PREFIX_PROTECTION).min(limit));
         }
     }
+}
+/// Profile scores follow the frozen Brain contract (ScoreScale(256) in V1).
+/// LYB1/LYM1 store 512 units/nat and StatBrain adds those integers directly.
+/// Thus one profile point currently weighs 0.5 LM nat (cap 4 -> 1024).
+/// Changing that relative weight requires revalidation of the ranking policy.
+fn profile_delta(scale: &ScoreScale, score: f64) -> i64 {
+    (f64::from(scale.0) * score).round() as i64
+}
+
+struct PersonalHit {
+    // Installed exact syllables with their own raw ends (before separators).
+    reading: Vec<(u16, usize)>,
+    delta: i64,
+}
+
+impl PersonalHit {
+    fn matches(&self, path: &Path) -> bool {
+        if path.alias || path.approx {
+            return false;
+        }
+        if self.reading.is_empty() {
+            return path.source == 3;
+        }
+        // Match an already verified reading edge by edge. ReadingSeqId alone
+        // cannot recover a spelling or authorize a new profile record.
+        let mut rest = self.reading.as_slice();
+        for ev in &path.ev {
+            let n = rest.partition_point(|&(_, end)| end <= ev.raw.end().byte());
+            if n == 0 || !matches!(ev.source, SourceId(1 | 2)) {
+                return false;
+            }
+            let id = rest[..n]
+                .iter()
+                .fold(0u64, |h, &(s, _)| h.wrapping_mul(521) + u64::from(s));
+            if ev.reading.as_ref().map(|r| r.id) != Some(ReadingSeqId(id)) {
+                return false;
+            }
+            rest = &rest[n..];
+        }
+        rest.is_empty()
+    }
+}
+
+#[derive(Default)]
+struct PersonalTarget {
+    variants: Vec<PersonalHit>,
+    proposal: Option<Action>,
+}
+
+type Personal = std::collections::BTreeMap<String, PersonalTarget>;
+
+/// An existing explanation keeps its lexical prior, quality and provenance.
+/// Each path receives at most one adjustment, regardless of equivalent keys.
+fn apply_personal(mut hits: Personal, row: &mut Column, proposals: &mut Vec<Action>) -> bool {
+    let mut changed = false;
+    row.retain_mut(|path| {
+        let Some(target) = hits.get_mut(&path.text) else {
+            return true;
+        };
+        if target
+            .proposal
+            .as_ref()
+            .is_some_and(|a| a.evidence[0].tier == Tier::Manual)
+        {
+            return false;
+        }
+        if let Some(delta) = target
+            .variants
+            .iter()
+            .filter(|h| h.matches(path))
+            .map(|h| h.delta)
+            .max()
+        {
+            target.proposal = None;
+            if delta != 0
+                && let Some(score) = path.g.checked_add(delta)
+            {
+                path.g = score;
+                changed = true;
+            }
+        }
+        true
+    });
+    proposals.extend(hits.into_values().filter_map(|target| target.proposal));
+    changed || !proposals.is_empty()
 }
 fn empty(q: &Query) -> Draft {
     project(q.stamp.clone(), [], &[])
@@ -1194,25 +1323,8 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         }
         path.edited |= edit;
         path.approx |= e.cost > 0;
-        let span = e.span(q.raw);
-        let mut ev = evidence(
-            span,
-            q.stamp.scope,
-            if e.source == 4 {
-                Tier::Manual
-            } else {
-                Tier::Regular
-            },
-            e.source,
-            (!e.ids.is_empty()).then(|| {
-                ReadingSeqId(
-                    e.ids
-                        .iter()
-                        .fold(0u64, |h, &s| h.wrapping_mul(521) + s as u64),
-                )
-            }),
-        );
-        ev.typed = KeySeqId(id(span.slice(q.raw)?));
+        let mut ev = e.evidence(q, &self.lex)?;
+        let span = ev.raw;
         path.alias |= e.source == 5;
         let mut local = 0i64;
         for (i, c) in e.text.chars().enumerate() {
@@ -1339,21 +1451,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             prev.raw = RawRange::new(q.raw, prev.raw.start().byte(), e.start)?;
         }
         path.approx |= e.cost > 0;
-        let span = e.span(q.raw);
-        let mut ev = evidence(
-            span,
-            q.stamp.scope,
-            Tier::Regular,
-            e.source,
-            (!e.ids.is_empty()).then(|| {
-                ReadingSeqId(
-                    e.ids
-                        .iter()
-                        .fold(0u64, |h, &s| h.wrapping_mul(521) + s as u64),
-                )
-            }),
-        );
-        ev.typed = KeySeqId(id(span.slice(q.raw)?));
+        let mut ev = e.evidence(q, &self.lex)?;
         path.alias |= e.source == 5;
         let mut h = path.h.0;
         for (i, c) in e.text.chars().enumerate() {
@@ -2121,6 +2219,19 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         reference: bool,
         mode: Ends,
     ) -> (Vec<Action>, Option<surface::Guidance>) {
+        self.search_with_profile(q, raw, aux, reuse, reference, mode, None)
+    }
+
+    fn search_with_profile(
+        &self,
+        q: &Query,
+        raw: &str,
+        aux: &str,
+        reuse: bool,
+        reference: bool,
+        mode: Ends,
+        snapshot: Option<(&profile::ProfileSnapshot, u64)>,
+    ) -> (Vec<Action>, Option<surface::Guidance>) {
         let mut guidance = None;
         let p = if raw.len() < q.raw.len() && matches!(q.goal, Goal::ToCut(_)) {
             let mut sub = q.clone();
@@ -2211,6 +2322,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 }
             }
         }
+        let mut actions = vec![];
         if reference {
             // Independent depth-first traversal over every incoming alignment, with
             // no proposal shortlist, open-state merge or beam.
@@ -2234,6 +2346,38 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             }
         } else {
             for j in cols.len()..=n {
+                // Margin and calibrated queues discard losers. If a verified
+                // adjustment participates, score the open terminal once before
+                // choosing competitors, surface guidance or prefix support.
+                // A miss must retain the original fast queue and its tie order.
+                let full_row = || {
+                    if raw.as_bytes()[j - 1] == b'\'' {
+                        if j == 1 { vec![] } else { cols[j - 1].clone() }
+                    } else {
+                        self.column(
+                            q,
+                            &p,
+                            &cols,
+                            &g[j],
+                            aux,
+                            matches!(mode, Ends::Short) && j == n,
+                        )
+                    }
+                };
+                let mut open = None;
+                if j == n
+                    && let Some((snap, now)) = snapshot
+                {
+                    let hits = self.personal(q, &p, raw, snap, now);
+                    if !hits.is_empty() {
+                        let mut row = full_row();
+                        if apply_personal(hits, &mut row, &mut actions) {
+                            cols.push(row);
+                            continue;
+                        }
+                        open = Some(row);
+                    }
+                }
                 if self.fast_paths()
                     && (j < n || mode.emits_terminals())
                     && raw.as_bytes()[j - 1] != b'\''
@@ -2250,18 +2394,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                     cols.push(row);
                     continue;
                 }
-                let row = if raw.as_bytes()[j - 1] == b'\'' {
-                    if j == 1 { vec![] } else { cols[j - 1].clone() }
-                } else {
-                    self.column(
-                        q,
-                        &p,
-                        &cols,
-                        &g[j],
-                        aux,
-                        matches!(mode, Ends::Short) && j == n,
-                    )
-                };
+                let row = open.unwrap_or_else(full_row);
                 cols.push(if j == n { row } else { self.prune(row) })
             }
         }
@@ -2269,7 +2402,6 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         // Approximate dictionary words must consume the whole input.
         let short_prefix = mode.protects_short()
             || mode.calibrated() && !self.limits.iter().any(|t| t.bucket.0 & 4 != 0);
-        let mut actions = vec![];
         for j in 1..=n {
             if raw[j..].starts_with('\'') || (!aux.is_empty() && j != n) {
                 continue;
@@ -2370,122 +2502,224 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         }
         self.run_inner(&q, true, false, true, Some((snap, now)))
     }
-    /// Return whether personal keys could have changed complete competition.
+    /// Resolve whole, exact pairs through the selected layout, intersecting
+    /// ambiguous pairs with the stored canonical readings. No tail completion,
+    /// edit, resynchronization or inferred segmentation can authorize a hit.
+    fn personal_keys(
+        &self,
+        snap: &profile::ProfileSnapshot,
+        raw: &str,
+        scheme: u64,
+    ) -> std::collections::BTreeSet<String> {
+        let mut keys = snap.exact_keys(raw);
+        if scheme != 0 {
+            // Latin spelling remains available in every layout.
+            keys.retain(|k| k.is_ascii() && k.eq_ignore_ascii_case(raw));
+            let mut rows = vec![];
+            let mut rest = raw;
+            while !rest.is_empty() {
+                let Some(pair) = rest.get(..2) else {
+                    return keys;
+                };
+                let row: Vec<_> = self
+                    .lex
+                    .sounds(pair, scheme, false, &self.opt)
+                    .into_iter()
+                    .filter(|s| s.cost == 0)
+                    .filter_map(|s| {
+                        self.lex
+                            .canonical
+                            .get(usize::from(s.syl))
+                            .map(|s| s.as_ref())
+                    })
+                    .collect();
+                if row.is_empty() {
+                    return keys;
+                }
+                rows.push(row);
+                rest = rest[2..].trim_start_matches('\'');
+            }
+            keys.extend(snap.reading_keys(&rows));
+        }
+        keys
+    }
+
+    fn personal_reading(&self, raw: &str, key: &str, scheme: u64) -> Option<Vec<(u16, usize)>> {
+        let mut rest = raw;
+        let mut reading = Vec::new();
+        for syllable in key.split('\'') {
+            let sound = self.lex.spell.get(syllable)?.iter().find(|s| s.cost == 0)?;
+            if scheme == 0 {
+                rest = rest.strip_prefix(syllable)?;
+            } else {
+                // The same two letters could also have come from the Latin
+                // index. They confer no authority as an unmapped pair.
+                if !self
+                    .lex
+                    .sounds(rest.get(..2)?, scheme, false, &self.opt)
+                    .iter()
+                    .any(|s| s.cost == 0 && s.syl == sound.syl)
+                {
+                    return None;
+                }
+                rest = rest.get(2..)?;
+            }
+            reading.push((sound.syl, raw.len() - rest.len()));
+            rest = rest.trim_start_matches('\'');
+        }
+        rest.is_empty().then_some(reading)
+    }
+
+    fn verified_surface(&self, text: &str, ids: &[u16]) -> bool {
+        if ids.len() <= 8 {
+            let key = padded(ids);
+            let first = self.lex.words.partition_point(|w| w.0 < key);
+            if self.lex.words[first..]
+                .iter()
+                .take_while(|w| w.0 == key)
+                .any(|w| word_src(w) != 2 && self.lex.surface(word_id(w)) == text)
+            {
+                return true;
+            }
+        }
+        text.chars().count() == ids.len()
+            && text
+                .chars()
+                .zip(ids)
+                .all(|(ch, id)| self.lex.chars.get(id).is_some_and(|cs| cs.contains(&ch)))
+    }
+
+    /// Only verified adjustments or admissible new edges can change the
+    /// terminal pool. Prepare once, using the independent ToCut input too.
     fn personal(
         &self,
         q: &Query,
+        p: &Prepared,
+        raw: &str,
         snap: &profile::ProfileSnapshot,
         now: u64,
-        actions: &mut Vec<Action>,
-    ) -> bool {
-        use profile::{AutoFactKind, ManualKind, ProfileView as _};
-        if q.scheme.0 != 0 || q.raw.contains('`') {
-            return false;
+    ) -> Personal {
+        let mut hits = Personal::new();
+        let end = raw.len();
+        let raw = raw.trim_end_matches('\'');
+        if raw.is_empty() || raw.starts_with('\'') || q.raw.contains('`') {
+            return hits;
         }
-        let end = match q.goal {
-            Goal::Compose => q.raw.len(),
-            Goal::ToCut(k) => k.byte(),
-            _ => return false,
-        };
-        let Some(raw) = q.raw.get(..end) else {
-            return false;
-        };
-        let mut seen = std::collections::HashSet::new();
-        let mut prepared = None;
-        let keys = snap.exact_keys(raw);
-        let has_personal = !keys.is_empty();
-        for key in keys {
-            let manual = snap.lookup_manual(&key);
-            // Layout-specific records need their own verified key transducer.
-            if manual.iter().any(|m| m.layout.is_some()) {
-                continue;
-            }
-            for m in &manual {
-                if matches!(m.kind, ManualKind::Demote { .. })
-                    && seen.insert((m.canonical_text.clone(), false))
-                {
-                    let delta = snap
-                        .score_candidate(&key, &m.canonical_text, now)
-                        .demotion_penalty;
-                    for a in actions.iter_mut().filter(|a| {
-                        a.cut().is_some_and(|c| c.byte() == end)
-                            && a.display.as_ref() == m.canonical_text
-                    }) {
-                        a.score += (256. * delta).round() as i64;
-                    }
-                }
-            }
-            for hit in snap.exact_hits(&key, now) {
-                let text = hit.canonical_text;
-                let explicit = hit.score.pin_order.is_some() || hit.score.manual_binding;
-                let english = text.is_ascii() && text.eq_ignore_ascii_case(raw);
-                if hit.auto_kind == Some(AutoFactKind::Alias) && !explicit {
-                    continue;
-                }
-                let mut ids = Vec::new();
-                if !explicit && !english {
-                    let mut chars = text.chars();
-                    if !key.split('\'').all(|s| {
-                        let Some(c) = chars.next() else { return false };
-                        let Some(sound) = self.lex.spell.get(s).and_then(|row| {
-                            row.iter().find(|x| {
-                                x.cost == 0
-                                    && self.lex.chars.get(&x.syl).is_some_and(|cs| cs.contains(&c))
-                            })
-                        }) else {
-                            return false;
-                        };
-                        ids.push(sound.syl);
-                        true
-                    }) || chars.next().is_some()
+        let scale = self.brain.contract().scale;
+        for key in self.personal_keys(snap, raw, q.scheme.0) {
+            let reading = self
+                .personal_reading(raw, &key, q.scheme.0)
+                .unwrap_or_default();
+            let ids: Vec<_> = reading.iter().map(|&(id, _)| id).collect();
+            for (text, score) in snap.ordinary_scores(&key, now) {
+                let explicit = score.pin_order.is_some() || score.manual_binding;
+                let english = text.is_ascii()
+                    && text.eq_ignore_ascii_case(raw)
+                    && key.eq_ignore_ascii_case(raw);
+                if explicit {
+                    // A user's literal same-key binding is itself authority.
+                    // Cross-layout use still requires a canonical pair walk.
+                    if !english
+                        && reading.is_empty()
+                        && !(q.scheme.0 == 0 && key.eq_ignore_ascii_case(raw))
                     {
                         continue;
                     }
-                }
-                if !seen.insert((text.clone(), true)) && !explicit {
+                } else if !english && (reading.is_empty() || !self.verified_surface(text, &ids)) {
                     continue;
                 }
-                let p =
-                    prepared.get_or_insert_with(|| self.brain.prepare(q, &mut EncodeCache(vec![])));
+                let delta = profile_delta(&scale, score.net_score);
+                let propose =
+                    explicit || score.manual_phrase || profile_delta(&scale, score.auto_score) > 0;
+                if !propose && delta == 0 {
+                    continue;
+                }
+                let target = hits.entry(text.into()).or_default();
+                if !explicit {
+                    target.variants.push(PersonalHit {
+                        reading: if english { vec![] } else { reading.clone() },
+                        delta,
+                    });
+                }
+                if !propose {
+                    continue;
+                }
+                let mut ends = NO_ENDS;
+                if !explicit && !english && text.chars().count() == reading.len() {
+                    for (slot, &(_, at)) in ends.iter_mut().zip(&reading) {
+                        *slot = at as u8;
+                    }
+                }
                 let edge = ArcEdge {
                     start: 0,
                     end,
-                    text: EdgeText::from_string(text),
-                    ids: EdgeIds::from_vec(ids),
+                    text: EdgeText::from_str(text),
+                    ids: if explicit || english {
+                        EdgeIds::empty()
+                    } else {
+                        EdgeIds::from_slice(&ids)
+                    },
                     prior: None,
                     cost: 0,
                     kind: ChannelKind::Exact,
-                    source: if explicit {
-                        4
-                    } else if english {
-                        3
-                    } else {
-                        2
-                    },
-                    pin: hit.score.pin_order,
-                    ends: NO_ENDS,
+                    source: 4,
+                    pin: score.pin_order,
+                    ends,
                 };
                 let parent = Path {
                     h: initial(p),
                     brain_state: self.brain.initial_state(q),
                     ..Default::default()
                 };
-                if let Some(mut path) = self.extend(q, p, &parent, &edge, "") {
-                    // Personal phrases have their own calibration bucket. Only an
-                    // exact pin/binding carries Tier::Manual and bypasses the gate.
-                    path.source = 4;
-                    path.g += (hit.score.net_score * 256.).round() as i64;
-                    let mut a = self.finish(q, p, &path, end, end == q.raw.len());
-                    a.flags.automatic = false;
-                    a.learn.fill(LearnPolicy::None);
-                    if explicit {
-                        actions.retain(|old| old.effect != a.effect);
-                    }
-                    actions.push(a);
+                let Some(mut path) = self.extend(q, p, &parent, &edge, "") else {
+                    continue;
+                };
+                if path.alias {
+                    continue;
+                }
+                // An ordinary personal proposal never borrows a dictionary
+                // word's calibration or the explicit route of a user binding.
+                path.english = english;
+                path.g = match path.g.checked_add(delta) {
+                    Some(g) => g,
+                    None => continue,
+                };
+                if !explicit {
+                    path.ev[0].tier = Tier::Regular;
+                }
+                let mut a = self.finish(q, p, &path, end, end == q.raw.len());
+                a.flags.automatic = false;
+                if !explicit
+                    && visible(text) > 2
+                    && (self.brain.stat().calibration.margin()
+                        || !a
+                            .quality
+                            .estimate
+                            .is_some_and(|e| action::admission(e, &self.limits).0 == Route::Pass))
+                {
+                    continue;
+                }
+                let rank = |a: &Action| {
+                    (
+                        a.flags.pin.is_none(),
+                        a.flags.pin,
+                        a.evidence[0].tier != Tier::Manual,
+                        Reverse(a.score),
+                    )
+                };
+                if target
+                    .proposal
+                    .as_ref()
+                    .is_none_or(|old| rank(&a) < rank(old))
+                {
+                    target.proposal = Some(a);
                 }
             }
         }
-        has_personal
+        hits.retain(|_, target| {
+            target.proposal.is_some() || target.variants.iter().any(|v| v.delta != 0)
+        });
+        hits
     }
     fn run(&self, q: &Query, reuse: bool, reference: bool, gate: bool) -> Draft {
         self.run_inner(q, reuse, reference, gate, None)
@@ -2567,7 +2801,9 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             } else {
                 vec![]
             };
-            let mut independent = self.search(q, &raw[..cut], "", false, reference, Ends::All);
+            let mut independent = self
+                .search_with_profile(q, &raw[..cut], "", false, reference, Ends::All, snapshot)
+                .0;
             if q.scheme.0 != 0 {
                 // Only the trailing incomplete pair is forbidden. A prior English
                 // segment or a paid resync can change raw parity.
@@ -2598,8 +2834,6 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             if !aux.is_empty() {
                 self.cache.take();
             }
-            // Personal hits and demotions can change winners after search.
-            // Use the full calibrated pool whenever they can participate.
             // Keep all intermediate paths for competition, continuation and reuse.
             // Margin calibration needs competing complete effects before admission.
             let mode = if !self.fast_paths()
@@ -2617,7 +2851,6 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 }
             } else if (self.brain.statistical_only() || self.brain.has_neural_fast_path())
                 && raw == q.raw
-                && snapshot.is_none_or(|(snap, _)| snap.exact_keys(raw).is_empty())
             {
                 if self.brain.stat().calibration.margin() {
                     Ends::Margin
@@ -2627,17 +2860,18 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             } else {
                 Ends::All
             };
-            let (actions, guidance) =
-                self.search_ranked(q, raw, aux, reuse && aux.is_empty(), reference, mode);
+            let (actions, guidance) = self.search_with_profile(
+                q,
+                raw,
+                aux,
+                reuse && aux.is_empty(),
+                reference,
+                mode,
+                snapshot,
+            );
             surface_lead = guidance.map_or(0, |g| g.lead);
             actions
         };
-        if let Some((snap, now)) = snapshot
-            && self.personal(q, snap, now, &mut actions)
-        {
-            // Personal hits and demotions may have changed the competition.
-            surface_lead = 0;
-        }
         initials::restrict(q, raw, &self.lex, self.brain.stat(), &mut actions);
         if self.brain.stat().calibration.margin() {
             brain_stat::restrict_margin(q, &mut actions, &self.brain.stat().calibration);
@@ -2913,3 +3147,334 @@ impl<B: Proposer> CandidateEngine<'_, B> {
 
 #[cfg(test)]
 mod diagnose;
+
+#[cfg(test)]
+mod personal_tests {
+    use super::*;
+    use brain_stat::StatBrain;
+    use profile::{
+        ConfirmContext, LanguageTag, ManualKind, ManualRecord, PrivacyState, ProfileScope,
+        ProfileWriter,
+    };
+    use stage3::{assets, query, tiny_assets};
+
+    fn request<'a>(raw: &'a str, a: &'a Assets, scheme: u64) -> Query<'a> {
+        let mut q = query(raw, a);
+        q.grant.personal = true;
+        q.stamp.grant = q.grant;
+        q.scheme = SchemeId(scheme);
+        q.stamp.scheme = q.scheme;
+        q
+    }
+
+    fn manual(key: &str, text: &str, kind: ManualKind) -> ManualRecord {
+        ManualRecord {
+            canonical_key: key.into(),
+            canonical_text: text.into(),
+            kind,
+            language: LanguageTag::Chinese,
+            scope: ProfileScope::Global,
+            layout: None,
+            stable_order: 0,
+            deletion_epoch: Epoch(0),
+        }
+    }
+
+    fn snapshot(q: &mut Query, writer: &ProfileWriter) -> profile::ProfileSnapshot {
+        q.stamp.profile_revision = writer.revision();
+        q.stamp.deletion = writer.deletion_watermark();
+        writer.project(ProfileScope::Global, q.grant, PrivacyState::Normal)
+    }
+
+    fn score(page: &FrozenPage, text: &str) -> i64 {
+        page.items()
+            .iter()
+            .find(|a| &*a.display == text)
+            .unwrap()
+            .score
+    }
+
+    fn engine() -> CandidateEngine<'static, StatBrain<'static>> {
+        let mut lex = Lexicon::small(&[("ni", "伱你"), ("hao", "好"), ("ma", "吗")]);
+        for layout in 0..4 {
+            lex.add_pair(layout, *b"ab", 3);
+            lex.add_pair(layout, *b"ab", 1);
+            lex.add_pair(layout, *b"c;", 2);
+        }
+        CandidateEngine::new(
+            lex,
+            StatBrain {
+                lm: None,
+                calibration: Default::default(),
+            },
+            Default::default(),
+        )
+    }
+
+    #[test]
+    fn confirmed_word_reranks_exact_readings_and_obeys_revocation() {
+        let e = engine();
+        let a = assets();
+        let q = request("nihao", &a, 0);
+        let mut writer = ProfileWriter::new(&q.stamp);
+        let page = e.offline(&q, false, true);
+        let index = page
+            .first_window()
+            .iter()
+            .position(|a| &*a.display == "你好")
+            .unwrap();
+        assert_ne!(index, 0);
+        let mut session = Session::new(q.stamp.clone()).unwrap();
+        session.install(page).unwrap();
+        let mut dispatcher = Dispatcher::default();
+        dispatcher
+            .enqueue(
+                &session,
+                Event {
+                    request: RequestId(1),
+                    origin: Origin::Keyboard,
+                    vk: 0,
+                    scan: 0,
+                    modifiers: 0,
+                    repeat: 1,
+                    intent: Intent::Select(session.ticket(index).unwrap()),
+                },
+            )
+            .unwrap();
+        dispatcher.next(&mut session).unwrap().unwrap();
+        let receipt = session.pending().unwrap().expected().clone();
+        let commit = receipt.parts[0].commit_id;
+        let batch = verify(&mut session, HostResult::Applied(receipt), q.grant).unwrap();
+        writer
+            .apply_confirmed(batch, ConfirmContext::explicit_word("", 1, 100))
+            .unwrap();
+        let backup = writer.export_backup();
+        assert_eq!(backup.auto_facts[0].canonical_key, "ni'hao");
+        writer
+            .upsert_manual(ManualRecord {
+                layout: Some("other".into()),
+                ..manual("ni'hao", "你好", ManualKind::Demote { strength: 8 })
+            })
+            .unwrap();
+
+        for (raw, layout) in [
+            ("nihao", 0),
+            ("ni'hao", 0),
+            ("abc;", 1),
+            ("ab'c;", 2),
+            ("abc;", 3),
+            ("abc;", 4),
+        ] {
+            let mut q = request(raw, &a, layout);
+            q.grant.learn = false;
+            q.stamp.grant = q.grant;
+            let snap = snapshot(&mut q, &writer);
+            let page = e.solve_snapshot(q.clone(), &snap, 100);
+            assert_eq!(&*page.first_window()[0].display, "你好", "{raw}");
+            assert_eq!(score(&page, "你好") - score(&page, "伱好"), 177);
+            assert_eq!(page.items()[0].quality.route, Route::Short);
+        }
+
+        let mut cut = request("nihao'ma", &a, 0);
+        cut.goal = Goal::ToCut(RawPos::new(cut.raw, 5).unwrap());
+        cut.stamp.goal = cut.goal.clone();
+        let snap = snapshot(&mut cut, &writer);
+        let page = e.solve_snapshot(cut, &snap, 100);
+        assert_eq!(&*page.items()[0].display, "你好");
+        assert_eq!(page.rest(0), Some("ma"));
+
+        let mut q = q;
+        let snap = snapshot(&mut q, &writer);
+        for privacy in [PrivacyState::Unknown, PrivacyState::Private] {
+            let denied = writer.project(ProfileScope::Global, q.grant, privacy);
+            let page = e.solve_snapshot(q.clone(), &denied, 100);
+            assert_eq!(score(&page, "你好"), score(&page, "伱好"));
+        }
+        let mut denied = q.clone();
+        denied.grant.personal = false;
+        denied.stamp.grant = denied.grant;
+        let page = e.solve_snapshot(denied, &snap, 100);
+        assert_eq!(score(&page, "你好"), score(&page, "伱好"));
+        writer.revoke_commit(commit);
+        let revoked = snapshot(&mut q, &writer);
+        let page = e.solve_snapshot(q.clone(), &revoked, 100);
+        assert_eq!(score(&page, "你好"), score(&page, "伱好"));
+        let mut writer = ProfileWriter::new(&q.stamp);
+        writer
+            .restore_from_backup(&backup, Epoch(0), None, 100)
+            .unwrap();
+        let before = snapshot(&mut q, &writer);
+        assert_eq!(
+            &*e.solve_snapshot(q.clone(), &before, 100).items()[0].display,
+            "你好"
+        );
+        writer.delete_word(ProfileScope::Global, "你好").unwrap();
+        let deleted = snapshot(&mut q, &writer);
+        let page = e.solve_snapshot(q, &deleted, 100);
+        assert_eq!(score(&page, "你好"), score(&page, "伱好"));
+    }
+
+    #[test]
+    fn layout_records_neither_override_nor_hide_ordinary_records() {
+        let e = engine();
+        let a = assets();
+        let mut w = ProfileWriter::new(&request("nihao", &a, 0).stamp);
+        let pin = |order| manual("ni'hao", "你好", ManualKind::Pin { order });
+        w.upsert_manual(pin(7)).unwrap();
+        w.upsert_manual(ManualRecord {
+            layout: Some("other".into()),
+            ..pin(1)
+        })
+        .unwrap();
+        w.upsert_manual(ManualRecord {
+            layout: Some("other".into()),
+            ..manual("ni'hao", "不应入榜", ManualKind::Binding)
+        })
+        .unwrap();
+        assert_eq!(w.manual_record_count(), 3);
+        for (raw, scheme, enabled) in [
+            ("nihao", 0, true),
+            ("ni'hao", 0, true),
+            ("n'ihao", 0, false),
+            ("abc;", 1, true),
+            ("a'bc;", 1, false),
+            ("abc", 1, false),
+        ] {
+            let mut q = request(raw, &a, scheme);
+            let snap = snapshot(&mut q, &w);
+            let page = e.solve_snapshot(q, &snap, 100);
+            assert_eq!(
+                page.items().iter().find_map(|a| a.flags.pin),
+                enabled.then_some(7),
+                "{raw}"
+            );
+            assert!(page.items().iter().all(|a| &*a.display != "不应入榜"));
+        }
+    }
+
+    #[test]
+    fn compact_collisions_and_unmapped_pairs_cannot_supply_evidence() {
+        let e = engine();
+        let a = assets();
+        let mut w = ProfileWriter::new(&request("nihao", &a, 0).stamp);
+        w.upsert_manual(manual("nihao", "你好", ManualKind::Demote { strength: 8 }))
+            .unwrap();
+        w.upsert_manual(manual("ni'hao", "错词", ManualKind::Phrase))
+            .unwrap();
+        w.upsert_manual(manual("ni", "你", ManualKind::Pin { order: 1 }))
+            .unwrap();
+        for (raw, layout) in [("nihao", 0), ("ni'hao", 0), ("abc;", 1), ("ni", 1)] {
+            let mut q = request(raw, &a, layout);
+            let snap = snapshot(&mut q, &w);
+            q.profile = snap.contract_view();
+            assert_eq!(
+                e.solve_snapshot(q.clone(), &snap, 100),
+                e.offline(&q, false, true),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn skipped_hits_preserve_surface_lead_and_entire_page() {
+        let (base, lm) = tiny_assets(100);
+        let e = CandidateEngine::new(
+            Lexicon::load(&base).unwrap(),
+            StatBrain::load(&lm).unwrap(),
+            Default::default(),
+        );
+        let a = assets();
+        let mut q = request("hahaha", &a, 0);
+        let mut w = ProfileWriter::new(&q.stamp);
+        w.upsert_manual(manual("ha'ha'ha", "无依据", ManualKind::Phrase))
+            .unwrap();
+        w.upsert_manual(manual(
+            "hahaha",
+            "哈哈蛤",
+            ManualKind::Demote { strength: 8 },
+        ))
+        .unwrap();
+        w.upsert_manual(manual("ha'ha'ha", "哈蛤哈", ManualKind::Phrase))
+            .unwrap();
+        let snap = snapshot(&mut q, &w);
+        q.profile = snap.contract_view();
+        let (_, base) = e.search_ranked(&q, q.raw, "", false, false, Ends::Margin);
+        let base = base.unwrap();
+        assert!(base.lead > 0);
+        let (_, actual) = e.search_with_profile(
+            &q,
+            q.raw,
+            "",
+            false,
+            false,
+            Ends::Margin,
+            Some((&snap, 100)),
+        );
+        assert_eq!(actual.unwrap().lead, base.lead);
+        assert_eq!(
+            e.solve_snapshot(q.clone(), &snap, 100),
+            e.offline(&q, false, true)
+        );
+        w.upsert_manual(manual(
+            "ha'ha'ha",
+            "哈哈蛤",
+            ManualKind::Demote { strength: 8 },
+        ))
+        .unwrap();
+        let next = snapshot(&mut q, &w);
+        let (_, changed) = e.search_with_profile(
+            &q,
+            q.raw,
+            "",
+            false,
+            false,
+            Ends::Margin,
+            Some((&next, 100)),
+        );
+        assert_eq!(changed.unwrap().lead, 1024 - base.lead);
+    }
+
+    #[test]
+    fn margin_demotions_recover_third_long_end_before_prefix_support() {
+        let (_, lm) = tiny_assets(100);
+        let lex = Lexicon::small(&[("ha", "丙乙甲"), ("ba", "笑"), ("ma", "哈")]);
+        let e = CandidateEngine::new(lex, StatBrain::load(&lm).unwrap(), Default::default());
+        let a = assets();
+        let mut q = request("habama", &a, 0);
+        let mut w = ProfileWriter::new(&q.stamp);
+        let raw = q.raw;
+        let (before, _) = e.search_ranked(&q, raw, "", false, false, Ends::Margin);
+        assert!(!before.iter().any(|a| &*a.display == "甲笑哈"));
+        for text in ["丙笑哈", "乙笑哈"] {
+            w.upsert_manual(manual("ha'ba'ma", text, ManualKind::Demote { strength: 8 }))
+                .unwrap();
+        }
+        let snap = snapshot(&mut q, &w);
+        q.profile = snap.contract_view();
+        let (after, _) =
+            e.search_with_profile(&q, raw, "", false, false, Ends::Margin, Some((&snap, 100)));
+        let best = after
+            .iter()
+            .filter(|a| a.rest(raw) == Some(""))
+            .max_by_key(|a| a.score)
+            .unwrap();
+        assert_eq!(&*best.display, "甲笑哈");
+        let prefix = |rows: &[Action], text: &str| {
+            rows.iter()
+                .filter(|a| &*a.display == text && a.rest(raw) == Some("ma"))
+                .map(|a| a.score)
+                .max()
+                .unwrap()
+        };
+        assert_eq!(
+            prefix(&before, "丙笑") - prefix(&after, "丙笑"),
+            V1Policy::PREFIX_PROTECTION
+        );
+        assert_eq!(
+            prefix(&after, "甲笑") - prefix(&before, "甲笑"),
+            V1Policy::PREFIX_PROTECTION
+        );
+        let page = e.solve_snapshot(q, &snap, 100);
+        assert!(page.items().iter().all(|a| visible(&a.display) <= 2));
+    }
+}

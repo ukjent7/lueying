@@ -981,7 +981,7 @@ fn non_continuable_prefix_pays_suffix_cost() {
 
 /// Build the smallest dictionary and statistical model needed to exercise
 /// both the indexed initial lookup and the batched LM traversal.
-fn tiny_assets(prior: u8) -> (Vec<u8>, Vec<u8>) {
+pub(super) fn tiny_assets(prior: u8) -> (Vec<u8>, Vec<u8>) {
     fn file(magic: &[u8; 4], version: u32, first: u32, sections: &[(u32, &[u8])]) -> Vec<u8> {
         let mut bytes = vec![0; 112 + sections.len() * 32];
         bytes[..4].copy_from_slice(magic);

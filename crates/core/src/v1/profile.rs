@@ -414,6 +414,7 @@ pub struct ManualKey {
     pub canonical_key: String,
     pub canonical_text: String,
     pub kind_discriminant: u8,
+    pub layout: Option<String>,
 }
 
 impl ManualKey {
@@ -429,6 +430,7 @@ impl ManualKey {
             canonical_key: r.canonical_key.clone(),
             canonical_text: r.canonical_text.clone(),
             kind_discriminant,
+            layout: r.layout.clone(),
         }
     }
 }
@@ -714,6 +716,17 @@ struct SnapshotData {
     auto_by_latin: BTreeMap<(ProfileScope, String), Vec<AutoFact>>,
 }
 
+// Alias preferences, mixed spans and conditional facts need separate evidence.
+// Never let them contribute through a homonymous ordinary word.
+fn ordinary_fact(f: &AutoFact) -> bool {
+    f.optional_prev.is_none()
+        && match f.kind {
+            AutoFactKind::Word | AutoFactKind::Phrase => !f.canonical_text.is_ascii(),
+            AutoFactKind::English => f.canonical_key.eq_ignore_ascii_case(&f.canonical_text),
+            AutoFactKind::Alias | AutoFactKind::Mixed => false,
+        }
+}
+
 impl SnapshotData {
     fn visible_scopes(scope: ProfileScope) -> Vec<ProfileScope> {
         match scope {
@@ -741,81 +754,82 @@ impl SnapshotData {
         out
     }
 
-    /// Single-source deduplicated scoring across near-domain and global scopes:
-    /// * Within one scope, contributions sum inside `min(G, w * log1p(sum(ev * 2^(-age/H))))`.
-    /// * Across near-domain (`Domain(D)`) and `Global`, exact duplicate `CommitId`s are
-    ///   never double-counted and domain+global fusion takes `max(domain_score, global_score)`
-    ///   so near-domain and global never double-count the same source.
-    fn score_candidate_in_scope(
+    /// Fuse each eligible (key, surface) once. Deduplicate commits within
+    /// each scope before decay, then take max(domain, global) per surface.
+    /// A layout-bound record cannot authorize or penalize a generic reading.
+    fn scores_for_key(
         &self,
         scope: ProfileScope,
-        canonical_key: &str,
-        canonical_text: &str,
-        now_secs: u64,
-    ) -> ProfileScore {
-        let mut score = ProfileScore::default();
-        let mut max_demote_strength: u16 = 0;
+        key: &str,
+        now: u64,
+        ordinary: bool,
+        include: impl Fn(&str) -> bool,
+    ) -> BTreeMap<&str, ProfileScore> {
+        #[derive(Default)]
+        struct EvidenceSum {
+            seen: BTreeSet<CommitId>,
+            contributions: Vec<(f64, u64)>,
+        }
 
+        let mut scores = BTreeMap::<&str, ProfileScore>::new();
         for s in Self::visible_scopes(scope) {
-            if let Some(records) = self.manual_by_key.get(&(s, canonical_key.to_owned())) {
+            let probe = (s, key.to_owned());
+            if let Some(records) = self.manual_by_key.get(&probe) {
                 for r in records {
-                    if r.canonical_text != canonical_text {
+                    if r.layout.is_some() || !include(&r.canonical_text) {
                         continue;
                     }
+                    let score = scores.entry(&r.canonical_text).or_default();
                     match r.kind {
                         ManualKind::Pin { order } => {
-                            score.pin_order = Some(match score.pin_order {
-                                Some(prev) => prev.min(order),
-                                None => order,
-                            });
+                            score.pin_order = Some(score.pin_order.map_or(order, |n| n.min(order)));
                         }
                         ManualKind::Binding => score.manual_binding = true,
                         ManualKind::Phrase => score.manual_phrase = true,
                         ManualKind::Demote { strength } => {
-                            max_demote_strength = max_demote_strength.max(strength);
+                            score.demotion_penalty = score
+                                .demotion_penalty
+                                .min(compute_demotion_penalty(strength, self.scoring));
                         }
                     }
                 }
+            }
+            let mut sums = BTreeMap::<&str, EvidenceSum>::new();
+            for map in [&self.auto_by_reading, &self.auto_by_latin] {
+                let Some(facts) = map.get(&probe) else {
+                    continue;
+                };
+                for f in facts {
+                    if !f.is_active()
+                        || !include(&f.canonical_text)
+                        || ordinary && !ordinary_fact(f)
+                    {
+                        continue;
+                    }
+                    let sum = sums.entry(&f.canonical_text).or_default();
+                    if f.folded_evidence > 0.0 {
+                        sum.contributions
+                            .push((f.folded_evidence, f.folded_time_secs));
+                    }
+                    for e in &f.recent_evidence {
+                        if sum.seen.insert(e.commit) {
+                            sum.contributions.push((e.delta, e.time_secs));
+                        }
+                    }
+                }
+            }
+            for (text, sum) in sums {
+                let score = scores.entry(text).or_default();
+                score.auto_score =
+                    score
+                        .auto_score
+                        .max(compute_auto_score(&sum.contributions, now, self.scoring));
             }
         }
-
-        let compute_scope_auto = |s: ProfileScope| -> f64 {
-            let mut seen_commits = BTreeSet::new();
-            let mut contribs: Vec<(f64, u64)> = Vec::new();
-            for map in [&self.auto_by_reading, &self.auto_by_latin] {
-                if let Some(facts) = map.get(&(s, canonical_key.to_owned())) {
-                    for f in facts {
-                        if f.canonical_text != canonical_text || !f.is_active() {
-                            continue;
-                        }
-                        if f.folded_evidence.is_finite() && f.folded_evidence > 0.0 {
-                            contribs.push((f.folded_evidence, f.folded_time_secs));
-                        }
-                        for e in &f.recent_evidence {
-                            if seen_commits.insert(e.commit) && e.delta.is_finite() && e.delta > 0.0
-                            {
-                                contribs.push((e.delta, e.time_secs));
-                            }
-                        }
-                    }
-                }
-            }
-            compute_auto_score(&contribs, now_secs, self.scoring)
-        };
-
-        score.auto_score = match scope {
-            ProfileScope::Global => compute_scope_auto(ProfileScope::Global),
-            ProfileScope::Domain(id) => {
-                let domain_score = compute_scope_auto(ProfileScope::Domain(id));
-                let global_score = compute_scope_auto(ProfileScope::Global);
-                // Single-source deduplication: near-domain and global never double-count.
-                domain_score.max(global_score)
-            }
-        };
-
-        score.demotion_penalty = compute_demotion_penalty(max_demote_strength, self.scoring);
-        score.net_score = score.auto_score + score.demotion_penalty;
-        score
+        for score in scores.values_mut() {
+            score.net_score = score.auto_score + score.demotion_penalty;
+        }
+        scores
     }
 
     fn collect_hits_for_exact_key(
@@ -836,7 +850,7 @@ impl SnapshotData {
                     {
                         continue;
                     }
-                    if matches!(r.kind, ManualKind::Demote { .. }) {
+                    if r.layout.is_some() || matches!(r.kind, ManualKind::Demote { .. }) {
                         continue;
                     }
                     seen.entry(r.canonical_text.clone())
@@ -864,10 +878,12 @@ impl SnapshotData {
                 }
             }
         }
+        let scores =
+            self.scores_for_key(scope, key, now_secs, false, |text| seen.contains_key(text));
         let mut hits: Vec<ProfileHit> = seen
             .into_iter()
             .map(|(text, (hit_scope, is_manual, auto_kind))| {
-                let score = self.score_candidate_in_scope(scope, key, &text, now_secs);
+                let score = scores[text.as_str()];
                 ProfileHit {
                     canonical_key: key.to_owned(),
                     canonical_text: text,
@@ -986,30 +1002,79 @@ impl std::fmt::Debug for ProfileSnapshot {
 }
 
 impl ProfileSnapshot {
+    /// Compact spelling is only an index into stored readings. The solver
+    /// checks each stored syllable against the typed boundaries and assets.
     pub(super) fn exact_keys(&self, raw: &str) -> BTreeSet<String> {
         let mut keys = BTreeSet::new();
         let Some(data) = &self.data else { return keys };
-        let lower = raw.to_ascii_lowercase();
+        let compact = raw.to_ascii_lowercase().replace('\'', "");
         for scope in SnapshotData::visible_scopes(self.scope) {
-            if let Some(found) = data.compact.get(&(scope, lower.replace('\'', ""))) {
-                keys.extend(
-                    found
-                        .iter()
-                        .filter(|k| !lower.contains('\'') || **k == lower)
-                        .cloned(),
-                );
+            if let Some(found) = data.compact.get(&(scope, compact.clone())) {
+                keys.extend(found.iter().cloned());
             }
         }
         keys
     }
-    pub(super) fn exact_hits(&self, key: &str, now: u64) -> Vec<ProfileHit> {
-        let Some(data) = &self.data else {
-            return vec![];
-        };
-        let mut hits = data.collect_hits_for_exact_key(self.scope, key, false, now);
-        hits.extend(data.collect_hits_for_exact_key(self.scope, key, true, now));
-        hits
+
+    /// Double pinyin: intersect only prefixes present in the authorized
+    /// reading index. Never enumerate the product of ambiguous pair mappings.
+    pub(super) fn reading_keys(&self, rows: &[Vec<&str>]) -> BTreeSet<String> {
+        let mut keys = BTreeSet::new();
+        let Some(data) = &self.data else { return keys };
+        for scope in SnapshotData::visible_scopes(self.scope) {
+            let mut prefixes = vec![String::new()];
+            for (i, row) in rows.iter().enumerate() {
+                let mut next = Vec::new();
+                for prefix in prefixes {
+                    for syllable in row {
+                        let mut key = format!("{prefix}{syllable}");
+                        if i + 1 == rows.len() {
+                            let probe = (scope, key);
+                            if data.manual_by_key.contains_key(&probe)
+                                || data.auto_by_reading.contains_key(&probe)
+                            {
+                                keys.insert(probe.1);
+                            }
+                        } else {
+                            key.push('\'');
+                            let matches = |(s, k): &(ProfileScope, String)| {
+                                *s == scope && k.starts_with(&key)
+                            };
+                            let probe = (scope, key.clone());
+                            if data
+                                .manual_by_key
+                                .range(probe.clone()..)
+                                .next()
+                                .is_some_and(|(k, _)| matches(k))
+                                || data
+                                    .auto_by_reading
+                                    .range(probe..)
+                                    .next()
+                                    .is_some_and(|(k, _)| matches(k))
+                            {
+                                next.push(key);
+                            }
+                        }
+                    }
+                }
+                prefixes = next;
+                if prefixes.is_empty() {
+                    break;
+                }
+            }
+        }
+        keys
     }
+
+    /// One adjustment per (reading, surface), including demotion-only
+    /// records. Filter by eligibility before fusing manual and automatic data.
+    pub(super) fn ordinary_scores(&self, key: &str, now: u64) -> BTreeMap<&str, ProfileScore> {
+        let Some(data) = &self.data else {
+            return BTreeMap::new();
+        };
+        data.scores_for_key(self.scope, key, now, true, |_| true)
+    }
+
     /// Construct a strictly empty snapshot with no backing data or index handle.
     pub fn empty(
         scope: ProfileScope,
@@ -1166,13 +1231,20 @@ impl ProfileView for ProfileSnapshot {
         if key.is_empty() {
             return ProfileScore::default();
         }
-        data.score_candidate_in_scope(self.scope, &key, canonical_text, now_secs)
+        data.scores_for_key(self.scope, &key, now_secs, false, |text| {
+            text == canonical_text
+        })
+        .get(canonical_text)
+        .copied()
+        .unwrap_or_default()
     }
 }
 
 /// Metadata supplied alongside a verified [`AppliedBatch`] when confirming learning.
 #[derive(Clone, Debug)]
 pub struct ConfirmContext {
+    /// Legacy caller hint. The selected action in the verified batch is the
+    /// sole source of the key used for confirmation.
     pub canonical_key: String,
     pub session_id: u64,
     pub timestamp_secs: u64,
@@ -1508,7 +1580,7 @@ impl ProfileWriter {
             }
             let canonical_text = delta.canonical.as_ref();
             validate_canonical_text(canonical_text)?;
-            if is_sensitive(canonical_text) || is_sensitive(&ctx.canonical_key) {
+            if is_sensitive(canonical_text) || is_sensitive(&delta.canonical_key) {
                 return Err(ProfileError::SensitiveContent);
             }
 
@@ -1523,11 +1595,7 @@ impl ProfileWriter {
                         skipped_policy += 1;
                         continue;
                     }
-                    let folded = fold_latin_key(if ctx.canonical_key.is_empty() {
-                        canonical_text
-                    } else {
-                        &ctx.canonical_key
-                    })?;
+                    let folded = fold_latin_key(&delta.canonical_key)?;
                     (AutoFactKind::English, folded)
                 }
                 LearnPolicy::MixedExplicit => {
@@ -1535,20 +1603,21 @@ impl ProfileWriter {
                         skipped_policy += 1;
                         continue;
                     }
-                    let key = normalize_reading_key(&ctx.canonical_key)?;
+                    let key = normalize_reading_key(&delta.canonical_key)?;
                     (AutoFactKind::Mixed, key)
                 }
                 LearnPolicy::Chinese => {
-                    let kind = match ctx.kind {
-                        AutoFactKind::English => AutoFactKind::Word,
-                        other => other,
+                    let kind = if delta.composed || ctx.kind == AutoFactKind::Phrase {
+                        AutoFactKind::Phrase
+                    } else {
+                        AutoFactKind::Word
                     };
                     if kind == AutoFactKind::Phrase
                         && visible(canonical_text) > MAX_PHRASE_VISIBLE_CHARS
                     {
                         return Err(ProfileError::PhraseTooLong);
                     }
-                    let key = normalize_reading_key(&ctx.canonical_key)?;
+                    let key = normalize_reading_key(&delta.canonical_key)?;
                     (kind, key)
                 }
                 LearnPolicy::None => {
@@ -2303,6 +2372,24 @@ mod tests {
             min_good: 9500,
             max_junk: 100,
         }];
+        let act = if policy == LearnPolicy::Chinese {
+            let rows: &[(&str, u8)] = match text {
+                "你" => &[("ni", 2)],
+                "项目" => &[("xiang", 5), ("mu", 7)],
+                "西" => &[("xi", 2)],
+                "安" => &[("an", 2)],
+                "西安" => &[("xi", 2), ("an", 4)],
+                "甲" => &[("a", 1)],
+                "乙" => &[("b", 1)],
+                "甲乙" => &[("a", 1), ("b", 2)],
+                "密" => &[("mi", 2)],
+                "好" => &[("hao", 3)],
+                _ => panic!("missing test reading"),
+            };
+            crate::v1::tests::with_reading(act, raw, rows)
+        } else {
+            act
+        };
         let page = project(s, [act], &limits);
         session.install(page).unwrap();
         let ticket = session.ticket(0).unwrap();

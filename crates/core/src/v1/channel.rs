@@ -45,7 +45,7 @@ pub(crate) fn evidence(
     scope: Scope,
     tier: Tier,
     source: u64,
-    reading: Option<ReadingSeqId>,
+    reading: Option<ReadingEvidence>,
 ) -> Evidence {
     Evidence {
         raw,
@@ -176,6 +176,8 @@ pub struct Lexicon<'a> {
     pub base: Option<Base<'a>>,
     pub(crate) chars: HashMap<u16, Vec<char>>,
     pub(crate) spell: HashMap<String, Vec<Sound>>,
+    // Indexed by the installed syllable ID; alternate spellings never overwrite it.
+    pub(super) canonical: Vec<TextId>,
     pairs: HashMap<(u8, String), Vec<u16>>,
     pub(crate) words: Vec<Word>,
     // Permutation of regular whole readings, grouped by first-letter sequence.
@@ -189,6 +191,7 @@ impl<'a> Lexicon<'a> {
             base: None,
             chars: HashMap::new(),
             spell: HashMap::new(),
+            canonical: vec!["".into()],
             pairs: HashMap::new(),
             words: vec![],
             initials: vec![],
@@ -196,6 +199,7 @@ impl<'a> Lexicon<'a> {
             single: vec![],
         };
         for (i, &(s, cs)) in rows.iter().enumerate() {
+            l.canonical.push(s.into());
             l.add(s, i as u16 + 1);
             l.chars.insert(i as u16 + 1, cs.chars().collect());
         }
@@ -235,7 +239,9 @@ impl<'a> Lexicon<'a> {
     pub fn load(bytes: &'a [u8]) -> Result<Self, &'static str> {
         let base = Base::parse(bytes)?;
         let mut l = Self::small(&[]);
+        l.canonical.resize(base.syllables().count() + 1, "".into());
         for (s, t) in base.syllables() {
+            l.canonical[t as usize] = s.into();
             l.add(s, t)
         }
         for (s, a) in [("lve", "lue"), ("nve", "nue")] {

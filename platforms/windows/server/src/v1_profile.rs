@@ -976,9 +976,9 @@ mod tests {
     use super::*;
     use lueying_core::v1::profile::ProfileView;
     use lueying_core::v1::{
-        Action, AlignId, BucketId, Dispatcher, Effect, Estimate, Event, Evidence, Flags,
-        HostResult, Intent, KeySeqId, LearnPolicy, Origin, ProfileId, Quality, RawPos, RawRange,
-        Reason, RequestId, Route, Session, SourceId, Threshold, Tier, project, verify,
+        Assets, AuthorizedContext, Dispatcher, Event, HostResult, Intent, LearnPolicy, Options,
+        Origin, ProfileId, Query, RawPos, RequestId, Scratch, Session, Solver, brain_stat, channel,
+        solver, verify,
     };
     use lueying_memory::consolidate::{Consolidator, ControlCommand, StableEvent};
     use lueying_memory::event::{CommitId as MemCommitId, MemoryScope};
@@ -1018,48 +1018,55 @@ mod tests {
         s.raw = raw.into();
         s.cursor = raw.len();
         session.reset(s.clone()).unwrap();
-        let act = Action {
-            effect: Effect::Write {
-                cut: RawPos::new(raw, raw.len()).unwrap(),
-                out: text.into(),
+        // Produce real selected-action evidence, including the two edges of 北京.
+        let engine = solver::CandidateEngine::new(
+            channel::Lexicon::small(&[
+                ("ni", "你"),
+                ("mi", "密"),
+                ("ce", "测"),
+                ("bei", "北"),
+                ("jing", "京"),
+                ("hao", "好"),
+            ]),
+            brain_stat::StatBrain {
+                lm: None,
+                calibration: Default::default(),
             },
-            display: text.into(),
-            canonical: Some(text.into()),
-            evidence: vec![Evidence {
-                raw: RawRange::new(raw, 0, raw.len()).unwrap(),
-                align: AlignId(0),
-                typed: KeySeqId(0),
-                reading: None,
-                scope: s.scope,
-                source: SourceId(0),
-                tier: Tier::Regular,
-                ambiguous: false,
-                may_auto_commit: true,
-            }],
-            learn: vec![policy],
-            score: 100,
-            quality: Quality {
-                estimate: Estimate::new(9900, 10, BucketId(1), [0; 32]),
-                route: Route::Short,
-                reason: Reason::Calibrated,
-            },
-            flags: Flags {
-                exact: true,
-                pin: None,
-                continuable: true,
-                automatic: false,
-                lexical_dictionary: false,
-            },
+            Default::default(),
+        );
+        let assets = Assets {
+            digest: s.assets,
+            brain: engine.contract(),
         };
-        let limits = [Threshold {
-            bucket: BucketId(1),
-            calibration: [0; 32],
-            min_good: 9500,
-            max_junk: 100,
-        }];
-        let page = project(s, [act], &limits);
+        let q = Query {
+            raw,
+            cursor: RawPos::new(raw, raw.len()).unwrap(),
+            goal: s.goal.clone(),
+            scheme: s.scheme,
+            context: AuthorizedContext {
+                left: "",
+                right: "",
+            },
+            grant: s.grant,
+            options: &Options { digest: s.options },
+            assets: &assets,
+            profile: lueying_core::v1::ProfileView {
+                scope: s.scope,
+                revision: s.profile_revision,
+                permission_epoch: s.grant.epoch,
+                index: None,
+            },
+            stamp: s,
+        };
+        let page = engine.solve(q, &mut Scratch(Vec::new()), None);
+        let index = page
+            .first_window()
+            .iter()
+            .position(|a| a.display.as_ref() == text)
+            .unwrap();
+        assert!(page.items()[index].learn.iter().all(|&l| l == policy));
         session.install(page).unwrap();
-        let ticket = session.ticket(0).unwrap();
+        let ticket = session.ticket(index).unwrap();
         dispatcher
             .enqueue(
                 session,

@@ -27,7 +27,54 @@ pub struct Receipt {
 pub struct Delta {
     pub commit: CommitId,
     pub canonical: TextId,
+    /// Selected syllables with explicit boundaries, or the selected Latin word.
+    pub canonical_key: TextId,
+    /// A multi-edge long selection is a single phrase with stricter promotion.
+    pub composed: bool,
     pub policy: LearnPolicy,
+}
+impl Delta {
+    fn selected(s: &InputStamp, a: &Action, commit: CommitId) -> Option<Self> {
+        if !s.grant.learn
+            || !a.flags.exact
+            || !a.valid(s)
+            || !matches!(a.effect, Effect::Write { .. })
+            || a.evidence
+                .iter()
+                .any(|e| e.ambiguous || e.tier != Tier::Regular)
+        {
+            return None;
+        }
+        let canonical = a.canonical.as_ref()?;
+        let policy = *a.learn.first()?;
+        let canonical_key = match policy {
+            LearnPolicy::Chinese => {
+                let mut key = String::new();
+                for row in a.chinese_alignment(s)? {
+                    if !key.is_empty() {
+                        key.push('\'');
+                    }
+                    key.push_str(&row.syllable);
+                }
+                key.into()
+            }
+            LearnPolicy::EnglishExplicit
+                if a.learn.len() == 1 && canonical == &a.display && canonical.is_ascii() =>
+            {
+                canonical.clone()
+            }
+            // No whole mixed-key proof is currently produced. Never learn
+            // selected subsegments independently or combine unlike policies.
+            _ => return None,
+        };
+        Some(Self {
+            commit,
+            canonical: canonical.clone(),
+            canonical_key,
+            composed: a.evidence.len() > 1 && visible(canonical) > 2,
+            policy,
+        })
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Batch {
@@ -75,21 +122,10 @@ impl Batch {
             });
             start = end;
         }
-        let mut delta = vec![];
-        if s.grant.learn
-            && let Some(a) = a
-            && matches!(a.effect, Effect::Write { .. })
-            && let [policy] = a.learn.as_slice()
-            && policy.learns()
-            && !a.evidence.iter().any(|e| e.ambiguous)
-            && let Some(canonical) = &a.canonical
-        {
-            delta.push(Delta {
-                commit: parts[0].commit_id,
-                canonical: canonical.clone(),
-                policy: *policy,
-            })
-        }
+        let delta = a
+            .and_then(|a| Delta::selected(s, a, parts[0].commit_id))
+            .into_iter()
+            .collect();
         Ok(Self {
             before: s.clone(),
             receipt: Receipt {
@@ -264,4 +300,176 @@ pub fn confirm(w: &mut ProfileWriter, checked: AppliedBatch) -> Result<Vec<Delta
     }
     w.seen |= 1 << age;
     Ok(b.delta)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v1::{
+        brain_stat::StatBrain, channel::Lexicon, profile::ConfirmContext, solver::CandidateEngine,
+    };
+
+    fn candidate(raw: &str, scheme: SchemeId, text: &str) -> (InputStamp, Action) {
+        let mut lex = Lexicon::small(&[("ni", "你"), ("hao", "好"), ("ma", "吗")]);
+        lex.add_pair(0, *b"ab", 1);
+        lex.add_pair(0, *b"cd", 2);
+        let mut settings = channel::Settings::default();
+        settings.codes.insert('好', "k".into());
+        let engine = CandidateEngine::new(
+            lex,
+            StatBrain {
+                lm: None,
+                calibration: Default::default(),
+            },
+            settings,
+        );
+        let assets = stage3::assets();
+        let mut q = stage3::query(raw, &assets);
+        q.stamp.scheme = scheme;
+        q.scheme = scheme;
+        q.grant.personal = true;
+        q.stamp.grant = q.grant;
+        let (keys, aux) = raw.split_once('`').unwrap_or((raw, ""));
+        let mut a = engine
+            .search(&q, keys, aux, false, false, solver::Ends::All)
+            .into_iter()
+            .find(|a| a.display.as_ref() == text && a.flags.exact)
+            .unwrap();
+        if visible(text) > 2 {
+            // Exercise confirmation independently of production phrase scoring.
+            a.quality.reason = Reason::HeuristicFirst;
+        }
+        (q.stamp, a)
+    }
+
+    fn applied(s: &InputStamp, actions: impl IntoIterator<Item = Action>) -> AppliedBatch {
+        let mut session = Session::new(s.clone()).unwrap();
+        session.install(project(s.clone(), actions, &[])).unwrap();
+        let mut dispatcher = Dispatcher::default();
+        let event = Event {
+            request: RequestId(0),
+            vk: 0,
+            scan: 0,
+            modifiers: 0,
+            repeat: 1,
+            origin: Origin::Keyboard,
+            intent: Intent::Select(session.ticket(0).unwrap()),
+        };
+        dispatcher.enqueue(&session, event).unwrap();
+        dispatcher.next(&mut session).unwrap().unwrap();
+        let r = session.pending().unwrap().expected().clone();
+        verify(&mut session, HostResult::Applied(r), s.grant).unwrap()
+    }
+
+    #[test]
+    fn selected_reading_survives_layout_separators_aux_and_tail() {
+        for (raw, scheme) in [
+            ("nihao", 0),
+            ("ni'hao", 0),
+            ("nihao'ma", 0),
+            ("nihao`k", 0),
+            ("abcd", 1),
+        ] {
+            let (s, a) = candidate(raw, SchemeId(scheme), "你好");
+            assert_eq!(a.learn, [LearnPolicy::Chinese; 2]);
+            let batch = applied(&s, [a]);
+            let mut writer = profile::ProfileWriter::new(&s);
+            let ctx = ConfirmContext::explicit_word("wrong'key", 1, 100);
+            let commit = batch.receipt().parts[0].commit_id;
+            assert_eq!(
+                writer
+                    .apply_confirmed(batch.clone(), ctx.clone())
+                    .unwrap()
+                    .applied_facts,
+                1
+            );
+            let saved = writer.export_backup();
+            assert_eq!(saved.auto_facts.len(), 1);
+            let fact = &saved.auto_facts[0];
+            assert_eq!(fact.canonical_text, "你好");
+            assert_eq!(fact.canonical_key, "ni'hao");
+            assert_eq!(fact.kind, profile::AutoFactKind::Word);
+            writer.revoke_commit(commit);
+            assert!(writer.apply_confirmed(batch, ctx).is_err());
+            assert_eq!(writer.auto_fact_count(), 0);
+        }
+    }
+
+    #[test]
+    fn composed_selection_is_one_reversible_phrase() {
+        let (s, a) = candidate("nihaoma", SchemeId(0), "你好吗");
+        let batch = applied(&s, [a]);
+        let mut writer = profile::ProfileWriter::new(&s);
+        let commit = batch.receipt().parts[0].commit_id;
+        writer
+            .apply_confirmed(batch, ConfirmContext::explicit_word("", 1, 100))
+            .unwrap();
+        let saved = writer.export_backup();
+        assert_eq!(saved.auto_facts.len(), 1);
+        let fact = &saved.auto_facts[0];
+        assert_eq!(fact.canonical_key, "ni'hao'ma");
+        assert_eq!(fact.kind, profile::AutoFactKind::Phrase);
+        assert!(!fact.promoted);
+        writer.revoke_commit(commit);
+        assert_eq!(writer.auto_fact_count(), 0);
+    }
+
+    #[test]
+    fn equivalent_word_and_character_paths_agree_or_abstain() {
+        let (s, a) = candidate("nihao", SchemeId(0), "你好");
+        for (syllable, end, expected) in [("ni", 2, 1), ("mi", 2, 0), ("ni", 1, 0)] {
+            let mut word = a.clone();
+            word.evidence.truncate(1);
+            word.evidence[0].raw = RawRange::new("nihao", 0, 5).unwrap();
+            word.learn.truncate(1);
+            let word =
+                super::super::tests::with_reading(word, "nihao", &[(syllable, end), ("hao", 5)]);
+            for paths in [[a.clone(), word.clone()], [word, a.clone()]] {
+                let batch = applied(&s, paths);
+                assert_eq!(
+                    confirm(&mut ProfileWriter::new(&s), batch).unwrap().len(),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_or_incompatible_proof_never_learns_a_partial_word() {
+        let (s, good) = candidate("nihao", SchemeId(0), "你好");
+        for case in 0..10 {
+            let mut a = good.clone();
+            let mut s = s.clone();
+            match case {
+                0 => a.evidence[1].reading = None,
+                1 => a.evidence[1].ambiguous = true,
+                2 => a.learn[1] = LearnPolicy::None,
+                3 => a.learn[1] = LearnPolicy::EnglishExplicit,
+                4 => a.evidence[0].tier = Tier::AuditedAlias,
+                5 => a.evidence[1].typed = KeySeqId(0),
+                6 => a.evidence[1].reading = a.evidence[0].reading.clone(),
+                7 => s.scheme = SchemeId(1),
+                8 => a.evidence[0].reading.as_mut().unwrap().aligned = None,
+                _ => a.canonical = Some("拟好".into()),
+            }
+            let batch = applied(&s, [a]);
+            assert!(
+                confirm(&mut ProfileWriter::new(&s), batch)
+                    .unwrap()
+                    .is_empty(),
+                "{case}"
+            );
+        }
+        let mut revoked = ProfileWriter::new(&s);
+        revoked
+            .fence(
+                Grant {
+                    epoch: Epoch(1),
+                    ..Default::default()
+                },
+                s.deletion,
+            )
+            .unwrap();
+        assert!(confirm(&mut revoked, applied(&s, [good])).is_err());
+    }
 }
