@@ -1,0 +1,502 @@
+/// enrich-en-freq (Blood port of tools/enrich_en_freq.py): add traceable English
+/// word-frequency priors to `crates/core/data/en.tsv`.
+///
+/// The table has three tab-separated columns: key<TAB>display<TAB>zipf_x100.
+/// `wordfreq` itself is a Python data package; this port keeps all table
+/// validation, sorting, statistics, `--check` and rewriting in Blood and asks
+/// Python only for `wordfreq.zipf_frequency` and its installed version.
+namespace enrich_en_freq
+
+pub const EXPECTED_VERSION: str = "3.1.1"
+pub const MAX_ZIPF_X100: i64 = 65_535i64
+
+/// One parsed input row; `previous == -1` mirrors Python's missing-column sentinel.
+pub struct Row {
+    pub key: str
+    pub display: str
+    pub previous: i64
+}
+
+/// Round half up to the u16 table representation, clamped to 0..=65535.
+pub fn zipf_to_x100(value: f64) -> i64 {
+    let rounded: i64 = std.f64.floor(value * 100.0 + 0.5).to_i64()
+    if rounded < 0i64 {
+        0i64
+    } else if rounded > MAX_ZIPF_X100 {
+        MAX_ZIPF_X100
+    } else {
+        rounded
+    }
+}
+
+pub fn fmt_fixed(x: f64, digits: u64) -> str {
+    let scale: i64 = if digits == 1u64 { 10i64 } else if digits == 2u64 { 100i64 } else { 10i64 }
+    let scaled: i64 = std.f64.round_ties_even(x * scale.to_f64()).to_i64()
+    let neg: bool = scaled < 0i64
+    let a: i64 = if neg { -scaled } else { scaled }
+    let whole: i64 = a / scale
+    let frac: i64 = a % scale
+    let frac_text: str = if frac < 10i64 && scale >= 100i64 {
+        "0${frac}"
+    } else {
+        "${frac}"
+    }
+    if neg {
+        "-${whole}.${frac_text}"
+    } else {
+        "${whole}.${frac_text}"
+    }
+}
+
+/// Python `str.splitlines()` for ordinary LF/CRLF/CR newlines.
+pub fn split_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let current: std.bytes.Bytes = std.bytes.Bytes.new()
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let total: u64 = bytes.len()
+    let done: u64 = loop (i: u64 = 0) {
+        if i >= total {
+            break i
+        }
+        let b: u8 = bytes[i]
+        if b == 13u8 {
+            let line: str = std.text.from_utf8_lossy(current.view_of())
+            lines.push(line)
+            current.clear()
+            if i + 1u64 < total && bytes[i + 1u64] == 10u8 {
+                continue(i + 2u64)
+            }
+            continue(i + 1u64)
+        }
+        if b == 10u8 {
+            let line: str = std.text.from_utf8_lossy(current.view_of())
+            lines.push(line)
+            current.clear()
+            continue(i + 1u64)
+        }
+        current.push_byte(b)
+        continue(i + 1u64)
+    }
+    let _done: u64 = done
+    if current.len() > 0u64 {
+        let line: str = std.text.from_utf8_lossy(current.view_of())
+        lines.push(line)
+    }
+    lines
+}
+
+priv fn parse_int(text: str) -> Option<i64> {
+    let s: str = text.trim().clone()
+    let bytes: Vec<u8> = std.bytes.of_str(s)
+    if bytes.len() == 0u64 {
+        return .None
+    }
+    let neg: bool = bytes[0] == 45u8
+    let start: u64 = if neg || bytes[0] == 43u8 { 1u64 } else { 0u64 }
+    if start >= bytes.len() {
+        return .None
+    }
+    let acc: i64 = 0i64
+    for i in start..bytes.len() {
+        let b: u8 = bytes[i]
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = acc * 10i64 + (b - 48u8).to_i64()
+    }
+    if neg {
+        .Some(-acc)
+    } else {
+        .Some(acc)
+    }
+}
+
+priv fn char_len(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() {
+        n += 1u64
+    }
+    n
+}
+
+fn pad_right(s: str, width: u64) -> str {
+    let n: u64 = char_len(s)
+    let out: str = s.clone()
+    if n < width {
+        for _ in 0..width - n {
+            out.push(" ")
+        }
+    }
+    out
+}
+
+fn pad_left(s: str, width: u64) -> str {
+    let n: u64 = char_len(s)
+    let out: str = ""
+    if n < width {
+        for _ in 0..width - n {
+            out.push(" ")
+        }
+    }
+    out.push(s)
+    out
+}
+
+priv fn print_line(text: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${text}\n").view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn exit_code_of(status: std.sys.Exit) -> i64 {
+    match status {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        std.sys.Exit.Signal { number } => -number.to_i64(),
+        std.sys.Exit.Unknown => -1i64,
+    }
+}
+
+priv fn write_err_text(text: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(text).view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn python_detect() -> std.sys.Output needs { std.sys.Process } {
+    let code: str = "import sys
+try:
+    import wordfreq
+except ImportError:
+    print('wordfreq is not installed; see this file' + chr(39) + 's docstring for the throwaway-venv recipe', file=sys.stderr)
+    sys.exit(2)
+import importlib.metadata
+print(importlib.metadata.version('wordfreq'))
+"
+    let cmd: std.sys.Command = std.sys.command("python3")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, code)
+    return match try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => std.sys.Output {
+            status: std.sys.Exit.Code { code: if kind is std.sys.IoKind.NotFound { 127u8 } else { 1u8 } },
+            stdout: "",
+            stderr: "cannot run python3",
+        },
+    } {
+        v => v,
+    }
+}
+
+priv fn run_frequencies(keys_path: str) -> std.sys.Output needs { std.sys.Process } {
+    let script: str = "import sys
+from wordfreq import zipf_frequency
+with open(sys.argv[1], encoding='utf-8') as handle:
+    for key in handle.read().splitlines():
+        print(repr(zipf_frequency(key, 'en')))
+"
+    let cmd: std.sys.Command = std.sys.command("python3")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    std.sys.arg(mut cmd, keys_path)
+    return match try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => std.sys.Output {
+            status: std.sys.Exit.Code { code: 1u8 },
+            stdout: "",
+            stderr: "cannot run python3",
+        },
+    } {
+        v => v,
+    }
+}
+
+priv fn temp_keys_path() -> str needs { std.sys.Env, std.sys.Process } {
+    let base: str = match std.sys.Env.var("TMPDIR") {
+        .Some(v) => if v.len() > 0u64 {
+            let t: str = v.clone()
+            if t.ends_with("/") && t.len() > 1u64 { t[0..t.len() - 1u64].clone() } else { t }
+        } else { "/tmp" },
+        .None => "/tmp",
+    }
+    "${base}/enrich-en-freq-keys-${std.sys.Process.pid()}.txt"
+}
+
+priv fn parse_f64_or(text: str, fallback: f64) -> f64 {
+    match try { std.num.parse_f64(text)? } catch {
+        std.Malformed { .. } => fallback,
+    } {
+        v => v,
+    }
+}
+
+priv fn help_text() -> str {
+    "usage: enrich-en-freq [-h] [--check] [--stats] [--allow-version] [path]\n\nAdd traceable English word-frequency priors to crates/core/data/en.tsv.\n\npositional arguments:\n  path           en.tsv to enrich (default: crates/core/data/en.tsv)\n\noptions:\n  -h, --help     show this help message and exit\n  --check        verify the third column instead of rewriting the file\n  --stats        print coverage only, leaving the file untouched\n  --allow-version\n                 proceed even if wordfreq is not 3.1.1\n"
+}
+
+priv fn usage_error(detail: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: enrich-en-freq [-h] [--check] [--stats] [--allow-version] [path]")
+    std.sys.Stdio.eprintln("enrich-en-freq: error: ${detail}")
+    2u8
+}
+
+/// CLI entry point.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let args: Vec<str> = std.os.args()
+    let path: str = "crates/core/data/en.tsv"
+    let check: bool = false
+    let stats: bool = false
+    let allow_version: bool = false
+    let have_path: bool = false
+    for arg in args {
+        if arg == "-h" || arg == "--help" {
+            print_stdout(help_text())
+            return 0u8
+        }
+        if arg == "--check" {
+            check = true
+            continue
+        }
+        if arg == "--stats" {
+            stats = true
+            continue
+        }
+        if arg == "--allow-version" {
+            allow_version = true
+            continue
+        }
+        if arg.starts_with("-") {
+            return usage_error("unrecognized arguments: ${arg}")
+        }
+        if have_path {
+            return usage_error("unrecognized arguments: ${arg}")
+        }
+        path = arg.clone()
+        have_path = true
+    }
+    let probe: std.sys.Output = python_detect()
+    let probe_code: i64 = exit_code_of(probe.status)
+    if probe_code != 0i64 {
+        if probe.stderr.len() > 0u64 {
+            write_err_text(probe.stderr)
+        }
+        if probe_code == 2i64 {
+            return 2u8
+        }
+        return 1u8
+    }
+    let version: str = probe.stdout.trim().clone()
+    if version != EXPECTED_VERSION && !allow_version {
+        write_err_text("wordfreq ${version} found, but this table was generated with ${EXPECTED_VERSION}; pass --allow-version to override\n")
+        return 2u8
+    }
+    let raw_text: str = match try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => {
+            write_err_text("${path}: cannot read file\n")
+            return 1u8
+        },
+        std.Malformed { .. } => {
+            write_err_text("${path}: invalid UTF-8\n")
+            return 1u8
+        },
+    } {
+        v => v,
+    }
+    let raw_lines: Vec<str> = split_lines(raw_text)
+    let rows: Vec<Row> = []
+    let existed: u64 = 0u64
+    for idx in 0..raw_lines.len() {
+        let number: u64 = idx + 1u64
+        let line: str = raw_lines[idx].clone()
+        let fields: Vec<str> = line.split("\t")
+        let ok_shape: bool = (fields.len() == 2u64 || fields.len() == 3u64)
+            && fields[0].len() > 0u64
+            && fields[1].len() > 0u64
+        if !ok_shape {
+            write_err_text("${path}:${number}: expected 2 or 3 non-empty fields\n")
+            return 1u8
+        }
+        let key: str = fields[0].clone()
+        let display: str = fields[1].clone()
+        let previous: i64 = if fields.len() == 3u64 {
+            match parse_int(fields[2].clone()) {
+                .Some(v) => {
+                    existed += 1u64
+                    v
+                },
+                .None => {
+                    write_err_text("${path}:${number}: zipf_x100 is not an integer\n")
+                    return 1u8
+                },
+            }
+        } else {
+            -1i64
+        }
+        rows.push(Row { key: key, display: display, previous: previous })
+    }
+    let seen: Map<str, bool> = Map.new()
+    let duplicate: bool = loop (i: u64 = 0) {
+        if i >= rows.len() {
+            break false
+        }
+        if seen.contains(rows[i].key.clone()) {
+            break true
+        }
+        seen.insert(rows[i].key.clone(), true)
+        continue(i + 1u64)
+    }
+    if duplicate {
+        write_err_text("${path}: duplicate keys\n")
+        return 1u8
+    }
+    let descents: u64 = 0u64
+    for i in 1..rows.len() {
+        if std.text.cmp(rows[i - 1u64].key.clone(), rows[i].key.clone()) == .Greater {
+            descents += 1u64
+        }
+    }
+    if descents > 0u64 {
+        write_err_text("${path}: keys are not sorted (${descents} descents)\n")
+        return 1u8
+    }
+    let keys_path: str = temp_keys_path()
+    let keys_text: str = ""
+    for row in rows {
+        keys_text.push("${row.key}\n")
+    }
+    let key_written: bool = match try { std.sys.write_text(keys_path, keys_text)?; true } catch { std.sys.IoError { .. } => false } {
+        v => v,
+    }
+    if !key_written {
+        write_err_text("cannot write temporary key list\n")
+        return 1u8
+    }
+    let freq_out: std.sys.Output = run_frequencies(keys_path)
+    let _removed: bool = match try { std.sys.Fs.remove(keys_path)?; true } catch { std.sys.IoError { .. } => false } {
+        v => v,
+    }
+    if exit_code_of(freq_out.status) != 0i64 {
+        if freq_out.stderr.len() > 0u64 {
+            write_err_text(freq_out.stderr)
+        } else {
+            write_err_text("wordfreq lookup failed\n")
+        }
+        return 1u8
+    }
+    let freq_lines: Vec<str> = split_lines(freq_out.stdout)
+    let values: Vec<i64> = []
+    let enriched: Vec<Row> = []
+    let changed: u64 = 0u64
+    let missing: u64 = 0u64
+    let nonzero: u64 = 0u64
+    if freq_lines.len() != rows.len() {
+        write_err_text("wordfreq lookup returned ${freq_lines.len()} values for ${rows.len()} keys\n")
+        return 1u8
+    }
+    for i in 0..rows.len() {
+        let freq: f64 = parse_f64_or(freq_lines[i].trim().clone(), -1.0)
+        if freq < 0.0 {
+            write_err_text("cannot parse wordfreq value: ${freq_lines[i]}\n")
+            return 1u8
+        }
+        let value: i64 = zipf_to_x100(freq)
+        values.push(value)
+        if value != 0i64 {
+            nonzero += 1u64
+        }
+        if rows[i].previous == -1i64 {
+            missing += 1u64
+        } else if rows[i].previous != value {
+            changed += 1u64
+        }
+        enriched.push(rows[i].clone())
+    }
+    let total: u64 = enriched.len()
+    let zeros: u64 = total - nonzero
+    let percent: f64 = if total == 0u64 { 0.0 } else { nonzero.to_f64() * 100.0 / total.to_f64() }
+    print_line("wordfreq ${version}: ${total} rows, ${nonzero} with a prior (${fmt_fixed(percent, 1u64)}%), ${zeros} at 0")
+    for wanted in ["good", "google", "goose", "nuevo", "github", "docker"] {
+        let found: bool = false
+        let match_value: i64 = 0i64
+        for i in 0..rows.len() {
+            if rows[i].key == wanted {
+                found = true
+                match_value = values[i]
+                break
+            }
+        }
+        if found {
+            print_line("  ${pad_right(wanted, 10u64)} ${pad_left("${match_value}", 4u64)}  (${fmt_fixed(match_value.to_f64() / 100.0, 2u64)})")
+        }
+    }
+    if stats {
+        return 0u8
+    }
+    if check {
+        if changed > 0u64 || missing > 0u64 {
+            write_err_text("${path}: ${changed} rows drifted, ${missing} rows lack a third column\n")
+            return 1u8
+        }
+        print_line("${path}: up to date")
+        return 0u8
+    }
+    let output: str = ""
+    for i in 0..rows.len() {
+        output.push("${rows[i].key}\t${rows[i].display}\t${values[i]}\n")
+    }
+    let temp_path: str = "${path}.tmp"
+    let wrote: bool = match try { std.sys.write_text(temp_path, output)?; true } catch { std.sys.IoError { .. } => false } {
+        v => v,
+    }
+    if !wrote {
+        write_err_text("cannot write ${temp_path}\n")
+        return 1u8
+    }
+    let renamed: bool = match try { std.sys.Fs.rename(temp_path, path)?; true } catch { std.sys.IoError { .. } => false } {
+        v => v,
+    }
+    if !renamed {
+        let _cleanup: bool = match try { std.sys.Fs.remove(temp_path)?; true } catch { std.sys.IoError { .. } => false } {
+            v => v,
+        }
+        write_err_text("cannot replace ${path}\n")
+        return 1u8
+    }
+    print_line("wrote ${path} (was ${existed} rows with a third column, ${changed} changed)")
+    0u8
+}
+
+priv fn print_stdout(text: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+test "zipf conversion rounds half up and clamps" {
+    assert zipf_to_x100(6.12) == 612i64
+    assert zipf_to_x100(0.0) == 0i64
+    assert zipf_to_x100(-1.0) == 0i64
+    assert zipf_to_x100(999.0) == 65535i64
+    assert zipf_to_x100(6.125) == 613i64
+}
+
+test "fixed formatting pads two decimals" {
+    assert fmt_fixed(6.12, 2u64) == "6.12"
+    assert fmt_fixed(0.0, 2u64) == "0.00"
+    assert fmt_fixed(4.8, 1u64) == "4.8"
+    assert fmt_fixed(100.0, 1u64) == "100.0"
+}
+
+test "split lines handles crlf and trailing newline" {
+    let lines: Vec<str> = split_lines("a\r\nb\nc\n")
+    assert lines.len() == 3u64
+    assert lines[0] == "a"
+    assert lines[1] == "b"
+    assert lines[2] == "c"
+    let cr: Vec<str> = split_lines("x\ry")
+    assert cr.len() == 2u64
+    assert cr[0] == "x"
+    assert cr[1] == "y"
+}
+
+test "padding counts code points" {
+    assert pad_right("good", 10u64) == "good      "
+    assert pad_left("612", 4u64) == " 612"
+}
+
+test "help lists flags" {
+    let h: str = help_text()
+    assert h.contains("--check")
+    assert h.contains("--stats")
+}

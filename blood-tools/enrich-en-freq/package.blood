@@ -1,0 +1,5 @@
+Package {
+    name: "enrich_en_freq"
+    version: "0.1.0"
+    entry: "enrich_en_freq.main"
+}
