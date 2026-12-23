@@ -421,9 +421,8 @@ pub(super) fn project_inner(
             a.flags.pin.is_none(),
             a.flags.pin,
             Reverse(a.score),
-            // When independent traversals produce the same effect, preserve
-            // the lexical dictionary explanation.  It carries an admission
-            // guarantee that a competing composed explanation does not.
+            // Prefer lexical evidence on a tie. Independent admission for
+            // a complete word is resolved per effect below.
             !lexical,
             !a.flags.exact,
             Reverse(a.cut()),
@@ -463,13 +462,18 @@ pub(super) fn project_inner(
     for mut a in ranked {
         if let Some(i) = seen.get(&a.effect) {
             let old = &mut pool[*i];
-            // A lexical explanation is an independent proof. Neither a
-            // rejected word nor a rejected composition can lend its rank
-            // to the other. Within a single class keep the best path's
-            // verdict; a weaker calibration cannot rescue it.
-            if old.quality.route == Route::Abstain
-                && a.quality.route != Route::Abstain
+            // A segmentation of the same write cannot downgrade an exact
+            // word to a phrase. Keep the word's own rank and evidence.
+            // Deferred words can only replace rejected paths; explicit
+            // choices and higher-ranked words retain their own verdict.
+            if a.quality.route != Route::Abstain
                 && a.trusted_lexical_long()
+                && (old.quality.route == Route::Abstain
+                    || stamp.goal == Goal::Compose
+                        && a.flags.exact
+                        && a.quality.route == Route::Pass
+                        && matches!(old.quality.route, Route::Pass | Route::PassLater)
+                        && !old.trusted_lexical_long())
             {
                 std::mem::swap(old, &mut a);
                 rerank = true;

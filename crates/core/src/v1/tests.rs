@@ -355,6 +355,33 @@ fn admission_partial_word_never_displaces_a_complete_first_phrase() {
 }
 
 #[test]
+fn admission_exact_word_keeps_its_own_rank_over_an_admitted_segmentation() {
+    let raw = "abc";
+    for reason in [Reason::Heuristic, Reason::HeuristicFirst] {
+        let mut phrase = composed_action(raw, 30);
+        phrase.quality.reason = reason;
+        for (score, index) in [(25, 0), (15, 1)] {
+            let word = lexical(raw, 3, "甲乙丙", score);
+            let short = action(raw, 2, "甲乙", 20);
+            let mut reference = None;
+            for pair in [[word.clone(), phrase.clone()], [phrase.clone(), word]] {
+                let page = project(stamp(raw), pair.into_iter().chain([short.clone()]), &[]);
+                assert_eq!(page.items().len(), 2);
+                let chosen = &page.first_window()[index];
+                assert_eq!(&*chosen.display, "甲乙丙");
+                assert_eq!(chosen.quality.reason, Reason::Dictionary);
+                assert_eq!(chosen.score, score);
+                assert!(chosen.trusted_lexical_long());
+                // Neither path proves a shared syllable alignment.
+                assert!(chosen.evidence[0].ambiguous);
+                assert_eq!(chosen.learn, [LearnPolicy::None]);
+                assert_eq!(&page, reference.get_or_insert_with(|| page.clone()));
+            }
+        }
+    }
+}
+
+#[test]
 fn admission_ood_lexical_duplicate_cannot_delete_or_promote_a_phrase() {
     let raw = "abc";
     for (word_score, phrase_score, expected) in
@@ -567,6 +594,115 @@ fn admission_missing_margin_is_independent_of_explicit_rejection() {
             } else {
                 Reason::Short
             }
+        );
+    }
+}
+
+#[test]
+fn admission_close_statistical_races_require_independent_support_for_later_slots() {
+    use solver::policy::V1Policy;
+    // An unconditionally strong three-character continuation: only the
+    // competition and the independent surface evidence vary between cases.
+    let ha = '哈' as u16;
+    let shards = (0..=65536u32)
+        .flat_map(|t| {
+            match t {
+                0 => 0u32,
+                t if t <= u32::from(lueying_dict::v1::BOS) => 1,
+                t if t <= u32::from(ha) => 2,
+                _ => 4,
+            }
+            .to_le_bytes()
+        })
+        .collect::<Vec<_>>();
+    let mut unigram = [-10240i16; 65536];
+    unigram[ha as usize] = -3072;
+    let lm = stage3::asset_file(
+        b"LYM1",
+        1,
+        21,
+        &[
+            (4, &shards),
+            // Unigram, BOS → 哈, 哈 → 哈, 哈哈 → 哈 and sentinel.
+            (
+                12,
+                &[0, 0, 0, 0, 0, 1, 0, 0, 2, u32::from(ha), 0, 3, 0, 0, 4]
+                    .map(u32::to_le_bytes)
+                    .concat(),
+            ),
+            (2, &[ha; 4].map(u16::to_le_bytes).concat()),
+            (1, &[96, 1, 32, 16]),
+            (
+                2,
+                &unigram
+                    .into_iter()
+                    .flat_map(i16::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            ),
+            (2, &[0, 1, 2, 3, 4, 5].map(u16::to_le_bytes).concat()),
+            (2, &[]),
+        ],
+    );
+    let lm = lueying_dict::v1::Language::parse(&lm).unwrap();
+    let (base, _) = stage3::tiny_assets(100);
+    let lex = channel::Lexicon::load(&base).unwrap();
+    let empty = channel::Lexicon::small(&[("ha", "哈")]);
+    let raw = "hahaha";
+    let assets = stage3::assets();
+    let q = stage3::query(raw, &assets);
+    let mut runner = composed_action(raw, 0);
+    runner.display = "哈哈哈".into();
+    runner.canonical = Some(runner.display.clone());
+    runner.effect = Effect::Write {
+        cut: q.cursor,
+        out: runner.display.clone(),
+    };
+    runner.evidence[0].raw = RawRange::new(raw, 0, 2).unwrap();
+    runner.evidence[1].raw = RawRange::new(raw, 2, 6).unwrap();
+    let min_lead = V1Policy::COMPOSED_MARGIN / 2;
+    let strong = V1Policy::COMPOSED_FIRST_MARGIN;
+    // The standalone prior strongly favors 哈. A third rival sharing
+    // that gain or an actual left context must prevent a rescue.
+    for (lead, third, left, pass) in [
+        (min_lead, "甲", "", true),
+        (min_lead - 1, "甲", "", false),
+        (min_lead, "哈", "", false),
+        (min_lead, "甲", "笑", false),
+    ] {
+        let mut q = q.clone();
+        q.context.left = left;
+        let mut actions = [
+            runner.clone(),
+            action(raw, 6, "蛤", -lead),
+            action(raw, 6, third, -lead - 1),
+        ];
+        brain_stat::admit_compositions(&q, &mut actions, Some((&lm, &empty)), 0);
+        let page = project(stamp(raw), actions, &[]);
+        let alt = page.items().iter().find(|a| &*a.display == "哈哈哈");
+        assert_eq!(
+            alt.map(|a| (a.quality.route, a.quality.reason)),
+            pass.then_some((Route::PassLater, Reason::Heuristic))
+        );
+    }
+    for (index, deficit, lead, pass) in [
+        (&lex, min_lead - 1, strong, true),
+        (&lex, min_lead, strong, false),
+        (&empty, 1, strong, false),
+        (&lex, 1, V1Policy::COMPOSED_MARGIN - 1, false),
+        (&lex, 0, strong, false),
+    ] {
+        let mut actions = [
+            lexical(raw, 6, "哈哈蛤", deficit),
+            runner.clone(),
+            action(raw, 6, "蛤", -lead),
+        ];
+        brain_stat::admit_compositions(&q, &mut actions, Some((&lm, index)), i64::MAX);
+        let page = project(stamp(raw), actions, &[]);
+        assert_eq!(page.first_window()[0].quality.reason, Reason::Dictionary);
+        let alt = page.items().iter().find(|a| &*a.display == "哈哈哈");
+        assert_eq!(
+            alt.map(|a| (a.quality.route, a.quality.reason)),
+            pass.then_some((Route::PassLater, Reason::Heuristic))
         );
     }
 }

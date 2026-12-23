@@ -1,6 +1,59 @@
-//! Direct dictionary actions for one key per syllable. Leave graph scores
-//! intact: they also support prefixes and compete with sentence hypotheses.
+//! Direct dictionary actions for one key per syllable. Select the graph's
+//! starting prior before search; admission never adjusts a path's score.
 use super::*;
+
+// LYB1 stores at most eight syllables per word.
+const MAX_KEYS: usize = 8;
+
+// Without left context, a whole dictionary abbreviation has a standalone
+// start prior. The abbreviation margins compare paths under that prior;
+// using the unigram backoff instead can change both the beam and the winner.
+// Choose it once, before pruning, for *all* paths including short prefixes.
+// This supplies no contextual gain and never certifies a candidate's reading.
+impl<B: Proposer> CandidateEngine<'_, B> {
+    pub(super) fn graph_history(&self, q: &Query, p: &Prepared) -> StateRef {
+        let history = initial(p);
+        let raw = q.raw;
+        if history.0 != brain_stat::NEUTRAL_HISTORY
+            || !self.brain.statistical_only()
+            || self.brain.stat().lm.is_none()
+            || q.scheme.0 != 0
+            || q.goal != Goal::Compose
+            || !(3..=MAX_KEYS).contains(&raw.len())
+            || !raw.bytes().all(|b| b.is_ascii_lowercase())
+        {
+            return history;
+        }
+
+        // No contextual exception is possible here. The index is ordered
+        // by decreasing prior, so one lookup rules out ineligible keys.
+        let mut readings = self.lex.initial_readings(raw.as_bytes());
+        let floor = prior_floor(raw.len(), readings.len());
+        if readings.next().is_none_or(|row| word_prior(row) < floor) {
+            return history;
+        }
+
+        // Preserve the fragment prior when a full spelling also exists.
+        // Even here restrict() still verifies each actual abbreviation.
+        let mut exact = [false; MAX_KEYS + 1];
+        exact[0] = true;
+        for end in 1..=raw.len() {
+            exact[end] = (0..end).any(|start| {
+                exact[start]
+                    && self
+                        .lex
+                        .spell
+                        .get(&raw[start..end])
+                        .is_some_and(|row| row.iter().any(|sound| sound.cost == 0))
+            });
+        }
+        if exact[raw.len()] {
+            history
+        } else {
+            StateRef(u64::from(dict::BOS))
+        }
+    }
+}
 
 // Raw reading count is a cheap measure of key ambiguity, including the
 // tail outside the proposal budget. A polyphonic word still competes as
@@ -35,7 +88,7 @@ fn contextual(q: &Query, stat: &brain_stat::StatBrain<'_>, text: &str) -> bool {
 
 // Prefixes pay a suffix estimate and have no completion bonus. Only compare
 // with other complete writes, including losing compositions. The fast path
-// retains the best two distinct ends. Missing competition cannot certify space.
+// retains the leading distinct ends. Missing competition cannot certify space.
 fn placement(len: usize, lead: Option<i64>) -> Reason {
     let Some(lead) = lead else {
         return Reason::DictionaryLater;
@@ -66,7 +119,7 @@ pub(super) fn restrict(
     stat: &brain_stat::StatBrain<'_>,
     actions: &mut [Action],
 ) {
-    if !(3..=8).contains(&raw.len()) || raw.contains('\'') {
+    if !(3..=MAX_KEYS).contains(&raw.len()) || raw.contains('\'') {
         return;
     }
     let words: Vec<_> = actions
@@ -236,6 +289,68 @@ mod tests {
     }
 
     #[test]
+    fn standalone_initials_use_one_start_prior_without_context_credit() {
+        let assets = stage3::assets();
+        let (base, lm) = stage3::tiny_assets(prior_floor(3, 2) as u8);
+        let e = CandidateEngine::new(
+            Lexicon::load(&base).unwrap(),
+            brain_stat::StatBrain::load(&lm).unwrap(),
+            Default::default(),
+        );
+        let bos = u64::from(dict::BOS);
+        for (raw, allowed, left, expected) in [
+            ("hhh", true, "", bos),
+            ("hhh", false, "笑", bos),
+            ("hhh", true, "笑。", bos),
+            ("hhh", true, "笑", (bos << 16) | u64::from(token('笑'))),
+            ("hhg", true, "", bos),
+            ("hgg", true, "", brain_stat::NEUTRAL_HISTORY),
+            ("hahaha", true, "", brain_stat::NEUTRAL_HISTORY),
+        ] {
+            let mut q = stage3::query(raw, &assets);
+            q.grant.context = allowed;
+            q.stamp.grant = q.grant;
+            q.context.left = left;
+            let p = e.brain.prepare(&q, &mut EncodeCache(vec![]));
+            assert_eq!(
+                e.graph_history(&q, &p).0,
+                expected,
+                "{raw} {allowed} {left}"
+            );
+            if expected == bos {
+                assert!(!contextual(&q, &e.brain, "哈哈蛤"));
+            }
+        }
+
+        // Crossing the abbreviation boundary changes the starting state
+        // even if reusable statistical columns share every preceding key.
+        for raw in ["hh", "hhh", "hhhh", "hhh", "hh"] {
+            let q = stage3::query(raw, &assets);
+            assert_eq!(e.offline(&q, true, true), e.cold_check(&q), "{raw}");
+            let expected = if raw == "hhh" {
+                bos
+            } else {
+                brain_stat::NEUTRAL_HISTORY
+            };
+            assert_eq!(e.cache.borrow().as_ref().unwrap().cols[0][0].h.0, expected);
+        }
+
+        // The same lexical row is too weak for the crowded key but meets
+        // the minimum on its alternate reading.
+        let (base, lm) = stage3::tiny_assets(prior_floor(3, 1) as u8);
+        let e = CandidateEngine::new(
+            Lexicon::load(&base).unwrap(),
+            brain_stat::StatBrain::load(&lm).unwrap(),
+            Default::default(),
+        );
+        for (raw, expected) in [("hhh", brain_stat::NEUTRAL_HISTORY), ("hhg", bos)] {
+            let q = stage3::query(raw, &assets);
+            let p = e.brain.prepare(&q, &mut EncodeCache(vec![]));
+            assert_eq!(e.graph_history(&q, &p).0, expected, "{raw}");
+        }
+    }
+
+    #[test]
     fn mnnm_and_haha_cannot_borrow_an_unrelated_exact_cut() {
         let assets = stage3::assets();
         let (_, lm) = stage3::tiny_assets(100);
@@ -251,6 +366,8 @@ mod tests {
                 ("haha", &["好啊好啊"][..]),
             ] {
                 let q = stage3::query(raw, &assets);
+                let p = e.brain.prepare(&q, &mut EncodeCache(vec![]));
+                assert_eq!(e.graph_history(&q, &p), initial(&p));
                 let mut actions = e.search(&q, raw, "", false, false, Ends::All);
                 for &word in expected {
                     assert!(

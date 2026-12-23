@@ -2251,7 +2251,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         let key = Snapshot::new(q);
         let mut cols = vec![vec![Path {
             han_len: Some(0),
-            h: initial(&p),
+            h: self.graph_history(q, &p),
             brain_state: self.brain.initial_state(q),
             ..Default::default()
         }]];
@@ -2260,6 +2260,8 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         if reuse
             && let Some(old) = self.cache.take()
             && old.key == key
+            // A complete abbreviation can change the prior of every prefix.
+            && old.cols.first().and_then(|c| c.first()).is_some_and(|root| root.h == cols[0][0].h)
         {
             let common = old
                 .raw
@@ -2370,7 +2372,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 if j == n
                     && let Some((snap, now)) = snapshot
                 {
-                    let hits = self.personal(q, &p, raw, snap, now);
+                    let hits = self.personal(q, &p, &cols[0][0], raw, snap, now);
                     if !hits.is_empty() {
                         let mut row = full_row();
                         if apply_personal(hits, &mut row, &mut actions) {
@@ -2597,6 +2599,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         &self,
         q: &Query,
         p: &Prepared,
+        root: &Path,
         raw: &str,
         snap: &profile::ProfileSnapshot,
         now: u64,
@@ -2668,12 +2671,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                     pin: score.pin_order,
                     ends,
                 };
-                let parent = Path {
-                    h: initial(p),
-                    brain_state: self.brain.initial_state(q),
-                    ..Default::default()
-                };
-                let Some(mut path) = self.extend(q, p, &parent, &edge, "") else {
+                let Some(mut path) = self.extend(q, p, root, &edge, "") else {
                     continue;
                 };
                 if path.alias {
@@ -2879,13 +2877,14 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             brain_stat::restrict_margin(q, &mut actions, &self.brain.stat().calibration);
         }
         let stat = self.brain.stat();
-        let phrase_lm = (self.brain.statistical_only()
+        let phrase_stat = (self.brain.statistical_only()
             && q.goal == Goal::Compose
             && q.scheme.0 == 0
             && (self.limits.is_empty() || stat.calibration.margin()))
-            .then_some(stat.lm.as_ref())
-            .flatten();
-        brain_stat::admit_compositions(q, &mut actions, phrase_lm, surface_lead);
+        .then_some(stat.lm.as_ref())
+        .flatten()
+        .map(|lm| (lm, self.lex.as_ref()));
+        brain_stat::admit_compositions(q, &mut actions, phrase_stat, surface_lead);
         let mut page = action::project_inner(stamp, actions.drain(..), &self.limits, gate);
         if !distinct.is_empty()
             && page.first_len == 5

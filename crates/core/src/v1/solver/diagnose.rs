@@ -46,7 +46,7 @@ fn losses() {
             }
         }
         let mut cols = vec![vec![Path {
-            h: initial(&p),
+            h: engine.graph_history(&q, &p),
             han_len: Some(0),
             ..Default::default()
         }]];

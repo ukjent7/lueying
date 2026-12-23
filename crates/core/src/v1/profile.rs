@@ -2333,20 +2333,24 @@ mod tests {
         s.raw = raw.into();
         s.cursor = raw.len();
         session.reset(s.clone()).unwrap();
-        let act = Action {
+        let write = |text: &str, cut, policy| Action {
             effect: Effect::Write {
-                cut: RawPos::new(raw, raw.len()).unwrap(),
+                cut: RawPos::new(raw, cut).unwrap(),
                 out: text.into(),
             },
             display: text.into(),
             canonical: Some(text.into()),
             evidence: vec![Evidence {
-                raw: RawRange::new(raw, 0, raw.len()).unwrap(),
+                raw: RawRange::new(raw, 0, cut).unwrap(),
                 align: AlignId(0),
                 typed: KeySeqId(0),
                 reading: None,
                 scope: s.scope,
-                source: SourceId(0),
+                source: if policy == LearnPolicy::EnglishExplicit {
+                    SourceId(3)
+                } else {
+                    SourceId(0)
+                },
                 tier: Tier::Regular,
                 ambiguous: false,
                 may_auto_commit: true,
@@ -2372,6 +2376,7 @@ mod tests {
             min_good: 9500,
             max_junk: 100,
         }];
+        let act = write(text, raw.len(), policy);
         let act = if policy == LearnPolicy::Chinese {
             let rows: &[(&str, u8)] = match text {
                 "你" => &[("ni", 2)],
@@ -2390,9 +2395,20 @@ mod tests {
         } else {
             act
         };
-        let page = project(s, [act], &limits);
+        // A calibrated long write needs a separate space-eligible fallback.
+        // Explicitly select the full write, wherever projection placed it.
+        let fallback = (visible(text) > 2).then(|| {
+            let cut = raw.chars().next().unwrap().len_utf8();
+            write(&raw[..cut], cut, LearnPolicy::None)
+        });
+        let page = project(s, [act].into_iter().chain(fallback), &limits);
         session.install(page).unwrap();
-        let ticket = session.ticket(0).unwrap();
+        let index = session
+            .visible_actions()
+            .iter()
+            .position(|a| a.display.as_ref() == text && a.rest(raw) == Some(""))
+            .expect("expected full write in the projected window");
+        let ticket = session.ticket(index).unwrap();
         dispatcher
             .enqueue(
                 session,
@@ -2571,7 +2587,8 @@ mod tests {
             "GitHub",
             LearnPolicy::EnglishExplicit,
         );
-        let mut ctx = ConfirmContext::explicit_word("GitHub", 1, 5000);
+        // The selected word supplies the key even when raw and hint are only a prefix.
+        let mut ctx = ConfirmContext::explicit_word("git", 1, 5000);
         ctx.kind = AutoFactKind::English;
         ctx.is_enter_english = true;
         writer.apply_confirmed(b_en, ctx).unwrap();
@@ -2591,6 +2608,7 @@ mod tests {
         let snap_a = writer.project(dom_a, base_grant(0), PrivacyState::Normal);
         let latin_hits = snap_a.lookup_folded_latin("git", 5000, 10);
         assert_eq!(latin_hits.len(), 1);
+        assert_eq!(latin_hits[0].canonical_key, "github");
         assert_eq!(latin_hits[0].canonical_text, "GitHub");
         let pref_hits = snap_a.lookup_prefix_reading("xiang", 5000, 10);
         assert_eq!(pref_hits.len(), 1);
@@ -2835,23 +2853,28 @@ mod tests {
             Err(ProfileError::InternalTokenIdForbidden)
         );
 
-        let stamp = base_stamp("pwd", ProfileScope::Global, 0, 0);
+        // Only the selected text should trigger the sensitive-content check.
+        let raw = "pwd";
+        assert!(!is_sensitive(raw));
+        let stamp = base_stamp(raw, ProfileScope::Global, 0, 0);
         let mut writer = ProfileWriter::new(&stamp);
         let mut session = Session::new(stamp).unwrap();
         let mut disp = Dispatcher::default();
         let b = make_verified_batch(
             &mut session,
             &mut disp,
-            "pwd",
+            raw,
             "password123",
             LearnPolicy::EnglishExplicit,
         );
-        let mut ctx = ConfirmContext::explicit_word("password123", 1, 1000);
+        let mut ctx = ConfirmContext::explicit_word(raw, 1, 1000);
         ctx.kind = AutoFactKind::English;
         assert_eq!(
             writer.apply_confirmed(b, ctx),
             Err(ProfileError::SensitiveContent)
         );
+        assert_eq!(writer.auto_fact_count(), 0);
+        assert_eq!(writer.recent_commit_count(), 0);
     }
 }
 

@@ -80,8 +80,8 @@ impl<'a> StatBrain<'a> {
     }
 }
 
-/// A composition with no supplied history is a fragment. BOS requires
-/// evidence of a sentence boundary in authorized text.
+/// Only authorized text can supply a sentence boundary as context.
+/// A standalone scoring prior never changes the query's history.
 pub(super) const NEUTRAL_HISTORY: u64 = 0;
 fn query_history(q: &Query) -> u64 {
     if q.grant.context && !q.context.left.is_empty() {
@@ -378,6 +378,9 @@ fn weakest_join(
     weakest
 }
 
+// Smallest raw lead at which the winner can earn display with corroboration.
+const MIN_COMPOSED_LEAD: i64 = V1Policy::COMPOSED_MARGIN / 2;
+
 fn composition_reason(
     q: &Query,
     text: &str,
@@ -385,8 +388,7 @@ fn composition_reason(
     surface_lead: i64,
     score: impl Fn(u64, u16) -> (i32, usize),
 ) -> Reason {
-    let half = V1Policy::COMPOSED_MARGIN / 2;
-    if margin < half
+    if margin < MIN_COMPOSED_LEAD
         || margin < V1Policy::COMPOSED_MARGIN && surface_lead < V1Policy::COMPOSED_MARGIN
     {
         return Reason::OutOfDomain;
@@ -434,7 +436,7 @@ fn composition_reason(
         if len < 5 || weak != 0 || total < floor || adjustment < 0 {
             return Reason::OutOfDomain;
         }
-        half.max(V1Policy::COMPOSED_WEAK_MARGIN - surface_lead) as i32
+        MIN_COMPOSED_LEAD.max(V1Policy::COMPOSED_WEAK_MARGIN - surface_lead) as i32
     } else if total + adjustment.clamp(-cap, cap) < floor {
         // The unconditional first token can dominate a short phrase's mean.
         // For later slots only, accept the transitions alone with first-slot
@@ -458,10 +460,38 @@ fn composition_reason(
     }
 }
 
+// Recheck a narrow fragment win against the same leading alternatives
+// under the standalone prior. Only the first four conditional scores can
+// change. This never changes graph rank, supplies context or licenses space.
+fn standalone_score(a: &Action, lm: &Language<'_>) -> i64 {
+    let mut fragment = NEUTRAL_HISTORY;
+    let mut standalone = u64::from(lueying_dict::v1::BOS);
+    let mut score = a.score;
+    for t in a.display.chars().take(4).map(token) {
+        let value = |h| i64::from(StatBrain::scalar_score(t, lm.score(h, t)));
+        score = score.saturating_add(value(standalone) - value(fragment));
+        fragment = fragment << 16 | u64::from(t);
+        standalone = standalone << 16 | u64::from(t);
+    }
+    score
+}
+
+// A gap to third place says nothing about the stronger alternative. Only
+// consider a statistical runner inside the unresolved top pair, and require
+// the whole text to be attested independently of its spelling. This can
+// support alternate readings but grants no lexical or first-slot privileges.
+fn supported_runner(deficit: i64, text: &str, lex: &channel::Lexicon<'_>) -> bool {
+    deficit < MIN_COMPOSED_LEAD
+        && lex
+            .base
+            .as_ref()
+            .is_some_and(|base| base.contains_surface(text))
+}
+
 pub(super) fn admit_compositions(
     q: &Query,
     actions: &mut [Action],
-    lm: Option<&Language<'_>>,
+    stat: Option<(&Language<'_>, &channel::Lexicon<'_>)>,
     surface_lead: i64,
 ) {
     // Measure each of the first two distinct complete writes against its
@@ -480,11 +510,10 @@ pub(super) fn admit_compositions(
     };
     let Some(first) = best(&[]) else { return };
     let Some(second) = best(&[first]) else { return };
-    let third = best(&[first, second]);
     let eligible = |a: &Action| {
         a.composed_long()
             && !a.quality.reason.rejected()
-            && (lm.is_some() || a.evidence.iter().all(|e| e.source == SourceId(2)))
+            && (stat.is_some() || a.evidence.iter().all(|e| e.source == SourceId(2)))
     };
     let check = |candidate: &Action, next: &Action, later: bool| {
         if !actions
@@ -494,14 +523,30 @@ pub(super) fn admit_compositions(
             return None;
         }
         let margin = candidate.score.saturating_sub(next.score);
-        let reason = if let Some(lm) = lm {
-            composition_reason(
-                q,
-                &candidate.display,
-                margin,
-                if later { 0 } else { surface_lead },
-                |h, t| lm.score_with_match(h, t),
-            )
+        let reason = if let Some((lm, _)) = stat {
+            let evaluate = |lead, surface| {
+                composition_reason(q, &candidate.display, lead, surface, |h, t| {
+                    lm.score_with_match(h, t)
+                })
+            };
+            let reason = evaluate(margin, if later { 0 } else { surface_lead });
+            if !later
+                && reason == Reason::OutOfDomain
+                && (MIN_COMPOSED_LEAD..V1Policy::COMPOSED_MARGIN).contains(&margin)
+                && query_history(q) == NEUTRAL_HISTORY
+            {
+                let mut rival = standalone_score(second, lm);
+                if let Some(third) = best(&[first, second]) {
+                    rival = rival.max(standalone_score(third, lm));
+                }
+                let lead = standalone_score(first, lm).saturating_sub(rival);
+                match evaluate(lead, 0) {
+                    Reason::HeuristicFirst => Reason::Heuristic,
+                    other => other,
+                }
+            } else {
+                reason
+            }
         } else if margin >= V1Policy::LEGACY_COMPOSED_MARGIN {
             Reason::HeuristicFirst
         } else {
@@ -514,12 +559,15 @@ pub(super) fn admit_compositions(
         };
         Some((candidate.effect.clone(), candidate.score, reason))
     };
-    let decisions = [
-        check(first, second, false),
-        third
-            .filter(|_| first.score > second.score)
-            .and_then(|next| check(second, next, true)),
-    ];
+    let deficit = first.score.saturating_sub(second.score);
+    let runner = if deficit > 0
+        && stat.is_none_or(|(_, lex)| supported_runner(deficit, &second.display, lex))
+    {
+        best(&[first, second]).and_then(|next| check(second, next, true))
+    } else {
+        None
+    };
+    let decisions = [check(first, second, false), runner];
     for (effect, score, reason) in decisions.into_iter().flatten() {
         for a in actions.iter_mut() {
             if a.score == score && a.effect == effect && eligible(a) {
