@@ -354,9 +354,8 @@ impl<'a> Language<'a> {
         }
         (q, bi)
     }
-    // Experimental scalar probe: operator, scale, input, expected, calibration.
-    /// Probe, LYN1, LYC1, vocabulary and probe inputs (JSON).
-    pub fn optional_sections(&self) -> [&'a [u8]; 5] {
+    /// 28 probe, 29 LYC1, 30 LYN1, 31 vocabulary, 32 neural inputs or statistical PGR1.
+    pub fn components(&self) -> [&'a [u8]; 5] {
         std::array::from_fn(|i| self.s.0[28 + i])
     }
     pub fn probe(&self, ops: u32, calibration: u32) -> bool {
@@ -485,11 +484,4 @@ fn clean_tokens() {
     );
     assert_eq!(e.iter().filter(|x| x.1 == EOS).count(), 2);
     assert_eq!(e.last(), Some(&(2, '乙' as u16)));
-}
-
-impl<'a> Language<'a> {
-    /// Optional GPU probe, calibration, network, vocabulary and probe inputs.
-    pub fn components(&self) -> [&'a [u8]; 5] {
-        std::array::from_fn(|i| self.s.0[28 + i])
-    }
 }

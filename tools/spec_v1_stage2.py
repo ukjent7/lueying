@@ -111,7 +111,7 @@ def run(task, out, r):
     package = {**files, "manifest.json": raw, "manifest.sig": rel.signature(raw, key)}
     for name in ("manifest.json", "manifest.sig"):
         (out / name).write_bytes(package[name])
-    store = rel.Store(out / "generations", public)
+    store = rel.CandidateStore(out / "generations", public)
     store.install(package)
     build.check(store.recover() == files, "release")
     if task == "pack-reproduce":

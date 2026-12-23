@@ -11,12 +11,41 @@ import struct
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
+
+import spec_v1_clean as clean
 
 import spec_v1_stage6 as s6
 
 
+def synthetic_pair(gen: bytes):
+    """One reading and one unigram, as in crates/core/tests/c1/mod.rs."""
+    a = ord("啊")
+    scalar = struct.pack("<II", a, a)
+    reading = struct.pack("<IHH", a, 1, 3)
+    metadata = (scalar, gen, clean.build.token_digest(scalar), clean.sha(b"synthetic reading a"))
+    lexicon = {
+        1: "啊".encode(), 2: struct.pack("<II", 0, 3), 3: scalar, 4: b"a".ljust(8, bytes(1)),
+        5: reading, 6: reading, 7: (s6.ROOT / "extensions/shuangpin/layouts.json").read_bytes(),
+        8: b"", 9: bytes([1]), 10: struct.pack("<4I", 1, a, 0, 1),
+        11: b"", 12: b"", 13: b"", 14: struct.pack("<4H", 0, ord("a"), 1, 1),
+    }
+    unigram = bytearray(struct.pack("<h", -10240) * 65536)
+    struct.pack_into("<h", unigram, 2 * a, -32)
+    language = {
+        21: bytes(4) + struct.pack("<I", 1) * 65536,
+        22: struct.pack("<6I", 0, 0, 0, 0, 0, 1),
+        23: struct.pack("<H", a), 24: bytes([1]), 25: unigram,
+        26: clean.specials, 27: b"",
+    }
+    # Supply synthetic provenance only to the writer. Verification is unmodified.
+    with patch.object(clean.build, "metadata", return_value=metadata):
+        return (clean.build.container(None, True, lexicon),
+                clean.build.container(None, False, language))
+
+
 def make_minimal_v1_binary(magic: bytes, gen: bytes, tok: bytes, rdg: bytes, payload: bytes = b"hello123") -> bytes:
-    """Build a valid minimal SPEC §7.2 LYB1/LYM1 binary with 1 aligned section."""
+    """Header-only placeholder: aligned directory, no usable dictionary or model."""
     sec_offset = 144  # 112 header + 32 dir entry (8-byte aligned)
     total_len = sec_offset + len(payload)
     header = bytearray(112)
@@ -38,14 +67,21 @@ def make_signed_release_dir(
     distribution: bool = True,
     gen_byte: int = 0x11,
     mix_lm_gen: bool = False,
+    placeholder: bool = False,
 ):
     folder.mkdir(parents=True, exist_ok=True)
     gen = bytes([gen_byte]) * 16
-    lm_gen = bytes([gen_byte ^ 0xFF]) * 16 if mix_lm_gen else gen
-    tok = bytes([0x22]) * 32
-    rdg = bytes([0x33]) * 32
-    base_bytes = make_minimal_v1_binary(b"LYB1", gen, tok, rdg, b"BASEDATA")
-    lm_bytes = make_minimal_v1_binary(b"LYM1", lm_gen, tok, rdg, b"LMDATA!!")
+    base_bytes, lm_bytes = synthetic_pair(gen)
+    tok, rdg = base_bytes[40:72], base_bytes[72:104]
+    calibration = bytes([0x17]) * 32
+    table = struct.pack("<4sI32s4f6I", b"LYC1", 1, calibration, *clean.LADDER,
+                        1, 0, 9900, 1000, 0, 0)
+    lm_bytes = clean.extend(lm_bytes, {29: table})
+    if placeholder:
+        base_bytes = make_minimal_v1_binary(b"LYB1", gen, tok, rdg)
+        lm_bytes = make_minimal_v1_binary(b"LYM1", gen, tok, rdg)
+    if mix_lm_gen:
+        lm_bytes = lm_bytes[:24] + bytes([gen_byte ^ 0xFF]) * 16 + lm_bytes[40:]
     (folder / "base.lyb").write_bytes(base_bytes)
     (folder / "language.lym").write_bytes(lm_bytes)
     manifest = {
@@ -55,16 +91,21 @@ def make_signed_release_dir(
         "state": "last4-le-zero-pad",
         "isa": "scalar",
         "experimental": experimental,
-        "retraining_required": experimental,
+        "retraining_required": False,
         "release_allowed": release_allowed,
         "dependencies": {"language.lym": ["base.lyb"]},
         "thresholds": "stat-ladder2048-lyc1",
-        "licenses": {"clean_corpus": {"distribution": distribution}},
+        "licenses": {"synthetic-test-only": {"distribution": distribution}},
+        "components": {"29": clean.rel.describe(table)},
+        "calibration_id": calibration.hex(),
+        "feature_schema": s6.sha256_bytes(clean.LADDER_ID),
+        "neural_tokenizer": None,
+        "probes": [],
         "build": s6.sha256_bytes(b"unit-test-build"),
         "generation": gen.hex(),
         "token": tok.hex(),
         "reading": rdg.hex(),
-        "syllables": s6.sha256_bytes(b"{}"),
+        "syllables": s6.sha256_bytes(clean.dump({"a": 1})),
         "reading_source": s6.sha256_file(root / "crates/dict/data/readings.tsv"),
         "layouts": s6.sha256_file(root / "extensions/shuangpin/layouts.json"),
         "punctuation": s6.sha256_file(root / "dict/v1/punctuation.txt"),
@@ -152,7 +193,15 @@ class ReleaseInventoryTests(unittest.TestCase):
         self.assertTrue(any(f.startswith("unretired.R2.") for f in gate_rep["failed_ids"]))
         self.assertIn("release_dir", gate_rep["unavailable_ids"])
 
-    def test_release_dir_verification_positive_and_negative(self):
+    def test_release_dir_rejects_signed_header_only_files(self):
+        path = self.tmp / "placeholder"
+        pem, key = make_signed_release_dir(path, placeholder=True)
+        result = s6.verify_release_directory(path, pubkey=key)
+        self.assertFalse(result["ok"])
+        with self.assertRaisesRegex(ValueError, r"\S"):
+            clean.rel.load(path, pem.read_bytes())
+
+    def test_signed_stat_release_and_rejections(self):
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
             good = base / "good"
@@ -162,6 +211,14 @@ class ReleaseInventoryTests(unittest.TestCase):
             self.assertTrue(res_pem["ok"], res_pem["errors"])
             res_hex = s6.verify_release_directory(good, root=s6.ROOT, pubkey=pub_hex)
             self.assertTrue(res_hex["ok"], res_hex["errors"])
+            self.assertEqual(res_pem, res_hex)
+            self.assertFalse(res_hex["experimental"])
+            self.assertTrue(res_hex["release_allowed"])
+            self.assertTrue(res_hex["checks"]["signature"]["ok"])
+            self.assertFalse(s6.verify_release_directory(good)["ok"])
+            expected = {name: (good / name).read_bytes() for name in ("base.lyb", "language.lym")}
+            self.assertEqual(clean.rel.load(good, pub_pem.read_bytes()), expected)
+            self.assertEqual(clean.rel.load(good, bytes.fromhex(pub_hex)), expected)
             manifest = json.loads((good / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["compatibility"], "v1-clean-bmp")
             self.assertEqual(len(manifest["generation"]), 32)
@@ -183,6 +240,8 @@ class ReleaseInventoryTests(unittest.TestCase):
                 f.write(b"TAMPERED")
             res_bad_lm = s6.verify_release_directory(bad_lm, root=s6.ROOT, pubkey=pub_hex)
             self.assertFalse(res_bad_lm["ok"])
+            with self.assertRaisesRegex(ValueError, "sha256 mismatch"):
+                clean.rel.load(bad_lm, pub_pem.read_bytes())
             self.assertTrue(any("sha256" in e for e in res_bad_lm["errors"]))
 
             # Mixed generation ID between base.lyb and language.lym -> rejected.
@@ -192,13 +251,14 @@ class ReleaseInventoryTests(unittest.TestCase):
             self.assertFalse(res_mixed["ok"])
             self.assertTrue(any("generation" in e for e in res_mixed["errors"]))
 
-            # Experimental manifest rejected unless --allow-experimental.
+            # The same valid profile is restricted to candidate verification when experimental.
             exp = base / "exp"
             _, exp_hex = make_signed_release_dir(exp, experimental=True, release_allowed=False, distribution=False)
             self.assertFalse(s6.verify_release_directory(exp, root=s6.ROOT, pubkey=exp_hex)["ok"])
-            self.assertTrue(
-                s6.verify_release_directory(exp, root=s6.ROOT, pubkey=exp_hex, allow_experimental=True)["ok"]
-            )
+            with self.assertRaisesRegex(ValueError, "experimental or release forbidden"):
+                clean.rel.load(exp, bytes.fromhex(exp_hex))
+            candidate = s6.verify_release_directory(exp, pubkey=exp_hex, allow_experimental=True)
+            self.assertTrue(candidate["ok"], candidate["errors"])
 
             # Non-distributable license rejected in release mode.
             nodist = base / "nodist"
@@ -244,12 +304,10 @@ class RollbackDrillAndG5UnitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             src = Path(folder) / "assets"
             src.mkdir()
-            gen = bytes([0x44]) * 16
-            tok = bytes([0x55]) * 32
-            rdg = bytes([0x66]) * 32
-            (src / "base.lyb").write_bytes(make_minimal_v1_binary(b"LYB1", gen, tok, rdg))
-            (src / "language.lym").write_bytes(make_minimal_v1_binary(b"LYM1", gen, tok, rdg))
-            (src / "ids.json").write_text("{}", encoding="utf-8")
+            base, lm = synthetic_pair(bytes([0x44]) * 16)
+            (src / "base.lyb").write_bytes(base)
+            (src / "language.lym").write_bytes(lm)
+            (src / "ids.json").write_bytes(clean.dump({"a": 1}))
 
             fake_cfg = {"seed": 42, "output": "runs"}
             orig_load = s6.load_run_config
@@ -266,6 +324,7 @@ class RollbackDrillAndG5UnitTests(unittest.TestCase):
         self.assertEqual(len(reports), 2)
         ok_rep = json.loads(reports[0].read_text(encoding="utf-8"))
         self.assertEqual(ok_rep["status"], "pass")
+        self.assertFalse(ok_rep["release_verified"])
         self.assertTrue(ok_rep["assertions"]["py_gen_n_verified"]["ok"])
         self.assertTrue(ok_rep["assertions"]["py_corrupt_n_plus_1_rejected"]["ok"])
         self.assertTrue(ok_rep["assertions"]["py_rollback_recovers_gen_n"]["ok"])

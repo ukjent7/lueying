@@ -4,6 +4,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 fn main() {
+    #[cfg(debug_assertions)]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--v1-switchover-test")) {
         use lueying_server::v1_switch::{Stop, test_host};
         let args = std::env::args().skip(2).collect::<Vec<_>>();

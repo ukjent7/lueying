@@ -10,7 +10,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
 
-from build import check, dump, inputs, metadata, sha, sources, token_digest
+from build import check, dump, inputs, metadata, sha, sources
+from verification import read_verified, verifier, verify
 
 BASE = "base.lyb"
 LM = "language.lym"
@@ -81,131 +82,29 @@ def signature(data, key):
         return openssl("pkeyutl", "-sign", "-rawin", "-inkey", key, "-in", p)
 
 
-def authenticate(data, sig, public):
-    with tempfile.TemporaryDirectory() as d:
-        p = Path(d)
-        for name, b in [("key", public), ("msg", data), ("sig", sig)]:
-            (p / name).write_bytes(b)
-        openssl(
-            "pkeyutl",
-            "-verify",
-            "-rawin",
-            "-pubin",
-            "-inkey",
-            p / "key",
-            "-in",
-            p / "msg",
-            "-sigfile",
-            p / "sig",
-        )
-    return json.loads(data)
-
-
 def load(path, public):
-    # The verified immutable buffer itself goes to the structural reader.
-    files = {}
+    """Production only. Propagate I/O and verification failures to the caller."""
+    package = read_verified(path, public, candidate=False)
+    return {name: package[name] for name in (BASE, LM)}
+
+
+def load_candidate(path, public):
+    """Offline store only. Experimental signatures cannot authorize release."""
     try:
-        m = authenticate(
-            (path / "manifest.json").read_bytes(),
-            (path / "manifest.sig").read_bytes(),
-            public,
-        )
-        clean = m["compatibility"] == "v1-clean-bmp"
-        check(
-            m["generation"] == path.name
-            and m["minimum_reader"] == 2
-            and m["punctuation"]
-            == sha(Path("dict/v1/punctuation.txt").read_bytes()).hex()
-            and m["reading_source"]
-            == sha(Path("crates/dict/data/readings.tsv").read_bytes()).hex()
-            and (clean or m["compatibility"] == "v1-qrich-bmp")
-            and m["units_per_nat"] == 512
-            and m["experimental"]
-            and m["retraining_required"] is (not clean)
-            and not m["release_allowed"]
-            and m["layouts"] == sha(inputs[4].read_bytes()).hex()
-            and m["isa"] == "scalar"
-            and m["state"] == "last4-le-zero-pad"
-            and (
-                m["thresholds"] in ("stat-ladder2048-lyc1", "neural-lyc1")
-                if clean
-                else m["thresholds"] == "uncalibrated"
-            ),
-            "compatibility",
-        )
-        for name, mode in [(BASE, "base"), (LM, "language")]:
-            b = (path / name).read_bytes()
-            check(
-                describe(b) == m["files"][name]
-                and b[24:40].hex() == path.name
-                and b[40:72].hex() == m["token"]
-                and b[72:104].hex() == m["reading"],
-                name,
-            )
-            validate(mode, b)
-            if name == BASE or clean:
-                # Recompute the contracts from the validated sections, even
-                # if both file headers and the signed metadata agree.
-                import struct
-
-                sections = {}
-                for i in range(struct.unpack_from("<I", b, 12)[0]):
-                    kind, _, off, size = struct.unpack_from("<IIQQ", b, 112 + 32 * i)
-                    sections[kind] = memoryview(b)[off : off + size]
-            if name == LM and clean:
-                stat = m["thresholds"] == "stat-ladder2048-lyc1"
-                # A statistical generation carries LYC1 (29) and, only when the
-                # signed manifest declares it, one PGR1 phrase brain (32).  Any
-                # undeclared, missing or neural section still fails below.
-                kinds = (
-                    {29} | ({32} if "32" in m["components"] else set())
-                    if stat
-                    else set(range(28, 33))
-                )
-                check(set(sections) == set(range(21, 28)) | kinds, "component set")
-                check(
-                    {str(k): describe(sections[k]) for k in kinds} == m["components"],
-                    "component digest",
-                )
-                if stat and 32 in kinds:
-                    check(phrase_brain(bytes(sections[32])), "phrase brain")
-                table = sections[29]
-                check(
-                    bytes(table[:8]) == b"LYC1\x01\x00\x00\x00"
-                    and len(table) >= 60
-                    and table[8:40].hex() == m["calibration_id"]
-                    and len(table) == 60 + 20 * int.from_bytes(table[56:60], "little"),
-                    "calibration",
-                )
-            if name == BASE:
-                check(
-                    token_digest(bytes(sections[3])).hex() == m["token"],
-                    "token digest",
-                )
-                ids = {
-                    bytes(sections[4][i : i + 8]).rstrip(b"\0").decode(): i // 8 + 1
-                    for i in range(0, len(sections[4]), 8)
-                }
-                check(sha(dump(ids)).hex() == m["syllables"], "syllable digest")
-            files[name] = b
-    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
-        pass
-    return files
+        package = read_verified(path, public, candidate=True)
+        check(package[BASE][24:40].hex() == path.name, "candidate store path")
+        return {name: package[name] for name in (BASE, LM)}
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        return {}
 
 
-def phrase_brain(b):
-    """Structural PGR1 contract: 32-byte header, then 12-byte nodes and edges."""
-    if len(b) < 32 or len(b) > 64 * 1024**2 or b[:4] != b"PGR1":
+def phrase_brain(data):
+    """Offline inspection only. The production loader verifies signed components."""
+    if len(data) > 64 * 1024**2:
         return False
-    version, order, reserved, nodes, edges = struct.unpack_from("<HBBII", b, 4)
-    return (
-        version == 1
-        and order >= 1
-        and reserved == 0
-        and nodes >= 1
-        and b[24:32] == bytes(8)
-        and len(b) == 32 + 12 * (nodes + edges)
-    )
+    result = subprocess.run([verifier(), "phrase"], capture_output=True,
+                            input=struct.pack("<I", len(data)) + data)
+    return result.returncode == 0 and result.stdout.strip() == b"verified"
 
 
 def persist(path, b):
@@ -224,7 +123,7 @@ def sync(path):
             os.close(fd)
 
 
-class Store:
+class CandidateStore:
     def __init__(self, root, public):
         self.root = root
         root.mkdir(exist_ok=True)
@@ -242,14 +141,11 @@ class Store:
             return []
 
     def recover(self):
-        best = {}
         for name in self.history():
-            files = load(self.root / name, self.public)
-            if len(files) > len(best):
-                best = files
-            if len(best) == 2:
-                break
-        return best
+            files = load_candidate(self.root / name, self.public)
+            if files:
+                return files
+        return {}
 
     @contextmanager
     def borrow(self):
@@ -271,16 +167,17 @@ class Store:
 
     def activate(self, gen, point=lambda: None):
         with self.lock:
+            check(re.fullmatch("[0-9a-f]{32}", gen), "generation")
             old = self.history()
             if len(set(old[:1]) | self.live.keys() | {gen}) > 2:
                 self.pending.append(gen)
                 return False
-            check(len(load(self.root / gen, self.public)) == 2, "invalid generation")
+            check(len(load_candidate(self.root / gen, self.public)) == 2, "invalid generation")
             previous = next(
                 (
                     x
                     for x in old
-                    if x != gen and len(load(self.root / x, self.public)) == 2
+                    if x != gen and len(load_candidate(self.root / x, self.public)) == 2
                 ),
                 "",
             )
@@ -294,7 +191,8 @@ class Store:
             return True
 
     def install(self, package, point=lambda: None):
-        gen = json.loads(package["manifest.json"])["generation"]
+        gen = package[BASE][24:40].hex()
+        verify(package, self.public, gen, candidate=True)
         check(re.fullmatch("[0-9a-f]{32}", gen), "generation")
         tmp = Path(tempfile.mkdtemp(dir=self.root))
         point()

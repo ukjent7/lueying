@@ -32,10 +32,14 @@ def fixture(source, dest, neural):
         m[k] = sha(f.read_bytes())
     if neural:
         out = source / "out"
-        extra = [(out / f).read_bytes() for f in ("section28_probe.bin", "shared_brain.lyn1", "calibration_table.bin")]
+        extra = [(out / f).read_bytes() for f in ("section28_probe.bin", "calibration_table.bin", "shared_brain.lyn1")]
         extra += [(source / f).read_bytes() for f in ("vocab.bin", "probes.json")]
-        m.update(brain="LYN1", thresholds="LYC1", probe_sha=sha(extra[0]), model_sha=sha(extra[1]),
-                 table_sha=sha(extra[2]), calibration=extra[2][8:40].hex())
+        m.update(compatibility="v1-clean-bmp", thresholds="neural-lyc1",
+                 retraining_required=False, calibration_id=extra[1][8:40].hex(),
+                 neural_tokenizer=sha(extra[3]), feature_schema=extra[2][64:96].hex(),
+                 probes=[28, 32], components={
+                     str(28+i): dict(length=len(b), sha256=sha(b)) for i, b in enumerate(extra)
+                 })
         n, = struct.unpack_from("<I", lm, 12)
         pos = 112 + n * 32
         buf = bytearray(lm[:pos] + bytes(160) + lm[pos:])

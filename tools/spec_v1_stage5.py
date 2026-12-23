@@ -163,7 +163,7 @@ def clean_abba():
         report = json.loads((out / "quality-dev.json").read_bytes())
         check(report["hold"] == digest, "wrong latency tasks")
         path = out / "generations" / report["generation"]
-        files = rel.load(path, (out / "test-only.pub").read_bytes())
+        files = rel.load_candidate(path, (out / "test-only.pub").read_bytes())
         verified = [list(sha(files[k])) for k in (rel.BASE, rel.LM)]
         check(report["manifest"] == rel.describe((path / "manifest.json").read_bytes()),
               "wrong latency generation")
@@ -196,7 +196,7 @@ def main(args=None):
         report["bundle"] = re.search(r"LYN1 golden=.*", log)[0]
         print(report["bundle"])
     if "windows switchover" in tasks:
-        cmd = ["cargo", "run", "--release", "--locked", "--offline", "-q", "-p",
+        cmd = ["cargo", "run", "--locked", "--offline", "-q", "-p",
                "lueying-server", "--bin", "lueying-server", "--", "--v1-switchover-test",
                WORK, report["base.lyb"], report["language.lym"],
                hashlib.sha256(build.inputs[1].read_bytes()).hexdigest()]

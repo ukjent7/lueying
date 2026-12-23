@@ -73,7 +73,7 @@ class Contracts(unittest.TestCase):
 
     def test_phrase_asset_isolated_in_optional_section(self):
         with tempfile.NamedTemporaryFile() as f:
-            f.write(b"PGR1" + bytes(28))
+            f.write(struct.pack("<4sHBBIIii8x", b"PGR1", 1, 1, 0, 1, 0, 128, -9000) + bytes(12))
             f.flush()
             self.assertEqual(clean.phrase(Path(f.name))[32][:4], b"PGR1")
 
@@ -81,7 +81,9 @@ class Contracts(unittest.TestCase):
         head = bytearray(32)
         head[:4] = b"PGR1"
         struct.pack_into("<HBBIIii", head, 4, 1, 8, 0, 2, 3, 128, -9000)
-        good = bytes(head) + bytes(12 * (2 + 3))
+        nodes = struct.pack("<6I", 0, 2, 0, 2, 1, 0)
+        edges = b"".join(struct.pack("<HHIi", ord(c), 0, 1, -100) for c in "乙甲甲")
+        good = bytes(head) + nodes + edges
         self.assertTrue(clean.rel.phrase_brain(good))
         bad = [
             b"",

@@ -177,6 +177,7 @@ impl Service {
             Engine::Idle => (),
             Engine::Stat(e) => e.clear(),
             Engine::Neural(e) => e.clear(),
+            Engine::Phrase(e) => e.clear(),
         }
     }
     #[cfg(debug_assertions)]

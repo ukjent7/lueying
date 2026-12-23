@@ -1,13 +1,13 @@
 //! Online release selection and bounded retirement. The verification key belongs to the server build, never the asset directory.
 use super::*;
-use brain_neural::{Bundle, Probe};
-use ed25519_dalek::{Signature, VerifyingKey};
-use serde_json::Value;
+use generation::{LoadedBrain, Manifest, public_key};
 use std::{
     fs::File,
     path::Path,
     sync::{Arc, Mutex, Weak},
 };
+#[cfg(test)]
+use {generation::hex, serde_json::Value};
 
 pub struct Generation<'a> {
     template: Mutex<Engine<'a>>,
@@ -20,7 +20,7 @@ struct Files {
     // Vec<u8> copy and lets the OS reclaim cold pages between generations.
     base: memmap2::Mmap,
     language: memmap2::Mmap,
-    manifest: Value,
+    manifest: Manifest,
 }
 
 /// The only lifetime extension used by the release loader. `Generation` keeps
@@ -31,142 +31,69 @@ fn stable_files_view(files: &Arc<Files>) -> &'static Files {
     // SAFETY: the Arc allocation is immutable and retained by Generation::storage.
     unsafe { &*Arc::as_ptr(files) }
 }
-fn digest(s: &str) -> Option<Digest> {
-    if s.len() != 64 || !s.is_ascii() {
-        return None;
-    }
-    let mut d = [0; 32];
-    for (i, b) in d.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(d)
-}
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
 impl Files {
+    #[cfg(test)]
     fn open(dir: &Path, key: Digest, fixture: bool) -> Option<Self> {
+        Self::try_open(dir, key, fixture).ok()
+    }
+    fn try_open(dir: &Path, key: Digest, fixture: bool) -> Result<Self, String> {
         let read = |name: &str, max: u64| {
-            let file = File::open(dir.join(name)).ok()?;
-            let len = file.metadata().ok()?.len();
+            let mut options = File::options();
+            options.read(true);
+            #[cfg(windows)]
+            {
+                // Deny concurrent writes for the life of the mapped generation.
+                use std::os::windows::fs::OpenOptionsExt;
+                options.share_mode(1); // FILE_SHARE_READ
+            }
+            let io_error = |e: std::io::Error| format!("{name}: {e}");
+            let file = options.open(dir.join(name)).map_err(io_error)?;
+            let len = file.metadata().map_err(io_error)?.len();
             if len > max {
-                return None;
+                return Err(format!("{name}: {len} bytes exceeds {max}"));
             }
             // SAFETY: the mapping owns the file descriptor-independent view and
             // Files keeps it alive for every parsed generation.
-            unsafe { memmap2::Mmap::map(&file).ok() }
+            unsafe { memmap2::Mmap::map(&file) }.map_err(io_error)
         };
         let raw = read("manifest.json", 65536)?;
-        let sig = Signature::from_slice(&read("manifest.sig", 64)?).ok()?;
-        VerifyingKey::from_bytes(&key)
-            .ok()?
-            .verify_strict(&raw, &sig)
-            .ok()?;
-        let m: Value = serde_json::from_slice(&raw).ok()?;
-        if m["compatibility"] != "v1-qrich-bmp"
-            || m["minimum_reader"] != 2
-            || m["units_per_nat"] != 512
-            || m["state"] != "last4-le-zero-pad"
-            || m["isa"] != "scalar"
-            || m["release_allowed"] != (!fixture)
-            || m["experimental"] != fixture
-            || m["retraining_required"] != fixture
-            || m["dependencies"]["language.lym"] != serde_json::json!(["base.lyb"])
-            || m["licenses"].as_object()?.is_empty()
-            || !fixture
-                && m["licenses"]
-                    .as_object()?
-                    .values()
-                    .any(|v| v["distribution"] != true)
-            || digest(m["build"].as_str()?).is_none()
-            || m["reading_source"]
-                != hex(&sha(include_bytes!(
-                    "../../../../../crates/dict/data/readings.tsv"
-                )))
-            || m["punctuation"]
-                != hex(&sha(include_bytes!(
-                    "../../../../../dict/v1/punctuation.txt"
-                )))
-            || m["layouts"]
-                != hex(&sha(include_bytes!(
-                    "../../../../../extensions/shuangpin/layouts.json"
-                )))
-        {
-            return None;
-        }
-        let file = |name: &str| {
-            let meta = &m["files"][name];
-            let n = meta["length"].as_u64()?;
-            if !(112..=536870912).contains(&n) {
-                return None;
-            }
-            let b = read(name, n)?;
-            (b.len() as u64 == n
-                && hex(&sha(&b)) == meta["sha256"]
-                && hex(&b[24..40]) == m["generation"]
-                && hex(&b[40..72]) == m["token"]
-                && hex(&b[72..104]) == m["reading"])
-                .then_some(b)
-        };
-        Some(Self {
-            base: file("base.lyb")?,
-            language: file("language.lym")?,
-            manifest: m,
+        let sig = read("manifest.sig", 64)?;
+        let manifest = if fixture {
+            Manifest::candidate(&raw, &sig, key)
+        } else {
+            Manifest::release(&raw, &sig, key)
+        }?;
+        let name = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("invalid release directory")?;
+        manifest.check_directory(name)?;
+        Ok(Self {
+            base: read("base.lyb", 536870912)?,
+            language: read("language.lym", 536870912)?,
+            manifest,
         })
     }
-    fn generation(&self) -> Option<Generation<'_>> {
-        let m = &self.manifest;
-        let (lex, stat) = paired(&self.base, &self.language, [0; 32]).ok()?;
-        let index = lex.base.as_ref()?;
-        let mut tokens = index.token_table().to_vec();
-        tokens.extend([0, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0]);
-        let ids: std::collections::BTreeMap<_, _> = index.syllables().collect();
-        if hex(&sha(&tokens)) != m["token"]
-            || hex(&sha(&serde_json::to_vec(&ids).ok()?)) != m["syllables"]
-        {
-            return None;
-        }
-        let [section28, model, table, vocab, inputs] = stat.lm.as_ref()?.optional_sections();
-        let mut neural = None;
-        let mut baseline = Some(stat);
-        match m["thresholds"].as_str()? {
-            "uncalibrated" => {}
-            "LYC1" => {
-                let id = digest(m["calibration"].as_str()?)?;
-                let table_sha = digest(m["table_sha"].as_str()?)?;
-                if model.is_empty() && m["brain"] == "stat" {
-                    baseline.as_mut()?.calibration =
-                        brain_stat::Calibration::parse(table, table_sha, id).unwrap_or_default();
-                } else if m["brain"] == "LYN1" {
-                    let probes: Vec<Probe> = serde_json::from_slice(inputs).unwrap_or_default();
-                    let bundle = Bundle {
-                        model,
-                        table,
-                        section28,
-                        vocab,
-                        probes: &probes,
-                        table_sha,
-                        calibration: id,
-                        model_sha: digest(m["model_sha"].as_str()?)?,
-                        probe_sha: digest(m["probe_sha"].as_str()?)?,
-                    };
-                    match NeuralBrain::load_bundle(baseline.take()?, bundle) {
-                        Ok(n) => neural = Some(n),
-                        Err((_, fallback)) => baseline = Some(fallback),
-                    }
-                }
+    fn generation(&self) -> Result<Generation<'_>, &'static str> {
+        let generation::Generation {
+            lex,
+            brain,
+            digests: [base, language],
+        } = self.manifest.load(&self.base, &self.language)?;
+        let engine = match brain {
+            LoadedBrain::Stat(b) => Engine::Stat(CandidateEngine::new(lex, b, Default::default())),
+            LoadedBrain::Neural(b) => {
+                Engine::Neural(CandidateEngine::new(lex, *b, Default::default()))
             }
-            _ => return None,
-        }
-        let engine = match neural {
-            Some(n) => Engine::Neural(CandidateEngine::new(lex, n, Default::default())),
-            None => Engine::Stat(CandidateEngine::new(lex, baseline?, Default::default())),
+            LoadedBrain::Phrase(b) => {
+                Engine::Phrase(CandidateEngine::new(lex, *b, Default::default()))
+            }
         };
-        Some(Generation {
+        Ok(Generation {
             storage: None,
             template: Mutex::new(engine),
-            base: sha(&self.base),
-            language: sha(&self.language),
+            base,
+            language,
         })
     }
 }
@@ -179,12 +106,20 @@ pub struct Releases {
     retiring: Mutex<(u64, Weak<Generation<'static>>)>,
 }
 impl Releases {
+    #[cfg(any(debug_assertions, test))]
     fn load(dir: &Path, key: Digest, fixture: bool) -> Option<Arc<Generation<'static>>> {
-        let files = Arc::new(Files::open(dir, key, fixture)?);
+        Self::try_load(dir, key, fixture).ok()
+    }
+    fn try_load(
+        dir: &Path,
+        key: Digest,
+        fixture: bool,
+    ) -> Result<Arc<Generation<'static>>, String> {
+        let files = Arc::new(Files::try_open(dir, key, fixture)?);
         let view = stable_files_view(&files);
         let mut g = view.generation()?;
         g.storage = Some(files);
-        Some(Arc::new(g))
+        Ok(Arc::new(g))
     }
     fn new(g: Arc<Generation<'static>>, n: u64) -> Self {
         Self {
@@ -213,33 +148,90 @@ impl Releases {
     pub(super) fn current(&self) -> Arc<Generation<'static>> {
         self.current.lock().unwrap().clone()
     }
+    // Report the newest rejected generation even when a lower one is usable.
+    // Keep only one diagnostic regardless of the number of directories.
+    fn select(
+        root: &Path,
+        key: Digest,
+        fixture: bool,
+        after: u64,
+        rejection: &mut Option<String>,
+    ) -> Option<(u64, Arc<Generation<'static>>)> {
+        let dirs = match candidates(root) {
+            Ok(dirs) => dirs,
+            Err(e) => {
+                *rejection = Some(format!("release directory: {e}"));
+                return None;
+            }
+        };
+        for (n, path) in dirs.into_iter().rev() {
+            if n <= after {
+                break;
+            }
+            match Self::try_load(&path, key, fixture) {
+                Ok(g) => return Some((n, g)),
+                Err(e) => {
+                    rejection.get_or_insert_with(|| format!("generation {n}: {e}"));
+                }
+            }
+        }
+        None
+    }
+    #[cfg(test)]
+    fn scan(&self, root: &Path, key: Digest, fixture: bool) {
+        self.scan_with_diagnostics(root, key, fixture, &mut None);
+    }
     // Immutable decimal release directories. A pending directory stays on
     // disk, no third mapping or partially validated engine can be published.
-    fn scan(&self, root: &Path, key: Digest, fixture: bool) {
+    fn scan_with_diagnostics(
+        &self,
+        root: &Path,
+        key: Digest,
+        fixture: bool,
+        previous: &mut Option<String>,
+    ) {
         let mut state = self.retiring.lock().unwrap();
         if state.1.strong_count() != 0 {
             return;
         }
-        for (n, path) in candidates(root).into_iter().rev() {
-            if n <= state.0 {
-                break;
-            }
-            if let Some(g) = Self::load(&path, key, fixture) {
-                let mut live = self.current.lock().unwrap();
-                *state = (n, Arc::downgrade(&live));
-                *live = g;
-                break;
-            }
+        let mut rejection = None;
+        if let Some((n, g)) = Self::select(root, key, fixture, state.0, &mut rejection) {
+            let mut live = self.current.lock().unwrap();
+            *state = (n, Arc::downgrade(&live));
+            *live = g;
         }
+        if rejection != *previous
+            && let Some(reason) = &rejection
+        {
+            println!("V1 拒绝更新: {reason}，当前代 {}", state.0);
+        }
+        *previous = rejection;
     }
-    pub fn configured() -> Option<Arc<Self>> {
-        let root = std::path::PathBuf::from(std::env::var_os("LUEYING_V1_RELEASE")?);
-        let key = digest(option_env!("LUEYING_V1_PUBLIC_KEY")?)?;
-        let (n, g) = candidates(&root)
-            .into_iter()
-            .rev()
-            .find_map(|(n, p)| Some((n, Self::load(&p, key, false)?)))
-            .or_else(|| Some((0, Self::load(&root, key, false)?)))?;
+    pub fn configured() -> Result<Option<Arc<Self>>, String> {
+        let Some(root) = std::env::var_os("LUEYING_V1_RELEASE") else {
+            return Ok(None);
+        };
+        if root.is_empty() {
+            return Err("empty LUEYING_V1_RELEASE".into());
+        }
+        let root = std::path::PathBuf::from(root);
+        let key = option_env!("LUEYING_V1_PUBLIC_KEY")
+            .ok_or("server built without LUEYING_V1_PUBLIC_KEY")?;
+        let key = public_key(key).map_err(|e| format!("LUEYING_V1_PUBLIC_KEY: {e}"))?;
+        let mut rejection = None;
+        let (n, g) = match Self::select(&root, key, false, 0, &mut rejection) {
+            Some(selected) => selected,
+            None => {
+                let g = Self::try_load(&root, key, false).map_err(|e| match &rejection {
+                    Some(reason) => format!("{reason}; release root: {e}"),
+                    None => format!("release root: {e}"),
+                })?;
+                (0, g)
+            }
+        };
+        if let Some(reason) = &rejection {
+            println!("V1 准入警告: {reason}，已验证代 {n}");
+        }
         let mut manager = Self::new(g, n);
         manager.personal = personal::Personal::configured();
         let manager = Arc::new(manager);
@@ -250,23 +242,20 @@ impl Releases {
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(3));
                     let Some(m) = weak.upgrade() else { break };
-                    m.scan(&root, key, false);
+                    m.scan_with_diagnostics(&root, key, false, &mut rejection);
                 }
             })
-            .ok()?;
-        Some(manager)
+            .map_err(|e| format!("v1-releases watcher: {e}"))?;
+        Ok(Some(manager))
     }
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, test))]
     pub fn test_fixture(dir: &Path) -> Option<Arc<Self>> {
-        let key = digest(&std::fs::read_to_string(dir.join("test.pub")).ok()?)?;
+        let key = public_key(&std::fs::read_to_string(dir.join("test.pub")).ok()?).ok()?;
         Some(Arc::new(Self::new(Self::load(dir, key, true)?, 0)))
     }
     #[cfg(test)]
     fn open_root_for_test(root: &Path, key: Digest, fixture: bool) -> Option<(u64, Arc<Self>)> {
-        let (n, g) = candidates(root)
-            .into_iter()
-            .rev()
-            .find_map(|(n, p)| Some((n, Self::load(&p, key, fixture)?)))?;
+        let (n, g) = Self::select(root, key, fixture, 0, &mut None)?;
         Some((n, Arc::new(Self::new(g, n))))
     }
     #[cfg(test)]
@@ -275,7 +264,7 @@ impl Releases {
         if state.1.strong_count() != 0 {
             return None;
         }
-        for (n, path) in candidates(root).into_iter().rev() {
+        for (n, path) in candidates(root).ok()?.into_iter().rev() {
             if let Some(g) = Self::load(&path, key, fixture) {
                 let mut live = self.current.lock().unwrap();
                 *state = (n, Arc::downgrade(&live));
@@ -286,19 +275,19 @@ impl Releases {
         None
     }
 }
-fn candidates(root: &Path) -> std::collections::BTreeMap<u64, std::path::PathBuf> {
-    std::fs::read_dir(root)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let n = e.file_name().to_str()?.parse::<u64>().ok()?;
-            (n > 0
-                && e.file_name() == std::ffi::OsStr::new(&n.to_string())
-                && e.file_type().ok()?.is_dir())
-            .then(|| (n, e.path()))
-        })
-        .collect()
+fn candidates(root: &Path) -> std::io::Result<std::collections::BTreeMap<u64, std::path::PathBuf>> {
+    let mut dirs = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(n) = name.to_str().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        if n > 0 && name == std::ffi::OsStr::new(&n.to_string()) && entry.file_type()?.is_dir() {
+            dirs.insert(n, entry.path());
+        }
+    }
+    Ok(dirs)
 }
 impl<'a> Generation<'a> {
     pub fn model(&self) -> &'static str {
@@ -306,6 +295,7 @@ impl<'a> Generation<'a> {
             Engine::Idle => unreachable!(),
             Engine::Stat(_) => "StatBrain",
             Engine::Neural(_) => "SharedNeuralBrain",
+            Engine::Phrase(_) => "PhraseBrain",
         }
     }
 }
@@ -317,6 +307,7 @@ impl Generation<'static> {
             Engine::Idle => unreachable!(),
             Engine::Stat(e) => (Engine::Stat(e.fork()), e.contract()),
             Engine::Neural(e) => (Engine::Neural(e.fork()), e.contract()),
+            Engine::Phrase(e) => (Engine::Phrase(e.fork()), e.contract()),
         };
         Composition {
             lease: Some(self.clone()),
@@ -331,6 +322,10 @@ impl Generation<'static> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "c1_engine.rs"]
+mod c1_engine;
 
 #[cfg(test)]
 mod tests {
@@ -400,7 +395,7 @@ mod tests {
     #[ignore = "signed local fixture"]
     fn signed_matrix() {
         let dir = std::path::PathBuf::from(std::env::var_os("V1_ASSETS").unwrap()).join("neural");
-        let key = digest(&std::fs::read_to_string(dir.join("test.pub")).unwrap()).unwrap();
+        let key = public_key(&std::fs::read_to_string(dir.join("test.pub")).unwrap()).unwrap();
         assert!(Files::open(&dir, [0; 32], true).is_none());
         assert!(Files::open(&dir, key, false).is_none());
         let tmp = tempfile::tempdir().unwrap();
@@ -414,8 +409,8 @@ mod tests {
             .unwrap()
             .write_all(b"FAIL")
             .unwrap();
-        assert!(Files::open(tmp.path(), key, true).is_none());
-        let mut f = Files::open(&dir, key, true).unwrap();
+        assert!(Releases::load(tmp.path(), key, true).is_none());
+        let f = Files::open(&dir, key, true).unwrap();
         let g = f.generation().unwrap();
         assert!(matches!(*g.template.lock().unwrap(), Engine::Neural(_)));
         let mut h = Service::new(&Releases::test_fixture(&dir).unwrap(), 1, 2, 3);
@@ -435,15 +430,6 @@ mod tests {
         assert!(!r.candidates.is_empty());
         drop(h);
         drop(g);
-        f.manifest["calibration"] = hex(&[1; 32]).into();
-        assert!(matches!(
-            *f.generation().unwrap().template.lock().unwrap(),
-            Engine::Stat(_)
-        ));
-        // Assets are read-only mappings. Corruption is rejected before a
-        // mapping is published by `Files::open`, so a live generation cannot
-        // be mutated underneath the parser.
-        assert!(f.generation().is_some());
     }
 
     #[test]

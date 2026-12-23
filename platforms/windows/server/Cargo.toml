@@ -32,6 +32,9 @@ serde_json = "1.0.157"
 toml = "1.2.3"
 memmap2 = "0.9.12"
 
+[dev-dependencies]
+sha2 = "0.10.9"
+
 [build-dependencies]
 # 嵌 uiAccess 清单:MSVC 走 rc.exe,GNU 交叉走 windres,CI 与本地两边都能用。
 winresource = "0.1.34"

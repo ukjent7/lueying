@@ -1842,6 +1842,17 @@ pub(super) fn real_main() {
         println!("已有 lueying-server 在运行,本进程退出");
         return;
     };
+    let v1 = lueying_server::v1_switch::Releases::configured().unwrap_or_else(|error| {
+        println!("LUEYING_V1_RELEASE 准入失败，服务拒绝启动: {error}");
+        std::process::exit(1);
+    });
+    if let Some(g) = &v1 {
+        println!(
+            "V1 启用，模型 {}，个人库 {:?}",
+            g.model(),
+            g.profile_status()
+        );
+    }
     let memory = crate::residency::Budget::start();
     let (dict, dict_source) = match dict_path("main.pyd4").and_then(load_dict) {
         Some(dict) => (dict, "pyd4"),
@@ -1983,17 +1994,6 @@ pub(super) fn real_main() {
         app_config.ocr_backend == config::OcrBackend::Ppocr,
         private_recipients(&app_config.extensions),
     );
-    let v1 = lueying_server::v1_switch::Releases::configured();
-    if std::env::var_os("LUEYING_V1_RELEASE").is_some() {
-        match &v1 {
-            Some(g) => println!(
-                "V1 启用，模型 {}，个人库 {:?}",
-                g.model(),
-                g.profile_status()
-            ),
-            None => println!("V1 发布代未通过准入，使用 Legacy"),
-        }
-    }
     let state = Arc::new(State {
         v1,
         dict: Arc::new(dict),

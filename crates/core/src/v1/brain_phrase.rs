@@ -60,6 +60,9 @@ impl<'a> PhraseModel<'a> {
             .and_then(|n| n.checked_mul(EDGE))
             .ok_or("phrase model edge overflow")?;
         if version != 1
+            || bytes.len() > 64 * 1024 * 1024
+            || bytes[7] != 0
+            || bytes[24..32] != [0; 8]
             || !(1..=8).contains(&order)
             || !(1..=MAX_NODES).contains(&nodes)
             || edges > MAX_EDGES
@@ -79,17 +82,32 @@ impl<'a> PhraseModel<'a> {
             weight_q,
             unk,
         };
-        if model.node(0).fail != 0
-            || model.node(0).first as u64 + model.node(0).count as u64 > u64::from(edges)
-            || (0..nodes).any(|i| {
-                let n = model.node(i);
-                u64::from(n.first) + u64::from(n.count) > u64::from(edges)
-                    || (i > 0 && n.fail >= i)
-                    || (n.count > 1 && !model.sorted(n))
-                    || (n.first..n.first + n.count).any(|j| model.edge(j).next >= nodes)
-            })
-        {
-            return Err("invalid phrase model index");
+        let mut first = 0;
+        for i in 0..nodes {
+            let n = model.node(i);
+            if n.first != first
+                || n.count > edges - first
+                || (i == 0 && n.fail != 0)
+                || (i > 0 && n.fail >= i)
+            {
+                return Err("invalid phrase model index");
+            }
+            let mut previous = None;
+            for j in first..first + n.count {
+                let edge = model.edge(j);
+                let offset = HEADER + nodes as usize * NODE + j as usize * EDGE;
+                if edge.next >= nodes
+                    || bytes[offset + 2..offset + 4] != [0, 0]
+                    || previous.is_some_and(|t| t >= edge.token)
+                {
+                    return Err("invalid phrase model edge");
+                }
+                previous = Some(edge.token);
+            }
+            first += n.count;
+        }
+        if first != edges {
+            return Err("unreferenced phrase model edges");
         }
         Ok(model)
     }
@@ -114,12 +132,6 @@ impl<'a> PhraseModel<'a> {
             next: u32::from_le_bytes(self.bytes[p + 4..p + 8].try_into().unwrap()),
             score: i32::from_le_bytes(self.bytes[p + 8..p + 12].try_into().unwrap()),
         }
-    }
-
-    fn sorted(&self, n: Node) -> bool {
-        (n.first..n.first + n.count)
-            .map(|i| self.edge(i).token)
-            .is_sorted()
     }
 
     #[inline]

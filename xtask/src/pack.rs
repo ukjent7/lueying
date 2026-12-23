@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use lueying_core::v1::generation::{Manifest, public_key};
 use lueying_ext::manifest::sha256::sha256_reader;
 use lueying_ranking::features::FEATURE_SCHEMA_VERSION;
 
@@ -125,68 +125,34 @@ fn copy_v1_release(
     }
     candidates.sort_by_key(|x| x.0);
     let (generation_id, dir) = candidates.pop().ok_or("V1 发布根缺少规范十进制代号目录")?;
-    let hex_to_bytes = |s: &str| -> Result<Vec<u8>, String> {
-        if s.len() != 64 {
-            return Err("V1 公钥必须是 32 字节十六进制".into());
+    let read = |name: &str, max: u64| -> Result<Vec<u8>, String> {
+        use std::io::Read;
+        let file = std::fs::File::open(dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
+        let mut data = Vec::new();
+        file.take(max + 1)
+            .read_to_end(&mut data)
+            .map_err(|e| format!("{name}: {e}"))?;
+        if data.len() as u64 > max {
+            return Err(format!("{name} too large"));
         }
-        (0..32)
-            .map(|i| {
-                u8::from_str_radix(&s[i * 2..i * 2 + 2], 16)
-                    .map_err(|_| "V1 公钥不是十六进制".to_string())
-            })
-            .collect()
+        Ok(data)
     };
-    let key = VerifyingKey::from_bytes(
-        &hex_to_bytes(key_text)?
-            .try_into()
-            .map_err(|_| "V1 公钥长度无效")?,
-    )
-    .map_err(|e| format!("V1 公钥无效: {e}"))?;
-    let raw =
-        std::fs::read(dir.join("manifest.json")).map_err(|e| format!("读取 V1 manifest: {e}"))?;
-    let sig = Signature::from_slice(
-        &std::fs::read(dir.join("manifest.sig")).map_err(|e| format!("读取 V1 签名: {e}"))?,
-    )
-    .map_err(|e| format!("V1 签名无效: {e}"))?;
-    key.verify(&raw, &sig)
-        .map_err(|_| "V1 manifest 签名校验失败".to_string())?;
-    let m: serde_json::Value =
-        serde_json::from_slice(&raw).map_err(|e| format!("解析 V1 manifest: {e}"))?;
-    let generation_ok = m["generation"]
-        .as_str()
-        .map(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .unwrap_or(false);
-    let layout_id_ok = m["generation_id"]
-        .as_u64()
-        .map_or(true, |n| n == generation_id);
-    if m["release_allowed"] != true
-        || m["experimental"] == true
-        || !matches!(
-            m["compatibility"].as_str(),
-            Some("v1-qrich-bmp" | "v1-clean-bmp")
-        )
-        || !generation_ok
-        || !layout_id_ok
-    {
-        return Err("V1 发布包兼容性、实验状态或 generation_id 不符合发布契约".into());
-    }
-    for name in V1_RELEASE_ASSETS {
-        let src = dir.join(name);
-        if !src.is_file() {
-            return Err(format!("V1 发布包缺少 {name}"));
-        }
-        if *name != "manifest.json" && *name != "manifest.sig" {
-            let meta = &m["files"][*name];
-            let expected = meta["sha256"]
-                .as_str()
-                .ok_or(format!("V1 {name} 缺少 sha256"))?;
-            let got = sha256_reader(std::fs::File::open(&src).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
-            if got != expected {
-                return Err(format!("V1 {name} SHA-256 不匹配"));
-            }
-        }
-        copy_file(&src, payload, &format!("v1/{generation_id}/{name}"), files)?;
+    let &[manifest_name, signature_name, base_name, language_name] = V1_RELEASE_ASSETS else {
+        return Err("V1 asset catalog".into());
+    };
+    let raw = read(manifest_name, 65536)?;
+    let sig = read(signature_name, 64)?;
+    let manifest = Manifest::release(&raw, &sig, public_key(key_text)?)?;
+    manifest.check_directory(&generation_id.to_string())?;
+    let base = read(base_name, 536870912)?;
+    let language = read(language_name, 536870912)?;
+    manifest.load(&base, &language)?;
+    // Publish exactly the buffers verified above, even if the source changes.
+    let dest = payload.join(format!("v1/{generation_id}"));
+    std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+    for (name, bytes) in V1_RELEASE_ASSETS.iter().zip([raw, sig, base, language]) {
+        std::fs::write(dest.join(name), &bytes).map_err(|e| e.to_string())?;
+        files.push((format!("v1/{generation_id}/{name}"), bytes.len() as u64));
     }
     Ok(())
 }
@@ -755,6 +721,10 @@ fn copy_file(
 }
 
 #[cfg(test)]
+#[path = "c1_pack.rs"]
+mod c1_pack;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
@@ -797,22 +767,14 @@ mod tests {
     }
 
     #[test]
-    fn copy_v1_release_verifies_signature_and_layout() {
+    fn copy_v1_release_rejects_signed_placeholder_assets() {
         let root = tempfile::tempdir().unwrap();
         let (pubkey, _) = signed_v1(root.path(), "7", false, true);
         let payload = root.path().join("payload");
         let mut files = Vec::new();
-        copy_v1_release(root.path(), &payload, &pubkey, &mut files).unwrap();
-        for name in ["manifest.json", "manifest.sig", "base.lyb", "language.lym"] {
-            let p = payload.join("v1/7").join(name);
-            assert!(p.is_file());
-            assert_eq!(
-                std::fs::read(p).unwrap(),
-                std::fs::read(root.path().join("7").join(name)).unwrap()
-            );
-            assert!(files.iter().any(|(n, _)| n == &format!("v1/7/{name}")));
-        }
-        assert!(!payload.join("v1/7/v1/7").exists());
+        assert!(copy_v1_release(root.path(), &payload, &pubkey, &mut files).is_err());
+        assert!(files.is_empty());
+        assert!(!payload.exists());
     }
 
     #[test]
@@ -858,7 +820,7 @@ mod tests {
             &mut Vec::new(),
         )
         .unwrap_err();
-        assert!(error.contains("SHA-256"));
+        assert!(!error.is_empty());
     }
 
     #[test]

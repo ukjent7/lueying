@@ -9,17 +9,19 @@ pub use service::Service;
 enum Engine<'a> {
     Idle,
     Stat(CandidateEngine<'a, StatBrain<'a>>),
+    Phrase(CandidateEngine<'a, brain_phrase::PhraseBrain<'a>>),
     Neural(CandidateEngine<'a, NeuralBrain<'a>>),
 }
 use crate::v1_profile::ProfileBridge;
 use lueying_core::v1::{
-    brain_stat::{StatBrain, paired},
+    brain_stat::StatBrain,
     calibration::sha,
     profile::{PrivacyState, ProfileScope},
     solver::CandidateEngine,
     *,
 };
 
+#[cfg(any(test, debug_assertions))]
 #[derive(Default, Copy, Clone)]
 pub enum Config {
     #[default]
@@ -45,6 +47,7 @@ pub struct Composition<'a> {
     assets: Assets,
     privacy: PrivacyState,
 }
+#[cfg(any(test, debug_assertions))]
 impl Config {
     pub fn begin<'a>(
         self,
@@ -65,7 +68,15 @@ impl Config {
         if sha(base) != b || sha(language) != l || !stamp.grant.select {
             return Err(Stop::Legacy);
         }
-        let (lex, brain) = paired(base, language, readings).map_err(|_| Stop::Legacy)?;
+        let (lex, brain) =
+            brain_stat::paired(base, language, readings).map_err(|_| Stop::Legacy)?;
+        if brain
+            .lm
+            .as_ref()
+            .is_none_or(|lm| lm.components().iter().any(|b| !b.is_empty()))
+        {
+            return Err(Stop::Legacy);
+        }
         stamp.assets = b;
         stamp.brain = l;
         if privacy.is_restricted() {
@@ -104,6 +115,7 @@ impl Composition<'_> {
             Engine::Idle => unreachable!(),
             Engine::Stat(e) => e.clear(),
             Engine::Neural(e) => e.clear(),
+            Engine::Phrase(e) => e.clear(),
         }
         bridge.rollback_candidate_engine(false);
         Stop::Resnapshot
@@ -158,6 +170,7 @@ impl Composition<'_> {
             Engine::Idle => unreachable!(),
             Engine::Stat(e) => e.solve_snapshot(q, &view, now),
             Engine::Neural(e) => e.solve_snapshot(q, &view, now),
+            Engine::Phrase(e) => e.solve_snapshot(q, &view, now),
         };
         if self.active.as_mut().unwrap().install(page.clone()).is_err() {
             return Err(self.abort(bridge));
@@ -192,6 +205,7 @@ impl Composition<'_> {
 /// Isolated service test host. A host without range receipts can inspect the
 /// candidate window, but gets no write or learning capability. Input is a
 /// single ASCII composition on stdin. The asset pins come from the launcher.
+#[cfg(any(test, debug_assertions))]
 pub fn test_host(args: &[String]) -> Result<(), Stop> {
     let [dir, base_hash, language_hash, readings_hash] = args else {
         return Err(Stop::Legacy);

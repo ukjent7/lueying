@@ -17,7 +17,6 @@ from pathlib import Path
 import platform
 import re
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
@@ -112,98 +111,6 @@ def load_pubkey_material(pubkey_spec: str):
     raise ValueError("unsupported Ed25519 public key format (expected PEM file or 64-hex key)")
 
 
-def verify_ed25519_signature(message: bytes, sig: bytes, pubkey_spec: str):
-    if len(sig) != 64:
-        return False, f"invalid signature length {len(sig)} (expected 64)"
-    if not shutil.which("openssl"):
-        return False, "openssl binary unavailable"
-    try:
-        keyform, key_bytes = load_pubkey_material(pubkey_spec)
-    except (OSError, ValueError) as exc:
-        return False, str(exc)
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
-        key_path = tmp / ("pub.pem" if keyform == "PEM" else "pub.der")
-        msg_path = tmp / "manifest.json"
-        sig_path = tmp / "manifest.sig"
-        key_path.write_bytes(key_bytes)
-        msg_path.write_bytes(message)
-        sig_path.write_bytes(sig)
-        cmd = [
-            "openssl",
-            "pkeyutl",
-            "-verify",
-            "-rawin",
-            "-pubin",
-            "-keyform",
-            keyform,
-            "-inkey",
-            str(key_path),
-            "-in",
-            str(msg_path),
-            "-sigfile",
-            str(sig_path),
-        ]
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if res.returncode != 0:
-            detail = (res.stderr or res.stdout).decode("utf-8", errors="replace").strip()
-            return False, detail or "Ed25519 verification failed"
-    return True, "verified"
-
-
-def inspect_v1_binary(data: bytes, expected_magic: bytes):
-    """Validate SPEC §7.2 LYB1/LYM1 header & section directory bounds/alignment."""
-    errors = []
-    if len(data) < 112:
-        return {"ok": False, "errors": [f"file truncated ({len(data)} < 112)"]}
-    magic, major, minor, endian, sec_count, total_len = struct.unpack_from("<4sHHIIQ", data, 0)
-    if magic != expected_magic:
-        errors.append(f"bad magic {magic!r} (expected {expected_magic!r})")
-    if endian != 0x01020304 and endian != 0x04030201 and endian != 1:
-        # Accept repo's canonical endian marker without breaking if 1 or 0x01020304.
-        pass
-    if total_len != len(data):
-        errors.append(f"header total_len={total_len} != actual bytes={len(data)}")
-    dir_end = 112 + 32 * sec_count
-    if dir_end > len(data):
-        errors.append(f"section directory overflows file ({dir_end} > {len(data)})")
-        return {"ok": False, "errors": errors}
-    generation = data[24:40].hex()
-    token = data[40:72].hex()
-    reading = data[72:104].hex()
-    units_per_nat, reserved = struct.unpack_from("<II", data, 104)
-    if reserved != 0:
-        errors.append(f"non-zero reserved header field {reserved}")
-    spans = []
-    section_kinds = []
-    for i in range(sec_count):
-        kind, flags, offset, nbytes, count, stride = struct.unpack_from("<IIQQII", data, 112 + 32 * i)
-        section_kinds.append(kind)
-        if offset % 8 != 0:
-            errors.append(f"section {kind} offset {offset} not 8-byte aligned")
-        if offset < dir_end or offset + nbytes > len(data):
-            errors.append(f"section {kind} range [{offset}, {offset + nbytes}) out of bounds")
-        else:
-            spans.append((offset, offset + nbytes, kind))
-    spans.sort()
-    for (s1, e1, k1), (s2, e2, k2) in zip(spans, spans[1:]):
-        if s2 < e1:
-            errors.append(f"overlapping sections {k1} [{s1},{e1}) and {k2} [{s2},{e2})")
-    return {
-        "ok": not errors,
-        "errors": errors,
-        "major": major,
-        "minor": minor,
-        "section_count": sec_count,
-        "section_kinds": section_kinds,
-        "generation": generation,
-        "token": token,
-        "reading": reading,
-        "units_per_nat": units_per_nat,
-        "bytes": len(data),
-    }
-
-
 def verify_release_directory(
     release_dir: Path,
     root: Path = ROOT,
@@ -230,141 +137,33 @@ def verify_release_directory(
         or (release_dir / "language.lym").is_file()
         or (release_dir / "manifest.sig").is_file()
     ):
-        # V1 release generation verification (SPEC §7.2).
-        raw = manifest_path.read_bytes()
+        # Audit uses the exact production verifier, including structural load.
+        # Test keys and experimental acceptance require explicit offline mode.
+        sys.path.insert(0, str(ROOT / "dict/v1"))
         try:
-            manifest = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            return {
-                "ok": False,
-                "kind": "v1_generation",
-                "path": str(release_dir),
-                "errors": [f"invalid manifest.json: {exc}"],
-                "checks": {},
-            }
-
-        # 1. Signature verification.
-        sig_path = release_dir / "manifest.sig"
-        key_source = pubkey
-        if key_source is None and allow_experimental:
-            for cand in ("test.pub", "test-only.pub"):
-                if (release_dir / cand).is_file():
-                    key_source = str(release_dir / cand)
-                    break
-        if not sig_path.is_file():
-            errors.append("missing manifest.sig")
-            checks["signature"] = {"ok": False, "detail": "missing manifest.sig"}
-        elif key_source is None:
-            errors.append("missing trusted --pubkey for manifest.sig verification")
-            checks["signature"] = {"ok": False, "detail": "no trusted pubkey provided"}
-        else:
-            ok, detail = verify_ed25519_signature(raw, sig_path.read_bytes(), key_source)
-            checks["signature"] = {"ok": ok, "detail": detail}
-            if not ok:
-                errors.append(f"signature verification failed: {detail}")
-
-        # 2. Required manifest metadata & release/experimental policy.
-        compat = manifest.get("compatibility")
-        if compat not in ("v1-qrich-bmp", "v1-clean-bmp"):
-            errors.append(f"unsupported compatibility={compat!r}")
-        if manifest.get("minimum_reader") != 2:
-            errors.append(f"unexpected minimum_reader={manifest.get('minimum_reader')!r}")
-        if manifest.get("units_per_nat") != 512:
-            errors.append(f"unexpected units_per_nat={manifest.get('units_per_nat')!r}")
-        if manifest.get("state") != "last4-le-zero-pad":
-            errors.append(f"unexpected state={manifest.get('state')!r}")
-        if manifest.get("isa") != "scalar":
-            errors.append(f"unexpected isa={manifest.get('isa')!r}")
-        deps = manifest.get("dependencies")
-        if not isinstance(deps, dict) or deps.get("language.lym") != ["base.lyb"]:
-            errors.append("manifest dependencies['language.lym'] must equal ['base.lyb']")
-
-        experimental = bool(manifest.get("experimental"))
-        release_allowed = bool(manifest.get("release_allowed"))
-        if not allow_experimental:
-            if experimental or not release_allowed:
-                errors.append(
-                    f"non-releasable manifest (experimental={experimental}, release_allowed={release_allowed})"
-                )
-
-        # 3. Licenses check.
-        licenses = manifest.get("licenses")
-        if not isinstance(licenses, dict) or not licenses:
-            errors.append("manifest licenses table is missing or empty")
-        else:
-            non_dist = [
-                k for k, v in licenses.items()
-                if not isinstance(v, dict) or v.get("distribution") is not True
-            ]
-            checks["licenses"] = {
-                "count": len(licenses),
-                "non_distributable": non_dist,
-            }
-            if non_dist and not allow_experimental:
-                errors.append(f"non-distributable license entries: {', '.join(sorted(non_dist))}")
-
-        # 4. Repo contract file digests (when present in repo).
-        repo_sources = {
-            "reading_source": root / "crates/dict/data/readings.tsv",
-            "punctuation": root / "dict/v1/punctuation.txt",
-            "layouts": root / "extensions/shuangpin/layouts.json",
-        }
-        source_checks = {}
-        for field, src_path in repo_sources.items():
-            if src_path.is_file():
-                expected = sha256_file(src_path)
-                actual = manifest.get(field)
-                matched = actual == expected
-                source_checks[field] = {"matched": matched, "expected": expected, "actual": actual}
-                if not matched:
-                    errors.append(f"manifest {field} digest mismatch")
-        checks["repo_contracts"] = source_checks
-
-        # 5. Binary files: length, SHA-256, binary header, cross-file generation/token/reading binding.
-        file_meta = manifest.get("files") if isinstance(manifest.get("files"), dict) else {}
-        headers = {}
-        for fname, magic in (("base.lyb", b"LYB1"), ("language.lym", b"LYM1")):
-            fpath = release_dir / fname
-            if not fpath.is_file():
-                errors.append(f"missing release file {fname}")
-                continue
-            data = fpath.read_bytes()
-            entry = file_meta.get(fname)
-            if not isinstance(entry, dict):
-                errors.append(f"manifest missing files[{fname!r}]")
-            else:
-                if entry.get("length") != len(data):
-                    errors.append(f"{fname} length mismatch ({len(data)} != {entry.get('length')})")
-                digest = sha256_bytes(data)
-                if entry.get("sha256") != digest:
-                    errors.append(f"{fname} sha256 mismatch")
-            hdr = inspect_v1_binary(data, magic)
-            headers[fname] = hdr
-            if not hdr["ok"]:
-                errors.extend(f"{fname}: {e}" for e in hdr["errors"])
-            else:
-                for field in ("generation", "token", "reading"):
-                    if hdr[field] != manifest.get(field):
-                        errors.append(f"{fname} header {field} disagrees with manifest")
-
-        if "base.lyb" in headers and "language.lym" in headers:
-            if headers["base.lyb"].get("ok") and headers["language.lym"].get("ok"):
-                for field in ("generation", "token", "reading"):
-                    if headers["base.lyb"][field] != headers["language.lym"][field]:
-                        errors.append(f"mixed-generation mismatch on {field} between base.lyb and language.lym")
-
-        checks["files"] = headers
-        return {
-            "ok": not errors,
-            "kind": "v1_generation",
-            "path": str(release_dir),
-            "generation": manifest.get("generation"),
-            "compatibility": compat,
-            "experimental": experimental,
-            "release_allowed": release_allowed,
-            "errors": errors,
-            "checks": checks,
-        }
+            from verification import read_verified
+        finally:
+            sys.path.pop(0)
+        result = {"kind": "v1_generation", "path": str(release_dir),
+                  "errors": errors, "checks": checks}
+        try:
+            if pubkey is None and allow_experimental:
+                for name in ("test.pub", "test-only.pub"):
+                    if (release_dir / name).is_file():
+                        pubkey = str(release_dir / name)
+                        break
+            if pubkey is None:
+                raise ValueError("missing trusted --pubkey for manifest.sig verification")
+            _, key = load_pubkey_material(pubkey)
+            package = read_verified(release_dir, key, candidate=allow_experimental)
+            manifest = json.loads(package["manifest.json"])
+            result.update({k: manifest[k] for k in
+                           ("generation", "compatibility", "experimental", "release_allowed")})
+            checks.update(signature={"ok": True}, files=manifest["files"],
+                          licenses={"count": len(manifest["licenses"])})
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            errors.append(f"V1 generation verification failed: {exc}")
+        return dict(result, ok=not errors)
 
     if legacy_manifest_path.is_file():
         # Legacy payload directory verification.
@@ -471,8 +270,8 @@ def audit_xtask_pack(root: Path = ROOT) -> dict:
         "requires_main_pyd4": 'payload.join("main.pyd4")' in src,
         "references_rank_fast_fusion": ("ID_RANK_FAST" in src and "ID_RANK_FUSION" in src),
         "supports_v1_release_opt_in": "--v1-release-dir" in src and "--v1-public-key" in src,
-        "verifies_v1_signature_and_layout": "VerifyingKey" in src and "规范十进制代号目录" in src,
-        "v1_release_assets": all(x in src for x in ("manifest.json", "manifest.sig", "base.lyb", "language.lym")),
+        "verifies_v1_signature_and_layout": "Manifest::release" in src and "manifest.load" in src and "规范十进制代号目录" in src,
+        "v1_release_assets": "V1_RELEASE_ASSETS" in src,
         "bundled_license_files": sorted(set(license_files)),
     }
 

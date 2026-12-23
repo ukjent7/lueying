@@ -69,6 +69,7 @@ impl<'a> Sections<'a> {
             } else {
                 require(f == 0)?;
                 if (28..=32).contains(&k) && !base {
+                    require(l > 0 && stride == 0 && count == l)?;
                     s.0[k] = &b[a..z];
                 }
             }

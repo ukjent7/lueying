@@ -129,6 +129,7 @@ def extend(data, extra):
 
 
 def pair(args, extra):
+    check(not (args.bundle and args.phrase_model), "cannot mix neural and phrase components")
     root = args.root
     seed = json.loads((root / "seed.json").read_bytes())
     base = (root / rel.BASE).read_bytes()
@@ -169,6 +170,8 @@ def pair(args, extra):
     }
     is_neural = 30 in extra
     is_margin = 29 in extra and struct.unpack_from("<4f", extra[29], 40) == LADDER
+    check(seed["experimental"] is True and seed["release_allowed"] is False,
+          "clean packaging accepts only experimental seeds")
     seed.update(
         generation=gen.hex(),
         token=td.hex(),
@@ -407,10 +410,7 @@ def neural(bundle, shards):
 
 def phrase(path):
     data = path.read_bytes()
-    check(
-        data.startswith(b"PGR1") and 32 <= len(data) <= 64 * 1024**2,
-        "invalid phrase brain",
-    )
+    check(rel.phrase_brain(data), "invalid phrase brain")
     return {32: data}
 
 
@@ -430,18 +430,17 @@ def package(args, out):
         extra = restamp_neural(extra, table)
     else:
         table = (out / "stat.lyc").read_bytes()
+        extra = phrase(args.phrase_model) if args.phrase_model else {}
         identity = sha(
             sha(raw_base[rel.LM])
             + sha((args.root / "fit").read_bytes())
             + LADDER_ID
-            + (sha(phrase(args.phrase_model)[32]) + b"phrase-pgr1"
+            + (sha(extra[32]) + b"phrase-pgr1"
                if args.phrase_model else b"")
             + table[60:]
         )
         check(table[8:40] == identity, "wrong calibration partition or generation")
-        extra = {29: table}
-        if args.phrase_model:
-            extra.update(phrase(args.phrase_model))
+        extra[29] = table
     files, raw = pair(args, extra)
     if args.command in ("pack reproduce", "quality dev"):
         check((files, raw) == pair(args, extra), "reproduce")
@@ -451,7 +450,7 @@ def package(args, out):
     else:
         key, pub = rel.test_key(out)
     (out / "test-only.pub").write_bytes(pub)
-    store = rel.Store(out / "generations", pub)
+    store = rel.CandidateStore(out / "generations", pub)
     check(
         store.install(faults.signed(files, json.loads(raw), key))
         and store.recover() == files,

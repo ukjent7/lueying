@@ -2266,6 +2266,7 @@ dependencies = [
 name = "lueying-core"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "lueying-dict",
  "lueying-memory",
  "lueying-protocol",
@@ -2383,6 +2384,7 @@ dependencies = [
  "rune-text",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "toml",
  "wgpu",
@@ -6772,12 +6774,14 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
+ "lueying-core",
  "lueying-ext",
  "lueying-ranking",
  "rustix 1.1.6",
  "semver",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
 ]
 

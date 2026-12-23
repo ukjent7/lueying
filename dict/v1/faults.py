@@ -4,7 +4,7 @@ import shutil
 import struct
 
 from build import check, dump, sha
-from release import BASE, LM, Store, describe, load, signature, validate
+from release import BASE, LM, CandidateStore, describe, load_candidate, signature, validate
 
 
 def signed(files, m, key):
@@ -32,7 +32,7 @@ def extension(b, k, required):
     payload = struct.pack("<Ififi", 1, 0.5, 8, 4.0, 42)
     off = 112 + 32 * n
     a.extend(bytes((-len(a)) % 8))
-    a[off:off] = struct.pack("<IIQQII", k, required, len(a) + 32, len(payload), 1, 0)
+    a[off:off] = struct.pack("<IIQQII", k, required, len(a) + 32, len(payload), len(payload), 0)
     a.extend(payload)
     struct.pack_into("<IQ", a, 12, n + 1, len(a))
     return bytes(a)
@@ -88,7 +88,7 @@ def faults(out, files, m, key, public):
         validate("probe", extension(l, 28, False))
         cases.extend(["probe", "missing_operator", "calibration"])
     cases.extend(["optional", "unknown_required"])
-    store = Store(out / "fault-store", public)
+    store = CandidateStore(out / "fault-store", public)
     gen = m["generation"]
     original = signed(files, m, key)
     store.install(original)
@@ -102,7 +102,7 @@ def faults(out, files, m, key, public):
             with p.open("r+b") as f:
                 f.seek(off)
                 f.write(bytes([data[off] ^ 1]))
-            check(len(store.recover()) == int(name == LM), ("digest", name, i))
+            check(not store.recover(), ("digest", name, i))
             cases.append(f"digest-{name}-{i}")
             with p.open("r+b") as f:
                 f.seek(off)
@@ -114,7 +114,7 @@ def faults(out, files, m, key, public):
         bad = signed({**files, name: mutate(files[name], off)}, m, key)
         for n, v in bad.items():
             (path / n).write_bytes(v)
-        check(len(load(path, public)) == int(name == LM), ("mixed", name, off))
+        check(not load_candidate(path, public), ("mixed", name, off))
         cases.append(f"mixed-{name}-{off}")
     forged = signed(
         {BASE: mutate(b, 40), LM: mutate(l, 40)},
@@ -123,12 +123,12 @@ def faults(out, files, m, key, public):
     )
     for n, v in forged.items():
         (path / n).write_bytes(v)
-    check(not load(path, public), "token contract")
+    check(not load_candidate(path, public), "token contract")
     cases.append("token_contract")
     for n, v in original.items():
         (path / n).write_bytes(v)
     (path / LM).unlink()
-    check(list(store.recover()) == [BASE], "base fallback")
+    check(not store.recover(), "incomplete generation")
     (path / LM).write_bytes(l)
     cases.append("missing_language")
 
@@ -160,10 +160,10 @@ def faults(out, files, m, key, public):
         shutil.copytree(path, root / gen)
         (root / "CURRENT").write_text(gen + "\n")
         try:
-            Store(root, public).install(second, stop)
+            CandidateStore(root, public).install(second, stop)
             raise ValueError("missing crash point")
         except PowerLoss:
-            recovered = Store(root, public).recover()
+            recovered = CandidateStore(root, public).recover()
             target = original if cut < 10 else second
             check(recovered == {k: target[k] for k in files}, ("crash", cut))
             cases.append(f"power-{cut}")
