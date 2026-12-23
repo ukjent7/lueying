@@ -1,0 +1,5 @@
+Package {
+    name: "check_bench_data"
+    version: "0.1.0"
+    entry: "check_bench_data.main"
+}

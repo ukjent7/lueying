@@ -1,0 +1,398 @@
+/// check-bench-data (Blood port of tools/check_bench_data.py): verify the
+/// committed benchmark data card against the actual files.
+///
+/// Behaviour mirrors the Python original, with one addition: `--root <path>`
+/// overrides the repository root (the Python version derives it from its own
+/// file location; this port walks up from the cwd looking for
+/// `tools/bench_data_manifest.json`, then falls back to the cwd).
+/// The manifest is decoded into typed records covering every field the
+/// committed manifest carries today; unknown future fields would be dropped
+/// on --update (the Python version preserves them).
+namespace check_bench_data
+
+priv const SCHEMA: str = "bench-data-v1"
+priv const MANIFEST_REL: str = "tools/bench_data_manifest.json"
+
+/// One corpus entry of the manifest.
+@derive(std.Json)
+pub struct CorpusEntry {
+    pub path: str
+    pub role: str = ""
+    pub source: str = ""
+    pub rows: u64 = 0
+    pub bytes: u64 = 0
+    pub sha256: str = ""
+}
+
+/// The optional private-archive entry of the manifest.
+@derive(std.Json)
+pub struct PrivateEntry {
+    pub path: str
+    pub role: str = ""
+    pub version: str = ""
+    pub rotated: str = ""
+    pub contents: Vec<str> = []
+    pub key_env: str = ""
+    pub bytes: u64 = 0
+    pub sha256: str = ""
+}
+
+/// The manifest document, in committed field order.
+@derive(std.Json)
+pub struct Manifest {
+    pub schema: str
+    pub updated: str = ""
+    pub private: Option<PrivateEntry> = Option.None
+    pub corpora: Vec<CorpusEntry> = []
+}
+
+/// File facts computed from one corpus file.
+pub struct Expected {
+    pub bytes: u64
+    pub sha256: str
+    pub rows: u64
+}
+
+priv fn join_root(root: str, rel: str) -> str {
+    if root.len() == 0u64 {
+        return rel.clone()
+    }
+    if root == "/" {
+        return "/${rel}"
+    }
+    let trimmed: str = root.clone()
+    while trimmed.len() > 1u64 && trimmed.byte(trimmed.len() - 1) == 47u8 {
+        trimmed = trimmed[0..trimmed.len() - 1].clone()
+    }
+    "${trimmed}/${rel}"
+}
+
+/// Finds the repository root by walking up from the cwd with relative
+/// prefixes until `marker` exists; falls back to ".".
+priv fn find_root(marker: str) -> str needs { std.sys.Fs } {
+    loop (d: u64 = 0, pre: str = ".") {
+        if d >= 12u64 {
+            break "."
+        }
+        let probe: str = if d == 0u64 { marker } else { "${pre}/${marker}" }
+        let here: bool = try { std.sys.Fs.exists(probe)? } catch { std.sys.IoError { .. } => false }
+        if here {
+            break pre.clone()
+        }
+        let next_pre: str = if d == 0u64 { ".." } else { "${pre}/.." }
+        continue(d + 1, next_pre)
+    }
+}
+
+priv fn hex_char(d: u64) -> str {
+    if d == 0u64 { "0" } else if d == 1u64 { "1" } else if d == 2u64 { "2" } else if d == 3u64 { "3" } else if d == 4u64 { "4" } else if d == 5u64 { "5" } else if d == 6u64 { "6" } else if d == 7u64 { "7" } else if d == 8u64 { "8" } else if d == 9u64 { "9" } else if d == 10u64 { "a" } else if d == 11u64 { "b" } else if d == 12u64 { "c" } else if d == 13u64 { "d" } else if d == 14u64 { "e" } else { "f" }
+}
+
+priv fn sha256_hex(data: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(data)
+    let out: str = ""
+    for b in digest {
+        out.push(hex_char(b.to_u64() / 16))
+        out.push(hex_char(b.to_u64() % 16))
+    }
+    out
+}
+
+priv fn count_rows(data: [u8]) -> u64 {
+    loop (i: u64 = 0, n: u64 = 0, line_start: bool = true, line_nonempty: bool = false, line_comment: bool = false) {
+        if i >= data.len {
+            if line_nonempty && !line_comment {
+                break n + 1
+            }
+            break n
+        }
+        let b: u8 = data[i]
+        if b == 10u8 {
+            if line_nonempty && !line_comment {
+                continue(i + 1, n + 1, true, false, false)
+            }
+            continue(i + 1, n, true, false, false)
+        }
+        if line_start {
+            if b == 13u8 {
+                continue(i + 1, n, true, false, false)
+            }
+            if b == 35u8 {
+                continue(i + 1, n, false, true, true)
+            }
+            continue(i + 1, n, false, true, false)
+        }
+        if b != 13u8 {
+            continue(i + 1, n, false, true, line_comment)
+        }
+        continue(i + 1, n, false, line_nonempty, line_comment)
+    }
+}
+
+/// Reads one corpus file under `root`; None when it cannot be read.
+priv fn expected_of(path: str, root: str) -> Option<Expected> needs { std.sys.Fs } {
+    let full: str = join_root(root, path)
+    let data: Vec<u8> = match try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => return .None } {
+        v => v,
+    }
+    .Some(Expected { bytes: data.len(), sha256: sha256_hex(data.view_of()), rows: count_rows(data.view_of()) })
+}
+
+priv fn repr_str(v: str) -> str {
+    "'${v}'"
+}
+
+/// Gate errors for `data` against the files under `root`, mirroring the Python semantics.
+priv fn check(data: Manifest, root: str) -> Vec<str> needs { std.sys.Fs } {
+    if data.schema != SCHEMA {
+        return ["manifest schema is not ${SCHEMA}"]
+    }
+    let errors: Vec<str> = []
+    for entry in data.corpora.clone() {
+        let actual: Expected = match expected_of(entry.path, root) {
+            .Some(e) => e,
+            .None => {
+                errors.push("${entry.path}: ${join_root(root, entry.path)}")
+                continue
+            },
+        }
+        if actual.bytes != entry.bytes {
+            errors.push("${entry.path}: bytes ${actual.bytes} != manifest ${entry.bytes}")
+        }
+        if actual.sha256 != entry.sha256 {
+            errors.push("${entry.path}: sha256 ${repr_str(actual.sha256.clone())} != manifest ${repr_str(entry.sha256.clone())}")
+        }
+        if actual.rows != entry.rows {
+            errors.push("${entry.path}: rows ${actual.rows} != manifest ${entry.rows}")
+        }
+    }
+    match data.private.clone() {
+        .Some(priv_entry) => {
+            let actual2: Expected = match expected_of(priv_entry.path, root) {
+                .Some(e) => e,
+                .None => {
+                    errors.push("${priv_entry.path}: ${join_root(root, priv_entry.path)}")
+                    return errors
+                },
+            }
+            if actual2.bytes != priv_entry.bytes {
+                errors.push("${priv_entry.path}: bytes ${actual2.bytes} != manifest ${priv_entry.bytes}")
+            }
+            if actual2.sha256 != priv_entry.sha256 {
+                errors.push("${priv_entry.path}: sha256 ${repr_str(actual2.sha256.clone())} != manifest ${repr_str(priv_entry.sha256.clone())}")
+            }
+        },
+        .None => (),
+    }
+    errors
+}
+
+/// Returns `data` with every entry's bytes/sha256/rows recomputed, or the
+/// offending repo-relative path when a file cannot be read.
+priv fn with_updated(data: Manifest, root: str) -> Option<Manifest> needs { std.sys.Fs } {
+    let corpora: Vec<CorpusEntry> = data.corpora.clone()
+    let idx: u64 = loop (i: u64 = 0) {
+        if i >= corpora.len() {
+            break i
+        }
+        let entry: CorpusEntry = corpora[i].clone()
+        let actual: Expected = match expected_of(entry.path, root) {
+            .Some(e) => e,
+            .None => return .None,
+        }
+        let refreshed: CorpusEntry = CorpusEntry {
+            path: entry.path.clone(),
+            role: entry.role.clone(),
+            source: entry.source.clone(),
+            rows: actual.rows,
+            bytes: actual.bytes,
+            sha256: actual.sha256.clone(),
+        }
+        let _old_entry: CorpusEntry = match try { corpora.replace(i, refreshed)? } catch { std.NotFound { .. } => return .None } {
+            v => v,
+        }
+        continue(i + 1)
+    }
+    let _done: u64 = idx
+    let new_private: Option<PrivateEntry> = match data.private.clone() {
+        .Some(priv_entry) => {
+            let actual2: Expected = match expected_of(priv_entry.path, root) {
+                .Some(e) => e,
+                .None => return .None,
+            }
+            .Some(PrivateEntry {
+                path: priv_entry.path.clone(),
+                role: priv_entry.role.clone(),
+                version: priv_entry.version.clone(),
+                rotated: priv_entry.rotated.clone(),
+                contents: priv_entry.contents.clone(),
+                key_env: priv_entry.key_env.clone(),
+                bytes: actual2.bytes,
+                sha256: actual2.sha256.clone(),
+            })
+        },
+        .None => Option.None,
+    }
+    .Some(Manifest { schema: data.schema.clone(), updated: data.updated.clone(), private: new_private, corpora })
+}
+
+priv fn help_text() -> str {
+    "usage: check-bench-data [-h] [--manifest MANIFEST] [--update] [--root ROOT]\n\nVerify the committed benchmark data card against the actual files.\n\noptions:\n  -h, --help             show this help message and exit\n  --manifest MANIFEST\n  --update               rewrite hashes/counts; review the diff before committing\n  --root ROOT            repository root (default: walk up from cwd to tools/bench_data_manifest.json)\n"
+}
+
+priv fn usage_error(detail: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: check-bench-data [-h] [--manifest MANIFEST] [--update] [--root ROOT]")
+    std.sys.Stdio.eprintln("check-bench-data: error: ${detail}")
+    2u8
+}
+
+priv fn print_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    let ok: bool = try { std.sys.Stdio.write_out(text)?; true } catch { std.sys.IoError { .. } => false }
+    ok
+}
+
+/// CLI entry point: verify by default, or rewrite hashes with --update.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let args: Vec<str> = std.os.args()
+    let manifest_arg: str = ""
+    let root_arg: str = ""
+    let update: bool = false
+    let i: u64 = loop (idx: u64 = 0) {
+        if idx >= args.len() {
+            break idx
+        }
+        let arg: str = args[idx].clone()
+        if arg == "--help" || arg == "-h" {
+            print_stdout(help_text())
+            return 0u8
+        }
+        if arg == "--update" {
+            update = true
+            continue(idx + 1)
+        }
+        if arg == "--manifest" {
+            if idx + 1 >= args.len() {
+                return usage_error("argument ${arg}: expected one argument")
+            }
+            manifest_arg = args[idx + 1].clone()
+            continue(idx + 2)
+        }
+        if arg == "--root" {
+            if idx + 1 >= args.len() {
+                return usage_error("argument ${arg}: expected one argument")
+            }
+            root_arg = args[idx + 1].clone()
+            continue(idx + 2)
+        }
+        return usage_error("unrecognized arguments: ${arg}")
+    }
+    let _seen: u64 = i
+
+    let root: str = if root_arg.len() > 0u64 { root_arg.clone() } else { find_root(MANIFEST_REL) }
+    let manifest_path: str = if manifest_arg.len() > 0u64 { manifest_arg.clone() } else { join_root(root.clone(), MANIFEST_REL) }
+
+    let text: str = match try { std.sys.Fs.read_text(manifest_path.clone())? } catch {
+        std.sys.IoError { .. } => {
+            print_stdout("FAIL: cannot read manifest: ${manifest_path}\n")
+            return 1u8
+        },
+        std.Malformed { .. } => {
+            print_stdout("FAIL: cannot read manifest: ${manifest_path} (invalid UTF-8)\n")
+            return 1u8
+        },
+    } {
+        v => v,
+    }
+    let data: Manifest = match try { std.json.decode<Manifest>(text)? } catch {
+        std.json.Bad { .. } => {
+            print_stdout("FAIL: cannot read manifest: invalid JSON\n")
+            return 1u8
+        },
+    } {
+        v => v,
+    }
+
+    if update {
+        let refreshed: Manifest = match with_updated(data, root.clone()) {
+            .Some(m) => m,
+            .None => {
+                print_stdout("FAIL: ${root}\n")
+                return 1u8
+            },
+        }
+        let compact: str = std.json.encode(refreshed)
+        let pretty: str = match try { std.json.format_pretty(compact.clone())? } catch { std.json.Bad { .. } => compact.clone() } {
+            v => v,
+        }
+        let written: bool = match try { std.sys.write_text(manifest_path.clone(), "${pretty}\n")?; true } catch { std.sys.IoError { .. } => false } {
+            v => v,
+        }
+        if !written {
+            print_stdout("FAIL: cannot write manifest: ${manifest_path}\n")
+            return 1u8
+        }
+        print_stdout("updated ${manifest_path}\n")
+        return 0u8
+    }
+
+    let errors: Vec<str> = check(data, root.clone())
+    if errors.len() > 0u64 {
+        let out: str = "FAIL:\n"
+        for e in errors {
+            out.push("- ${e}\n")
+        }
+        print_stdout(out)
+        return 1u8
+    }
+    print_stdout("PASS: ${data.corpora.len()} corpora + private archive\n")
+    0u8
+}
+
+test "check detects changed rows and update repairs" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("eval.tsv", "# header\nni\t你\nhao\t好\n")?
+        let manifest: Manifest = Manifest {
+            schema: "bench-data-v1",
+            updated: "",
+            private: Option.None,
+            corpora: [CorpusEntry { path: "eval.tsv", role: "", source: "", rows: 0, bytes: 0, sha256: "" }],
+        }
+        let repaired: Manifest = match with_updated(manifest, ".") {
+            .Some(m) => m,
+            .None => fail TestFail.MissingForTest,
+        }
+        assert check(repaired.clone(), ".").len() == 0u64
+        std.sys.write_text("eval.tsv", "ni\t你\n")?
+        let errors: Vec<str> = check(repaired.clone(), ".")
+        assert errors_contain(errors.clone(), "sha256")
+        assert errors_contain(errors.clone(), "bytes")
+        assert errors_contain(errors, "rows")
+        let repaired2: Manifest = match with_updated(repaired, ".") {
+            .Some(m) => m,
+            .None => fail TestFail.MissingForTest,
+        }
+        assert check(repaired2, ".").len() == 0u64
+    }
+}
+
+priv enum TestFail {
+    MissingForTest,
+}
+
+priv fn errors_contain(errors: Vec<str>, needle: str) -> bool {
+    for e in errors {
+        if e.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+test "schema mismatch fails" {
+    provide { std.sys.MemFs } {
+        let manifest: Manifest = Manifest { schema: "", updated: "", private: Option.None, corpora: [] }
+        let errors: Vec<str> = check(manifest, ".")
+        assert errors.len() == 1u64
+        assert errors[0] == "manifest schema is not bench-data-v1"
+    }
+}
