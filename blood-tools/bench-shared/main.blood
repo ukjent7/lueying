@@ -1,0 +1,1390 @@
+/// bench-shared: cross-engine shared corpus benchmark toolkit, ported to Blood.
+///
+/// Blood-native implementation: JSON via std.json, gzip via std.compress.gzip, CRC-32
+/// via std.hash, Wilson intervals/McNemar exact p in pure Blood.
+namespace bench_shared
+
+pub const SCHEMA: str = "lueying-bench-v1"
+pub const CORPUS_NAME: str = "shared-v1"
+pub const V2_CONTEXT: u64 = 64u64
+pub const CORPUS: str = "dicts/eval-shared-v1.tsv"
+
+pub struct Item { pub category: str, pub source: str, pub pinyin: str, pub expected: str, pub context: str }
+pub struct ResultSet { pub meta: Map<str, str>, pub kind: str, pub header: Vec<str>, pub rows: Vec<Map<str, str>> }
+pub struct ItemsData { pub meta: Map<str, str>, pub rows: Vec<Map<str, str>> }
+pub struct Group { pub name: str, pub paths: Vec<str> }
+@derive(Copy)
+pub struct Rates { pub n: u64, pub top1: f64, pub ci_low: f64, pub ci_high: f64, pub top3: f64, pub top5: f64, pub mrr: f64, pub missing: f64 }
+@derive(Copy)
+pub struct Timing { pub avg: f64, pub p95: f64, pub p99: f64 }
+@derive(Copy)
+pub struct Cost { pub picks: f64, pub pages: f64, pub stuck: f64 }
+pub struct CatStats { pub engine: Rates, pub m8: Rates, pub settled: Rates, pub cost: Option<Cost> }
+pub struct NamedCat { pub name: str, pub stats: CatStats }
+@derive(Copy)
+pub struct PoolHit { pub size: u64, pub value: f64 }
+pub struct Summary { pub categories: Vec<NamedCat>, pub all: CatStats, pub ms: Option<Timing>, pub ms_8m: Option<Timing>, pub ms_25m: Option<Timing>, pub pool: Vec<PoolHit> }
+pub struct PairTop { pub improved: u64, pub regressed: u64, pub delta: f64, pub p: f64, pub examples: Vec<Map<str, str>> }
+pub struct ScopeResult { pub n: u64, pub top1: PairTop, pub top5: PairTop }
+pub struct CorpusSummary { pub name: str, pub summary: Summary, pub engine_name: str, pub gate_failures: Vec<str>, pub paired: Option<Vec<(str, ScopeResult)>> }
+
+pub fn normalize(text: str) -> str {
+    let out: str = std.text.replace(text, "其它", "其他")
+    out = std.text.replace(out, "她", "他")
+    out = std.text.replace(out, "它", "他")
+    out = std.text.replace(out, "地", "的")
+    out = std.text.replace(out, "得", "的")
+    out
+}
+
+priv fn round2(x: f64) -> f64 { std.f64.round(x * 100.0) / 100.0 }
+priv fn round3(x: f64) -> f64 { std.f64.round(x * 1000.0) / 1000.0 }
+priv fn round4(x: f64) -> f64 { std.f64.round(x * 10000.0) / 10000.0 }
+
+priv fn print_out(text: str) needs { std.sys.Stdio } {
+    let _ok: bool = match try { std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())?; true } catch { std.sys.IoError { .. } => false } { v => v }
+}
+priv fn print_line(text: str) needs { std.sys.Stdio } {
+    let s: str = text.clone()
+    s.push("\n")
+    print_out(s)
+}
+priv fn print_err(text: str) needs { std.sys.Stdio } {
+    let s: str = text.clone()
+    s.push("\n")
+    let _ok: bool = match try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(s).view_of())?; true } catch { std.sys.IoError { .. } => false } { v => v }
+}
+priv fn read_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    match try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .Err("${path}: cannot read file"),
+        std.Malformed { .. } => return .Err("${path}: invalid UTF-8"),
+    } { v => .Ok(v) }
+}
+priv fn write_text_ok(path: str, text: str) -> bool needs { std.sys.Fs } {
+    match try { std.sys.write_text(path, text)?; true } catch { std.sys.IoError { .. } => false } { v => v }
+}
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    match try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false } { v => v }
+}
+priv fn parse_i64_or(text: str, fallback: i64) -> i64 {
+    let t: str = text.trim().clone()
+    if t.len() == 0u64 { return fallback }
+    match try { std.text.parse_i64(t)? } catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback } { v => v }
+}
+priv fn parse_f64_or(text: str, fallback: f64) -> f64 {
+    let t: str = text.trim().clone()
+    if t.len() == 0u64 { return fallback }
+    match try { std.num.parse_f64(t)? } catch { std.Malformed { .. } => fallback } { v => v }
+}
+priv fn tail_chars(s: str, max: u64) -> str {
+    let parts: Vec<str> = Vec.new()
+    for c: u32 in s.chars() { parts.push(std.text.from_scalar(c)) }
+    let start: u64 = if parts.len() > max { parts.len() - max } else { 0u64 }
+    let out: str = ""
+    for i in start..parts.len() { out.push(parts[i].clone()) }
+    out
+}
+
+pub fn read_corpus(path: str) -> Result<Vec<Item>, str> needs { std.sys.Fs } {
+    let text: str = match read_text(path) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let rows: Vec<Item> = Vec.new()
+    for line in std.text.lines(text) {
+        if line.len() == 0u64 || line.starts_with("#") { continue }
+        let fields: Vec<str> = std.text.split(line, "\t")
+        if fields.len() < 4u64 { return .Err("${path}: expected at least 4 columns: ${line}") }
+        let context: str = if fields.len() > 4u64 { fields[4].clone() } else { "" }
+        rows.push(Item { category: fields[0].clone(), source: fields[1].clone(), pinyin: fields[2].clone(), expected: fields[3].clone(), context: context })
+    }
+    .Ok(rows)
+}
+
+priv fn find_opt(s: str, needle: str) -> Option<u64> {
+    match try { std.text.find(s, needle)? } catch { std.NotFound { .. } => return .None } { v => .Some(v) }
+}
+priv fn rfind_opt(s: str, needle: str) -> Option<u64> {
+    match try { std.text.rfind(s, needle)? } catch { std.NotFound { .. } => return .None } { v => .Some(v) }
+}
+
+pub fn read_result(path: str) -> Result<ResultSet, str> needs { std.sys.Fs } {
+    let text: str = match read_text(path) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let meta: Map<str, str> = Map.new()
+    let header: Vec<str> = Vec.new()
+    let header_seen: bool = false
+    let rows: Vec<Map<str, str>> = Vec.new()
+    for line in std.text.lines(text) {
+        if line.len() == 0u64 { continue }
+        if line.starts_with("#") {
+            let body: str = line[1u64..].trim().clone()
+            let eq: Option<u64> = find_opt(body, "=")
+            match eq {
+                .Some(at) => {
+                    let k: str = body[0u64..at].trim().clone()
+                    let v: str = body[at + 1u64..].trim().clone()
+                    meta.insert(k, v)
+                },
+                .None => {},
+            }
+            continue
+        }
+        let fields: Vec<str> = std.text.split(line, "\t")
+        if !header_seen {
+            let seen: Set<str> = Set.new()
+            for f in fields.clone() {
+                if seen.contains_str(f) { return .Err("${path}: duplicate column") }
+                seen.insert(f.clone())
+            }
+            for f in fields { header.push(f.clone()) }
+            header_seen = true
+            continue
+        }
+        if fields.len() != header.len() { return .Err("${path}: row width does not match header") }
+        let row: Map<str, str> = Map.new()
+        for i in 0u64..header.len() { row.insert(header[i].clone(), fields[i].clone()) }
+        rows.push(row)
+    }
+    if !header_seen { return .Err("${path}: missing header") }
+    let kind: str = match meta.lookup_str("kind") { .Some(v) => v, .None => "" }
+    let final_kind: str = if kind.len() > 0u64 { kind } else if header.contains("rank") { "items" } else { "summary" }
+    .Ok(ResultSet { meta: meta, kind: final_kind, header: header, rows: rows })
+}
+
+pub fn field(row: Map<str, str>, key: str) -> str {
+    match row.lookup_str(key) { .Some(v) => v, .None => "" }
+}
+fn set_field(mut row: Map<str, str>, key: str, value: str) { row.insert(key.clone(), value.clone()) }
+
+pub fn read_items(paths: Vec<str>) -> Result<ItemsData, str> needs { std.sys.Fs } {
+    let meta: Map<str, str> = Map.new()
+    let rows: Vec<Map<str, str>> = Vec.new()
+    for path in paths {
+        let part: ResultSet = match read_result(path) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if part.kind != "items" { return .Err("${path}: expected kind=items") }
+        let ks: Vec<str> = part.meta.keys()
+        for k in ks {
+            match part.meta.lookup_str(k.clone()) { .Some(v) => meta.insert(k.clone(), v), .None => {} }
+        }
+        let corpus_raw: str = match part.meta.lookup_str("corpus") { .Some(v) => v, .None => "" }
+        let corpus: str = if corpus_raw.starts_with("eval-") { corpus_raw[5u64..].clone() } else { corpus_raw.clone() }
+        for r in part.rows {
+            let owned: Map<str, str> = r.clone()
+            set_field(mut owned, "_corpus", corpus)
+            rows.push(owned)
+        }
+    }
+    .Ok(ItemsData { meta: meta, rows: rows })
+}
+
+pub fn corpus_groups(dir: str) -> Result<Vec<Group>, str> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = match try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => return .Err("${dir}: cannot list directory"),
+    } { v => v }
+    let names: Vec<str> = Vec.new()
+    for entry in entries {
+        if !entry.name.ends_with(".tsv") { continue }
+        if entry.kind is std.sys.FileKind.Dir { continue }
+        names.push(entry.name.clone())
+    }
+    names.sort()
+    let groups: Map<str, Vec<str>> = Map.new()
+    for name in names {
+        let stem: u64 = match try { std.text.find(name, ".")? } catch { std.NotFound { .. } => name.len() } { v => v }
+        let gname: str = name[0u64..stem].clone()
+        let path: str = std.path.join(dir, name)
+        groups.push_entry(gname, path)
+    }
+    let keys: Vec<str> = groups.keys()
+    keys.sort()
+    let out: Vec<Group> = Vec.new()
+    for k in keys {
+        let paths: Vec<str> = match groups.lookup_str(k.clone()) { .Some(v) => v, .None => Vec.new<str>() }
+        out.push(Group { name: k.clone(), paths: paths })
+    }
+    .Ok(out)
+}
+
+fn rank_in(row: Map<str, str>, stage: str) -> i64 {
+    let column: str = if stage == "engine" { "rank" } else if stage == "8m" { "rank_8m" } else { "rank_settled" }
+    let raw: str = field(row, column)
+    if raw.len() == 0u64 { raw = field(row, "rank") }
+    if raw.len() == 0u64 { return -1i64 }
+    parse_i64_or(raw, -1i64)
+}
+
+fn wilson_interval(successes: u64, total: u64) -> (f64, f64) {
+    if total == 0u64 { return (0.0, 0.0) }
+    let n: f64 = total.to_f64()
+    let p: f64 = successes.to_f64() / n
+    let z: f64 = 1.959963984540054
+    let z2: f64 = z * z
+    let den: f64 = 1.0 + z2 / n
+    let center: f64 = (p + z2 / (2.0 * n)) / den
+    let inside: f64 = p * (1.0 - p) / n + z2 / (4.0 * n * n)
+    let half: f64 = z * inside.sqrt() / den
+    let low: f64 = center - half
+    let high: f64 = center + half
+    let cl: f64 = if low < 0.0 { 0.0 } else { low }
+    let ch: f64 = if high > 1.0 { 1.0 } else { high }
+    (cl * 100.0, ch * 100.0)
+}
+
+pub fn rates(rows: Vec<Map<str, str>>, stage: str) -> Rates {
+    let n: u64 = rows.len()
+    let hits: u64 = 0u64
+    let top1: u64 = 0u64
+    let top3: u64 = 0u64
+    let top5: u64 = 0u64
+    let mrr: f64 = 0.0
+    for i in 0u64..rows.len() {
+        let rank: i64 = rank_in(rows[i].clone(), stage)
+        if rank >= 0i64 {
+            hits += 1u64
+            if rank == 0i64 { top1 += 1u64 }
+            if rank < 3i64 { top3 += 1u64 }
+            if rank < 5i64 { top5 += 1u64 }
+            mrr += 1.0 / (rank + 1i64).to_f64()
+        }
+    }
+    let nf: f64 = if n == 0u64 { 1.0 } else { n.to_f64() }
+    let ci: (f64, f64) = wilson_interval(top1, n)
+    Rates { n: n, top1: round2(top1.to_f64() * 100.0 / nf), ci_low: round2(ci.0), ci_high: round2(ci.1), top3: round2(top3.to_f64() * 100.0 / nf), top5: round2(top5.to_f64() * 100.0 / nf), mrr: round4(mrr / nf), missing: round2((n - hits).to_f64() * 100.0 / nf) }
+}
+
+fn percentile(values: Vec<f64>, q: f64) -> f64 {
+    if values.len() == 0u64 { return 0.0 }
+    let ordered: Vec<f64> = values.clone()
+    ordered.sort_by(|a: f64, b: f64| -> std.Ordering { std.Ord.cmp(a, b) })
+    let idx: u64 = (q * (ordered.len() - 1u64).to_f64()).to_u64()
+    let min_idx: u64 = if idx >= ordered.len() { ordered.len() - 1u64 } else { idx }
+    ordered[min_idx]
+}
+
+fn timing(rows: Vec<Map<str, str>>, column: str) -> Option<Timing> {
+    let values: Vec<f64> = Vec.new()
+    for i in 0u64..rows.len() {
+        let raw: str = field(rows[i].clone(), column)
+        if raw.len() == 0u64 { continue }
+        let v: f64 = parse_f64_or(raw, 0.0)
+        if v > 0.0 { values.push(v) }
+    }
+    if values.len() == 0u64 { return .None }
+    let sum: f64 = 0.0
+    for i in 0u64..values.len() { sum += values[i] }
+    .Some(Timing { avg: round2(sum / values.len().to_f64()), p95: round2(percentile(values, 0.95)), p99: round2(percentile(values, 0.99)) })
+}
+
+fn cost(rows: Vec<Map<str, str>>) -> Option<Cost> {
+    let picks: Vec<i64> = Vec.new()
+    let pages: Vec<i64> = Vec.new()
+    for i in 0u64..rows.len() {
+        let p: str = field(rows[i].clone(), "picks")
+        let g: str = field(rows[i].clone(), "pages")
+        if p.len() > 0u64 { picks.push(parse_i64_or(p, 0i64)) }
+        if g.len() > 0u64 { pages.push(parse_i64_or(g, 0i64)) }
+    }
+    if picks.len() == 0u64 { return .None }
+    let done: u64 = 0u64
+    let pick_sum: f64 = 0.0
+    for i in 0u64..picks.len() {
+        if picks[i] > 0i64 {
+            done += 1u64
+            pick_sum += picks[i].to_f64()
+        }
+    }
+    let page_sum: f64 = 0.0
+    for i in 0u64..pages.len() { page_sum += pages[i].to_f64() }
+    let page_avg: f64 = if pages.len() == 0u64 { 0.0 } else { page_sum / pages.len().to_f64() }
+    let pick_avg: f64 = if done == 0u64 { 0.0 } else { pick_sum / done.to_f64() }
+    let stuck: f64 = round2((picks.len() - done).to_f64() * 100.0 / picks.len().to_f64())
+    .Some(Cost { picks: round3(pick_avg), pages: round3(page_avg), stuck: stuck })
+}
+
+fn is_core(category: str) -> bool {
+    let prefixes: [str; 9] = ["clause-full-", "word-full-", "word-initials-", "word-mixed-", "clause-mixed-", "chunk-", "fuzzy-", "typo-", "user-"]
+    if category.starts_with("clause-initials-") { return false }
+    for p in prefixes { if category.starts_with(p) { return true } }
+    false
+}
+
+fn compute_summary(rows: Vec<Map<str, str>>) -> Summary {
+    let names_set: Set<str> = Set.new()
+    for i in 0u64..rows.len() { names_set.insert(field(rows[i].clone(), "category")) }
+    let names: Vec<str> = names_set.items()
+    names.sort()
+    let categories: Vec<NamedCat> = Vec.new()
+    for name in names {
+        let subset: Vec<Map<str, str>> = Vec.new()
+        for i in 0u64..rows.len() {
+            if field(rows[i].clone(), "category") == name { subset.push(rows[i].clone()) }
+        }
+        categories.push(NamedCat { name: name.clone(), stats: CatStats {
+            engine: rates(subset, "engine"),
+            m8: rates(subset, "8m"),
+            settled: rates(subset, "settled"),
+            cost: cost(subset),
+        } })
+    }
+    let all_stats: CatStats = CatStats { engine: rates(rows, "engine"), m8: rates(rows, "8m"), settled: rates(rows, "settled"), cost: .None }
+    let ms_engine: Option<Timing> = timing(rows, "ms")
+    let ms_8m: Option<Timing> = timing(rows, "ms_8m")
+    let ms_25m: Option<Timing> = timing(rows, "ms_25m")
+    let pool: Vec<PoolHit> = Vec.new()
+    let pool_values: Vec<i64> = Vec.new()
+    for i in 0u64..rows.len() {
+        if field(rows[i].clone(), "pool_rank").len() > 0u64 {
+            pool_values.push(parse_i64_or(field(rows[i].clone(), "pool_rank"), -1i64))
+        }
+    }
+    if pool_values.len() > 0u64 {
+        let sizes: [u64; 4] = [9u64, 32u64, 64u64, 128u64]
+        for size in sizes {
+            let count: u64 = 0u64
+            for i in 0u64..pool_values.len() {
+                let rank: i64 = pool_values[i]
+                if rank >= 0i64 && rank.to_u64() < size { count += 1u64 }
+            }
+            pool.push(PoolHit { size: size, value: round2(count.to_f64() * 100.0 / pool_values.len().to_f64()) })
+        }
+    }
+    Summary { categories: categories, all: all_stats, ms: ms_engine, ms_8m: ms_8m, ms_25m: ms_25m, pool: pool }
+}
+
+fn gate_thresholds(category: str) -> Option<(f64, f64)> {
+    if category == "daily" { .Some((85.0, 90.0)) }
+    else if category == "frost" { .Some((65.0, 80.0)) }
+    else if category == "hard" { .Some((50.0, 75.0)) }
+    else if category == "context" { .Some((60.0, 80.0)) }
+    else { .None }
+}
+
+fn gate_failures(summary: Summary) -> Vec<str> {
+    let failed: Vec<str> = Vec.new()
+    let names: [str; 4] = ["daily", "frost", "hard", "context"]
+    for name in names {
+        let thresholds: (f64, f64) = match gate_thresholds(name) { .Some(v) => v, .None => continue }
+        for ci in 0u64..summary.categories.len() {
+            let cat: NamedCat = summary.categories[ci].clone()
+            if cat.name == name && (cat.stats.engine.top1 < thresholds.0 || cat.stats.engine.top5 < thresholds.1) {
+                let msg: str = ""
+                msg.push(name)
+                msg.push(": top1 ")
+                msg.push(std.text.fmt_f64_fixed(cat.stats.engine.top1, 2u64))
+                msg.push(" < ")
+                msg.push(std.text.fmt_f64_fixed(thresholds.0, 1u64))
+                msg.push(" 或 top5 ")
+                msg.push(std.text.fmt_f64_fixed(cat.stats.engine.top5, 2u64))
+                msg.push(" < ")
+                msg.push(std.text.fmt_f64_fixed(thresholds.1, 1u64))
+                failed.push(msg)
+            }
+        }
+    }
+    failed
+}
+
+pub fn mcnemar_exact(rescue: u64, breakage: u64) -> f64 {
+    let discordant: u64 = rescue + breakage
+    if discordant == 0u64 { return 1.0 }
+    let m: u64 = rescue
+    if breakage < m { m = breakage }
+    let n: f64 = discordant.to_f64()
+    let ln2: f64 = std.f64.ln(2.0)
+    let max_log: f64 = -n * ln2
+    let scaled: f64 = 1.0
+    let log_term: f64 = max_log
+    let k: u64 = 1u64
+    while k <= m {
+        log_term += std.f64.ln((discordant - k + 1u64).to_f64()) - std.f64.ln(k.to_f64())
+        if log_term > max_log {
+            scaled = scaled * std.f64.exp(max_log - log_term) + 1.0
+            max_log = log_term
+        } else {
+            scaled += std.f64.exp(log_term - max_log)
+        }
+        k += 1u64
+    }
+    let p: f64 = 2.0 * scaled * std.f64.exp(max_log)
+    if p > 1.0 { 1.0 } else { p }
+}
+
+fn row_pair_key(row: Map<str, str>, use_ref: bool) -> str {
+    let k: str = ""
+    k.push(field(row, "_corpus"))
+    k.push("\x1f")
+    if use_ref {
+        k.push(field(row, "case_ref"))
+    } else {
+        k.push(field(row, "category"))
+        k.push("\x1f")
+        k.push(field(row, "input"))
+        k.push("\x1f")
+        k.push(field(row, "expected"))
+    }
+    k
+}
+
+pub fn paired_indices(base: Vec<Map<str, str>>, head: Vec<Map<str, str>>) -> Result<Vec<(u64, u64)>, str> {
+    if base.len() == 0u64 || head.len() == 0u64 { return .Err("无法配对空结果") }
+    let use_ref: bool = loop (i: u64 = 0u64) {
+        if i >= base.len() { break true }
+        if field(base[i].clone(), "case_ref").len() == 0u64 { break false }
+        continue(i + 1u64)
+    }
+    for i in 0u64..base.len() {
+        let row: Map<str, str> = base[i].clone()
+        if row.contains_str("case_ref") && field(row, "case_ref").len() == 0u64 { return .Err("用例 ID 为空") }
+    }
+    for i in 0u64..head.len() {
+        let row: Map<str, str> = head[i].clone()
+        if row.contains_str("case_ref") && field(row, "case_ref").len() == 0u64 { return .Err("用例 ID 为空") }
+    }
+    let before: Map<str, u64> = Map.new()
+    for i in 0u64..base.len() {
+        let key: str = row_pair_key(base[i].clone(), use_ref)
+        if before.contains_str(key.clone()) { return .Err("配对存在重复键;需要两侧都提供唯一的稳定用例 ID") }
+        before.insert(key, i)
+    }
+    let after: Map<str, u64> = Map.new()
+    for i in 0u64..head.len() {
+        let key: str = row_pair_key(head[i].clone(), use_ref)
+        if after.contains_str(key.clone()) { return .Err("配对存在重复键;需要两侧都提供唯一的稳定用例 ID") }
+        after.insert(key, i)
+    }
+    if before.len() != after.len() { return .Err("两次运行的用例集合不一致") }
+    let pairs: Vec<(u64, u64)> = Vec.new()
+    for i in 0u64..head.len() {
+        let key: str = row_pair_key(head[i].clone(), use_ref)
+        let bi: u64 = match before.lookup_str(key.clone()) { .Some(v) => v, .None => return .Err("两次运行的用例集合不一致") }
+        if use_ref {
+            let a: Map<str, str> = base[bi].clone()
+            let b: Map<str, str> = head[i].clone()
+            if field(a, "_corpus") != field(b, "_corpus")
+                || field(a, "category") != field(b, "category")
+                || field(a, "input") != field(b, "input")
+                || field(a, "expected") != field(b, "expected") {
+                return .Err("用例 ID 相同但题目字段不一致")
+            }
+        }
+        pairs.push((bi, i))
+    }
+    .Ok(pairs)
+}
+
+fn pair_top(base: Vec<Map<str, str>>, head: Vec<Map<str, str>>, pairs: Vec<(u64, u64)>, base_stage: str, head_stage: str, top: i64, samples: u64) -> PairTop {
+    let rescue: u64 = 0u64
+    let broken: u64 = 0u64
+    let examples: Vec<Map<str, str>> = Vec.new()
+    for pi in 0u64..pairs.len() {
+        let a: Map<str, str> = base[pairs[pi].0].clone()
+        let b: Map<str, str> = head[pairs[pi].1].clone()
+        let ar: i64 = rank_in(a, base_stage)
+        let br: i64 = rank_in(b, head_stage)
+        let was: bool = ar >= 0i64 && ar < top
+        let now: bool = br >= 0i64 && br < top
+        if now && !was { rescue += 1u64 }
+        if was && !now {
+            broken += 1u64
+            if examples.len() < samples {
+                let ex: Map<str, str> = Map.new()
+                ex.insert("input", field(b, "input"))
+                ex.insert("expected", field(b, "expected"))
+                ex.insert("top1", field(b, "top1"))
+                ex.insert("top1_settled", field(b, "top1_settled"))
+                examples.push(ex)
+            }
+        }
+    }
+    let n: f64 = if pairs.len() == 0u64 { 1.0 } else { pairs.len().to_f64() }
+    let delta: f64 = round2((rescue.to_i64() - broken.to_i64()).to_f64() * 100.0 / n)
+    PairTop { improved: rescue, regressed: broken, delta: delta, p: mcnemar_exact(rescue, broken), examples: examples }
+}
+
+fn paired_scope(base: Vec<Map<str, str>>, head: Vec<Map<str, str>>, pairs: Vec<(u64, u64)>, base_stage: str, head_stage: str, samples: u64) -> ScopeResult {
+    ScopeResult { n: pairs.len(),
+        top1: pair_top(base, head, pairs, base_stage, head_stage, 1i64, samples),
+        top5: pair_top(base, head, pairs, base_stage, head_stage, 5i64, samples) }
+}
+
+fn paired_by_category(base: Vec<Map<str, str>>, head: Vec<Map<str, str>>, pairs: Vec<(u64, u64)>, base_stage: str, head_stage: str, samples: u64) -> Vec<(str, ScopeResult)> {
+    let by_cat: Map<str, Vec<(u64, u64)>> = Map.new()
+    for p in pairs {
+        let cat: str = field(head[p.1].clone(), "category")
+        by_cat.push_entry(cat, p)
+    }
+    let cats: Vec<str> = by_cat.keys()
+    cats.sort()
+    let out: Vec<(str, ScopeResult)> = Vec.new()
+    for cat in cats {
+        let ps: Vec<(u64, u64)> = match by_cat.lookup_str(cat.clone()) { .Some(v) => v, .None => Vec.new<(u64, u64)>() }
+        out.push((cat.clone(), paired_scope(base, head, ps, base_stage, head_stage, samples)))
+    }
+    out
+}
+
+priv fn jstr(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+priv fn jarr(vals: Vec<std.json.Value>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for v in vals { items.push(v.clone()) }
+    std.json.Value.List { items: move items }
+}
+priv fn rates_json(r: Rates) -> std.json.Value {
+    let o = std.json.object()
+    o.push("n", std.json.Value.from_u64(r.n))
+    o.push("top1", std.json.Value.from_f64(r.top1))
+    let ci: Vec<std.json.Value> = Vec.new()
+    ci.push(std.json.Value.from_f64(r.ci_low))
+    ci.push(std.json.Value.from_f64(r.ci_high))
+    o.push("top1_ci", jarr(ci))
+    o.push("top3", std.json.Value.from_f64(r.top3))
+    o.push("top5", std.json.Value.from_f64(r.top5))
+    o.push("mrr", std.json.Value.from_f64(r.mrr))
+    o.push("missing", std.json.Value.from_f64(r.missing))
+    std.json.ObjectBuilder.finish(move o)
+}
+priv fn stats_json(s: CatStats) -> std.json.Value {
+    let o = std.json.object()
+    o.push("engine", rates_json(s.engine))
+    o.push("8m", rates_json(s.m8))
+    o.push("settled", rates_json(s.settled))
+    match s.cost {
+        .Some(c) => {
+            let co = std.json.object()
+            co.push("picks", std.json.Value.from_f64(c.picks))
+            co.push("pages", std.json.Value.from_f64(c.pages))
+            co.push("stuck", std.json.Value.from_f64(c.stuck))
+            o.push("cost", std.json.ObjectBuilder.finish(move co))
+        },
+        .None => o.push("cost", std.json.Value.Null),
+    }
+    std.json.ObjectBuilder.finish(move o)
+}
+fn timing_json(t: Option<Timing>) -> std.json.Value {
+    match t {
+        .Some(v) => {
+            let o = std.json.object()
+            o.push("avg", std.json.Value.from_f64(v.avg))
+            o.push("p95", std.json.Value.from_f64(v.p95))
+            o.push("p99", std.json.Value.from_f64(v.p99))
+            std.json.ObjectBuilder.finish(move o)
+        },
+        .None => std.json.Value.Null,
+    }
+}
+fn scope_json(scope: ScopeResult, with_samples: bool) -> std.json.Value {
+    let o = std.json.object()
+    o.push("n", std.json.Value.from_u64(scope.n))
+    let top_names: [str; 2] = ["top1", "top5"]
+    let top_vals: [PairTop; 2] = [scope.top1.clone(), scope.top5.clone()]
+    for i in 0u64..2u64 {
+        let t: PairTop = top_vals[i].clone()
+        let to = std.json.object()
+        to.push("improved", std.json.Value.from_u64(t.improved))
+        to.push("regressed", std.json.Value.from_u64(t.regressed))
+        to.push("net", std.json.Value.from_i64(t.improved.to_i64() - t.regressed.to_i64()))
+        to.push("delta", std.json.Value.from_f64(t.delta))
+        to.push("p", std.json.Value.from_f64(t.p))
+        if with_samples {
+            let exs: Vec<std.json.Value> = Vec.new()
+            for ei in 0u64..t.examples.len() {
+                let ex: Map<str, str> = t.examples[ei].clone()
+                let eo = std.json.object()
+                let keys: [str; 4] = ["input", "expected", "top1", "top1_settled"]
+                for key in keys { eo.push(key, jstr(field(ex, key))) }
+                exs.push(std.json.ObjectBuilder.finish(move eo))
+            }
+            to.push("broken_samples", jarr(exs))
+        }
+        o.push(top_names[i].clone(), std.json.ObjectBuilder.finish(move to))
+    }
+    std.json.ObjectBuilder.finish(move o)
+}
+fn summary_json(s: Summary, engine_name: str, gates: Vec<str>, paired: Option<Vec<(str, ScopeResult)>>) -> std.json.Value {
+    let o = std.json.object()
+    o.push("all", stats_json(s.all.clone()))
+    let mo = std.json.object()
+    for stage_index in 0u64..3u64 {
+        let stage_name: str = if stage_index == 0u64 { "engine" } else if stage_index == 1u64 { "8m" } else { "settled" }
+        let t1: f64 = 0.0
+        let t5: f64 = 0.0
+        let count: f64 = if s.categories.len() == 0u64 { 1.0 } else { s.categories.len().to_f64() }
+        for ci in 0u64..s.categories.len() {
+            let cat: NamedCat = s.categories[ci].clone()
+            let r: Rates = if stage_index == 0u64 { cat.stats.engine } else if stage_index == 1u64 { cat.stats.m8 } else { cat.stats.settled }
+            t1 += r.top1
+            t5 += r.top5
+        }
+        let so = std.json.object()
+        so.push("top1", std.json.Value.from_f64(round2(t1 / count)))
+        so.push("top5", std.json.Value.from_f64(round2(t5 / count)))
+        mo.push(stage_name, std.json.ObjectBuilder.finish(move so))
+    }
+    o.push("macro", std.json.ObjectBuilder.finish(move mo))
+    let co = std.json.object()
+    for ci in 0u64..s.categories.len() {
+        let cat: NamedCat = s.categories[ci].clone()
+        co.push(cat.name, stats_json(cat.stats))
+    }
+    o.push("categories", std.json.ObjectBuilder.finish(move co))
+    let mso = std.json.object()
+    mso.push("ms", timing_json(s.ms))
+    mso.push("ms_8m", timing_json(s.ms_8m))
+    mso.push("ms_25m", timing_json(s.ms_25m))
+    o.push("ms", std.json.ObjectBuilder.finish(move mso))
+    let core_cats: Vec<str> = Vec.new()
+    for ci in 0u64..s.categories.len() {
+        let cat: NamedCat = s.categories[ci].clone()
+        if is_core(cat.name) { core_cats.push(cat.name) }
+    }
+    if core_cats.len() > 0u64 {
+        let co2 = std.json.object()
+        let names_j: Vec<std.json.Value> = Vec.new()
+        for ci in 0u64..core_cats.len() { names_j.push(jstr(core_cats[ci].clone())) }
+        co2.push("categories", jarr(names_j))
+        for stage_index in 0u64..3u64 {
+            let stage_name: str = if stage_index == 0u64 { "engine" } else if stage_index == 1u64 { "8m" } else { "settled" }
+            let t1: f64 = 0.0
+            let t5: f64 = 0.0
+            let count: f64 = core_cats.len().to_f64()
+            for ci in 0u64..s.categories.len() {
+                let cat: NamedCat = s.categories[ci].clone()
+                if !is_core(cat.name) { continue }
+                let r: Rates = if stage_index == 0u64 { cat.stats.engine } else if stage_index == 1u64 { cat.stats.m8 } else { cat.stats.settled }
+                t1 += r.top1
+                t5 += r.top5
+            }
+            let so = std.json.object()
+            so.push("top1", std.json.Value.from_f64(round2(t1 / count)))
+            so.push("top5", std.json.Value.from_f64(round2(t5 / count)))
+            co2.push(stage_name, std.json.ObjectBuilder.finish(move so))
+        }
+        o.push("core", std.json.ObjectBuilder.finish(move co2))
+    }
+    if s.pool.len() > 0u64 {
+        let po = std.json.object()
+        for pi in 0u64..s.pool.len() {
+            let hit: PoolHit = s.pool[pi]
+            let key: str = ""
+            key.push_u64(hit.size)
+            po.push(key, std.json.Value.from_f64(hit.value))
+        }
+        o.push("pool_hit", std.json.ObjectBuilder.finish(move po))
+    }
+    o.push("engine_name", jstr(engine_name))
+    let gf: Vec<std.json.Value> = Vec.new()
+    for gi in 0u64..gates.len() { gf.push(jstr(gates[gi].clone())) }
+    o.push("gate_failures", jarr(gf))
+    match paired {
+        .Some(list) => {
+            let pobj = std.json.object()
+            for pi in 0u64..list.len() {
+                let (cat, scope) = list[pi].clone()
+                pobj.push(cat, scope_json(scope, false))
+            }
+            o.push("paired", std.json.ObjectBuilder.finish(move pobj))
+        },
+        .None => {},
+    }
+    std.json.ObjectBuilder.finish(move o)
+}
+
+priv fn jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match std.json.Value.get_view(v, key) { .Some(found) => .Some(found.to_owned()), .None => .None }
+}
+priv fn jstr_of(v: std.json.Value, key: str) -> str {
+    match jget(v, key) { .Some(found) => match found.as_str() { .Some(s) => s, .None => "" }, .None => "" }
+}
+priv fn jint_of(v: std.json.Value, key: str) -> i64 {
+    match jget(v, key) {
+        .Some(found) => match found.as_i64() {
+            .Some(i) => i,
+            .None => match found.as_u64() { .Some(u) => u.to_i64(), .None => -1i64 },
+        },
+        .None => -1i64,
+    }
+}
+priv fn jfloat_of(v: std.json.Value, key: str) -> f64 {
+    match jget(v, key) { .Some(found) => match found.as_f64() { .Some(x) => x, .None => 0.0 }, .None => 0.0 }
+}
+priv fn jarray(v: Option<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    match v {
+        .Some(arr) => {
+            let n: u64 = arr.len()
+            for i in 0u64..n {
+                match std.json.Value.at_view(arr, i) { .Some(item) => out.push(item.to_owned()), .None => {} }
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+pub fn cmd_build() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let paths: [str; 4] = ["dicts/eval-clean-extra.tsv", "dicts/eval-frost.tsv", "dicts/eval-neutral.tsv", "dicts/eval-context.tsv"]
+    let categories: [str; 4] = ["daily", "frost", "hard", "context"]
+    let sources: [str; 4] = ["msime+windinput", "rime-frost", "c4-neutral", "sentences-ctx-v1"]
+    let seen: Map<str, str> = Map.new()
+    let seen_text: Map<str, str> = Map.new()
+    let lines: Vec<str> = Vec.new()
+    let duplicates: u64 = 0u64
+    let conflicts: u64 = 0u64
+    for p in 0u64..4u64 {
+        let path: str = paths[p].clone()
+        if !path_exists(path) { continue }
+        let text: str = match read_text(path) { .Ok(v) => v, .Err(e) => { print_err(e); return 1u8 } }
+        let kept: u64 = 0u64
+        for line in std.text.lines(text) {
+            if line.len() == 0u64 || line.starts_with("#") { continue }
+            let fields: Vec<str> = std.text.split(line, "\t")
+            if fields.len() < 2u64 { continue }
+            let pinyin: str = fields[0].clone()
+            let expected: str = fields[1].clone()
+            let context: str = if fields.len() > 2u64 { fields[2].clone() } else { "" }
+            if seen.contains_str(pinyin.clone()) || seen_text.contains_str(expected.clone()) {
+                duplicates += 1u64
+                if seen.contains_str(pinyin.clone()) {
+                    let old: str = match seen.lookup_str(pinyin.clone()) { .Some(v) => v, .None => "" }
+                    let want: str = categories[p].clone()
+                    want.push("\x1f")
+                    want.push(expected)
+                    if old != want { conflicts += 1u64 }
+                }
+                continue
+            }
+            let v: str = categories[p].clone()
+            v.push("\x1f")
+            v.push(expected)
+            seen.insert(pinyin.clone(), v)
+            let tv: str = categories[p].clone()
+            tv.push("\x1f")
+            tv.push(pinyin)
+            seen_text.insert(expected.clone(), tv)
+            let out_line: str = "${categories[p]}\t${sources[p]}\t${pinyin}\t${expected}"
+            if context.len() > 0u64 { out_line.push("\t"); out_line.push(context) }
+            lines.push(out_line)
+            kept += 1u64
+        }
+        let msg: str = path.clone()
+        msg.push(": ")
+        msg.push_u64(kept)
+        msg.push(" 条 (")
+        msg.push(categories[p].clone())
+        msg.push(")")
+        print_line(msg)
+    }
+    let out: str = ""
+    out.push("# 跨引擎共享评测集 v1(冻结;语料或列定义变化时换 v2 文件名)\n")
+    out.push("# 列: category<TAB>source<TAB>pinyin<TAB>expected<TAB>context\n")
+    out.push("# category: daily=日常手写, frost=白霜脚本, hard=中立难例, context=真实上下文整句\n")
+    out.push("# 判定归一化: 其它→其他、她/它→他、地/得→的\n")
+    out.push("# 生成: blood-tools/bench-shared\n")
+    for line in lines { out.push(line); out.push("\n") }
+    let _made: bool = match try { std.sys.Fs.make_dir_all("dicts")?; true } catch { std.sys.IoError { .. } => false } { v => v }
+    if !write_text_ok(CORPUS.clone(), out) { print_err("cannot write ${CORPUS}"); return 1u8 }
+    let done: str = "写出 "
+    done.push(CORPUS)
+    done.push(": ")
+    done.push_u64(lines.len())
+    done.push(" 条,去重 ")
+    done.push_u64(duplicates)
+    done.push(" 条,其中答案冲突 ")
+    done.push_u64(conflicts)
+    done.push(" 条")
+    print_line(done)
+    0u8
+}
+
+pub fn cmd_build_v2(source: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let bytes: Vec<u8> = match try { std.sys.Fs.read(source)? } catch { std.sys.IoError { .. } => { print_err("cannot read ${source}"); return 1u8 } } { v => v }
+    let decoded: Vec<u8> = match try { std.compress.gzip.decompress(bytes, std.u64.MAX)? } catch { e => { print_err("cannot decompress ${source}: ${e}"); return 1u8 } } { v => v }
+    let text: str = match try { std.text.from_utf8_slice(decoded)? } catch { std.Malformed { .. } => { print_err("source is not UTF-8"); return 1u8 } } { v => v }
+    let dev: Vec<str> = Vec.new()
+    let test_rows: Vec<str> = Vec.new()
+    for line in std.text.lines(text) {
+        if line.trim().len() == 0u64 { continue }
+        let case: std.json.Value = match try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => { print_err("bad JSONL row"); return 1u8 } } { v => v }
+        let source_name: str = jstr_of(case, "source")
+        let domain: str = if source_name == "gov" { "writing" } else { "dialog" }
+        let category: str = jstr_of(case, "level")
+        category.push("-")
+        category.push(jstr_of(case, "style"))
+        category.push("-")
+        category.push(domain)
+        let context: str = jstr_of(case, "context")
+        context = std.text.replace(context, "\t", " ")
+        context = std.text.replace(context, "\n", " ")
+        context = tail_chars(context, V2_CONTEXT)
+        let crc: u32 = std.hash.crc32(std.bytes.of_str(jstr_of(case, "unit")))
+        let row: str = ""
+        row.push(category)
+        row.push("\t")
+        row.push(source_name)
+        row.push("\t")
+        row.push(jstr_of(case, "input"))
+        row.push("\t")
+        row.push(jstr_of(case, "gold"))
+        row.push("\t")
+        row.push(context)
+        if crc % 2u32 == 0u32 { dev.push(row) } else { test_rows.push(row) }
+    }
+    let _made: bool = match try { std.sys.Fs.make_dir_all("dicts")?; true } catch { std.sys.IoError { .. } => false } { v => v }
+    let halves: [str; 2] = ["dev", "test"]
+    for hi in 0u64..2u64 {
+        let half: str = halves[hi].clone()
+        let rows: Vec<str> = if hi == 0u64 { dev.clone() } else { test_rows.clone() }
+        let out: str = "# 共享语料 V2:chinese-ime-lm eval/sentences-ctx-v1 全量, "
+        out.push(half)
+        out.push(" 半。\n# 列: category<TAB>source<TAB>pinyin<TAB>expected<TAB>context(上文取最后 64 字)\n")
+        out.push("# 来源与许可: gov 公共领域;kdconv、crosswoz Apache-2.0;risawoz MIT\n")
+        for r in rows.clone() { out.push(r); out.push("\n") }
+        let path: str = "dicts/eval-v2-"
+        path.push(half)
+        path.push(".tsv")
+        if !write_text_ok(path, out) { print_err("cannot write ${path}"); return 1u8 }
+        let msg: str = "写出 "
+        msg.push(path)
+        msg.push(": ")
+        msg.push_u64(rows.len())
+        msg.push(" 条")
+        print_line(msg)
+    }
+    0u8
+}
+
+pub fn cmd_export(engine: str, category_filter: Option<str>, corpus_path: str, strip_context: bool, out_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let items: Vec<Item> = match read_corpus(corpus_path) { .Ok(v) => v, .Err(e) => { print_err(e); return 1u8 } }
+    let filter: str = match category_filter { .Some(v) => v, .None => "" }
+    let rows: Vec<Item> = Vec.new()
+    for i in 0u64..items.len() {
+        let item: Item = items[i].clone()
+        if filter.len() > 0u64 && item.category != filter { continue }
+        let row: Item = item.clone()
+        if strip_context { row.context = "" }
+        rows.push(row)
+    }
+    if rows.len() == 0u64 { print_err("没有可导出的条目"); return 1u8 }
+    let lines: Vec<str> = Vec.new()
+    for i in 0u64..rows.len() {
+        let row: Item = rows[i].clone()
+        let line: str = ""
+        if engine == "qingjian" {
+            line.push(row.expected)
+            line.push("\t")
+            line.push(row.pinyin)
+            line.push("\t")
+            line.push(row.context)
+        } else if engine == "windinput" {
+            line.push(row.category)
+            line.push("\t")
+            line.push(row.pinyin)
+            line.push("\t")
+            line.push(row.expected)
+        } else if engine == "msime" {
+            let syllables: u64 = 0u64
+            for c: u32 in row.expected.clone().chars() {
+                if c >= 0x4E00u32 && c <= 0x9FFFu32 { syllables += 1u64 }
+            }
+            if syllables == 0u64 { syllables = 1u64 }
+            let id: str = row.category.clone()
+            id.push("-")
+            id.push_u64(i)
+            line.push(id)
+            line.push("\t")
+            line.push(row.pinyin)
+            line.push("\t")
+            line.push(row.expected)
+            line.push("\t")
+            line.push_u64(syllables)
+            line.push("\t")
+            line.push(row.category)
+            line.push("\t")
+            line.push(row.context)
+        } else {
+            print_err("未知引擎 ${engine}")
+            return 1u8
+        }
+        lines.push(line)
+    }
+    let text: str = ""
+    for line in lines.clone() { text.push(line); text.push("\n") }
+    if out_path == "-" {
+        print_out(text)
+    } else {
+        if !write_text_ok(out_path, text) { print_err("cannot write ${out_path}"); return 1u8 }
+        let msg: str = "写出 "
+        msg.push(out_path)
+        msg.push(": ")
+        msg.push_u64(lines.len())
+        msg.push(" 条")
+        print_line(msg)
+    }
+    0u8
+}
+
+pub fn cmd_import_qingjian(details_path: str, out_path: str, engine_version: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let corpus: Vec<Item> = match read_corpus(CORPUS.clone()) { .Ok(v) => v, .Err(e) => { print_err(e); return 1u8 } }
+    let details_text: str = match read_text(details_path) { .Ok(v) => v, .Err(e) => { print_err(e); return 1u8 } }
+    let details: Map<str, std.json.Value> = Map.new()
+    for line in std.text.lines(details_text) {
+        if line.trim().len() == 0u64 { continue }
+        let row: std.json.Value = match try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => { print_err("bad details JSONL"); return 1u8 } } { v => v }
+        let pinyin: str = jstr_of(row, "pinyin")
+        if pinyin.len() > 0u64 { details.insert(pinyin, row.clone()) }
+    }
+    let out_lines: Vec<str> = Vec.new()
+    for ci in 0u64..corpus.len() {
+        let item: Item = corpus[ci].clone()
+        let detail: Option<std.json.Value> = details.lookup_str(item.pinyin.clone())
+        let row: std.json.Value = match detail { .Some(v) => v, .None => continue }
+        let candidates: Vec<std.json.Value> = jarray(jget(row, "candidates"))
+        let cands: Vec<str> = Vec.new()
+        for ci2 in 0u64..candidates.len() {
+            match candidates[ci2].clone().as_str() { .Some(s) => cands.push(normalize(s)), .None => {} }
+        }
+        let want: str = normalize(item.expected)
+        let rank: i64 = -1i64
+        if cands.len() > 0u64 {
+            for idx in 0u64..cands.len() {
+                if cands[idx] == want { rank = idx.to_i64(); break }
+            }
+        } else {
+            let pos: i64 = jint_of(row, "position")
+            if pos >= 0i64 { rank = pos }
+        }
+        let top1: str = jstr_of(row, "top")
+        let query_ms: f64 = jfloat_of(row, "query_ms")
+        let line: str = ""
+        line.push(item.category)
+        line.push("\t")
+        line.push(item.pinyin)
+        line.push("\t")
+        line.push(item.expected)
+        line.push("\t")
+        line.push_i64(rank)
+        line.push("\t")
+        line.push(top1)
+        line.push("\t")
+        line.push(std.text.fmt_f64_fixed(query_ms, 3u64))
+        out_lines.push(line)
+    }
+    let out: str = "# schema="
+    out.push(SCHEMA)
+    out.push("\n# engine=")
+    out.push(engine_version)
+    out.push("\n# corpus=")
+    out.push(CORPUS_NAME)
+    out.push("\n# kind=items\ncategory\tinput\texpected\trank\ttop1\tms\n")
+    for line in out_lines.clone() { out.push(line); out.push("\n") }
+    if !write_text_ok(out_path, out) { print_err("cannot write ${out_path}"); return 1u8 }
+    let msg: str = "写出 "
+    msg.push(out_path)
+    msg.push(": ")
+    msg.push_u64(out_lines.len())
+    msg.push(" 条")
+    print_line(msg)
+    0u8
+}
+
+priv struct WindArgs { input: str, out: str, engine_version: str, config_substr: str }
+
+priv fn cmd_import_windinput(args: WindArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let stdout_path: str = args.input
+    let out_path: str = args.out
+    let engine_version: str = args.engine_version
+    let config_substr: str = args.config_substr
+    let text: str = match read_text(stdout_path) { .Ok(v) => v, .Err(e) => { print_err(e); return 1u8 } }
+    let rows: Vec<str> = Vec.new()
+    let header_seen: bool = false
+    for line in std.text.lines(text) {
+        let fields: Vec<str> = std.text.split(line, "\t")
+        if fields.len() < 9u64 { continue }
+        if fields[0] == "类别" { header_seen = true; continue }
+        if !header_seen { continue }
+        let config: str = fields[1].clone()
+        if config_substr.len() > 0u64 && !config.contains(config_substr) { continue }
+        let row: str = ""
+        row.push(fields[0].clone())
+        row.push("\t")
+        row.push(fields[2].clone())
+        row.push("\t")
+        row.push(fields[3].clone())
+        row.push("\t")
+        row.push(fields[5].clone())
+        row.push("\t-\t-\t")
+        row.push(fields[7].clone())
+        row.push("\t")
+        row.push(fields[8].clone())
+        rows.push(row)
+    }
+    let out: str = "# schema="
+    out.push(SCHEMA)
+    out.push("\n# engine=")
+    out.push(engine_version)
+    out.push("\n# corpus=")
+    out.push(CORPUS_NAME)
+    out.push("\n# kind=summary\ncategory\tn\ttop1\ttop3\ttop5\tmrr\tms_avg\tms_p99\n")
+    for row in rows.clone() { out.push(row); out.push("\n") }
+    if !write_text_ok(out_path, out) { print_err("cannot write ${out_path}"); return 1u8 }
+    let msg: str = "写出 "
+    msg.push(out_path)
+    msg.push(": ")
+    msg.push_u64(rows.len())
+    msg.push(" 个类别")
+    print_line(msg)
+    0u8
+}
+
+pub fn msime_category(case_id: str) -> str {
+    let at: Option<u64> = rfind_opt(case_id, "-")
+    match at {
+        .Some(pos) => {
+            let head: str = case_id[0u64..pos].clone()
+            let tail: str = case_id[pos + 1u64..].clone()
+            if head.len() > 0u64 && tail.len() > 0u64 {
+                let digits: bool = true
+                for b in std.bytes.of_str(tail) { if b < 48u8 || b > 57u8 { digits = false } }
+                if digits { return head }
+            }
+            "unknown"
+        },
+        .None => "unknown",
+    }
+}
+
+pub fn cmd_import_msime(dump_path: str, out_path: str, engine_version: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text: str = match read_text(dump_path) { .Ok(v) => v, .Err(e) => { print_err(e); return 1u8 } }
+    let rows: Vec<str> = Vec.new()
+    for line in std.text.lines(text) {
+        if line.trim().len() == 0u64 { continue }
+        let case: std.json.Value = match try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => { print_err("bad dump JSONL"); return 1u8 } } { v => v }
+        let candidates: Vec<str> = Vec.new()
+        let raw_candidates: Vec<std.json.Value> = jarray(jget(case, "candidates"))
+        for ci in 0u64..raw_candidates.len() {
+            let cand: std.json.Value = raw_candidates[ci].clone()
+            let text_val: str = ""
+            let has_text: bool = false
+            match cand.as_str() {
+                .Some(s) => { text_val = s; has_text = true },
+                .None => match jget(cand, "text") { .Some(tv) => match tv.as_str() { .Some(s) => { text_val = s; has_text = true }, .None => {} }, .None => {} },
+            }
+            if has_text { candidates.push(text_val) }
+        }
+        let expected: str = jstr_of(case, "gold")
+        let want: str = normalize(expected)
+        let rank: i64 = -1i64
+        for ci in 0u64..candidates.len() {
+            if normalize(candidates[ci].clone()) == want { rank = ci.to_i64(); break }
+        }
+        let top1: str = if candidates.len() > 0u64 { candidates[0].clone() } else { "" }
+        let case_id: str = jstr_of(case, "id")
+        let category: str = msime_category(case_id)
+        let row: str = ""
+        row.push(category)
+        row.push("\t")
+        row.push(jstr_of(case, "input"))
+        row.push("\t")
+        row.push(expected)
+        row.push("\t")
+        row.push_i64(rank)
+        row.push("\t")
+        row.push(top1)
+        row.push("\t0.000")
+        rows.push(row)
+    }
+    let out: str = "# schema="
+    out.push(SCHEMA)
+    out.push("\n# engine=")
+    out.push(engine_version)
+    out.push("\n# corpus=")
+    out.push(CORPUS_NAME)
+    out.push("\n# kind=items\ncategory\tinput\texpected\trank\ttop1\tms\n")
+    for row in rows.clone() { out.push(row); out.push("\n") }
+    if !write_text_ok(out_path, out) { print_err("cannot write ${out_path}"); return 1u8 }
+    let msg: str = "写出 "
+    msg.push(out_path)
+    msg.push(": ")
+    msg.push_u64(rows.len())
+    msg.push(" 条")
+    print_line(msg)
+    0u8
+}
+
+pub fn selection_paths(spec: str) -> Vec<str> needs { std.sys.Fs } {
+    let colon: Option<u64> = find_opt(spec, ":")
+    let path: str = match colon { .Some(pos) => spec[0u64..pos].clone(), .None => spec.clone() }
+    let paths: Vec<str> = Vec.new()
+    let is_dir: bool = match try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return paths } { st => st.kind is std.sys.FileKind.Dir }
+    if !is_dir { paths.push(path); return paths }
+    match try { std.sys.Fs.list(path)? } catch { std.sys.IoError { .. } => return paths } {
+        entries => {
+            let names: Vec<str> = Vec.new()
+            for e in entries {
+                if e.kind is std.sys.FileKind.Dir || !e.name.ends_with(".tsv") { continue }
+                names.push(e.name.clone())
+            }
+            names.sort()
+            for ni in 0u64..names.len() { paths.push(std.path.join(path, names[ni].clone())) }
+        },
+    }
+    paths
+}
+
+pub fn stage_of(spec: str) -> str {
+    match try { std.text.find(spec, ":")? } catch { std.NotFound { .. } => return "settled" } {
+        pos => {
+            let st: str = spec[pos + 1u64..].clone()
+            if st.len() > 0u64 { st } else { "settled" }
+        },
+    }
+}
+
+priv fn find_group_index(groups: Vec<Group>, name: str) -> i64 {
+    for gi in 0u64..groups.len() {
+        if groups[gi].name == name { return gi.to_i64() }
+    }
+    -1i64
+}
+
+priv fn cmd_summarize(dir: str, base: Option<str>, shards: Option<u64>, required: Vec<str>, gate: bool, do_print: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let groups: Vec<Group> = match corpus_groups(dir) { .Ok(v) => v, .Err(e) => { print_err(e); return 1u8 } }
+    if groups.len() == 0u64 { print_err("${dir}: 没有结果"); return 1u8 }
+    let base_groups: Option<Vec<Group>> = match base.clone() {
+        .Some(b) => match corpus_groups(b) { .Ok(v) => .Some(v), .Err(e) => { print_err(e); return 1u8 } },
+        .None => .None,
+    }
+    let has_base: bool = match base_groups { .Some(_) => true, .None => false }
+    let base_all: Vec<Group> = match base_groups { .Some(v) => v, .None => Vec.new() }
+    for ri in 0u64..required.len() {
+        let req: str = required[ri].clone()
+        let found: bool = for gi in 0u64..groups.len() {
+            if groups[gi].name == req { break true }
+        } else { false }
+        if !found { print_err("缺少必要语料: ${req}"); return 1u8 }
+    }
+    match shards {
+        .Some(count) => for gi in 0u64..groups.len() {
+            if groups[gi].paths.len() != count { print_err("${groups[gi].name}: 预期恰好 ${count} 个分片"); return 1u8 }
+        },
+        .None => {},
+    }
+    let summaries: Vec<CorpusSummary> = Vec.new()
+    let failed: Vec<str> = Vec.new()
+    for gi in 0u64..groups.len() {
+        let g: Group = groups[gi].clone()
+        let data: ItemsData = match read_items(g.paths) { .Ok(v) => v, .Err(e) => { print_err(e); return 1u8 } }
+        let summary: Summary = compute_summary(data.rows)
+        let gates: Vec<str> = gate_failures(summary)
+        for line in gates.clone() { failed.push(line.clone()) }
+        let engine_name: str = match data.meta.lookup_str("engine") { .Some(v) => v, .None => "" }
+        let paired: Option<Vec<(str, ScopeResult)>> = if has_base {
+            let base_index: i64 = find_group_index(base_all, g.name)
+            if base_index < 0i64 { print_err("两次运行的语料集合不一致"); return 1u8 }
+            let found_base: Vec<str> = base_all[base_index.to_u64()].paths.clone()
+            let base_data: ItemsData = match read_items(found_base) { .Ok(v) => v, .Err(e) => { print_err(e); return 1u8 } }
+            let pairs: Vec<(u64, u64)> = match paired_indices(base_data.rows, data.rows) { .Ok(v) => v, .Err(e) => { print_err(e); return 1u8 } }
+            .Some(paired_by_category(base_data.rows, data.rows, pairs, "settled", "settled", 0u64))
+        } else { .None }
+        summaries.push(CorpusSummary { name: g.name.clone(), summary: summary, engine_name: engine_name, gate_failures: gates, paired: paired })
+    }
+    let root = std.json.object()
+    for si in 0u64..summaries.len() {
+        let c: CorpusSummary = summaries[si].clone()
+        root.push(c.name, summary_json(c.summary, c.engine_name, c.gate_failures, c.paired))
+    }
+    let text: str = std.json.encode(std.json.ObjectBuilder.finish(move root))
+    let summary_path: str = std.path.join(dir, "summary.json")
+    if !write_text_ok(summary_path, text) { print_err("cannot write summary.json"); return 1u8 }
+    if do_print { print_line(text) } else {
+        let msg: str = "写出 "
+        msg.push(dir)
+        msg.push("/summary.json")
+        print_line(msg)
+    }
+    for li in 0u64..failed.len() {
+        let msg: str = "门禁未过: "
+        msg.push(failed[li].clone())
+        print_line(msg)
+    }
+    if gate && failed.len() > 0u64 { 1u8 } else { 0u8 }
+}
+
+pub fn cmd_diff(base: str, candidate: str, samples: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let base_paths: Vec<str> = selection_paths(base)
+    let cand_paths: Vec<str> = selection_paths(candidate)
+    let base_stage: str = stage_of(base)
+    let cand_stage: str = stage_of(candidate)
+    if base_stage != "engine" && base_stage != "8m" && base_stage != "settled" { print_err("未知阶段: ${base_stage}"); return 1u8 }
+    if cand_stage != "engine" && cand_stage != "8m" && cand_stage != "settled" { print_err("未知阶段: ${cand_stage}"); return 1u8 }
+    let base_data: ItemsData = match read_items(base_paths) { .Ok(v) => v, .Err(e) => { print_err(e); return 1u8 } }
+    let cand_data: ItemsData = match read_items(cand_paths) { .Ok(v) => v, .Err(e) => { print_err(e); return 1u8 } }
+    let pairs: Vec<(u64, u64)> = match paired_indices(base_data.rows, cand_data.rows) { .Ok(v) => v, .Err(e) => { print_err(e); return 1u8 } }
+    let all: ScopeResult = paired_scope(base_data.rows, cand_data.rows, pairs, base_stage, cand_stage, samples)
+    let by_cat: Vec<(str, ScopeResult)> = paired_by_category(base_data.rows, cand_data.rows, pairs, base_stage, cand_stage, samples)
+    let root = std.json.object()
+    root.push("common", std.json.Value.from_u64(pairs.len()))
+    root.push("all", scope_json(all, true))
+    let cats = std.json.object()
+    for ci in 0u64..by_cat.len() {
+        let (cat, scope) = by_cat[ci].clone()
+        cats.push(cat, scope_json(scope, true))
+    }
+    root.push("categories", std.json.ObjectBuilder.finish(move cats))
+    print_line(std.json.encode(std.json.ObjectBuilder.finish(move root)))
+    0u8
+}
+
+priv fn help_text() -> str {
+    "usage: bench-shared <command> [options]\n\ncommands: build, build-v2, export, summarize, diff, import-qingjian, import-windinput, import-msime\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let args: Vec<str> = std.os.args()
+    if args.len() == 0u64 { print_out(help_text()); return 2u8 }
+    let command: str = args[0].clone()
+    if command == "-h" || command == "--help" || command == "help" { print_out(help_text()); return 0u8 }
+    let rest: Vec<str> = Vec.new()
+    for ai in 1u64..args.len() { rest.push(args[ai].clone()) }
+    if command == "build" { return cmd_build() }
+    if command == "build-v2" {
+        let source: str = ""
+        let i: u64 = 0u64
+        while i < rest.len() {
+            let a: str = rest[i].clone()
+            if a == "--source" && i + 1u64 < rest.len() { source = rest[i + 1u64].clone(); i += 2u64; continue }
+            print_err("error: unknown option ${a}")
+            return 2u8
+        }
+        if source.len() == 0u64 { print_err("error: --source is required"); return 2u8 }
+        return cmd_build_v2(source)
+    }
+    if command == "export" {
+        let engine: str = ""
+        let category: Option<str> = .None
+        let corpus: str = CORPUS.clone()
+        let strip: bool = false
+        let out: str = ""
+        let i: u64 = 0u64
+        while i < rest.len() {
+            let a: str = rest[i].clone()
+            if a == "--engine" && i + 1u64 < rest.len() { engine = rest[i + 1u64].clone(); i += 2u64; continue }
+            if a == "--category" && i + 1u64 < rest.len() { category = .Some(rest[i + 1u64].clone()); i += 2u64; continue }
+            if a == "--corpus" && i + 1u64 < rest.len() { corpus = rest[i + 1u64].clone(); i += 2u64; continue }
+            if a == "--strip-context" { strip = true; i += 1u64; continue }
+            if a == "--out" && i + 1u64 < rest.len() { out = rest[i + 1u64].clone(); i += 2u64; continue }
+            print_err("error: unknown option ${a}")
+            return 2u8
+        }
+        if engine.len() == 0u64 || out.len() == 0u64 { print_err("error: --engine and --out are required"); return 2u8 }
+        return cmd_export(engine, category, corpus, strip, out)
+    }
+    if command == "summarize" {
+        if rest.len() == 0u64 { print_err("error: summarize needs DIR"); return 2u8 }
+        let dir: str = rest[0].clone()
+        let base: Option<str> = .None
+        let shards: Option<u64> = .None
+        let required: Vec<str> = Vec.new()
+        let gate: bool = false
+        let do_print: bool = false
+        let i: u64 = 1u64
+        while i < rest.len() {
+            let a: str = rest[i].clone()
+            if a == "--base" && i + 1u64 < rest.len() { base = .Some(rest[i + 1u64].clone()); i += 2u64; continue }
+            if a == "--shards" && i + 1u64 < rest.len() { shards = .Some(parse_i64_or(rest[i + 1u64].clone(), 0i64).to_u64()); i += 2u64; continue }
+            if a == "--require-corpus" && i + 1u64 < rest.len() { required.push(rest[i + 1u64].clone()); i += 2u64; continue }
+            if a == "--gate" { gate = true; i += 1u64; continue }
+            if a == "--print" { do_print = true; i += 1u64; continue }
+            print_err("error: unknown option ${a}")
+            return 2u8
+        }
+        return cmd_summarize(dir, base, shards, required, gate, do_print)
+    }
+    if command == "diff" {
+        let base: str = ""
+        let cand: str = ""
+        let samples: u64 = 0u64
+        let i: u64 = 0u64
+        let pos: u64 = 0u64
+        while i < rest.len() {
+            let a: str = rest[i].clone()
+            if a == "--samples" && i + 1u64 < rest.len() { samples = parse_i64_or(rest[i + 1u64].clone(), 0i64).to_u64(); i += 2u64; continue }
+            if a.starts_with("-") { print_err("error: unknown option ${a}"); return 2u8 }
+            if pos == 0u64 { base = a } else if pos == 1u64 { cand = a } else { print_err("error: too many positional arguments"); return 2u8 }
+            pos += 1u64
+            i += 1u64
+        }
+        if base.len() == 0u64 || cand.len() == 0u64 { print_err("error: diff needs BASE CANDIDATE"); return 2u8 }
+        return cmd_diff(base, cand, samples)
+    }
+    if command == "import-qingjian" || command == "import-windinput" || command == "import-msime" {
+        let input: str = ""
+        let out: str = ""
+        let engine_version: str = if command == "import-qingjian" { "qingjian" } else if command == "import-windinput" { "windinput" } else { "msime" }
+        let config: str = "基线"
+        let i: u64 = 0u64
+        while i < rest.len() {
+            let a: str = rest[i].clone()
+            if command == "import-qingjian" && a == "--details" && i + 1u64 < rest.len() { input = rest[i + 1u64].clone(); i += 2u64; continue }
+            if command == "import-windinput" && a == "--stdout" && i + 1u64 < rest.len() { input = rest[i + 1u64].clone(); i += 2u64; continue }
+            if command == "import-msime" && a == "--dump" && i + 1u64 < rest.len() { input = rest[i + 1u64].clone(); i += 2u64; continue }
+            if a == "--out" && i + 1u64 < rest.len() { out = rest[i + 1u64].clone(); i += 2u64; continue }
+            if a == "--engine-version" && i + 1u64 < rest.len() { engine_version = rest[i + 1u64].clone(); i += 2u64; continue }
+            if command == "import-windinput" && a == "--config" && i + 1u64 < rest.len() { config = rest[i + 1u64].clone(); i += 2u64; continue }
+            print_err("error: unknown option ${a}")
+            return 2u8
+        }
+        if input.len() == 0u64 || out.len() == 0u64 { print_err("error: input and --out are required"); return 2u8 }
+        if command == "import-qingjian" { return cmd_import_qingjian(input, out, engine_version) }
+        if command == "import-windinput" { return cmd_import_windinput(WindArgs { input: input, out: out, engine_version: engine_version, config_substr: config }) }
+        return cmd_import_msime(input, out, engine_version)
+    }
+    print_err("error: unknown command ${command}")
+    2u8
+}
+
+test "msime category strips only numeric suffix and rejects opaque ids" {
+    assert msime_category("clause-full-writing-42") == "clause-full-writing"
+    assert msime_category("word-initials-dialog-0") == "word-initials-dialog"
+    assert msime_category("w-00001") == "w"
+    assert msime_category("b42a9b67") == "unknown"
+    assert msime_category("b42a9b67-extra") == "unknown"
+    assert msime_category("") == "unknown"
+    assert msime_category("-3") == "unknown"
+    assert msime_category("daily-3") == "daily"
+}
+
+test "normalize maps variants consistently" {
+    assert normalize("其它") == "其他"
+    assert normalize("她地得") == "他的的"
+    assert normalize("它") == "他"
+}
+
+test "wilson and mcnemar are sane" {
+    let ci: (f64, f64) = wilson_interval(0u64, 0u64)
+    assert ci.0 == 0.0 && ci.1 == 0.0
+    let ci2: (f64, f64) = wilson_interval(90u64, 100u64)
+    assert ci2.0 > 80.0 && ci2.1 < 96.0
+    assert mcnemar_exact(0u64, 0u64) == 1.0
+    let p: f64 = mcnemar_exact(8u64, 1u64)
+    assert p > 0.03 && p < 0.05
+}
+
+test "import-msime handles hyphenated ids and normalization" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    std.sys.write_text("dump.jsonl", "{\"id\":\"clause-full-writing-7\",\"input\":\"qita\",\"gold\":\"其他\",\"candidates\":[{\"text\":\"其它\"},{\"text\":\"其他\"}]}\n{\"id\":\"b42a9b67\",\"input\":\"ni\",\"gold\":\"你\",\"candidates\":[\"他\",\"你\"]}\n{\"id\":\"word-full-writing-0\",\"input\":\"ta\",\"gold\":\"他\",\"candidates\":[]}\n")?
+    let code: u8 = cmd_import_msime("dump.jsonl", "result.tsv", "msime")
+    assert code == 0u8
+    let res: ResultSet = match read_result("result.tsv") {
+        .Ok(v) => v,
+        .Err(_e) => { assert false; ResultSet { meta: Map.new(), kind: "", header: Vec.new(), rows: Vec.new() } },
+    }
+    assert res.kind == "items"
+    assert field(res.rows[0].clone(), "category") == "clause-full-writing"
+    assert field(res.rows[0].clone(), "input") == "qita"
+    assert field(res.rows[0].clone(), "expected") == "其他"
+    assert field(res.rows[0].clone(), "rank") == "0"
+    assert field(res.rows[0].clone(), "top1") == "其它"
+    assert field(res.rows[1].clone(), "category") == "unknown"
+    assert field(res.rows[1].clone(), "rank") == "1"
+    assert field(res.rows[2].clone(), "rank") == "-1"
+    assert field(res.rows[2].clone(), "top1") == ""
+    }
+}
