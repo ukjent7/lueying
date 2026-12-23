@@ -28,6 +28,11 @@ impl V1Policy {
     // Statistical full spelling, in native LYM score units. These are
     // selection thresholds, not estimates of semantic acceptability.
     pub const COMPOSED_MARGIN: i64 = 1024;
+    // A single missing span or weak transition needs a larger combined
+    // lead over both the runner and the best independent split.
+    pub const COMPOSED_WEAK_MARGIN: i64 = 1792;
+    pub const COMPOSED_JOIN_STEP: i32 = 256;
+    pub const COMPOSED_CONTEXT_CAP: i32 = 1024;
     pub const COMPOSED_FIRST_MARGIN: i64 = 2560;
     pub const COMPOSED_MIN_TRANSITION: i32 = -3840;
     pub const COMPOSED_MIN_MEAN: i32 = -2560;

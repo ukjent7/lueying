@@ -305,39 +305,112 @@ pub(super) fn restrict_margin(q: &Query, actions: &mut [Action], calibration: &C
     }
 }
 
-/// Each internal boundary must be spanned by a stored 3–5 gram. A hit
-/// ending later can cover earlier boundaries, independent of segmentation.
-/// Score the fragment in isolation: the authorized left context already
-/// participates in the search margin, but cannot certify a weak join.
-fn supported(steps: impl Iterator<Item = (i32, usize)>) -> bool {
-    let mut gaps = 0u128;
-    let mut total = 0;
-    let mut len = 0;
-    for (score, matched) in steps {
-        // An ordinary edge consumes at least one key per Han scalar.
-        if len >= 80 || (len > 0 && score < V1Policy::COMPOSED_MIN_TRANSITION) {
-            return false;
+/// Changing the starting history affects at most four scores in a 5-gram LM.
+fn score_delta(
+    mut history: u64,
+    steps: &[(u16, i32)],
+    score: &impl Fn(u64, u16) -> (i32, usize),
+) -> i32 {
+    let mut delta = 0;
+    for &(t, original) in steps.iter().take(4) {
+        delta += score(history, t).0 - original;
+        history = (history << 16) | u64::from(t);
+    }
+    delta
+}
+
+/// Compare the continuous reading with restarting at every possible cut.
+/// This includes dictionary boundaries without depending on which equivalent
+/// segmentation won. A strong word on either side cancels in the difference.
+fn weakest_join(
+    steps: &[(u16, i32)],
+    gaps: u128,
+    score: &impl Fn(u64, u16) -> (i32, usize),
+) -> i32 {
+    let mut weakest = i32::MAX;
+    for cut in 1..steps.len() {
+        let gain = -score_delta(0, &steps[cut..], score);
+        if gain <= 0 {
+            return -1;
         }
+        // Two self-contained fragments need stronger evidence than a
+        // single character attached at the edge. A spanning 3–5 gram
+        // earns one step of credit. Bit zero is the rightmost boundary.
+        let right = steps.len() - cut;
+        let depth = cut.min(right).min(4) as i32;
+        let covered = gaps & (1 << (right - 1)) == 0;
+        let floor = (depth - i32::from(covered)) * V1Policy::COMPOSED_JOIN_STEP;
+        weakest = weakest.min(gain - floor);
+        if weakest < 0 {
+            break;
+        }
+    }
+    weakest
+}
+
+fn composition_reason(
+    q: &Query,
+    text: &str,
+    margin: i64,
+    score: impl Fn(u64, u16) -> (i32, usize),
+) -> Reason {
+    // One key per Han scalar at minimum. Only score the complete winner.
+    let mut steps = [(0, 0); 80];
+    let mut len = 0;
+    let mut history = 0;
+    let mut total = 0;
+    let mut gaps = 0u128;
+    let mut weak = 0;
+    for t in text.chars().map(token) {
+        if len == steps.len() || t == 3 {
+            return Reason::OutOfDomain;
+        }
+        let (value, matched) = score(history, t);
         if len > 0 {
+            weak += u32::from(value < V1Policy::COMPOSED_MIN_TRANSITION);
+            // A later 3–5 gram can still cover an earlier boundary.
             gaps = (gaps << 1) | 1;
             if matched >= 2 {
                 gaps &= !((1u128 << matched) - 1);
             }
         }
-        total += score;
+        steps[len] = (t, value);
         len += 1;
-    }
-    len >= 3 && gaps == 0 && total >= V1Policy::COMPOSED_MIN_MEAN * len
-}
-
-fn supported_text(lm: &Language<'_>, text: &str) -> bool {
-    let mut history = 0;
-    supported(text.chars().map(|c| {
-        let t = token(c);
-        let (score, matched) = lm.score_with_match(history, t);
+        total += value;
         history = (history << 16) | u64::from(t);
-        (StatBrain::scalar_score(t, score), matched)
-    }))
+    }
+    weak += gaps.count_ones();
+    if len < 3 || weak > 1 {
+        return Reason::OutOfDomain;
+    }
+    let steps = &steps[..len];
+    // Authorized context already affects competition. It may help a
+    // fragment reach the display mean, never repair a join or grant first.
+    let floor = V1Policy::COMPOSED_MIN_MEAN * len as i32;
+    let mut adjustment = 0;
+    if q.grant.context && !q.context.left.is_empty() {
+        let left = lueying_dict::v1::language_history(q.context.left, |_, _| {});
+        if left != u64::from(lueying_dict::v1::BOS) {
+            adjustment = score_delta(left, steps, &score);
+        }
+    }
+    let cap = V1Policy::COMPOSED_CONTEXT_CAP;
+    if total + adjustment.clamp(-cap, cap) < floor {
+        return Reason::OutOfDomain;
+    }
+
+    let join = weakest_join(steps, gaps, &score);
+    if join < 0 || (weak != 0 && margin < V1Policy::COMPOSED_WEAK_MARGIN - i64::from(join)) {
+        Reason::OutOfDomain
+    } else if weak == 0
+        && total >= floor
+        && margin >= V1Policy::COMPOSED_FIRST_MARGIN
+        && join >= V1Policy::COMPOSED_JOIN_STEP
+    {
+        Reason::HeuristicFirst
+    } else {
+        Reason::Heuristic
+    }
 }
 
 pub(super) fn admit_compositions(q: &Query, actions: &mut [Action], lm: Option<&Language<'_>>) {
@@ -363,13 +436,7 @@ pub(super) fn admit_compositions(q: &Query, actions: &mut [Action], lm: Option<&
             return;
         }
         // A fitted margin cell alone must not bypass the text check.
-        if !supported_text(lm, &winner.display) {
-            Reason::OutOfDomain
-        } else if margin >= V1Policy::COMPOSED_FIRST_MARGIN {
-            Reason::HeuristicFirst
-        } else {
-            Reason::Heuristic
-        }
+        composition_reason(q, &winner.display, margin, |h, t| lm.score_with_match(h, t))
     } else if margin >= V1Policy::LEGACY_COMPOSED_MARGIN {
         Reason::HeuristicFirst
     } else {
@@ -390,23 +457,122 @@ pub(super) fn admit_compositions(q: &Query, actions: &mut [Action], lm: Option<&
 mod tests {
     use super::*;
 
+    // The third scalar gets most of its support from the first two.
+    fn coherent(h: u64, _: u16) -> (i32, usize) {
+        match h {
+            0 => (-4000, 0),
+            1..=65535 => (-2000, 1),
+            _ => (-1000, 2),
+        }
+    }
+
     #[test]
-    fn supported_requires_connected_ngrams_and_local_strength() {
-        let start = (-4000, 0);
-        let pair = (-2000, 1);
-        let triple = (-1000, 2);
-        let check = |steps: &[(i32, usize)]| supported(steps.iter().copied());
-        assert!(check(&[start, pair, triple, pair, triple]));
-        // Two familiar triples with nothing spanning their join.
-        assert!(!check(&[start, pair, triple, pair, pair, triple]));
-        assert!(!check(&[start, pair, triple, pair]));
-        // A longer hit can bridge the gap, but not rescue a locally bad step.
-        assert!(check(&[start, pair, triple, pair, pair, (-1000, 3)]));
+    fn joins_use_the_whole_conditional_window_and_both_sides() {
+        let steps = [(1, -4000), (2, -2000), (3, -1000), (4, -1000)];
+        // Cut after 1: 2000 + 1000. After 2: 3000 + 1000 less one
+        // join step. After 3: 3000. All subsequent scores cancel.
+        assert_eq!(weakest_join(&steps, 0, &coherent), 3000);
+        // The middle cut gains only from the *second* scalar on the
+        // right. A high score for the isolated pair cancels that gain.
+        let restart = |h, t| match (h, t) {
+            (0, 3) => (-1000, 0),
+            (3, 4) => (-1256, 1),
+            _ => coherent(h, t),
+        };
+        assert_eq!(weakest_join(&steps, 0, &restart), 0);
+        assert!(weakest_join(&steps, 0b010, &restart) < 0);
+        assert_eq!(weakest_join(&steps, 0b001, &restart), 0);
+        assert!(
+            weakest_join(&steps, 0, &|h, t| match (h, t) {
+                (3, 4) => (-1255, 1),
+                _ => restart(h, t),
+            }) < 0
+        );
+    }
+
+    #[test]
+    fn high_margin_cannot_certify_independent_triples() {
+        let assets = stage3::assets();
+        let q = stage3::query("abcdef", &assets);
+        // Even a stored trigram can have no predictive advantage.
+        let split = |h, t| match t {
+            t if t == token('丁') => (-3000, coherent(h, t).1),
+            t if t == token('戊') && h != 0 => (-1000, coherent(h, t).1),
+            _ => coherent(h, t),
+        };
+        assert_eq!(
+            composition_reason(&q, "甲乙丙丁戊己", i64::MAX, split),
+            Reason::OutOfDomain
+        );
+    }
+
+    #[test]
+    fn one_supported_exception_is_later_only() {
+        let assets = stage3::assets();
+        let q = stage3::query("abcde", &assets);
+        let check = |value, matched| {
+            composition_reason(&q, "甲乙丙丁戊", 4096, |h, t| {
+                if t == '乙' as u16 && h != 0 {
+                    (value, 1)
+                } else if t == '丙' as u16 && h > 65535 {
+                    (-1000, matched)
+                } else {
+                    coherent(h, t)
+                }
+            })
+        };
         let floor = V1Policy::COMPOSED_MIN_TRANSITION;
-        assert!(check(&[start, pair, triple, (floor, 2), triple]));
-        assert!(!check(&[start, pair, triple, (floor - 1, 2), triple]));
-        let mean = V1Policy::COMPOSED_MIN_MEAN;
-        assert!(check(&[(mean, 0), (mean, 1), (mean, 2)]));
-        assert!(!check(&[(mean - 1, 0), (mean, 1), (mean, 2)]));
+        assert_eq!(check(floor, 2), Reason::HeuristicFirst);
+        assert_eq!(check(floor - 1, 2), Reason::Heuristic);
+        assert_eq!(check(-2000, 1), Reason::Heuristic);
+        assert_eq!(check(floor - 1, 1), Reason::OutOfDomain);
+    }
+
+    #[test]
+    fn weak_join_needs_extra_competition_and_cannot_take_space() {
+        let assets = stage3::assets();
+        let q = stage3::query("abcd", &assets);
+        // Only the final boundary is uncovered. Its gain of 512 leaves
+        // 256 after paying for the missing higher-order hit.
+        let check = |margin| {
+            composition_reason(&q, "甲乙丙丁", margin, |h, t| {
+                if t == token('丁') && h != 0 {
+                    (-3488, 1)
+                } else if t == token('甲') {
+                    (-3500, 0)
+                } else {
+                    coherent(h, t)
+                }
+            })
+        };
+        let threshold = V1Policy::COMPOSED_WEAK_MARGIN - 256;
+        assert_eq!(check(threshold - 1), Reason::OutOfDomain);
+        assert_eq!(check(threshold), Reason::Heuristic);
+        assert_eq!(check(i64::MAX), Reason::Heuristic);
+    }
+
+    #[test]
+    fn context_is_bounded_permissioned_and_cannot_promote_to_first() {
+        let assets = stage3::assets();
+        let mut q = stage3::query("abc", &assets);
+        q.context.left = "左";
+        let check = |q: &Query, deficit| {
+            composition_reason(q, "甲乙丙", 4096, |h, t| {
+                if t == '甲' as u16 && h == 0 {
+                    (3 * V1Policy::COMPOSED_MIN_MEAN + 3000 - deficit, 0)
+                } else {
+                    coherent(h, t)
+                }
+            })
+        };
+        let cap = V1Policy::COMPOSED_CONTEXT_CAP;
+        assert_eq!(check(&q, 0), Reason::HeuristicFirst);
+        assert_eq!(check(&q, cap), Reason::Heuristic);
+        assert_eq!(check(&q, cap + 1), Reason::OutOfDomain);
+        q.grant.context = false;
+        assert_eq!(check(&q, 1), Reason::OutOfDomain);
+        q.grant.context = true;
+        q.context.left = "左。";
+        assert_eq!(check(&q, 1), Reason::OutOfDomain);
     }
 }
