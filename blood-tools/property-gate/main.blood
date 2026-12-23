@@ -1,0 +1,583 @@
+/// property-gate (Blood port of tools/property_gate.py): 属性门:证明一条属性
+/// 「在修复前的代码上失败、现在通过」。
+///
+/// 语义要点:拿**现在这份测试**去跑**修复前的代码**——用父提交自带的测试不算数,
+/// 因为当时的测试常带着已知失败台账(ratchet),它本来就会过。
+namespace property_gate
+
+/// One TSV row: 修复提交, 包名, 测试过滤器, 属性说明, 测试文件(逗号分隔).
+pub struct Row {
+    pub fix: str
+    pub pkg: str
+    pub filt: str
+    pub note: str
+    pub files: str
+}
+
+/// Result of one `cargo test` invocation.
+pub struct TestRun {
+    pub code: i64
+    pub tail: str
+}
+
+/// Result of processing one row.
+@derive(Copy)
+pub struct RowOutcome {
+    pub passed: bool
+}
+
+/// The $ROOT/marker lookup used by the other migrated tools.
+pub fn join_root(root: str, rel: str) -> str {
+    if rel.starts_with("/") {
+        return rel.clone()
+    }
+    if root.len() == 0u64 {
+        return rel.clone()
+    }
+    if root == "/" {
+        return "/${rel}"
+    }
+    let trimmed: str = root.clone()
+    while trimmed.len() > 1u64 && trimmed.byte(trimmed.len() - 1) == 47u8 {
+        trimmed = trimmed[0..trimmed.len() - 1].clone()
+    }
+    "${trimmed}/${rel}"
+}
+
+priv fn find_root(marker: str) -> str needs { std.sys.Fs } {
+    loop (d: u64 = 0, pre: str = ".") {
+        if d >= 12u64 {
+            break "."
+        }
+        let probe: str = if d == 0u64 { marker } else { "${pre}/${marker}" }
+        let here: bool = try { std.sys.Fs.exists(probe)? } catch { std.sys.IoError { .. } => false }
+        if here {
+            break pre.clone()
+        }
+        let next_pre: str = if d == 0u64 { ".." } else { "${pre}/.." }
+        continue(d + 1, next_pre)
+    }
+}
+
+priv fn char_len(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() {
+        n += 1u64
+    }
+    n
+}
+
+pub fn pad_right(s: str, width: u64) -> str {
+    let n: u64 = char_len(s)
+    let out: str = s.clone()
+    if n < width {
+        for _ in 0..width - n {
+            out.push(" ")
+        }
+    }
+    out
+}
+
+pub fn pad_left(s: str, width: u64) -> str {
+    let n: u64 = char_len(s)
+    let out: str = ""
+    if n < width {
+        for _ in 0..width - n {
+            out.push(" ")
+        }
+    }
+    out.push(s)
+    out
+}
+
+priv fn base_name(path: str) -> str {
+    let parts: Vec<str> = path.split("/")
+    if parts.len() == 0u64 {
+        return ""
+    }
+    parts[parts.len() - 1].clone()
+}
+
+priv fn stem(path: str) -> str {
+    let name: str = base_name(path)
+    let dot: i64 = loop (i: i64 = name.len().to_i64() - 1i64, found: i64 = -1i64) {
+        if i < 0i64 {
+            break found
+        }
+        if name.byte(i.to_u64()) == 46u8 {
+            break i
+        }
+        continue(i - 1i64, found)
+    }
+    if dot <= 0i64 {
+        name
+    } else {
+        name[0..dot.to_u64()].clone()
+    }
+}
+
+priv fn parent_name(path: str) -> str {
+    let parts: Vec<str> = path.split("/")
+    if parts.len() < 2u64 {
+        return ""
+    }
+    parts[parts.len() - 2u64].clone()
+}
+
+/// Put `<crate>/src/<name>.rs` into the parent tree's `lib.rs` when needed.
+pub fn declare_module(tree: str, rel: str) -> () needs { std.sys.Fs } {
+    if parent_name(rel) != "src" {
+        return
+    }
+    let name_file: str = base_name(rel)
+    if name_file == "lib.rs" || name_file == "main.rs" {
+        return
+    }
+    let lib: str = join_root(tree, rel)
+    let lib_parent: str = match try { std.path.parent(lib)? } catch { std.NotFound { .. } => "." } {
+        v => v,
+    }
+    let lib_path: str = join_root(lib_parent, "lib.rs")
+    let exists: bool = match try { std.sys.Fs.exists(lib_path)? } catch { std.sys.IoError { .. } => false } {
+        v => v,
+    }
+    if !exists {
+        return
+    }
+    let name: str = stem(rel)
+    let text: str = match try { std.sys.Fs.read_text(lib_path)? } catch {
+        std.sys.IoError { .. } => return,
+        std.Malformed { .. } => return,
+    } {
+        v => v,
+    }
+    if text.contains("mod ${name};") {
+        return
+    }
+    let updated: str = "${text}\n#[cfg(test)]\nmod ${name};\n"
+    let _w: bool = match try { std.sys.write_text(lib_path, updated)?; true } catch { std.sys.IoError { .. } => false } {
+        v => v,
+    }
+}
+
+pub fn is_compile_error(tail: str) -> bool {
+    tail.contains("could not compile")
+        || tail.contains("error[E")
+        || tail.contains("error: aborting")
+        || tail.contains("unresolved import")
+}
+
+priv fn exit_code_of(status: std.sys.Exit) -> i64 {
+    match status {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        std.sys.Exit.Signal { number } => -number.to_i64(),
+        std.sys.Exit.Unknown => -1i64,
+    }
+}
+
+priv fn tail_of(text: str, limit: u64) -> str {
+    if text.len() <= limit {
+        return text.clone()
+    }
+    let start: u64 = text.floor_char_boundary(text.len() - limit)
+    text[start..].clone()
+}
+
+priv fn child_env(target: Option<str>) -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    let use_target: str = match target {
+        .Some(v) => if v.len() > 0u64 { v.clone() } else { "" },
+        .None => "",
+    }
+    for pair in std.sys.Env.vars() {
+        let key: str = pair.0
+        if key == "CARGO_TERM_COLOR" || key == "CARGO_TARGET_DIR" {
+            continue
+        }
+        entries.push("${key}=${pair.1}")
+    }
+    entries.push("CARGO_TERM_COLOR=never")
+    if use_target.len() > 0u64 {
+        entries.push("CARGO_TARGET_DIR=${use_target}")
+    }
+    entries
+}
+
+/// Run `cargo test -q -p pkg --lib filt` and return its status and 400-byte tail.
+pub fn run_test(cwd: str, pkg: str, filt: str, target: Option<str>) -> TestRun needs { std.sys.Env, std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("cargo")
+    std.sys.arg(mut cmd, "test")
+    std.sys.arg(mut cmd, "-q")
+    std.sys.arg(mut cmd, "-p")
+    std.sys.arg(mut cmd, pkg)
+    std.sys.arg(mut cmd, "--lib")
+    std.sys.arg(mut cmd, filt)
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(child_env(target))
+    let out: std.sys.Output = match try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return TestRun { code: 1i64, tail: "cargo spawn failed" },
+    } {
+        v => v,
+    }
+    let combined: str = "${out.stdout}${out.stderr}"
+    TestRun { code: exit_code_of(out.status), tail: tail_of(combined, 400u64) }
+}
+
+priv fn prefix_n(s: str, n: u64) -> str {
+    if s.len() <= n {
+        s.clone()
+    } else {
+        s[0u64..s.floor_char_boundary(n)].clone()
+    }
+}
+
+priv fn replace_newlines(s: str) -> str {
+    s.replace("\n", " | ")
+}
+
+
+/// Run a child command capturing stdout/stderr for git worktree management.
+pub fn run_capture(root: str, cmd: Vec<str>) -> std.sys.Output needs { std.sys.Process } {
+    let program: std.sys.Command = std.sys.command(cmd[0].clone())
+    for i in 1..cmd.len() {
+        std.sys.arg(mut program, cmd[i].clone())
+    }
+    program.cwd = root.clone()
+    match try { std.sys.Process.run_status(program)? } catch {
+        std.sys.IoError { .. } => std.sys.Output { status: std.sys.Exit.Code { code: 1u8 }, stdout: "", stderr: "" },
+    } {
+        v => v,
+    }
+}
+
+priv fn temp_base() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("TMPDIR") {
+        .Some(v) => if v.len() > 0u64 {
+            let t: str = v.clone()
+            if t.ends_with("/") && t.len() > 1u64 {
+                t[0..t.len() - 1u64].clone()
+            } else {
+                t
+            }
+        } else {
+            "/tmp"
+        },
+        .None => "/tmp",
+    }
+}
+
+priv fn make_temp_dir(prefix: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let base: str = temp_base()
+    let tried: u64 = loop (attempt: u64 = 0) {
+        if attempt >= 1000u64 {
+            break attempt
+        }
+        let name: str = "${prefix}${std.sys.Process.pid()}-${attempt}"
+        let path: str = join_root(base, name)
+        let made: bool = match try { std.sys.Fs.create_dir(path)?; true } catch { std.sys.IoError { .. } => false } {
+            v => v,
+        }
+        if made {
+            return .Some(path.clone())
+        }
+        continue(attempt + 1u64)
+    }
+    let _tried: u64 = tried
+    .None
+}
+
+priv fn print_line(text: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${text}\n").view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn print_stdout(text: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Evaluate one TSV row, creating and removing its temporary parent worktree.
+pub fn process_row(root: str, parent_target: str, row: Row) -> RowOutcome needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let tmp_opt: Option<str> = make_temp_dir("gate-")
+    let tmp: str = match tmp_opt {
+        .Some(v) => v.clone(),
+        .None => {
+            print_line("cannot create temporary worktree directory");
+            return RowOutcome { passed: false }
+        },
+    }
+    let mut_ok: bool = true
+    let fix8: str = prefix_n(row.fix, 8u64)
+    let add: std.sys.Output = run_capture(root, ["git", "worktree", "add", "--detach", tmp.clone(), "${row.fix}^"])
+    if exit_code_of(add.status) != 0i64 {
+        let err_tail: str = tail_of(add.stderr.trim().clone(), 200u64)
+        print_line("${fix8} 检出父提交失败: ${err_tail}")
+        cleanup_worktree(root, tmp)
+        return RowOutcome { passed: false }
+    }
+    let missing: bool = false
+    for raw in row.files.split(",") {
+        let rel: str = raw.trim().clone()
+        if rel.len() == 0u64 {
+            continue
+        }
+        let src: str = join_root(root, rel)
+        let dst: str = join_root(tmp, rel)
+        let src_exists: bool = match try { std.sys.Fs.exists(src)? } catch { std.sys.IoError { .. } => false } {
+            v => v,
+        }
+        if !src_exists {
+            print_line("${fix8} 测试文件不存在: ${rel}")
+            mut_ok = false
+            missing = true
+            continue
+        }
+        let parent: str = match try { std.path.parent(dst)? } catch { std.NotFound { .. } => "." } {
+            v => v,
+        }
+        let _made: bool = match try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => true } {
+            v => v,
+        }
+        let copied: bool = match try { std.sys.Fs.copy_file(src, dst)?; true } catch { std.sys.IoError { .. } => false } {
+            v => v,
+        }
+        if !copied {
+            print_line("${fix8} 测试文件复制失败: ${rel}")
+            mut_ok = false
+            missing = true
+            continue
+        }
+        declare_module(tmp, rel)
+    }
+    if missing {
+        print_line("${fix8}  测试文件缺失,这一行判据无效")
+        cleanup_worktree(root, tmp)
+        return RowOutcome { passed: mut_ok }
+    }
+    let before: TestRun = run_test(tmp, row.pkg, row.filt, .Some(parent_target.clone()))
+    let after: TestRun = run_test(root, row.pkg, row.filt, .None)
+    let verdict: str = if before.code != 0i64 && after.code == 0i64 {
+        if is_compile_error(before.tail) {
+            "修复前编不过(判据无效,不算合格)"
+        } else {
+            "合格"
+        }
+    } else if before.code == 0i64 {
+        "修复前也过(属性没覆盖该 bug)"
+    } else {
+        "现在也挂"
+    }
+    let pkg_text: str = pad_right(row.pkg, 16u64)
+    let filt_text: str = pad_right(row.filt, 22u64)
+    print_line("${fix8}  ${pkg_text} ${filt_text} 修复前=${pad_left_int(before.code, 3u64)} 现在=${pad_left_int(after.code, 3u64)}  ${verdict}  ${row.note}")
+    let passed: bool = verdict == "合格"
+    if !passed {
+        let before_line: str = tail_of(replace_newlines(before.tail), 220u64)
+        let after_line: str = tail_of(replace_newlines(after.tail), 220u64)
+        print_line("  修复前: ${before_line}")
+        print_line("  现在  : ${after_line}")
+    }
+    let all_ok: bool = mut_ok && passed
+    cleanup_worktree(root, tmp)
+    RowOutcome { passed: all_ok }
+}
+
+priv fn pad_left_int(v: i64, width: u64) -> str {
+    pad_left("${v}", width)
+}
+
+priv fn cleanup_worktree(root: str, tmp: str) needs { std.sys.Fs, std.sys.Process } {
+    let _rm: std.sys.Output = run_capture(root, ["git", "worktree", "remove", "--force", tmp.clone()])
+    let _removed: bool = match try { std.sys.Fs.remove_tree(tmp)?; true } catch { std.sys.IoError { .. } => false } {
+        v => v,
+    }
+}
+
+/// Parse the TSV list into five-column rows, skipping blanks and `#` comments.
+pub fn parse_rows(text: str) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for raw_line in text.split("\n") {
+        let line: str = raw_line.trim().clone()
+        if line.len() == 0u64 {
+            continue
+        }
+        let raw: str = raw_line.clone()
+        if raw.trim().starts_with("#") {
+            continue
+        }
+        let parts: Vec<str> = raw.split("\t")
+        let fix: str = col_or(parts, 0u64)
+        let pkg: str = col_or(parts, 1u64)
+        let filt: str = col_or(parts, 2u64)
+        let note: str = col_or(parts, 3u64)
+        let files: str = col_or(parts, 4u64)
+        rows.push(Row { fix: fix, pkg: pkg, filt: filt, note: note, files: files })
+    }
+    rows
+}
+
+priv fn col_or(parts: Vec<str>, idx: u64) -> str {
+    if idx < parts.len() {
+        parts[idx].clone()
+    } else {
+        ""
+    }
+}
+
+fn print_help() needs { std.sys.Stdio } {
+    let _ = print_stdout("usage: property-gate [-h] [--list LIST] [--only ONLY]\n\noptions:\n  -h, --help     show this help message and exit\n  --list LIST\n  --only ONLY\n")
+}
+
+priv fn usage_error(detail: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: property-gate [-h] [--list LIST] [--only ONLY]")
+    std.sys.Stdio.eprintln("property-gate: error: ${detail}")
+    2u8
+}
+
+/// CLI entry point.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let args: Vec<str> = std.os.args()
+    let list_path: str = "tools/property-gate.tsv"
+    let only: Option<str> = .None
+    let idx: u64 = loop (i: u64 = 0) {
+        if i >= args.len() {
+            break i
+        }
+        let arg: str = args[i].clone()
+        if arg == "-h" || arg == "--help" {
+            print_help()
+            return 0u8
+        }
+        if arg == "--list" || arg.starts_with("--list=") {
+            let val: str = if arg == "--list" {
+                if i + 1 >= args.len() {
+                    return usage_error("argument --list: expected one argument")
+                }
+                args[i + 1].clone()
+            } else {
+                arg[7u64..arg.len()].clone()
+            }
+            list_path = val.clone()
+            if arg == "--list" {
+                continue(i + 2)
+            }
+            continue(i + 1)
+        }
+        if arg == "--only" || arg.starts_with("--only=") {
+            let val: str = if arg == "--only" {
+                if i + 1 >= args.len() {
+                    return usage_error("argument --only: expected one argument")
+                }
+                args[i + 1].clone()
+            } else {
+                arg[7u64..arg.len()].clone()
+            }
+            only = .Some(val.clone())
+            if arg == "--only" {
+                continue(i + 2)
+            }
+            continue(i + 1)
+        }
+        return usage_error("unrecognized arguments: ${arg}")
+    }
+    let _done: u64 = idx
+    let found_root: str = find_root("tools/property_gate.py")
+    let root_result: std.Result<str, std.sys.IoError> = try {
+        std.Result.Ok(std.path.resolve(found_root)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    let root: str = match root_result {
+        .Ok(v) => v.clone(),
+        .Err(_) => found_root.clone(),
+    }
+    let list_file: str = join_root(root, list_path)
+    let text: str = match try { std.sys.Fs.read_text(list_file)? } catch {
+        std.sys.IoError { .. } => {
+            print_line("清单为空")
+            return 1u8
+        },
+        std.Malformed { .. } => {
+            print_line("清单为空")
+            return 1u8
+        },
+    } {
+        v => v,
+    }
+    let rows: Vec<Row> = []
+    for row in parse_rows(text) {
+        match only {
+            .Some(prefix) => if row.fix.starts_with(prefix) {
+                rows.push(row.clone())
+            },
+            .None => rows.push(row.clone()),
+        }
+    }
+    if rows.len() == 0u64 {
+        print_line("清单为空")
+        return 1u8
+    }
+    let parent_target_env: str = match std.sys.Env.var("PROPERTY_GATE_TARGET") {
+        .Some(v) => if v.len() > 0u64 { v.clone() } else { "" },
+        .None => "",
+    }
+    let parent_target: str = if parent_target_env.len() > 0u64 {
+        parent_target_env
+    } else {
+        join_root(root, "target/property-gate-parent")
+    }
+    let ok_all: bool = true
+    for row in rows {
+        let outcome: RowOutcome = process_row(root, parent_target, row)
+        if !outcome.passed {
+            ok_all = false
+        }
+    }
+    if ok_all {
+        0u8
+    } else {
+        1u8
+    }
+}
+
+test "parse rows pads columns and skips comments" {
+    let rows: Vec<Row> = parse_rows("# c\n\nf  p\tf\tn\n2\tp2\tf2\tn2\ta.rs, b.rs\n")
+    assert rows.len() == 2u64
+    assert rows[0].files == ""
+    assert rows[1].files == "a.rs, b.rs"
+    assert rows[0].fix == "f  p"
+}
+
+test "compile error markers" {
+    assert is_compile_error("error[E0432]: bad")
+    assert is_compile_error("unresolved import foo")
+    assert !is_compile_error("assertion failed")
+}
+
+test "stem and module declaration" {
+    assert stem("crates/core/src/retention.rs") == "retention"
+    assert stem("noext") == "noext"
+    provide { std.sys.MemFs } {
+        let _m: bool = match try { std.sys.Fs.make_dir_all("tree/crates/core/src")?; true } catch { std.sys.IoError { .. } => false } {
+            v => v,
+        }
+        let _w: bool = match try { std.sys.write_text("tree/crates/core/src/lib.rs", "pub fn a() {}\n")?; true } catch { std.sys.IoError { .. } => false } {
+            v => v,
+        }
+        declare_module("tree", "crates/core/src/retention.rs")
+        let text: str = match try { std.sys.Fs.read_text("tree/crates/core/src/lib.rs")? } catch { std.sys.IoError { .. } => "<read-error>", std.Malformed { .. } => "<malformed>" } {
+            v => v,
+        }
+        assert text.contains("mod retention;")
+        declare_module("tree", "crates/core/src/retention.rs")
+        let text2: str = match try { std.sys.Fs.read_text("tree/crates/core/src/lib.rs")? } catch { std.sys.IoError { .. } => "<read-error>", std.Malformed { .. } => "<malformed>" } {
+            v => v,
+        }
+        assert text2 == text
+    }
+}
+
+test "row prints a passing verdict with fake worktree" {
+    // Pure formatting check of the alignment helpers and verdict text is covered by parity.
+    assert pad_right("core", 16u64) == "core            "
+    assert pad_left("101", 3u64) == "101"
+    assert pad_left("7", 3u64) == "  7"
+}

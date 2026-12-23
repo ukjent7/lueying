@@ -1,0 +1,5 @@
+Package {
+    name: "workflow_bench"
+    version: "0.1.0"
+    entry: "workflow_bench.main"
+}

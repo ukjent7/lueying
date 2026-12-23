@@ -1,0 +1,904 @@
+/// workflow-bench (Blood port of tools/workflow_bench.py): 工作流基准:先量,再谈提速。
+///
+/// 四项硬要求的共同前提是「有基准」——没有基准,提速结论不可证伪,删除无法判断是否搞坏,
+/// 属性测试不知道自己在守护什么。这里把会被反复执行的工作流逐个计时,写一份
+/// §target/workflow-baseline.json§;任何提速或瘦身提交都拿它做前后对照。
+namespace workflow_bench
+
+/// Workflow row state mirroring Python's `ok: true | false | null`.
+@derive(Copy)
+pub enum RowState {
+    Ok,
+    Failed,
+    Skipped
+}
+
+/// One measured workflow result.
+pub struct Row {
+    pub cmd: str
+    pub state: RowState
+    pub skipped: str
+    pub phase: str
+    pub code: i64
+    pub has_dirty: bool
+    pub dirty_ms: f64
+    pub has_warm_ms: bool
+    pub warm: Vec<f64>
+    pub warm_runs: u64
+    pub warm_first_ms: f64
+    pub warm_median_ms: f64
+    pub warm_best_ms: f64
+}
+
+/// Result of timing one subprocess.
+@derive(Copy)
+pub struct Timed {
+    pub ms: f64
+    pub code: i64
+}
+
+pub fn workflow_names() -> Vec<str> {
+    ["check-core", "check-workspace", "test-build-workspace", "test-core", "test-dict-py", "build-bench-release"]
+}
+
+pub fn workflow_cmd(name: str) -> Vec<str> {
+    if name == "check-core" {
+        ["cargo", "check", "-q", "-p", "lueying-core"]
+    } else if name == "check-workspace" {
+        ["cargo", "check", "-q", "--workspace"]
+    } else if name == "test-build-workspace" {
+        ["cargo", "test", "-q", "--workspace", "--no-run"]
+    } else if name == "test-core" {
+        ["cargo", "test", "-q", "-p", "lueying-core", "--lib"]
+    } else if name == "test-dict-py" {
+        ["{py}", "-m", "unittest", "test_dict_build"]
+    } else {
+        ["cargo", "build", "-q", "--release", "-p", "lueying-bench"]
+    }
+}
+
+pub fn workflow_cwd(name: str) -> str {
+    if name == "test-dict-py" {
+        "dict/scripts"
+    } else {
+        "."
+    }
+}
+
+pub fn workflow_dirty(name: str) -> Option<str> {
+    if name == "check-core" || name == "check-workspace" || name == "build-bench-release" {
+        .Some("crates/core/src/lib.rs")
+    } else {
+        .None
+    }
+}
+
+pub fn join_root(root: str, rel: str) -> str {
+    if rel.starts_with("/") {
+        return rel.clone()
+    }
+    if root.len() == 0u64 {
+        return rel.clone()
+    }
+    if root == "/" {
+        return "/${rel}"
+    }
+    let trimmed: str = root.clone()
+    while trimmed.len() > 1u64 && trimmed.byte(trimmed.len() - 1) == 47u8 {
+        trimmed = trimmed[0..trimmed.len() - 1].clone()
+    }
+    "${trimmed}/${rel}"
+}
+
+priv fn find_root(marker: str) -> str needs { std.sys.Fs } {
+    loop (d: u64 = 0, pre: str = ".") {
+        if d >= 12u64 {
+            break "."
+        }
+        let probe: str = if d == 0u64 { marker } else { "${pre}/${marker}" }
+        let here: bool = try { std.sys.Fs.exists(probe)? } catch { std.sys.IoError { .. } => false }
+        if here {
+            break pre.clone()
+        }
+        let next_pre: str = if d == 0u64 { ".." } else { "${pre}/.." }
+        continue(d + 1, next_pre)
+    }
+}
+
+priv fn in_strs(items: Vec<str>, value: str) -> bool {
+    for item in items {
+        if item == value {
+            return true
+        }
+    }
+    false
+}
+
+pub fn join_strs(items: Vec<str>, sep: str) -> str {
+    std.text.join(items, sep)
+}
+
+priv fn char_len(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() {
+        n += 1u64
+    }
+    n
+}
+
+pub fn pad_left(s: str, width: u64) -> str {
+    let n: u64 = char_len(s)
+    let out: str = ""
+    if n < width {
+        for _ in 0..width - n {
+            out.push(" ")
+        }
+    }
+    out.push(s)
+    out
+}
+
+pub fn pad_right(s: str, width: u64) -> str {
+    let n: u64 = char_len(s)
+    let out: str = s.clone()
+    if n < width {
+        for _ in 0..width - n {
+            out.push(" ")
+        }
+    }
+    out
+}
+
+/// Python `round(x, 1)` as an integer count of tenths (ties to even).
+pub fn tenths(x: f64) -> i64 {
+    std.f64.round_ties_even(x * 10.0).to_i64()
+}
+
+/// One-decimal formatting of a millisecond value, matching Python `f"{x:.1f}"`.
+pub fn fmt1(x: f64) -> str {
+    let t: i64 = tenths(x)
+    let neg: bool = t < 0i64
+    let a: i64 = if neg { -t } else { t }
+    let whole: i64 = a / 10i64
+    let frac: i64 = a % 10i64
+    if neg {
+        "-${whole}.${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+pub fn median(values: Vec<f64>) -> f64 {
+    let sorted: Vec<f64> = values.clone()
+    sorted.sort_by(|a: f64, b: f64| -> std.Ordering {
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    })
+    let n: u64 = sorted.len()
+    if n == 0u64 {
+        return 0.0
+    }
+    if n % 2u64 == 1u64 {
+        sorted[n / 2u64]
+    } else {
+        (sorted[n / 2u64 - 1u64] + sorted[n / 2u64]) / 2.0
+    }
+}
+
+pub fn min_value(values: Vec<f64>) -> f64 {
+    if values.len() == 0u64 {
+        return 0.0
+    }
+    let best: f64 = values[0]
+    for i in 1..values.len() {
+        if values[i] < best {
+            best = values[i]
+        }
+    }
+    best
+}
+
+priv fn exit_code_of(status: std.sys.Exit) -> i64 {
+    match status {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        std.sys.Exit.Signal { number } => -number.to_i64(),
+        std.sys.Exit.Unknown => -1i64,
+    }
+}
+
+/// Time one subprocess with stdout/stderr discarded.
+pub fn timed(root: str, cmd: Vec<str>, cwd: str) -> Timed needs { std.sys.Clock, std.sys.Process } {
+    let timer: std.time.Timer = std.time.Timer.start()
+    if cmd.len() == 0u64 {
+        return Timed { ms: 0.0, code: 127i64 }
+    }
+    let proc: std.sys.Command = std.sys.command(cmd[0].clone())
+    for i in 1..cmd.len() {
+        std.sys.arg(mut proc, cmd[i].clone())
+    }
+    proc.cwd = join_root(root, cwd)
+    proc.stdout = std.sys.Stream.Null
+    proc.stderr = std.sys.Stream.Null
+    let out: std.sys.Output = match try { std.sys.Process.run_status(proc)? } catch {
+        std.sys.IoError { .. } => return Timed { ms: timer.elapsed_ns().to_f64() / 1_000_000.0, code: 1i64 },
+    } {
+        v => v,
+    }
+    let ns: u64 = timer.elapsed_ns()
+    Timed { ms: ns.to_f64() / 1_000_000.0, code: exit_code_of(out.status) }
+}
+
+priv fn row_ok(cmd: str) -> Row {
+    Row {
+        cmd: cmd.clone(),
+        state: RowState.Ok,
+        skipped: "",
+        phase: "",
+        code: 0i64,
+        has_dirty: false,
+        dirty_ms: 0.0,
+        has_warm_ms: false,
+        warm: [],
+        warm_runs: 0u64,
+        warm_first_ms: 0.0,
+        warm_median_ms: 0.0,
+        warm_best_ms: 0.0,
+    }
+}
+
+/// Measure one workflow: touch the dirty leaf, time one dirty build, then runs warm checks.
+pub fn measure(root: str, cmd: Vec<str>, cwd: str, dirty: Option<str>, runs: u64) -> Row needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let mut_row: Row = row_ok(join_strs(cmd, " "))
+    match dirty {
+        .Some(dirty_rel) => {
+            let path: str = join_root(root, dirty_rel)
+            let exists: bool = match try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false } {
+                v => v,
+            }
+            if exists {
+                let _touched: bool = match try { std.sys.Fs.set_times(path, std.sys.FileTime.Omit, std.sys.FileTime.Now)?; true } catch { std.sys.IoError { .. } => false } {
+                    v => v,
+                }
+                let dirty_t: Timed = timed(root, cmd, cwd)
+                if dirty_t.code != 0i64 {
+                    mut_row.state = RowState.Failed
+                    mut_row.phase = "dirty"
+                    mut_row.code = dirty_t.code
+                    return mut_row
+                }
+                mut_row.has_dirty = true
+                mut_row.dirty_ms = dirty_t.ms
+            }
+        },
+        .None => (),
+    }
+    let warm: Vec<f64> = []
+    for _ in 0..runs {
+        let warm_t: Timed = timed(root, cmd, cwd)
+        if warm_t.code != 0i64 {
+            mut_row.state = RowState.Failed
+            mut_row.phase = "warm"
+            mut_row.code = warm_t.code
+            mut_row.has_warm_ms = true
+            mut_row.warm = warm.clone()
+            return mut_row
+        }
+        warm.push(warm_t.ms)
+    }
+    mut_row.warm_runs = runs
+    mut_row.warm = warm.clone()
+    mut_row.first_warm_set(warm)
+    mut_row
+}
+
+priv fn Row.first_warm_set(mut r: Row, warm: Vec<f64>) {
+    r.warm_first_ms = warm[0]
+    r.warm_median_ms = median(warm)
+    r.warm_best_ms = min_value(warm)
+    r.has_warm_ms = true
+}
+
+priv fn quote_json(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(34u8)
+    let bytes: Vec<u8> = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        if b == 34u8 {
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+        } else if b == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if b == 10u8 {
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else if b == 13u8 {
+            out.push_byte(92u8)
+            out.push_byte(114u8)
+        } else if b == 9u8 {
+            out.push_byte(92u8)
+            out.push_byte(116u8)
+        } else if b == 8u8 {
+            out.push_byte(92u8)
+            out.push_byte(98u8)
+        } else if b == 12u8 {
+            out.push_byte(92u8)
+            out.push_byte(102u8)
+        } else if b < 32u8 {
+            out.push_byte(92u8)
+            out.push_byte(117u8)
+            out.push_byte(48u8)
+            out.push_byte(48u8)
+            out.push_byte(hex_digit_byte(b / 16u8))
+            out.push_byte(hex_digit_byte(b % 16u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+    match try { std.bytes.to_str(out.view_of())? } catch { std.Malformed { .. } => "\"\"" } {
+        v => v,
+    }
+}
+
+priv fn hex_digit_byte(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 97u8 + (n - 10u8) }
+}
+
+priv fn hex_digit(n: u8) -> str {
+    if n == 0u8 { "0" } else if n == 1u8 { "1" } else if n == 2u8 { "2" } else if n == 3u8 { "3" } else if n == 4u8 { "4" } else if n == 5u8 { "5" } else if n == 6u8 { "6" } else if n == 7u8 { "7" } else if n == 8u8 { "8" } else if n == 9u8 { "9" } else if n == 10u8 { "a" } else if n == 11u8 { "b" } else if n == 12u8 { "c" } else if n == 13u8 { "d" } else if n == 14u8 { "e" } else { "f" }
+}
+
+priv fn num_array(values: Vec<f64>) -> str {
+    let parts: Vec<str> = []
+    for v in values {
+        parts.push(fmt1(v))
+    }
+    "[${join_strs(parts, ",")}]"
+}
+
+priv fn row_json(row: Row) -> str {
+    let parts: Vec<str> = []
+    parts.push("\"cmd\":${quote_json(row.cmd)}")
+    let ok_text: str = match row.state {
+        RowState.Ok => "true",
+        RowState.Failed => "false",
+        RowState.Skipped => "null",
+    }
+    parts.push("\"ok\":${ok_text}")
+    match row.state {
+        RowState.Skipped => {
+            parts.push("\"skipped\":${quote_json(row.skipped)}")
+        },
+        RowState.Failed => {
+            if row.has_dirty {
+                parts.push("\"dirty_ms\":${fmt1(row.dirty_ms)}")
+            }
+            parts.push("\"phase\":${quote_json(row.phase)}")
+            parts.push("\"code\":${row.code}")
+            if row.has_warm_ms {
+                parts.push("\"warm_ms\":${num_array(row.warm)}")
+            }
+        },
+        RowState.Ok => {
+            if row.has_dirty {
+                parts.push("\"dirty_ms\":${fmt1(row.dirty_ms)}")
+            }
+            parts.push("\"warm_runs\":${row.warm_runs}")
+            parts.push("\"warm_first_ms\":${fmt1(row.warm_first_ms)}")
+            parts.push("\"warm_median_ms\":${fmt1(row.warm_median_ms)}")
+            parts.push("\"warm_best_ms\":${fmt1(row.warm_best_ms)}")
+            parts.push("\"warm_ms\":${num_array(row.warm)}")
+        },
+    }
+    "{${join_strs(parts, ",")}}"
+}
+
+/// Commit and toolchain versions recorded alongside the baseline.
+pub struct Versions {
+    pub commit: str
+    pub cargo: str
+    pub rustc: str
+    pub toolchain: str
+}
+
+/// Build the baseline JSON document (pretty, two-space indent, no trailing newline).
+pub fn baseline_json(runs: u64, versions: Versions, names: Vec<str>, rows: Vec<Row>) -> str {
+    let wf_parts: Vec<str> = []
+    for i in 0..names.len() {
+        wf_parts.push("${quote_json(names[i].clone())}:${row_json(rows[i].clone())}")
+    }
+    let workflows: str = "{${join_strs(wf_parts, ",")}}"
+    let compact: str = "{\"runs\":${runs},\"commit\":${quote_json(versions.commit)},\"cargo\":${quote_json(versions.cargo)},\"rustc\":${quote_json(versions.rustc)},\"toolchain\":${quote_json(versions.toolchain)},\"workflows\":${workflows}}"
+    match try { std.json.format_pretty(compact)? } catch { std.json.Bad { .. } => compact.clone() } {
+        v => v,
+    }
+}
+
+priv fn read_capture(root: str, cmd: Vec<str>) -> str needs { std.sys.Process } {
+    if cmd.len() == 0u64 {
+        return ""
+    }
+    let proc: std.sys.Command = std.sys.command(cmd[0].clone())
+    for i in 1..cmd.len() {
+        std.sys.arg(mut proc, cmd[i].clone())
+    }
+    proc.cwd = root.clone()
+    let out: std.sys.Output = match try { std.sys.Process.run_status(proc)? } catch { std.sys.IoError { .. } => return "" } {
+        v => v,
+    }
+    out.stdout.trim().clone()
+}
+
+priv fn probe_python(candidate: str) -> bool needs { std.sys.Process } {
+    let proc: std.sys.Command = std.sys.command(candidate)
+    std.sys.arg(mut proc, "-c")
+    std.sys.arg(mut proc, "import ahocorasick")
+    proc.stdout = std.sys.Stream.Null
+    proc.stderr = std.sys.Stream.Null
+    let out: std.sys.Output = match try { std.sys.Process.run_status(proc)? } catch { std.sys.IoError { .. } => return false } {
+        v => v,
+    }
+    exit_code_of(out.status) == 0i64
+}
+
+priv fn find_in_path(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path_env: str = match std.sys.Env.var("PATH") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    for dir in path_env.split(":") {
+        if dir.len() == 0u64 {
+            continue
+        }
+        let candidate: str = join_root(dir, name)
+        let here: bool = match try { std.sys.Fs.exists(candidate)? } catch { std.sys.IoError { .. } => false } {
+            v => v,
+        }
+        if here {
+            return .Some(candidate.clone())
+        }
+    }
+    .None
+}
+
+/// Find a Python interpreter with pyahocorasick; skip the workflow instead of failing if none.
+pub fn dict_python(root: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let candidates: Vec<str> = []
+    match std.sys.Env.var("PY") {
+        .Some(v) => if v.len() > 0u64 {
+            candidates.push(v.clone())
+        },
+        .None => (),
+    }
+    candidates.push(join_root(root, ".venv/bin/python"))
+    match find_in_path("python3") {
+        .Some(v) => candidates.push(v.clone()),
+        .None => (),
+    }
+    match find_in_path("python") {
+        .Some(v) => candidates.push(v.clone()),
+        .None => (),
+    }
+    for candidate in candidates {
+        let exists: bool = match try { std.sys.Fs.exists(candidate)? } catch { std.sys.IoError { .. } => false } {
+            v => v,
+        }
+        if exists && probe_python(candidate) {
+            return .Some(candidate.clone())
+        }
+    }
+    .None
+}
+
+/// The `channel` from rust-toolchain.toml, or empty when unavailable.
+pub fn toolchain_channel(root: str) -> str needs { std.sys.Fs } {
+    let path: str = join_root(root, "rust-toolchain.toml")
+    let exists: bool = match try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false } {
+        v => v,
+    }
+    if !exists {
+        return ""
+    }
+    let text: str = match try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return "",
+        std.Malformed { .. } => return "",
+    } {
+        v => v,
+    }
+    for raw_line in text.split("\n") {
+        let line: str = raw_line.trim().clone()
+        if line.starts_with("channel") {
+            let eq: Option<u64> = find_byte(line, 61u8)
+            match eq {
+                .Some(idx) => {
+                    let value: str = line[idx + 1u64..line.len()].trim().clone()
+                    loop {
+                        if value.starts_with("\"") && value.len() > 0u64 {
+                            value = value[1u64..value.len()].clone()
+                        } else {
+                            break
+                        }
+                    }
+                    loop {
+                        if value.ends_with("\"") && value.len() > 0u64 {
+                            value = value[0u64..value.len() - 1u64].clone()
+                        } else {
+                            break
+                        }
+                    }
+                    return value.clone()
+                },
+                .None => return "",
+            }
+        }
+    }
+    ""
+}
+
+priv fn find_byte(s: str, needle: u8) -> Option<u64> {
+    let bytes: Vec<u8> = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        if bytes[i] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn print_line(text: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${text}\n").view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn usage_line() -> str {
+    "usage: workflow-bench [-h] [--runs RUNS] [--only [ONLY ...]] [--json JSON]"
+}
+
+priv fn usage_error(detail: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(usage_line())
+    std.sys.Stdio.eprintln("workflow-bench: error: ${detail}")
+    2u8
+}
+
+priv fn help_text() -> str {
+    "usage: workflow-bench [-h] [--runs RUNS] [--only [ONLY ...]] [--json JSON]\n\noptions:\n  -h, --help     show this help message and exit\n  --runs RUNS\n  --only [ONLY ...]\n  --json JSON\n"
+}
+
+priv fn parse_i64(s: str) -> Option<i64> {
+    let bytes: Vec<u8> = std.bytes.of_str(s)
+    if bytes.len() == 0u64 {
+        return .None
+    }
+    let neg: bool = bytes[0] == 45u8
+    let start: u64 = if neg || bytes[0] == 43u8 { 1u64 } else { 0u64 }
+    if start >= bytes.len() {
+        return .None
+    }
+    let acc: i64 = 0i64
+    for i in start..bytes.len() {
+        let b: u8 = bytes[i]
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = acc * 10i64 + (b - 48u8).to_i64()
+    }
+    if neg {
+        .Some(-acc)
+    } else {
+        .Some(acc)
+    }
+}
+/// CLI entry point.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let args: Vec<str> = std.os.args()
+    let runs: i64 = 3i64
+    let only: Vec<str> = []
+    let only_given: bool = false
+    let json_rel: str = "target/workflow-baseline.json"
+    let idx: u64 = loop (i: u64 = 0) {
+        if i >= args.len() {
+            break i
+        }
+        let arg: str = args[i].clone()
+        if arg == "-h" || arg == "--help" {
+            let _ = print_line(help_text())
+            return 0u8
+        }
+        if arg == "--runs" || arg.starts_with("--runs=") {
+            let val: str = if arg == "--runs" {
+                if i + 1 >= args.len() {
+                    return usage_error("argument --runs: expected one argument")
+                }
+                args[i + 1].clone()
+            } else {
+                arg[7u64..arg.len()].clone()
+            }
+            match parse_i64(val) {
+                .Some(v) => runs = v,
+                .None => return usage_error("argument --runs: invalid int value: '${val}'"),
+            }
+            if arg == "--runs" {
+                continue(i + 2)
+            }
+            continue(i + 1)
+        }
+        if arg == "--json" || arg.starts_with("--json=") {
+            let val: str = if arg == "--json" {
+                if i + 1 >= args.len() {
+                    return usage_error("argument --json: expected one argument")
+                }
+                args[i + 1].clone()
+            } else {
+                arg[7u64..arg.len()].clone()
+            }
+            json_rel = val.clone()
+            if arg == "--json" {
+                continue(i + 2)
+            }
+            continue(i + 1)
+        }
+        if arg == "--only" || arg.starts_with("--only=") {
+            only_given = true
+            only.clear()
+            if arg.starts_with("--only=") {
+                only.push(arg[7u64..arg.len()].clone())
+                continue(i + 1)
+            }
+            let next: u64 = loop (j: u64 = i + 1u64) {
+                if j >= args.len() {
+                    break j
+                }
+                if args[j].starts_with("-") {
+                    break j
+                }
+                only.push(args[j].clone())
+                continue(j + 1u64)
+            }
+            let _next: u64 = next
+            continue(next)
+        }
+        if arg.starts_with("-") {
+            return usage_error("unrecognized arguments: ${arg}")
+        }
+        return usage_error("unrecognized arguments: ${arg}")
+    }
+    let _done: u64 = idx
+    if runs < 1i64 {
+        return usage_error("--runs must be >= 1")
+    }
+    let found_root: str = find_root("tools/workflow_bench.py")
+    let root_result: std.Result<str, std.sys.IoError> = try {
+        std.Result.Ok(std.path.resolve(found_root)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    let root: str = match root_result {
+        .Ok(v) => v.clone(),
+        .Err(_) => found_root.clone(),
+    }
+    let names: Vec<str> = []
+    let only_active: bool = only_given && only.len() > 0u64
+    for name in workflow_names() {
+        if !only_active || in_strs(only, name) {
+            names.push(name.clone())
+        }
+    }
+    let py: Option<str> = dict_python(root)
+    let rows: Vec<Row> = []
+    let header: str = "${pad_right("工作流", 22u64)} ${pad_left("脏构建 ms", 10u64)} ${pad_left("热检查中位", 10u64)} ${pad_left("热检查最好", 10u64)}  状态"
+    let _ = print_line(header)
+    for name in names.clone() {
+        let cmd: Vec<str> = workflow_cmd(name)
+        let cwd: str = workflow_cwd(name)
+        let dirty: Option<str> = workflow_dirty(name)
+        if in_strs(cmd, "{py}") {
+            match py {
+                .None => {
+                    let row: Row = Row {
+                        cmd: join_strs(cmd, " ").replace("{py}", "<python>"),
+                        state: RowState.Skipped,
+                        skipped: "pyahocorasick",
+                        phase: "",
+                        code: 0i64,
+                        has_dirty: false,
+                        dirty_ms: 0.0,
+                        has_warm_ms: false,
+                        warm: [],
+                        warm_runs: 0u64,
+                        warm_first_ms: 0.0,
+                        warm_median_ms: 0.0,
+                        warm_best_ms: 0.0,
+                    }
+                    rows.push(row.clone())
+                    let line: str = "${pad_right(name, 22u64)} ${pad_left("-", 10u64)} ${pad_left("-", 10u64)} ${pad_left("-", 10u64)}  skipped(没有装 pyahocorasick 的解释器,可用 PY=... 指定)"
+                    let _ = print_line(line)
+                    continue
+                },
+                .Some(py_path) => {
+                    let replaced: Vec<str> = []
+                    for a in cmd {
+                        if a == "{py}" {
+                            replaced.push(py_path.clone())
+                        } else {
+                            replaced.push(a.clone())
+                        }
+                    }
+                    let row: Row = measure(root, replaced, cwd, dirty, runs.to_u64())
+                    rows.push(row.clone())
+                    print_row(name, row)
+                },
+            }
+        } else {
+            let row: Row = measure(root, cmd, cwd, dirty, runs.to_u64())
+            rows.push(row.clone())
+            print_row(name, row)
+        }
+    }
+    let commit: str = read_capture(root, ["git", "rev-parse", "--short", "HEAD"])
+    let cargo_v: str = read_capture(root, ["cargo", "--version"])
+    let rustc_v: str = read_capture(root, ["rustc", "--version"])
+    let toolchain: str = toolchain_channel(root)
+    let doc: str = baseline_json(
+        runs.to_u64(),
+        Versions { commit: commit, cargo: cargo_v, rustc: rustc_v, toolchain: toolchain },
+        names,
+        rows,
+    )
+    let out_path: str = join_root(root, json_rel)
+    let parent_ok: bool = make_parent(out_path)
+    if !parent_ok {
+        std.sys.Stdio.eprintln("cannot create output directory for ${out_path}")
+        return 1u8
+    }
+    let written: bool = match try { std.sys.write_text(out_path, doc)?; true } catch { std.sys.IoError { .. } => false } {
+        v => v,
+    }
+    if !written {
+        std.sys.Stdio.eprintln("cannot write ${out_path}")
+        return 1u8
+    }
+    let _ = print_line("\n基线写入 ${out_path}")
+    let skipped_names: Vec<str> = []
+    let failed_names: Vec<str> = []
+    for i in 0..rows.len() {
+        match rows[i].state {
+            RowState.Skipped => skipped_names.push(names[i].clone()),
+            RowState.Failed => failed_names.push(names[i].clone()),
+            RowState.Ok => (),
+        }
+    }
+    if skipped_names.len() > 0u64 {
+        let _ = print_line("跳过 ${skipped_names.len()} 项: ${join_strs(skipped_names, ", ")}")
+    }
+    if failed_names.len() > 0u64 {
+        let _ = print_line("失败 ${failed_names.len()} 项: ${join_strs(failed_names, ", ")}")
+        return 1u8
+    }
+    0u8
+}
+
+priv fn print_row(name: str, row: Row) needs { std.sys.Stdio } {
+    match row.state {
+        RowState.Ok => {
+            let dirty_text: str = if row.has_dirty {
+                pad_left(fmt1(row.dirty_ms), 10u64)
+            } else {
+                pad_left("-", 10u64)
+            }
+            let line: str = "${pad_right(name, 22u64)} ${dirty_text} ${pad_left(fmt1(row.warm_median_ms), 10u64)} ${pad_left(fmt1(row.warm_best_ms), 10u64)}  ok"
+            let _ = print_line(line)
+        },
+        RowState.Failed => {
+            let phase: str = if row.phase.len() > 0u64 { row.phase.clone() } else { "run" }
+            let line: str = "${pad_right(name, 22u64)} ${pad_left("-", 10u64)} ${pad_left("-", 10u64)} ${pad_left("-", 10u64)}  FAIL ${phase} code=${row.code}"
+            let _ = print_line(line)
+        },
+        RowState.Skipped => (),
+    }
+}
+
+priv fn make_parent(path: str) -> bool needs { std.sys.Fs } {
+    let parent: str = match try { std.path.parent(path)? } catch { std.NotFound { .. } => "." } {
+        v => v,
+    }
+    if parent.len() == 0u64 || parent == "." || parent == "/" {
+        return true
+    }
+    let ok: bool = match try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false } {
+        v => v,
+    }
+    ok
+}
+
+test "median and min values" {
+    assert median([3.0, 1.0, 2.0]) == 2.0
+    assert median([4.0, 1.0, 2.0, 3.0]) == 2.5
+    assert min_value([3.0, 1.0, 2.0]) == 1.0
+}
+
+test "fmt1 rounds to one decimal" {
+    assert fmt1(12.34) == "12.3"
+    assert fmt1(12.36) == "12.4"
+    assert fmt1(10.0) == "10.0"
+    assert fmt1(0.0) == "0.0"
+}
+
+test "padding counts unicode code points" {
+    let h: str = pad_right("工作流", 22u64)
+    assert char_len(h) == 22u64
+    assert h == "工作流                   "
+    assert pad_left("脏构建 ms", 10u64) == "    脏构建 ms"
+}
+
+test "workflow selection and specs" {
+    assert workflow_names().len() == 6u64
+    assert workflow_cmd("test-dict-py")[0] == "{py}"
+    assert workflow_cwd("test-dict-py") == "dict/scripts"
+    assert workflow_dirty("check-core") is .Some
+    assert workflow_dirty("test-core") is .None
+    assert workflow_cmd("check-core")[0] == "cargo"
+}
+
+test "toolchain channel parses pin" {
+    provide { std.sys.MemFs } {
+        let dir: str = "repo"
+        match try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false } {
+            _ => (),
+        }
+        let _w: bool = match try { std.sys.write_text("${dir}/rust-toolchain.toml", "[toolchain]\nchannel = \"1.100.1\"\n")?; true } catch { std.sys.IoError { .. } => false } {
+            v => v,
+        }
+        assert toolchain_channel(dir) == "1.100.1"
+    }
+}
+
+test "baseline json row shapes" {
+    let ok_row: Row = Row {
+        cmd: "cargo check",
+        state: RowState.Ok,
+        skipped: "",
+        phase: "",
+        code: 0i64,
+        has_dirty: true,
+        dirty_ms: 10.0,
+        has_warm_ms: true,
+        warm: [2.0, 4.0],
+        warm_runs: 2u64,
+        warm_first_ms: 2.0,
+        warm_median_ms: 3.0,
+        warm_best_ms: 2.0,
+    }
+    let skipped: Row = Row {
+        cmd: "<python> -m unittest test_dict_build",
+        state: RowState.Skipped,
+        skipped: "pyahocorasick",
+        phase: "",
+        code: 0i64,
+        has_dirty: false,
+        dirty_ms: 0.0,
+        has_warm_ms: false,
+        warm: [],
+        warm_runs: 0u64,
+        warm_first_ms: 0.0,
+        warm_median_ms: 0.0,
+        warm_best_ms: 0.0,
+    }
+    let doc: str = baseline_json(
+        2u64,
+        Versions { commit: "abc", cargo: "cargo 1", rustc: "rustc 1", toolchain: "1.100.1" },
+        ["check-core", "test-dict-py"],
+        [ok_row, skipped],
+    )
+    assert doc.contains("\"runs\": 2")
+    assert doc.contains("\"ok\": true")
+    assert doc.contains("\"ok\": null")
+    assert doc.contains("\"dirty_ms\": 10.0")
+    assert doc.contains("\"skipped\": \"pyahocorasick\"")
+    assert !doc.ends_with("\n")
+}
+
+test "help text lists options" {
+    let h: str = help_text()
+    assert h.contains("--runs")
+    assert h.contains("--json")
+}
