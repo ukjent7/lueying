@@ -1,0 +1,5 @@
+Package {
+    name: "cargo_artifact"
+    version: "0.1.0"
+    entry: "cargo_artifact.main"
+}

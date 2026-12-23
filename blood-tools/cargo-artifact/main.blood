@@ -1,0 +1,667 @@
+/// cargo-artifact (Blood port of tools/cargo_artifact.py): build with Cargo and
+/// locate exact artifacts from compiler-artifact messages.
+///
+/// The original single-artifact interface is unchanged:
+///
+///     cargo_artifact.py --output target/release/foo.exe foo.exe -- --release ...
+///
+/// Several artifacts can be collected from one Cargo invocation by repeating
+/// `--artifact NAME[=OUTPUT]`:
+///
+///     cargo_artifact.py \
+///       --artifact foo.exe=target/release/foo.exe \
+///       --artifact bar.exe \
+///       -- --release -p foo -p bar
+namespace cargo_artifact
+
+/// One `--artifact NAME[=OUTPUT]` request.
+pub struct ArtifactSpec {
+    pub name: str
+    pub output: Option<str>
+}
+
+/// A parsed Cargo stdout line.
+pub enum LineParse {
+    Invalid,
+    Ignored,
+    Artifacts { filenames: Vec<str> }
+}
+
+/// Result of one `cargo build --message-format=json-render-diagnostics` run.
+pub struct BuildResult {
+    pub ok: bool
+    pub returncode: i64
+    pub artifacts: Vec<str>
+    pub error: str
+}
+
+/// Parse repeated `NAME` / `NAME=OUTPUT` options.
+pub fn parse_artifacts(specs: Vec<str>) -> Result<Vec<ArtifactSpec>, str> {
+    let result: Vec<ArtifactSpec> = []
+    for spec in specs {
+        let eq: Option<u64> = find_byte(spec, 61u8)
+        let name: str = match eq {
+            .Some(idx) => spec[0..idx].clone(),
+            .None => spec.clone(),
+        }
+        if name.len() == 0u64 {
+            return .Err("--artifact needs a non-empty artifact filename")
+        }
+        let output: Option<str> = match eq {
+            .Some(idx) => .Some(spec[idx + 1..spec.len()].clone()),
+            .None => .None,
+        }
+        result.push(ArtifactSpec { name: name, output: output })
+    }
+    .Ok(result)
+}
+
+priv fn find_byte(s: str, needle: u8) -> Option<u64> {
+    let bytes: Vec<u8> = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        if bytes[i] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn base_name(path: str) -> str {
+    let parts: Vec<str> = path.split("/")
+    if parts.len() == 0u64 {
+        return ""
+    }
+    parts[parts.len() - 1].clone()
+}
+
+priv fn resolve_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    let target: str = if path.len() == 0u64 { "." } else { path.clone() }
+    let outcome: std.Result<str, std.sys.IoError> = try {
+        std.Result.Ok(std.path.resolve(target)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    match outcome {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let st: std.sys.Stat = match try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false } {
+        v => v,
+    }
+    st.kind is std.sys.FileKind.File
+}
+
+priv fn sorted_strs(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = items.clone()
+    out.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+    out
+}
+
+priv fn join_strs(items: Vec<str>, sep: str) -> str {
+    std.text.join(items, sep)
+}
+
+priv fn make_parent(path: str) -> bool needs { std.sys.Fs } {
+    let parent: str = match try { std.path.parent(path)? } catch { std.NotFound { .. } => "." } {
+        v => v,
+    }
+    if parent.len() == 0u64 || parent == "." || parent == "/" {
+        return true
+    }
+    let ok: bool = match try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false } {
+        v => v,
+    }
+    ok
+}
+
+/// Locate exactly one artifact named `filename`, resolving each candidate.
+pub fn find_artifact(filenames: [str], filename: str) -> Result<str, str> needs { std.sys.Fs } {
+    let candidates: Vec<str> = []
+    for path in filenames {
+        if base_name(path) == filename {
+            match resolve_path(path) {
+                .Some(resolved) => {
+                    let known: bool = in_strs(candidates, resolved)
+                    if !known {
+                        candidates.push(resolved.clone())
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    if candidates.len() != 1u64 {
+        let found: str = if candidates.len() == 0u64 {
+            "none"
+        } else {
+            join_strs(sorted_strs(candidates), ", ")
+        }
+        return .Err("Expected one Cargo artifact named ${filename}; found ${found}")
+    }
+    let artifact: str = candidates[0].clone()
+    if !is_regular_file(artifact) {
+        return .Err("Cargo reported a missing artifact: ${artifact}")
+    }
+    .Ok(artifact)
+}
+
+priv fn in_strs(items: Vec<str>, value: str) -> bool {
+    for item in items {
+        if item == value {
+            return true
+        }
+    }
+    false
+}
+
+/// Copy `artifact` to `output` when requested; return the final path.
+pub fn place(artifact: str, output: Option<str>) -> Result<str, str> needs { std.sys.Fs } {
+    match output {
+        .None => .Ok(artifact.clone()),
+        .Some(raw_out) => {
+            let out_path: str = if raw_out.len() == 0u64 { "." } else { raw_out.clone() }
+            if !make_parent(out_path) {
+                return .Err("cannot create directory for ${out_path}")
+            }
+            let resolved: str = match resolve_path(out_path) {
+                .Some(v) => v,
+                .None => return .Err("cannot resolve output path: ${out_path}"),
+            }
+            if artifact != resolved {
+                let copied: bool = match try { std.sys.Fs.copy_file(artifact, resolved)?; true } catch { std.sys.IoError { .. } => false } {
+                    v => v,
+                }
+                if !copied {
+                    return .Err("cannot copy ${artifact} to ${resolved}")
+                }
+            }
+            .Ok(resolved)
+        }
+    }
+}
+
+/// Resolve and place every `(name, output)` spec from one build result.
+pub fn collect(artifacts: Vec<str>, specs: Vec<ArtifactSpec>) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let outputs: Vec<str> = []
+    for spec in specs {
+        let artifact: str = match find_artifact(artifacts.view_of(), spec.name) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let placed: str = match place(artifact, spec.output) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        outputs.push(placed.clone())
+    }
+    .Ok(outputs)
+}
+
+/// Decode one Cargo stdout line into its filename list when it is a
+/// `compiler-artifact` message.
+pub fn parse_artifact_line(line: str) -> LineParse {
+    let bytes: Vec<u8> = std.bytes.of_str(line)
+    let value: std.json.Value = match try { std.json.decode_value_bytes(bytes.view_of(), 128u64)? } catch {
+        std.json.Bad { .. } => return .Invalid,
+    } {
+        v => v,
+    }
+    match value {
+        std.json.Value.Object { keys, values } => {
+            let reason: str = ""
+            let filenames: Vec<str> = []
+            for i in 0..keys.len() {
+                if keys[i] == "reason" {
+                    match values[i] {
+                        std.json.Value.Str { value } => reason = value.clone(),
+                        _ => (),
+                    }
+                }
+                if keys[i] == "filenames" {
+                    match values[i] {
+                        std.json.Value.List { items } => {
+                            for j in 0..items.len() {
+                                match items[j] {
+                                    std.json.Value.Str { value } => filenames.push(value.clone()),
+                                    _ => (),
+                                }
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+            }
+            if reason == "compiler-artifact" {
+                .Artifacts { filenames: filenames.clone() }
+            } else {
+                .Ignored
+            }
+        },
+        _ => .Ignored,
+    }
+}
+
+priv fn exit_code_of(status: std.sys.Exit) -> i64 {
+    match status {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        std.sys.Exit.Signal { number } => -number.to_i64(),
+        std.sys.Exit.Unknown => -1i64,
+    }
+}
+
+priv fn write_err(bytes: [u8]) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_err_bytes(bytes)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn consume_line(line: str, mut artifacts: Vec<str>) needs { std.sys.Stdio } {
+    match parse_artifact_line(line) {
+        .Invalid => write_err(std.bytes.of_str(line).view_of()),
+        .Ignored => (),
+        .Artifacts { filenames } => {
+            for f in filenames {
+                artifacts.push(f.clone())
+            }
+        },
+    }
+}
+
+/// Run Cargo and collect every filename reported by compiler-artifact messages.
+pub fn build(cargo_args: Vec<str>) -> BuildResult needs { std.sys.Stdio, std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("cargo")
+    std.sys.arg(mut cmd, "build")
+    std.sys.arg(mut cmd, "--message-format=json-render-diagnostics")
+    for arg in cargo_args {
+        std.sys.arg(mut cmd, arg)
+    }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Inherit,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.IoChild = match try { std.sys.spawn_io(cmd, opts)? } catch {
+        std.sys.IoError { kind, .. } => {
+            let detail: str = match kind {
+                std.sys.IoKind.NotFound => "[Errno 2] No such file or directory: 'cargo'",
+                _ => "cannot run cargo",
+            }
+            return BuildResult { ok: false, returncode: 1i64, artifacts: [], error: detail }
+        },
+    } {
+        v => v,
+    }
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+    let pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    let artifacts: Vec<str> = []
+    let read_error: str = ""
+    let failed: bool = loop {
+        chunk.clear()
+        let n: std.Result<u64, std.sys.IoError> = try {
+            std.Result.Ok(child.read_stdout_some(mut chunk)?)
+        } catch {
+            e => std.Result.Err(e),
+        }
+        match n {
+            .Err(e) => {
+                let _e: std.sys.IoError = e
+                read_error = "cannot read cargo output"
+                break true
+            },
+            .Ok(count) => {
+                if count == 0u64 && chunk.len() == 0u64 {
+                    break false
+                }
+                let view: [u8] = chunk.view_of()
+                for i in 0..view.len() {
+                    let b: u8 = view[i]
+                    pending.push_byte(b)
+                    if b == 10u8 {
+                        let line: str = std.text.from_utf8_lossy(pending.view_of())
+                        consume_line(line, mut artifacts)
+                        pending.clear()
+                    }
+                }
+            },
+        }
+    }
+    let _failed: bool = failed
+    if read_error.len() > 0u64 {
+        child.abort()
+        return BuildResult { ok: false, returncode: 1i64, artifacts: [], error: read_error.clone() }
+    }
+    if pending.len() > 0u64 {
+        let tail: str = std.text.from_utf8_lossy(pending.view_of())
+        consume_line(tail, mut artifacts)
+    }
+    let out: std.sys.Output = match try { child.close()? } catch {
+        std.sys.IoError { .. } => return BuildResult { ok: false, returncode: 1i64, artifacts: artifacts.clone(), error: "cannot wait for cargo" },
+    } {
+        v => v,
+    }
+    let code: i64 = exit_code_of(out.status)
+    if code != 0i64 {
+        return BuildResult { ok: false, returncode: code, artifacts: artifacts.clone(), error: "" }
+    }
+    BuildResult { ok: true, returncode: 0i64, artifacts: artifacts.clone(), error: "" }
+}
+
+priv fn print_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    let ok: bool = try { std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())?; true } catch { std.sys.IoError { .. } => false }
+    ok
+}
+
+priv fn usage_line() -> str {
+    "usage: cargo-artifact [-h] [--output OUTPUT] [--artifact NAME[=OUTPUT]] [filename] ..."
+}
+
+priv fn usage_error(detail: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(usage_line())
+    std.sys.Stdio.eprintln("cargo-artifact: error: ${detail}")
+    2u8
+}
+
+priv fn help_text() -> str {
+    "usage: cargo-artifact [-h] [--output OUTPUT] [--artifact NAME[=OUTPUT]]\n                     [filename] ...\n\nBuild with Cargo and locate exact artifacts from compiler-artifact messages.\n\nThe original single-artifact interface is unchanged:\n\n    cargo_artifact.py --output target/release/foo.exe foo.exe -- --release ...\n\nSeveral artifacts can be collected from one Cargo invocation by repeating\n`--artifact NAME[=OUTPUT]`:\n\n    cargo_artifact.py \\\n      --artifact foo.exe=target/release/foo.exe \\\n      --artifact bar.exe \\\n      -- --release -p foo -p bar\n\npositional arguments:\n  filename              Exact artifact filename from Cargo\n  cargo_args\n\noptions:\n  -h, --help            show this help message and exit\n  --output OUTPUT       Copy the artifact to this file\n  --artifact NAME[=OUTPUT]\n                        Collect another artifact by exact filename, optionally\n                        copying it to OUTPUT\n"
+}
+
+priv fn first_double_dash(args: Vec<str>) -> i64 {
+    for i in 0..args.len() {
+        if args[i] == "--" {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+/// CLI entry point.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let raw: Vec<str> = std.os.args()
+    let cargo_args: Vec<str> = []
+    let dash_idx: i64 = first_double_dash(raw)
+    let opt_raw: Vec<str> = []
+    if dash_idx >= 0i64 {
+        for i in 0..dash_idx.to_u64() {
+            opt_raw.push(raw[i].clone())
+        }
+    } else {
+        for x in raw.clone() {
+            opt_raw.push(x.clone())
+        }
+    }
+    if dash_idx >= 0i64 {
+        for i in dash_idx.to_u64() + 1u64..raw.len() {
+            cargo_args.push(raw[i].clone())
+        }
+    }
+    let output_raw: Option<str> = .None
+    let artifact_raw: Vec<str> = []
+    let filename: Option<str> = .None
+    let positional_started: bool = false
+    let idx: u64 = loop (i: u64 = 0) {
+        if i >= opt_raw.len() {
+            break i
+        }
+        let arg: str = opt_raw[i].clone()
+        if arg == "-h" || arg == "--help" {
+            print_stdout(help_text())
+            return 0u8
+        }
+        if arg == "--output" || (arg.starts_with("--output=") && arg.len() > 9u64) {
+            let val: str = if arg == "--output" {
+                if i + 1 >= opt_raw.len() {
+                    return usage_error("argument --output: expected one argument")
+                }
+                opt_raw[i + 1].clone()
+            } else {
+                arg[9..arg.len()].clone()
+            }
+            if positional_started {
+                return usage_error("unrecognized arguments: ${arg}")
+            }
+            output_raw = .Some(val.clone())
+            if arg == "--output" {
+                continue(i + 2)
+            }
+            continue(i + 1)
+        }
+        if arg == "--artifact" || (arg.starts_with("--artifact=") && arg.len() > 11u64) {
+            let val: str = if arg == "--artifact" {
+                if i + 1 >= opt_raw.len() {
+                    return usage_error("argument --artifact: expected one argument")
+                }
+                opt_raw[i + 1].clone()
+            } else {
+                arg[11..arg.len()].clone()
+            }
+            if positional_started {
+                return usage_error("unrecognized arguments: ${arg}")
+            }
+            artifact_raw.push(val.clone())
+            if arg == "--artifact" {
+                continue(i + 2)
+            }
+            continue(i + 1)
+        }
+        if arg.starts_with("-") {
+            return usage_error("unrecognized arguments: ${arg}")
+        }
+        if !positional_started && filename is .None {
+            filename = .Some(arg.clone())
+            if dash_idx < 0i64 {
+                for j in i + 1..opt_raw.len() {
+                    cargo_args.push(opt_raw[j].clone())
+                }
+                break opt_raw.len()
+            }
+            continue(i + 1)
+        }
+        if filename is .Some { .. } {
+            cargo_args.push(arg.clone())
+            continue(i + 1)
+        }
+        break i
+    }
+    let _done: u64 = idx
+    if cargo_args.len() == 0u64 {
+        return usage_error("pass the Cargo build arguments after the artifact name")
+    }
+    if filename is .None && artifact_raw.len() == 0u64 {
+        return usage_error("pass an artifact filename or at least one --artifact")
+    }
+    if filename is .None && output_raw is .Some { .. } {
+        return usage_error("--output requires the positional artifact filename")
+    }
+    let specs: Vec<ArtifactSpec> = match parse_artifacts(artifact_raw) {
+        .Ok(v) => v,
+        .Err(m) => {
+            std.sys.Stdio.eprintln(m)
+            return 1u8
+        },
+    }
+    let built: BuildResult = build(cargo_args)
+    if built.error.len() > 0u64 {
+        std.sys.Stdio.eprintln(built.error)
+        return 1u8
+    }
+    if !built.ok {
+        let raw_code: i64 = built.returncode
+        let code: u8 = if raw_code < 0i64 { 255u8 } else if raw_code > 255i64 { (raw_code % 256i64).to_u8() } else { raw_code.to_u8() }
+        return code
+    }
+    let outputs: Vec<str> = []
+    let artifacts: Vec<str> = built.artifacts.clone()
+    let filename_opt: Option<str> = filename.clone()
+    match filename_opt {
+        .Some(name) => {
+            let artifact: str = match find_artifact(artifacts.clone(), name) {
+                .Ok(v) => v,
+                .Err(m) => {
+                    std.sys.Stdio.eprintln(m)
+                    return 1u8
+                },
+            }
+            let placed: str = match place(artifact, output_raw) {
+                .Ok(v) => v,
+                .Err(m) => {
+                    std.sys.Stdio.eprintln(m)
+                    return 1u8
+                },
+            }
+            outputs.push(placed.clone())
+        },
+        .None => (),
+    }
+    match collect(artifacts, specs) {
+        .Ok(rest) => {
+            for out in rest {
+                outputs.push(out.clone())
+            }
+        },
+        .Err(m) => {
+            std.sys.Stdio.eprintln(m)
+            return 1u8
+        },
+    }
+    for output in outputs {
+        let _ = print_stdout("${output}\n")
+    }
+    0u8
+}
+
+priv fn write_payload(path: str, text: str) -> bool needs { std.sys.Fs } {
+    if !make_parent(path) {
+        return false
+    }
+    let ok: bool = match try { std.sys.write_text(path, text)?; true } catch { std.sys.IoError { .. } => false } {
+        v => v,
+    }
+    ok
+}
+
+priv fn read_payload(path: str) -> str needs { std.sys.Fs } {
+    match try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => "<read-error>", std.Malformed { .. } => "<malformed>" } {
+        v => v,
+    }
+}
+
+test "parse artifacts name only and output" {
+    let specs: Vec<ArtifactSpec> = match parse_artifacts(["a.exe", "b.exe=out/b.exe"]) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+    assert specs.len() == 2u64
+    assert specs[0].name == "a.exe"
+    assert specs[0].output is .None
+    assert specs[1].name == "b.exe"
+    match specs[1].output {
+        .Some(v) => assert v == "out/b.exe",
+        .None => assert false,
+    }
+}
+
+test "parse rejects empty name" {
+    match parse_artifacts(["=out.exe"]) {
+        .Ok(_) => assert false,
+        .Err(m) => assert m.contains("non-empty"),
+    }
+}
+
+test "find exactly one artifact" {
+    provide { std.sys.MemFs } {
+        let _a: bool = write_payload("a/foo.exe", "wanted")
+        let _b: bool = write_payload("b/bar.exe", "other")
+        match find_artifact(["a/foo.exe", "b/bar.exe"], "foo.exe") {
+            .Ok(found) => {
+                assert base_name(found) == "foo.exe"
+                assert is_regular_file(found)
+            },
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "duplicate names rejected" {
+    provide { std.sys.MemFs } {
+        let _a: bool = write_payload("a/foo.exe", "a")
+        let _b: bool = write_payload("b/foo.exe", "b")
+        match find_artifact(["a/foo.exe", "b/foo.exe"], "foo.exe") {
+            .Ok(_) => assert false,
+            .Err(m) => assert m.contains("Expected one"),
+        }
+    }
+}
+
+test "missing artifact rejected" {
+    provide { std.sys.MemFs } {
+        let _b: bool = write_payload("a/bar.exe", "b")
+        match find_artifact(["a/bar.exe"], "foo.exe") {
+            .Ok(_) => assert false,
+            .Err(m) => assert m.contains("found none"),
+        }
+    }
+}
+
+test "collect copies each artifact and creates parents" {
+    provide { std.sys.MemFs } {
+        let _a: bool = write_payload("a.exe", "a.exe")
+        let _b: bool = write_payload("b.dll", "b.dll")
+        let specs: Vec<ArtifactSpec> = match parse_artifacts(["a.exe=out/a.exe", "b.dll=out/b.dll"]) {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        match collect(["a.exe", "b.dll"], specs) {
+            .Ok(outs) => {
+                assert outs.len() == 2u64
+                assert read_payload("out/a.exe") == "a.exe"
+                assert read_payload("out/b.dll") == "b.dll"
+            },
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "collect without output keeps source path" {
+    provide { std.sys.MemFs } {
+        let _a: bool = write_payload("a.exe", "a")
+        let specs: Vec<ArtifactSpec> = match parse_artifacts(["a.exe"]) {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        match collect(["a.exe"], specs) {
+            .Ok(outs) => {
+                assert outs.len() == 1u64
+                assert base_name(outs[0].clone()) == "a.exe"
+            },
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "parse cargo artifact line" {
+    let line: str = "{\"reason\":\"compiler-artifact\",\"filenames\":[\"/tmp/a.exe\",\"/tmp/b.dll\"]}\n"
+    match parse_artifact_line(line) {
+        .Artifacts { filenames } => {
+            assert filenames.len() == 2u64
+            assert filenames[0] == "/tmp/a.exe"
+        },
+        _ => assert false,
+    }
+    match parse_artifact_line("not json\n") {
+        .Invalid => (),
+        _ => assert false,
+    }
+    match parse_artifact_line("{\"reason\":\"build-finished\",\"success\":true}") {
+        .Ignored => (),
+        _ => assert false,
+    }
+}
+
+test "help text lists options" {
+    let h: str = help_text()
+    assert h.contains("--artifact")
+    assert h.contains("--output")
+}
