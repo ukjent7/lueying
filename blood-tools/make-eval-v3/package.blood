@@ -1,0 +1,5 @@
+Package {
+    name: "make_eval_v3"
+    version: "0.1.0"
+    entry: "make_eval_v3.main"
+}

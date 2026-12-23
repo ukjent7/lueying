@@ -1,0 +1,771 @@
+/// make-eval-v3 (Blood port, native deterministic RNG): derive stress corpora from V2.
+///
+/// Keeps the V2 clause-full rows only, splits each sentence into 1..3-char chunks and
+/// derives chunk-full / chunk-fuzzy / chunk-typo plus whole-sentence fuzzy-clause /
+/// typo-clause rows. Determinism comes from std.rand's SplitMix64 seeded by CRC-32 over
+/// the row key; there is no Python random/zlib dependency. Defaults are rooted at the
+/// current directory (run from the repo root), and --out-dir can redirect output.
+namespace make_eval_v3
+
+pub const PER_CATEGORY: u64 = 200u64
+pub const MAX_SYLLABLE: u64 = 6u64
+pub const V2_CONTEXT: u64 = 64u64
+pub const CHUNK_SIZES: [u64; 4] = [1u64, 2u64, 2u64, 3u64]
+
+pub struct Readings {
+    pub top: Map<str, str>,
+    pub legal: Set<str>,
+}
+
+pub struct RowIn {
+    pub category: str,
+    pub source: str,
+    pub pinyin: str,
+    pub expected: str,
+    pub context: str,
+}
+
+pub struct Pick {
+    pub score: f64,
+    pub line: str,
+}
+
+priv struct AddItem {
+    name: str,
+    source: str,
+    pinyin: str,
+    chars: str,
+    context: str,
+    key: str,
+}
+
+pub struct CategoryRows {
+    pub name: str,
+    pub lines: Vec<str>,
+}
+
+priv fn is_ascii_alpha_str(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    for b in std.bytes.of_str(s) {
+        let ok: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_i64_field(s: str) -> Option<i64> {
+    let t: str = s.trim().clone()
+    if t.len() == 0u64 {
+        return .None
+    }
+    match try { std.text.parse_i64(t)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    } {
+        v => .Some(v),
+    }
+}
+
+pub fn read_readings(path: str) -> Result<Readings, str> needs { std.sys.Fs } {
+    let text: str = match try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .Err("cannot read readings: ${path}"),
+        std.Malformed { .. } => return .Err("readings is not UTF-8: ${path}"),
+    } {
+        v => v,
+    }
+    let top: Map<str, str> = Map.new()
+    let best_freq: Map<str, i64> = Map.new()
+    let legal: Set<str> = Set.new()
+    let lines: Vec<str> = std.text.lines(text)
+    let number: u64 = 0u64
+    for line in lines {
+        number += 1u64
+        let fields: Vec<str> = std.text.split(line, "\t")
+        if fields.len() < 3u64 {
+            continue
+        }
+        let word: str = fields[0].clone()
+        let reading: str = fields[2].clone()
+        if std.text.char_count(word) != 1u64 || !is_ascii_alpha_str(reading) {
+            continue
+        }
+        let freq: i64 = match parse_i64_field(fields[1].clone()) {
+            .Some(v) => v,
+            .None => return .Err("bad frequency at readings line ${number}"),
+        }
+        legal.insert(reading.clone())
+        let old: Option<i64> = best_freq.lookup_str(word.clone())
+        let replace: bool = match old {
+            .None => true,
+            .Some(old_value) => freq > old_value,
+        }
+        if replace {
+            best_freq.insert(word.clone(), freq)
+            top.insert(word.clone(), reading.clone())
+        }
+    }
+    .Ok(Readings { top: top, legal: legal })
+}
+
+fn char_vec(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for c: u32 in s.chars() {
+        out.push(std.text.from_scalar(c))
+    }
+    out
+}
+
+priv fn all_cjk_text(s: str) -> bool {
+    let n: u64 = 0u64
+    for c: u32 in s.chars() {
+        n += 1u64
+        if c < 0x4E00u32 || c > 0x9FFFu32 {
+            return false
+        }
+    }
+    n > 0u64
+}
+
+priv fn concat_range(parts: Vec<str>, from: u64, to: u64) -> str {
+    let out: str = ""
+    for i in from..to {
+        out.push(parts[i].clone())
+    }
+    out
+}
+
+pub fn concat(parts: Vec<str>) -> str {
+    concat_range(parts, 0u64, parts.len())
+}
+
+pub fn tail_chars(s: str, max: u64) -> str {
+    let parts: Vec<str> = char_vec(s)
+    if parts.len() <= max {
+        return concat_range(parts, 0u64, parts.len())
+    }
+    concat_range(parts, parts.len() - max, parts.len())
+}
+
+pub fn split_syllables(pinyin: str, chars: Vec<str>, top: Map<str, str>, legal: Set<str>) -> Option<Vec<str>> {
+    let plen: u64 = pinyin.len()
+    let width: u64 = plen + 1u64
+    let n: u64 = chars.len()
+    let states: u64 = (n + 1u64) * width
+    let scores: Vec<i64> = Vec.filled<i64>(states, -1i64)
+    let choices: Vec<u64> = Vec.filled<u64>(states, 0u64)
+    let _s0: bool = match try { scores.set(n * width + plen, 0i64)?; true } catch { std.NotFound { .. } => false } { v => v }
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        for p in 0u64..plen + 1u64 {
+            let best: i64 = -1i64
+            let best_len: u64 = 0u64
+            for length in 1u64..MAX_SYLLABLE + 1u64 {
+                if p + length > plen {
+                    break
+                }
+                let part: str = pinyin[p..p + length].clone()
+                if !legal.contains_str(part) {
+                    continue
+                }
+                let next_score: i64 = scores[(i + 1u64) * width + p + length]
+                if next_score < 0i64 {
+                    continue
+                }
+                let score: i64 = next_score
+                match top.lookup_str(chars[i].clone()) {
+                    .Some(reading) => {
+                        if reading == part {
+                            score += 1i64
+                        }
+                    },
+                    .None => {},
+                }
+                if score > best {
+                    best = score
+                    best_len = length
+                }
+            }
+            if best >= 0i64 {
+                let _s: bool = match try { scores.set(i * width + p, best)?; true } catch { std.NotFound { .. } => false } { v => v }
+                let _c: bool = match try { choices.set(i * width + p, best_len)?; true } catch { std.NotFound { .. } => false } { v => v }
+            }
+        }
+    }
+    if scores[0] < 0i64 {
+        return .None
+    }
+    let out: Vec<str> = Vec.with_capacity(n)
+    let p: u64 = 0u64
+    for idx in 0..n {
+        let length: u64 = choices[idx * width + p]
+        if length == 0u64 {
+            return .None
+        }
+        out.push(pinyin[p..p + length].clone())
+        p += length
+    }
+    .Some(out)
+}
+
+priv fn stable_seed(parts: Vec<str>) -> u64 {
+    let joined: str = std.text.join(parts, "|")
+    let bytes: Vec<u8> = std.bytes.of_str(joined)
+    std.hash.crc32(bytes).to_u64()
+}
+
+pub fn stable_rng(parts: Vec<str>) -> std.rand.Rng {
+    std.rand.seeded(stable_seed(parts))
+}
+
+priv fn pick_score(name: str, key: str) -> f64 {
+    let parts: Vec<str> = Vec.new()
+    parts.push("pick")
+    parts.push(name.clone())
+    parts.push(key.clone())
+    let rng: std.rand.Rng = std.rand.seeded(stable_seed(parts))
+    rng.unit()
+}
+
+fn shift_row(row: u64) -> f64 {
+    if row == 0u64 { 0.0 } else if row == 1u64 { 0.5 } else { 1.0 }
+}
+
+priv fn key_pos(byte: u8) -> Option<(u64, u64)> {
+    let rows: [str; 3] = ["qwertyuiop", "asdfghjkl", "zxcvbnm"]
+    for r in 0u64..3u64 {
+        let keys: str = rows[r].clone()
+        for c in 0u64..keys.len() {
+            if keys.byte(c) == byte {
+                return .Some((r, c))
+            }
+        }
+    }
+    .None
+}
+
+pub fn neighbors(ch: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if ch.len() == 0u64 {
+        return out
+    }
+    let pos: (u64, u64) = match key_pos(ch.byte(0)) {
+        .Some(v) => v,
+        .None => return out,
+    }
+    let row: u64 = pos.0
+    let col: u64 = pos.1
+    let x: f64 = col.to_f64() + shift_row(row)
+    let rows: [str; 3] = ["qwertyuiop", "asdfghjkl", "zxcvbnm"]
+    for r in 0u64..3u64 {
+        let rdiff: i64 = r.to_i64() - row.to_i64()
+        let abs_rdiff: i64 = if rdiff < 0i64 { -rdiff } else { rdiff }
+        if abs_rdiff > 1i64 {
+            continue
+        }
+        let keys: str = rows[r].clone()
+        for c in 0u64..keys.len() {
+            if r == row && c == col {
+                continue
+            }
+            let dx: f64 = c.to_f64() + shift_row(r) - x
+            let adx: f64 = if dx < 0.0 { -dx } else { dx }
+            if adx <= 1.01 {
+                out.push(keys[c..c + 1u64].clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn try_substitute(syllable: str, src: str, dst: str, initial: bool, legal: Set<str>) -> Option<str> {
+    let c: str = ""
+    if initial {
+        if !syllable.starts_with(src) {
+            return .None
+        }
+        c.push(dst)
+        c.push(syllable[src.len()..])
+    } else {
+        if !syllable.ends_with(src) {
+            return .None
+        }
+        c.push(syllable[0u64..syllable.len() - src.len()])
+        c.push(dst)
+    }
+    if c == syllable || !legal.contains_str(c) {
+        return .None
+    }
+    .Some(c)
+}
+
+pub fn substitute(syllable: str, source: str, target: str, initial: bool, legal: Set<str>) -> Option<str> {
+    match try_substitute(syllable, source, target, initial, legal) {
+        .Some(c) => return .Some(c),
+        .None => {},
+    }
+    try_substitute(syllable, target, source, initial, legal)
+}
+
+pub fn fuzzy(syllables: Vec<str>, legal: Set<str>, mut rng: std.rand.Rng) -> Option<Vec<str>> {
+    let idxs: Vec<u64> = Vec.new()
+    let cands: Vec<str> = Vec.new()
+    let initials: [str; 5] = ["zh", "ch", "sh", "l", "f"]
+    let final_a: [str; 5] = ["an", "en", "in", "ian", "uan"]
+    for index in 0u64..syllables.len() {
+        for pair in 0u64..5u64 {
+            let source: str = initials[pair].clone()
+            let target: str = ["z", "c", "s", "n", "h"][pair].clone()
+            match substitute(syllables[index], source, target, true, legal) {
+                .Some(c) => {
+                    idxs.push(index)
+                    cands.push(c)
+                },
+                .None => {},
+            }
+            let fsource: str = final_a[pair].clone()
+            let ftarget: str = ["ang", "eng", "ing", "iang", "uang"][pair].clone()
+            match substitute(syllables[index], fsource, ftarget, false, legal) {
+                .Some(c) => {
+                    idxs.push(index)
+                    cands.push(c)
+                },
+                .None => {},
+            }
+        }
+    }
+    if idxs.len() == 0u64 {
+        return .None
+    }
+    let count: u64 = if rng.below(3u64) == 2u64 { 2u64 } else { 1u64 }
+    let take: u64 = if count < idxs.len() { count } else { idxs.len() }
+    let order: Vec<u64> = Vec.with_capacity(idxs.len())
+    for i in 0u64..idxs.len() {
+        order.push(i)
+    }
+    rng.shuffle(mut order)
+    let changed: Vec<str> = syllables.clone()
+    for k in 0u64..take {
+        let oi: u64 = order[k]
+        let target_index: u64 = idxs[oi]
+        if changed[target_index] == syllables[target_index] {
+            let _c: bool = match try { changed.set(target_index, cands[oi].clone())?; true } catch { std.NotFound { .. } => false } { v => v }
+        }
+    }
+    if changed != syllables {
+        .Some(changed)
+    } else {
+        .None
+    }
+}
+
+pub fn typo(pinyin: str, mut rng: std.rand.Rng) -> Option<str> {
+    let text: str = pinyin.clone()
+    let rounds: u64 = if rng.below(3u64) == 2u64 { 2u64 } else { 1u64 }
+    for _ in 0u64..rounds {
+        if text.len() < 2u64 {
+            break
+        }
+        let at: u64 = rng.below(text.len())
+        let operation: u64 = rng.below(4u64)
+        if operation == 0u64 {
+            let nbs: Vec<str> = neighbors(text[at..at + 1u64].clone())
+            if nbs.len() > 0u64 {
+                let pick: str = nbs[rng.below(nbs.len())].clone()
+                let next: str = text[0u64..at].clone()
+                next.push(pick)
+                next.push(text[at + 1u64..].clone())
+                text = next
+            }
+        } else if operation == 1u64 {
+            let next: str = text[0u64..at].clone()
+            next.push(text[at + 1u64..].clone())
+            text = next
+        } else if operation == 2u64 {
+            let nbs: Vec<str> = neighbors(text[at..at + 1u64].clone())
+            if nbs.len() > 0u64 {
+                let pick: str = nbs[rng.below(nbs.len())].clone()
+                let next: str = text[0u64..at].clone()
+                next.push(pick)
+                next.push(text[at..].clone())
+                text = next
+            }
+        } else if at + 1u64 < text.len() && text.byte(at) != text.byte(at + 1u64) {
+            let next: str = text[0u64..at].clone()
+            next.push(text[at + 1u64..at + 2u64].clone())
+            next.push(text[at..at + 1u64].clone())
+            next.push(text[at + 2u64..].clone())
+            text = next
+        }
+    }
+    if text != pinyin {
+        .Some(text)
+    } else {
+        .None
+    }
+}
+
+priv fn add_pick(mut buckets: Map<str, Vec<Pick>>, item: AddItem) {
+    let line: str = ""
+    line.push(item.name)
+    line.push("	")
+    line.push(item.source)
+    line.push("	")
+    line.push(item.pinyin)
+    line.push("	")
+    line.push(item.chars)
+    line.push("	")
+    line.push(item.context)
+    let score: f64 = pick_score(item.name, item.key)
+    buckets.push_entry(item.name.clone(), Pick { score: score, line: line })
+}
+
+pub fn derive(rows: Vec<RowIn>, top: Map<str, str>, legal: Set<str>) -> Vec<CategoryRows> {
+    let buckets: Map<str, Vec<Pick>> = Map.new()
+    for row in rows {
+        if row.category != "clause-full-writing" && row.category != "clause-full-dialog" {
+            continue
+        }
+        let domain: str = if row.category.ends_with("-writing") { "writing" } else { "dialog" }
+        let chars_vec: Vec<str> = char_vec(row.expected)
+        if !all_cjk_text(row.expected) {
+            continue
+        }
+        let syllables: Vec<str> = match split_syllables(row.pinyin, chars_vec, top, legal) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let key: str = row.expected.clone()
+        key.push(row.pinyin)
+        let seed_parts: Vec<str> = Vec.new()
+        seed_parts.push("v3")
+        seed_parts.push(row.category.clone())
+        seed_parts.push(key.clone())
+        let rng: std.rand.Rng = stable_rng(seed_parts)
+
+        let whole_fuzzy_name: str = "fuzzy-clause-"
+        whole_fuzzy_name.push(domain)
+        match fuzzy(syllables, legal, mut rng) {
+            .Some(fz) => add_pick(mut buckets, AddItem {
+                name: whole_fuzzy_name,
+                source: row.source.clone(),
+                pinyin: concat(fz),
+                chars: row.expected.clone(),
+                context: row.context.clone(),
+                key: key.clone(),
+            }),
+            .None => {},
+        }
+        let whole_typo_name: str = "typo-clause-"
+        whole_typo_name.push(domain)
+        match typo(row.pinyin, mut rng) {
+            .Some(mistyped) => add_pick(mut buckets, AddItem {
+                name: whole_typo_name,
+                source: row.source.clone(),
+                pinyin: mistyped,
+                chars: row.expected.clone(),
+                context: row.context.clone(),
+                key: key.clone(),
+            }),
+            .None => {},
+        }
+
+        let position: u64 = 0u64
+        while position < chars_vec.len() {
+            let chosen: u64 = CHUNK_SIZES[rng.below(4u64)]
+            let remaining: u64 = chars_vec.len() - position
+            let size: u64 = if chosen < remaining { chosen } else { remaining }
+            let part_chars: str = concat_range(chars_vec, position, position + size)
+            let part: Vec<str> = Vec.new()
+            for j in position..position + size {
+                part.push(syllables[j].clone())
+            }
+            let context_full: str = row.context.clone()
+            context_full.push(concat_range(chars_vec, 0u64, position))
+            let context: str = tail_chars(context_full, V2_CONTEXT)
+            let full: str = concat(part)
+            let segment_key: str = key.clone()
+            segment_key.push("|")
+            segment_key.push_u64(position)
+
+            let full_name: str = "chunk-full-"
+            full_name.push(domain)
+            add_pick(mut buckets, AddItem {
+                name: full_name,
+                source: row.source.clone(),
+                pinyin: full.clone(),
+                chars: part_chars.clone(),
+                context: context.clone(),
+                key: segment_key.clone(),
+            })
+
+            let fuzzy_name: str = "chunk-fuzzy-"
+            fuzzy_name.push(domain)
+            match fuzzy(part, legal, mut rng) {
+                .Some(fz) => add_pick(mut buckets, AddItem {
+                    name: fuzzy_name,
+                    source: row.source.clone(),
+                    pinyin: concat(fz),
+                    chars: part_chars.clone(),
+                    context: context.clone(),
+                    key: segment_key.clone(),
+                }),
+                .None => {},
+            }
+            let typo_name: str = "chunk-typo-"
+            typo_name.push(domain)
+            match typo(full, mut rng) {
+                .Some(mistyped) => add_pick(mut buckets, AddItem {
+                    name: typo_name,
+                    source: row.source.clone(),
+                    pinyin: mistyped,
+                    chars: part_chars.clone(),
+                    context: context.clone(),
+                    key: segment_key.clone(),
+                }),
+                .None => {},
+            }
+            position += size
+        }
+    }
+
+    let names: Vec<str> = buckets.keys()
+    names.sort()
+    let out: Vec<CategoryRows> = Vec.with_capacity(names.len())
+    for name in names {
+        let items: Vec<Pick> = match buckets.lookup_str(name.clone()) {
+            .Some(v) => v,
+            .None => Vec.new<Pick>(),
+        }
+        items.sort_by(|a: Pick, b: Pick| -> std.Ordering {
+            match std.Ord.cmp(a.score, b.score) {
+                .Equal => std.Ord.cmp(a.line, b.line),
+                other => other,
+            }
+        })
+        let lines: Vec<str> = Vec.new()
+        let take: u64 = if items.len() < PER_CATEGORY { items.len() } else { PER_CATEGORY }
+        for i in 0u64..take {
+            lines.push(items[i].line.clone())
+        }
+        out.push(CategoryRows { name: name.clone(), lines: lines })
+    }
+    out
+}
+
+pub fn read_rows(path: str) -> Result<Vec<RowIn>, str> needs { std.sys.Fs } {
+    let text: str = match try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .Err("cannot read corpus: ${path}"),
+        std.Malformed { .. } => return .Err("corpus is not UTF-8: ${path}"),
+    } {
+        v => v,
+    }
+    let rows: Vec<RowIn> = Vec.new()
+    let lines: Vec<str> = std.text.lines(text)
+    let number: u64 = 0u64
+    for line in lines {
+        number += 1u64
+        if line.len() == 0u64 || line.starts_with("#") {
+            continue
+        }
+        let fields: Vec<str> = std.text.split(line, "\t")
+        if fields.len() < 4u64 {
+            return .Err("${path}:${number}: expected at least 4 columns")
+        }
+        let context: str = if fields.len() > 4u64 { fields[4].clone() } else { "" }
+        rows.push(RowIn {
+            category: fields[0].clone(),
+            source: fields[1].clone(),
+            pinyin: fields[2].clone(),
+            expected: fields[3].clone(),
+            context: context,
+        })
+    }
+    .Ok(rows)
+}
+
+pub fn header_for(half: str) -> str {
+    let h: str = "# 分段与手误、模糊音压力语料 v3:由 V2 ${half} 半派生(make_eval_v3;Blood 原生确定性 RNG)。\n"
+    h.push("# 列: category<TAB>source<TAB>pinyin<TAB>expected<TAB>context(上文取最后 64 字)\n")
+    h.push("# category: <chunk-full|chunk-fuzzy|chunk-typo|fuzzy-clause|typo-clause>-<writing|dialog>\n")
+    h.push("# chunk-* 按 1–3 字分段,每段的上文是已上屏的正确文字;派生只改输入串,期望答案取自 V2 原句。\n")
+    h.push("# 来源与许可: 同 eval-v2(gov 公共领域;kdconv、crosswoz Apache-2.0;risawoz MIT)\n")
+    h
+}
+
+priv fn help_text() -> str {
+    "usage: make-eval-v3 --readings PATH [--dev PATH] [--test PATH] [--out-dir DIR]\n\nDerive eval-v3 stress corpora from V2 clause-full rows.\n"
+}
+
+priv fn write_err(text: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(text).view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let args: Vec<str> = std.os.args()
+    let readings_path: str = ""
+    let dev_path: str = "dicts/eval-v2-dev.tsv"
+    let test_path: str = "dicts/eval-v2-test.tsv"
+    let out_dir: str = "dicts"
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if arg == "-h" || arg == "--help" {
+            let _w: bool = match try { std.sys.Stdio.write_out(std.bytes.of_str(help_text()).view_of())?; true } catch { std.sys.IoError { .. } => false } { v => v }
+            return 0u8
+        }
+        if arg == "--readings" || arg == "--dev" || arg == "--test" || arg == "--out-dir" {
+            if i + 1u64 >= args.len() {
+                write_err("error: ${arg} needs a value\n")
+                return 2u8
+            }
+            let value: str = args[i + 1u64].clone()
+            if arg == "--readings" { readings_path = value }
+            else if arg == "--dev" { dev_path = value }
+            else if arg == "--test" { test_path = value }
+            else { out_dir = value }
+            i += 2u64
+            continue
+        }
+        write_err("error: unrecognized argument ${arg}\n")
+        return 2u8
+    }
+    if readings_path.len() == 0u64 {
+        write_err("error: --readings is required\n")
+        return 2u8
+    }
+    if out_dir.len() > 0u64 {
+        let _made: bool = match try { std.sys.Fs.make_dir_all(out_dir)?; true } catch { std.sys.IoError { .. } => false } {
+            v => v,
+        }
+    }
+    let readings: Readings = match read_readings(readings_path) {
+        .Ok(v) => v,
+        .Err(e) => {
+            write_err("${e}\n")
+            return 1u8
+        },
+    }
+    for half_index in 0u64..2u64 {
+        let half: str = if half_index == 0u64 { "dev" } else { "test" }
+        let source: str = if half_index == 0u64 { dev_path.clone() } else { test_path.clone() }
+        let rows: Vec<RowIn> = match read_rows(source) {
+            .Ok(v) => v,
+            .Err(e) => {
+                write_err("${e}\n")
+                return 1u8
+            },
+        }
+        let derived: Vec<CategoryRows> = derive(rows, readings.top, readings.legal)
+        let total: u64 = 0u64
+        let out_text: str = header_for(half)
+        let counts: str = ""
+        let first: bool = true
+        for section in derived {
+            if !first {
+                counts.push(", ")
+            }
+            first = false
+            counts.push(section.name)
+            counts.push(" ")
+            counts.push_u64(section.lines.len())
+            for line in section.lines {
+                out_text.push(line)
+                out_text.push("\n")
+                total += 1u64
+            }
+        }
+        let out_path: str = out_dir.clone()
+        if out_path.len() > 0u64 && !out_path.ends_with("/") {
+            out_path.push("/")
+        }
+        out_path.push("eval-v3-")
+        out_path.push(half)
+        out_path.push(".tsv")
+        let ok: bool = match try { std.sys.write_text(out_path, out_text)?; true } catch { std.sys.IoError { .. } => false } {
+            v => v,
+        }
+        if !ok {
+            write_err("cannot write ${out_path}\n")
+            return 1u8
+        }
+        let _w: bool = match try { std.sys.Stdio.write_out(std.bytes.of_str("写出 ${out_path}: ${total} 条(${counts})\n").view_of())?; true } catch { std.sys.IoError { .. } => false } { v => v }
+    }
+    0u8
+}
+
+test "split_syllables prefers top reading and rejects impossible split" {
+    let top: Map<str, str> = Map.new()
+    top.insert("你", "ni")
+    top.insert("好", "hao")
+    let legal: Set<str> = Set.new()
+    legal.insert("ni")
+    legal.insert("hao")
+    legal.insert("n")
+    legal.insert("i")
+    let chars: Vec<str> = ["你", "好"]
+    let got: Vec<str> = match split_syllables("nihao", chars, top, legal) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            Vec.new<str>()
+        },
+    }
+    assert got.len() == 2u64 && got[0] == "ni" && got[1] == "hao"
+    assert split_syllables("nih", chars, top, legal) == .None
+}
+
+test "neighbors follows shifted keyboard geometry" {
+    let g: Vec<str> = neighbors("g")
+    assert g.contains("f") && g.contains("h") && g.contains("t") && g.contains("y")
+    assert !g.contains("g")
+    assert neighbors("1").len() == 0u64
+}
+
+test "typo stays deterministic per seed and changes when possible" {
+    let r1: std.rand.Rng = std.rand.seeded(42u64)
+    let r2: std.rand.Rng = std.rand.seeded(42u64)
+    let a: Option<str> = typo("nihao", mut r1)
+    let b: Option<str> = typo("nihao", mut r2)
+    assert a == b
+    match a {
+        .Some(s) => assert s != "nihao",
+        .None => {},
+    }
+}
+
+test "tail_chars keeps last code points and headers mention columns" {
+    assert tail_chars("一二三四五", 3u64) == "三四五"
+    assert header_for("dev").contains("category<TAB>source")
+}
+
+test "derive emits deterministic sorted categories with at most 200 lines" {
+    let rows: Vec<RowIn> = []
+    rows.push(RowIn {
+        category: "clause-full-writing",
+        source: "gov",
+        pinyin: "nihao",
+        expected: "你好",
+        context: "上文",
+    })
+    let top: Map<str, str> = Map.new()
+    top.insert("你", "ni")
+    top.insert("好", "hao")
+    let legal: Set<str> = Set.new()
+    legal.insert("ni")
+    legal.insert("hao")
+    legal.insert("n")
+    legal.insert("i")
+    let a: Vec<CategoryRows> = derive(rows, top, legal)
+    let b: Vec<CategoryRows> = derive(rows, top, legal)
+    assert a.len() >= 2u64
+    for i in 0..a.len() {
+        assert a[i].name == b[i].name && a[i].lines == b[i].lines
+        assert a[i].lines.len() <= PER_CATEGORY
+        if i > 0u64 { assert a[i - 1u64].name < a[i].name }
+    }
+}
