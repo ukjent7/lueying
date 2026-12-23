@@ -1,6 +1,7 @@
 #[path = "policy.rs"]
 pub(crate) mod policy;
 mod initials;
+mod surface;
 use self::policy::V1Policy;
 use super::{
     brain_stat::{Proposer, initial, token},
@@ -335,7 +336,7 @@ fn write(text: &str, cut: RawPos, ev: Vec<Evidence>, score: i64) -> Action {
 // Let the best regular continuation inform a short action only if the
 // latter was independently generated at that cut. No long text, confidence,
 // learning policy or automatic eligibility is copied to the prefix.
-fn support_prefixes(q: &Query, actions: &mut [Action]) {
+fn support_prefixes(q: &Query, actions: &mut [Action], prefix: Option<[char; 2]>) {
     let Some(best) = actions
         .iter()
         .filter(|a| !a.alias() && a.rest(q.raw) == Some(""))
@@ -348,9 +349,11 @@ fn support_prefixes(q: &Query, actions: &mut [Action]) {
     for a in actions {
         if a.alias()
             || !a.flags.continuable
-            || !text.starts_with(&*a.display)
-            || text == a.display
             || a.rest(q.raw) == Some("")
+            // Keep the original support too. Withdrawing it can expose a
+            // long dictionary prefix at space without any new evidence.
+            || !(text.starts_with(&*a.display) && text != a.display
+                || prefix.is_some_and(|pair| a.display.chars().eq(pair)))
         {
             continue;
         }
@@ -1378,6 +1381,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         cols: &[Column],
         edges: &[ArcEdge],
         mode: Ends,
+        guidance: &mut Option<surface::Guidance>,
     ) -> Option<Column> {
         let terminal = mode.emits_terminals();
         let lm = self.brain.stat().lm.as_ref()?;
@@ -1860,6 +1864,15 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             // Keep a full page per queue, including every competing explanation
             // of a retained effect so projection still detects ambiguous learning.
             if mode.measures_margin() {
+                if let Some(base) = self.surface_index(q) {
+                    let top = surface::shortlist(ends.iter().filter_map(
+                        |((alias, Reverse(score), _), range, _, _)| {
+                            (!alias).then(|| (*score, &texts[range.clone()]))
+                        },
+                    ));
+                    *guidance = Some(surface::rank(&top, |text| base.contains_surface(text)));
+                }
+                // Retain the original raw tie break (exact before text).
                 // Two linear scans find the two best distinct regular effects.
                 // Keep *all* their explanations (including losing aliases) so
                 // ambiguity, learning and the winning evidence stay unchanged.
@@ -2065,6 +2078,20 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         }
         kept
     }
+    fn surface_index(&self, q: &Query) -> Option<&dict::ReadingIndex<'_>> {
+        if q.goal == Goal::Compose
+            && q.scheme.0 == 0
+            && !q.raw.contains('`')
+            && self.brain.statistical_only()
+            && self.brain.stat().lm.is_some()
+            && self.opt.bindings.is_empty()
+        {
+            self.lex.base.as_ref()
+        } else {
+            None
+        }
+    }
+
     pub(super) fn search(
         &self,
         q: &Query,
@@ -2074,6 +2101,19 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         reference: bool,
         mode: Ends,
     ) -> Vec<Action> {
+        self.search_ranked(q, raw, aux, reuse, reference, mode).0
+    }
+
+    pub(super) fn search_ranked(
+        &self,
+        q: &Query,
+        raw: &str,
+        aux: &str,
+        reuse: bool,
+        reference: bool,
+        mode: Ends,
+    ) -> (Vec<Action>, Option<surface::Guidance>) {
+        let mut guidance = None;
         let p = if raw.len() < q.raw.len() && matches!(q.goal, Goal::ToCut(_)) {
             let mut sub = q.clone();
             sub.raw = raw;
@@ -2196,6 +2236,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                         &cols,
                         &g[j],
                         if j == n { mode } else { Ends::All },
+                        &mut guidance,
                     )
                 {
                     cols.push(row);
@@ -2273,7 +2314,18 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             && self.brain.statistical_only()
             && self.brain.stat().lm.is_some()
         {
-            support_prefixes(q, &mut actions);
+            if guidance.is_none()
+                && let Some(base) = self.surface_index(q)
+            {
+                let top = surface::shortlist(
+                    actions
+                        .iter()
+                        .filter(|a| !a.alias() && a.rest(raw) == Some(""))
+                        .map(|a| (a.score, a.display.as_ref())),
+                );
+                guidance = Some(surface::rank(&top, |text| base.contains_surface(text)));
+            }
+            support_prefixes(q, &mut actions, guidance.as_ref().and_then(|g| g.prefix));
         }
         if reuse {
             cols.pop();
@@ -2284,7 +2336,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 abbr,
             }));
         }
-        actions
+        (actions, guidance)
     }
     /// Snapshot is borrowed for this solve only. Personal edges bypass beam
     /// truncation but use the ordinary scoring, classification and slot path.
@@ -2307,26 +2359,31 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         }
         self.run_inner(&q, true, false, true, Some((snap, now)))
     }
+    /// Return whether personal keys could have changed complete competition.
     fn personal(
         &self,
         q: &Query,
         snap: &profile::ProfileSnapshot,
         now: u64,
         actions: &mut Vec<Action>,
-    ) {
+    ) -> bool {
         use profile::{AutoFactKind, ManualKind, ProfileView as _};
         if q.scheme.0 != 0 || q.raw.contains('`') {
-            return;
+            return false;
         }
         let end = match q.goal {
             Goal::Compose => q.raw.len(),
             Goal::ToCut(k) => k.byte(),
-            _ => return,
+            _ => return false,
         };
-        let Some(raw) = q.raw.get(..end) else { return };
+        let Some(raw) = q.raw.get(..end) else {
+            return false;
+        };
         let mut seen = std::collections::HashSet::new();
         let mut prepared = None;
-        for key in snap.exact_keys(raw) {
+        let keys = snap.exact_keys(raw);
+        let has_personal = !keys.is_empty();
+        for key in keys {
             let manual = snap.lookup_manual(&key);
             // Layout-specific records need their own verified key transducer.
             if manual.iter().any(|m| m.layout.is_some()) {
@@ -2417,6 +2474,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 }
             }
         }
+        has_personal
     }
     fn run(&self, q: &Query, reuse: bool, reference: bool, gate: bool) -> Draft {
         self.run_inner(q, reuse, reference, gate, None)
@@ -2489,6 +2547,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         }
         let stamp = q.stamp.clone();
         let mut distinct = vec![];
+        let mut surface_lead = 0;
         let mut actions = if let Goal::ToCut(k) = q.goal {
             self.cache.take();
             if k.byte() == 0 || k.byte() > q.raw.len() || !aux.is_empty() {
@@ -2561,10 +2620,16 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             } else {
                 Ends::All
             };
-            self.search(q, raw, aux, reuse && aux.is_empty(), reference, mode)
+            let (actions, guidance) =
+                self.search_ranked(q, raw, aux, reuse && aux.is_empty(), reference, mode);
+            surface_lead = guidance.map_or(0, |g| g.lead);
+            actions
         };
-        if let Some((snap, now)) = snapshot {
-            self.personal(q, snap, now, &mut actions)
+        if let Some((snap, now)) = snapshot
+            && self.personal(q, snap, now, &mut actions)
+        {
+            // Personal hits and demotions may have changed the competition.
+            surface_lead = 0;
         }
         initials::restrict(q, raw, &self.lex, self.brain.stat(), &mut actions);
         if self.brain.stat().calibration.margin() {
@@ -2577,7 +2642,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             && (self.limits.is_empty() || stat.calibration.margin()))
             .then_some(stat.lm.as_ref())
             .flatten();
-        brain_stat::admit_compositions(q, &mut actions, phrase_lm);
+        brain_stat::admit_compositions(q, &mut actions, phrase_lm, surface_lead);
         let mut page = action::project_inner(stamp, actions.drain(..), &self.limits, gate);
         if !distinct.is_empty()
             && page.first_len == 5

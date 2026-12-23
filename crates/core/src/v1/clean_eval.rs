@@ -157,7 +157,7 @@ fn run<'a, B: Proposer>(lex: channel::Lexicon<'a>, brain: B, mode: &str, data: &
             };
             // KB_REF=1: exhaustive reference traversal (no shortlist, no beam).
             let reference = std::env::var_os("KB_REF").is_some();
-            let actions = e.search(&q, raw, "", false, reference, ends);
+            let (actions, guidance) = e.search_ranked(&q, raw, "", false, reference, ends);
             let mut best: Vec<(i64, &Action)> = vec![];
             for a in actions.iter().filter(|a| a.rest(raw) == Some("") && !a.alias()) {
                 if let Some(v) = best.iter_mut().find(|v| v.1.display == a.display) {
@@ -169,6 +169,15 @@ fn run<'a, B: Proposer>(lex: channel::Lexicon<'a>, brain: B, mode: &str, data: &
                 }
             }
             best.sort_by(|x, y| y.0.cmp(&x.0).then_with(|| x.1.display.cmp(&y.1.display)));
+            // Preserve the raw kbest format and calibration gaps. Indices
+            // refer to the distinct complete effects in the following row.
+            if ends == solver::Ends::All
+                && std::env::var_os("KB_SURFACE").is_some()
+                && let Some(g) = guidance
+            {
+                let n = g.order.len().min(best.len());
+                println!("ORDER {}", json!(&g.order[..n]));
+            }
             let top = best.first().map(|v| v.0).unwrap_or(0);
             println!(
                 "ROW {}",

@@ -1069,6 +1069,17 @@ fn tiny_assets(prior: u8) -> (Vec<u8>, Vec<u8>) {
 }
 
 #[test]
+fn surface_lookup_uses_text_independently_of_readings() {
+    let (bytes, _) = tiny_assets(100);
+    let base = lueying_dict::v1::ReadingIndex::parse(&bytes).unwrap();
+    assert!(base.contains_surface("哈哈哈"));
+    assert!(base.contains_surface("哈哈蛤"));
+    assert!(!base.contains_surface("哈蛤哈"));
+    assert!(!base.contains_surface("哈哈"));
+    assert!(!base.contains_surface(""));
+}
+
+#[test]
 fn initial_frequency_floor_preserves_alternate_readings_and_full_spellings() {
     let floor = solver::policy::V1Policy::INITIAL_PRIOR as u8;
     let assets = assets();

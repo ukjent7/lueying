@@ -222,6 +222,30 @@ impl<'a> ReadingIndex<'a> {
         let d = &self.s.0;
         std::str::from_utf8(&d[1][u(d[2], 4 * i)..u(d[2], 4 * i + 4)]).ok()
     }
+    /// Surface evidence only. Membership says nothing about the legality
+    /// or evidence tier of a particular reading.
+    pub fn contains_surface(&self, text: &str) -> bool {
+        let Some(first) = text.chars().next() else {
+            return false;
+        };
+        let Some(range) = self.segments.get(&(text.chars().count(), first)) else {
+            return false;
+        };
+        // Parsing validated UTF-8, offsets and strict (length, text) order.
+        let d = &self.s.0;
+        let bytes = |i| &d[1][u(d[2], 4 * i)..u(d[2], 4 * i + 4)];
+        let mut lo = range.start;
+        let mut hi = range.end;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            match bytes(mid).cmp(text.as_bytes()) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return true,
+            }
+        }
+        false
+    }
     fn first(&self, c: char) -> u16 {
         self.primary.get(c as usize).copied().unwrap_or_else(|| {
             self.forward

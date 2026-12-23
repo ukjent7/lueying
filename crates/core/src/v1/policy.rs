@@ -24,6 +24,10 @@ impl V1Policy {
     pub const ABBREVIATION_PARENT_LIMIT: usize = 4;
     pub const COLUMN_EXPANSION_LIMIT: usize = 512;
     pub const GRAPH_VISIT_LIMIT: usize = 256;
+    // Rerank distinct complete texts, never partial beam states.
+    pub const SURFACE_CANDIDATES: usize = 16;
+    pub const SURFACE_BOUNDARY: i64 = 1024;
+    pub const SURFACE_MAX_CUTS: u8 = 4;
     pub const PREFIX_PROTECTION: i64 = 2048;
     // Statistical full spelling, in native LYM score units. These are
     // selection thresholds, not estimates of semantic acceptability.

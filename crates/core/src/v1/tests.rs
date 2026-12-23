@@ -286,7 +286,7 @@ fn composed_phrase_is_rejected_without_a_clear_lead() {
     let q = stage3::query("abc", &assets);
     let mut phrase = composed_action("abc", 1200);
     let short = action("abc", 3, "甲", 0);
-    brain_stat::admit_compositions(&q, std::slice::from_mut(&mut phrase), None);
+    brain_stat::admit_compositions(&q, std::slice::from_mut(&mut phrase), None, 0);
     let page = action::project(q.stamp, [phrase, short], &[]);
     assert_eq!(page.first_window()[0].display.as_ref(), "甲");
     assert!(!page.items().iter().any(|a| a.display.as_ref() == "甲乙丙"));
@@ -299,7 +299,7 @@ fn legacy_dictionary_only_phrase_can_lead_with_a_large_margin() {
     let phrase = composed_action("abc", 5000);
     let short = action("abc", 3, "甲", 0);
     let mut actions = [phrase, short];
-    brain_stat::admit_compositions(&q, &mut actions, None);
+    brain_stat::admit_compositions(&q, &mut actions, None, 0);
     let page = action::project(q.stamp, actions, &[]);
     assert_eq!(page.first_window()[0].display.as_ref(), "甲乙丙");
     assert_eq!(page.first_window()[0].quality.route, Route::Pass);

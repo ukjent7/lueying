@@ -352,8 +352,15 @@ fn composition_reason(
     q: &Query,
     text: &str,
     margin: i64,
+    surface_lead: i64,
     score: impl Fn(u64, u16) -> (i32, usize),
 ) -> Reason {
+    let half = V1Policy::COMPOSED_MARGIN / 2;
+    if margin < half
+        || margin < V1Policy::COMPOSED_MARGIN && surface_lead < V1Policy::COMPOSED_MARGIN
+    {
+        return Reason::OutOfDomain;
+    }
     // One key per Han scalar at minimum. Only score the complete winner.
     let mut steps = [(0, 0); 80];
     let mut len = 0;
@@ -396,7 +403,15 @@ fn composition_reason(
     }
     let cap = V1Policy::COMPOSED_CONTEXT_CAP;
     let strong_lead = weak == 0 && margin >= V1Policy::COMPOSED_FIRST_MARGIN;
-    let min_join = if total + adjustment.clamp(-cap, cap) < floor {
+    let min_join = if margin < V1Policy::COMPOSED_MARGIN {
+        // Both rankings must agree. Treat a weak raw lead like a weak
+        // transition: the alternative lead plus the weakest join must
+        // meet the existing combined threshold. Later slots only.
+        if len < 5 || weak != 0 || total < floor || adjustment < 0 {
+            return Reason::OutOfDomain;
+        }
+        half.max(V1Policy::COMPOSED_WEAK_MARGIN - surface_lead) as i32
+    } else if total + adjustment.clamp(-cap, cap) < floor {
         // The unconditional first token can dominate a short phrase's mean.
         // For later slots only, accept the transitions alone with first-slot
         // evidence everywhere else. Never override adverse left context.
@@ -419,7 +434,12 @@ fn composition_reason(
     }
 }
 
-pub(super) fn admit_compositions(q: &Query, actions: &mut [Action], lm: Option<&Language<'_>>) {
+pub(super) fn admit_compositions(
+    q: &Query,
+    actions: &mut [Action],
+    lm: Option<&Language<'_>>,
+    surface_lead: i64,
+) {
     // Compare complete effects only. Prefix terminals are useful for typing
     // continuation, but are not competitors for a complete phrase.
     let complete = actions.iter().filter(|a| {
@@ -438,11 +458,13 @@ pub(super) fn admit_compositions(q: &Query, actions: &mut [Action], lm: Option<&
     };
     let margin = best.saturating_sub(runner);
     let reason = if let Some(lm) = lm {
-        if margin < V1Policy::COMPOSED_MARGIN || !winner.composed_long() {
+        if !winner.composed_long() {
             return;
         }
         // A fitted margin cell alone must not bypass the text check.
-        composition_reason(q, &winner.display, margin, |h, t| lm.score_with_match(h, t))
+        composition_reason(q, &winner.display, margin, surface_lead, |h, t| {
+            lm.score_with_match(h, t)
+        })
     } else if margin >= V1Policy::LEGACY_COMPOSED_MARGIN {
         Reason::HeuristicFirst
     } else {
@@ -507,7 +529,7 @@ mod tests {
             _ => coherent(h, t),
         };
         assert_eq!(
-            composition_reason(&q, "甲乙丙丁戊己", i64::MAX, split),
+            composition_reason(&q, "甲乙丙丁戊己", i64::MAX, 0, split),
             Reason::OutOfDomain
         );
     }
@@ -517,7 +539,7 @@ mod tests {
         let assets = stage3::assets();
         let q = stage3::query("abcde", &assets);
         let check = |value, matched| {
-            composition_reason(&q, "甲乙丙丁戊", 4096, |h, t| {
+            composition_reason(&q, "甲乙丙丁戊", 4096, 0, |h, t| {
                 if t == '乙' as u16 && h != 0 {
                     (value, 1)
                 } else if t == '丙' as u16 && h > 65535 {
@@ -541,7 +563,7 @@ mod tests {
         // Only the final boundary is uncovered. Its gain of 512 leaves
         // 256 after paying for the missing higher-order hit.
         let check = |margin| {
-            composition_reason(&q, "甲乙丙丁", margin, |h, t| {
+            composition_reason(&q, "甲乙丙丁", margin, 0, |h, t| {
                 if t == token('丁') && h != 0 {
                     (-3488, 1)
                 } else if t == token('甲') {
@@ -558,6 +580,29 @@ mod tests {
     }
 
     #[test]
+    fn surface_support_is_later_only_and_needs_strong_long_joins() {
+        let assets = stage3::assets();
+        let q = stage3::query("abcde", &assets);
+        let margin = V1Policy::COMPOSED_MARGIN / 2;
+        let check = |text, raw, lead, join| {
+            composition_reason(&q, text, raw, lead, |h, t| {
+                if t == token('戊') && h == 0 {
+                    (-1000 - join, 0)
+                } else {
+                    coherent(h, t)
+                }
+            })
+        };
+        let text = "甲乙丙丁戊";
+        assert_eq!(check(text, margin, 1280, 512), Reason::Heuristic);
+        assert_eq!(check(text, margin, 1279, 512), Reason::OutOfDomain);
+        assert_eq!(check(text, margin, 1023, 1024), Reason::OutOfDomain);
+        assert_eq!(check(text, margin, 2048, 511), Reason::OutOfDomain);
+        assert_eq!(check(text, margin - 1, 2048, 512), Reason::OutOfDomain);
+        assert_eq!(check("甲乙丙丁", margin, 2048, 512), Reason::OutOfDomain);
+    }
+
+    #[test]
     fn transition_mean_only_rescues_strong_later_candidates() {
         let assets = stage3::assets();
         let mut q = stage3::query("abc", &assets);
@@ -565,7 +610,7 @@ mod tests {
         let lead = V1Policy::COMPOSED_FIRST_MARGIN;
         let step = V1Policy::COMPOSED_JOIN_STEP;
         let check = |q: &Query, margin, deficit, gain| {
-            composition_reason(q, "甲乙丙", margin, |h, t| match (h, t) {
+            composition_reason(q, "甲乙丙", margin, 0, |h, t| match (h, t) {
                 (0, t) if t == token('丙') => (mean - gain, 0),
                 (0, _) => (-4000, 0),
                 (_, t) if t == token('甲') => (-4001, 1),
@@ -588,7 +633,7 @@ mod tests {
         let mut q = stage3::query("abc", &assets);
         q.context.left = "左";
         let check = |q: &Query, deficit| {
-            composition_reason(q, "甲乙丙", 4096, |h, t| {
+            composition_reason(q, "甲乙丙", 4096, 0, |h, t| {
                 if t == '甲' as u16 && h == 0 {
                     (3 * V1Policy::COMPOSED_MIN_MEAN + 5200 - deficit, 0)
                 } else if h != 0 && t != token('甲') {
