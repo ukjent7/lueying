@@ -20,132 +20,134 @@ fn full_spelling(lex: &Lexicon<'_>, raw: &str) -> bool {
     reachable[raw.len()]
 }
 
-// Minimum prior for an abbreviated dictionary word. The installed asset only
-// stores this quantised prior, so admission uses it directly instead of adding
-// a second, weakly calibrated confidence model.
-fn frequency_floor(len: usize) -> u16 {
+// Raw reading count is a cheap measure of key ambiguity, including the
+// tail outside the proposal budget. A polyphonic word still competes as
+// one write. On sparse long keys keep the historical modal bin.
+fn prior_floor(len: usize, readings: usize) -> u16 {
+    if len >= 5 {
+        return V1Policy::INITIAL_PRIOR_FIVE_PLUS;
+    }
+    V1Policy::INITIAL_PRIOR + V1Policy::INITIAL_PRIOR_DOUBLING * readings.max(1).ilog2() as u16
+}
+
+// Only a crowded key can need this check. History may disambiguate a
+// familiar word, never lift an unobserved one above the lexical minimum.
+// Compare against the same text in isolation. The graph already includes
+// the authorized history, so this difference is never added to its score.
+fn contextual(q: &Query, stat: &brain_stat::StatBrain<'_>, text: &str) -> bool {
+    if !q.grant.context || q.context.left.is_empty() || stat.lm.is_none() {
+        return false;
+    }
+    let mut left = dict::language_history(q.context.left, |_, _| {});
+    if left == u64::from(dict::BOS) {
+        return false;
+    }
+    let mut neutral = 0;
+    let mut gain = 0;
+    for t in text.chars().take(4).map(token) {
+        gain += i64::from(stat.score(left, t)) - i64::from(stat.score(neutral, t));
+        left = left << 16 | u64::from(t);
+        neutral = neutral << 16 | u64::from(t);
+    }
+    gain >= V1Policy::INITIAL_CONTEXT_GAIN
+}
+
+// Prefixes pay a suffix estimate and have no completion bonus. Only compare
+// with other complete writes, including losing compositions. The fast path
+// retains the best two distinct ends. Missing competition cannot certify space.
+fn placement(len: usize, lead: Option<i64>) -> Reason {
+    let Some(lead) = lead else {
+        return Reason::DictionaryLater;
+    };
+    let first = V1Policy::INITIAL_FIRST_MARGIN;
     match len {
-        3 => V1Policy::INITIAL_PRIOR_THREE,
-        4 => V1Policy::INITIAL_PRIOR_LONGER,
-        _ => V1Policy::INITIAL_PRIOR_FIVE_PLUS,
+        3 if lead < V1Policy::INITIAL_THREE_LEAD => Reason::OutOfDomain,
+        3 if lead < first + V1Policy::INITIAL_THREE_LEAD => Reason::DictionaryLater,
+        4 if lead < -V1Policy::INITIAL_FOUR_DEFICIT => Reason::OutOfDomain,
+        _ if lead < first => Reason::DictionaryLater,
+        _ => Reason::Dictionary,
     }
 }
 
-// Admission and first-slot competition are separate questions. A word must
-// clear the lexical floor first. Its graph margin then decides whether it may
-// be the implicit first choice. Every admitted word remains available later.
-fn placement(len: usize, prior: u16, lead: Option<i64>) -> Reason {
-    if prior < frequency_floor(len) {
-        return Reason::OutOfDomain;
-    }
-    if lead.is_some_and(|m| m >= V1Policy::INITIAL_FIRST_MARGIN) {
-        Reason::Dictionary
-    } else {
-        Reason::DictionaryLater
-    }
-}
-
-// Never compare a prefix (charged for the unconsumed keys) or a second
-// explanation of the same effect. The fast search retains two distinct ends.
-fn competition<'a>(raw: &str, actions: &'a [Action]) -> impl Fn(&Action) -> Option<i64> + use<'a> {
-    let complete = actions
+fn lead(raw: &str, word: &Action, actions: &[Action]) -> Option<i64> {
+    actions
         .iter()
-        .filter(|a| !a.alias() && a.rest(raw) == Some(""));
-    let best = complete.clone().max_by_key(|a| a.score);
-    let runner = best.and_then(|top| {
-        complete
-            .filter(|a| a.effect != top.effect)
-            .max_by_key(|a| a.score)
-    });
-    move |word| {
-        let other = best.filter(|a| a.effect != word.effect).or(runner)?;
-        Some(word.score.saturating_sub(other.score))
-    }
-}
-
-// Rank only to choose among admitted dictionary surfaces. Space decisions use
-// the original graph score and the explicit Dictionary/Later reason.
-fn rank(score: i64, prior: u16) -> i64 {
-    score.saturating_add(ArcEdge::log_prior(prior))
+        .filter(|a| !a.alias() && a.rest(raw) == Some("") && a.effect != word.effect)
+        .map(|a| a.score)
+        .max()
+        .map(|other| word.score.saturating_sub(other))
 }
 
 pub(super) fn restrict(
     q: &Query,
     raw: &str,
     lex: &Lexicon<'_>,
-    _lm: Option<&dict::Language<'_>>,
+    stat: &brain_stat::StatBrain<'_>,
     actions: &mut [Action],
 ) {
     if !(3..=8).contains(&raw.len()) || raw.contains('\'') {
         return;
     }
-    let words = actions
+    let words: Vec<_> = actions
         .iter()
         .enumerate()
         .filter(|(_, a)| a.rest(raw) == Some("") && a.trusted_lexical_long())
-        .map(|(i, a)| (i, a.display.to_string(), a.score, a.flags.exact))
-        .collect::<Vec<_>>();
+        .collect();
     if words.is_empty() {
         return;
     }
     let initials = q.scheme.0 == 0
         && q.goal == Goal::Compose
         && q.raw == raw
-        && words.iter().all(|(_, _, _, exact)| !exact)
+        && words.iter().all(|(_, a)| !a.flags.exact)
         && !full_spelling(lex, raw);
-    if !initials {
+    let winner = if initials {
+        // Without a full spelling every whole reading has nonzero channel
+        // cost, so these are exactly the graph's bounded proposals. Use the
+        // graph once for ranking, with no second prior bonus or fallback
+        // through weaker words when the strongest fails competition.
+        let readings = lex.initial_readings(raw.as_bytes());
+        let floor = prior_floor(raw.len(), readings.len());
+        let minimum = prior_floor(raw.len(), 1);
+        readings
+            .take(V1Policy::INITIAL_READINGS)
+            .take_while(|row| word_prior(row) >= minimum)
+            .filter_map(|row| {
+                let text = lex.surface(word_id(row));
+                let (i, a) = words
+                    .iter()
+                    .copied()
+                    .filter(|(_, a)| a.display.as_ref() == text)
+                    .min_by_key(|(_, a)| Reverse(a.score))?;
+                Some((i, a, word_prior(row)))
+            })
+            .min_by_key(|(_, a, _)| Reverse(a.score))
+            .map(|(i, a, prior)| {
+                let mut reason = placement(raw.len(), lead(raw, a, actions));
+                if reason != Reason::OutOfDomain
+                    && prior < floor
+                    && !contextual(q, stat, &a.display)
+                {
+                    reason = Reason::OutOfDomain;
+                }
+                (i, reason)
+            })
+    } else {
         // Other modes retain the historical short-input cap only.
         if raw.len() > 5 {
             return;
         }
-        let winner = words
-            .iter()
-            .max_by_key(|(_, _, score, _)| *score)
-            .map(|(i, _, _, _)| *i);
-        for (i, a) in actions.iter_mut().enumerate() {
-            if a.trusted_lexical_long() {
-                a.quality.reason = if Some(i) == winner {
-                    Reason::Missing
-                } else {
-                    Reason::OutOfDomain
-                };
-            }
-        }
-        return;
-    }
-
-    // The lexicon stream is prior ordered and already bounded for the fast
-    // path. Keep a few distinct surfaces, rather than letting one homophone
-    // consume the whole recall budget.
-    let lead = competition(raw, actions);
-    let mut admitted = Vec::<(i64, usize, Reason)>::new();
-    for (row, _) in lex
-        .abbreviated(raw.as_bytes())
-        .take(V1Policy::INITIAL_READINGS)
-    {
-        let surface = lex.surface(word_id(row));
-        let Some((index, _, score, _)) = words
-            .iter()
-            .filter(|(_, text, _, _)| text == surface)
-            .max_by_key(|(_, _, score, _)| *score)
-        else {
-            continue;
-        };
-        let reason = placement(raw.len(), word_prior(row), lead(&actions[*index]));
-        if reason != Reason::OutOfDomain {
-            admitted.push((rank(*score, word_prior(row)), *index, reason));
-        }
-    }
-    admitted.sort_unstable_by_key(|(score, _, _)| Reverse(*score));
-    admitted.truncate(V1Policy::INITIAL_DICTIONARY_CANDIDATES);
-    let mut reasons = std::collections::HashMap::new();
-    for (_, index, reason) in admitted {
-        reasons.insert(index, reason);
-    }
-    drop(lead);
+        words
+            .into_iter()
+            .max_by_key(|(_, a)| a.score)
+            .map(|(i, _)| (i, Reason::Missing))
+    };
     for (i, a) in actions.iter_mut().enumerate() {
         if a.trusted_lexical_long() {
-            a.quality.reason = reasons.get(&i).copied().unwrap_or(Reason::OutOfDomain);
+            a.quality.reason = match winner {
+                Some((j, reason)) if i == j => reason,
+                _ => Reason::OutOfDomain,
+            };
         }
     }
 }
@@ -155,20 +157,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prior_floor_is_length_sensitive() {
-        assert_eq!(placement(3, 139, Some(4000)), Reason::OutOfDomain);
-        assert_eq!(placement(3, 140, Some(4000)), Reason::Dictionary);
-        assert_eq!(placement(4, 119, Some(4000)), Reason::OutOfDomain);
-        assert_eq!(placement(4, 120, Some(0)), Reason::DictionaryLater);
-        assert_eq!(placement(5, 81, None), Reason::OutOfDomain);
-        assert_eq!(placement(5, 82, None), Reason::DictionaryLater);
+    fn collision_floor_counts_the_tail_beyond_the_beam() {
+        assert_eq!(prior_floor(3, 1), 100);
+        assert_eq!(prior_floor(4, 3), 110);
+        assert_eq!(prior_floor(4, 4), 120);
+        assert_eq!(prior_floor(3, 64), 160);
+        assert_eq!(prior_floor(5, 2), 82);
     }
 
     #[test]
-    fn first_slot_requires_a_clear_graph_lead() {
-        assert_eq!(placement(4, 120, Some(1023)), Reason::DictionaryLater);
-        assert_eq!(placement(4, 120, Some(1024)), Reason::Dictionary);
-        assert_eq!(placement(4, 120, None), Reason::DictionaryLater);
+    fn display_and_space_need_different_evidence() {
+        assert_eq!(placement(3, Some(511)), Reason::OutOfDomain);
+        assert_eq!(placement(3, Some(512)), Reason::DictionaryLater);
+        assert_eq!(placement(3, Some(1535)), Reason::DictionaryLater);
+        assert_eq!(placement(3, Some(1536)), Reason::Dictionary);
+        assert_eq!(placement(4, Some(-1025)), Reason::OutOfDomain);
+        assert_eq!(placement(4, Some(-1024)), Reason::DictionaryLater);
+        assert_eq!(placement(4, Some(1023)), Reason::DictionaryLater);
+        assert_eq!(placement(4, Some(1024)), Reason::Dictionary);
+        assert_eq!(placement(4, None), Reason::DictionaryLater);
+        assert_eq!(placement(5, Some(-4000)), Reason::DictionaryLater);
     }
 
     #[test]
@@ -186,10 +194,9 @@ mod tests {
             |text, cut, score| write(text, RawPos::new(raw, cut).unwrap(), vec![], score);
         let word = candidate("甲乙丙", 3, 0);
         let mut others = vec![candidate("甲乙丙", 3, 1), candidate("甲", 1, 100)];
-        assert_eq!(competition(raw, &others)(&word), None);
+        assert_eq!(lead(raw, &word, &others), None);
         others.push(candidate("甲乙丁", 3, -100));
-        let lead = competition(raw, &others);
-        assert_eq!(lead(&word), Some(100));
-        assert_eq!(lead(&others[2]), Some(-101));
+        assert_eq!(lead(raw, &word, &others), Some(100));
+        assert_eq!(lead(raw, &others[2], &others), Some(-101));
     }
 }

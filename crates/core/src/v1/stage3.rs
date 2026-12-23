@@ -1006,48 +1006,60 @@ fn tiny_assets(prior: u8) -> (Vec<u8>, Vec<u8>) {
         bytes
     }
     let c = '哈' as u32;
-    let reading = [c, 1 | (3 << 16)].map(u32::to_le_bytes).concat();
+    // The second surface has two regular readings. Only hhh is shared.
+    let other = '蛤' as u32;
+    let ha = 1 | (3 << 16);
+    let ge = 2 | (3 << 16);
+    let reading = [c, ha, other, ha, other, ge].map(u32::to_le_bytes).concat();
+    let metadata = 1 | (u16::from(prior) << 8);
+    let keys = [2, metadata, 1, 1, 1, metadata, 1, 1, 2].map(u16::to_le_bytes).concat();
     let base = file(
         b"LYB1",
         0x10001,
         1,
         &[
-            (0, "哈哈哈".as_bytes()),
-            (4, &[0, 9].map(u32::to_le_bytes).concat()),
-            (8, &[c, c].map(u32::to_le_bytes).concat()),
-            (8, b"ha\0\0\0\0\0\0"),
+            (0, "哈哈哈哈哈蛤".as_bytes()),
+            (4, &[0, 9, 18].map(u32::to_le_bytes).concat()),
+            (8, &[c, c, other, other].map(u32::to_le_bytes).concat()),
+            (8, b"ha\0\0\0\0\0\0ge\0\0\0\0\0\0"),
             (8, &reading),
             (8, &reading),
             (
                 0,
                 include_bytes!("../../../../extensions/shuangpin/layouts.json"),
             ),
-            (0, &[]),
-            (1, &[prior]),
-            (16, &[3, c, 0, 1].map(u32::to_le_bytes).concat()),
+            (0, &keys),
+            (1, &[60, 255]),
+            (16, &[3, c, 0, 2].map(u32::to_le_bytes).concat()),
             (4, &[]),
             (16, &[]),
             (6, &[]),
             (
                 8,
-                &[0, b'h' as u16, 1, 0, 1, b'a' as u16, 2, 1]
-                    .map(u16::to_le_bytes)
-                    .concat(),
+                &[
+                    0, b'h' as u16, 1, 0, 1, b'a' as u16, 2, 1,
+                    0, b'g' as u16, 3, 0, 3, b'e' as u16, 4, 2,
+                ]
+                .map(u16::to_le_bytes)
+                .concat(),
             ),
         ],
     );
-    // One empty unigram row, so all tokens use the same backoff floor.
+    // Only 笑 → 哈 has a conditional score. Other tokens use the floor.
     let mut shards = 1u32.to_le_bytes().repeat(65537);
     shards[..4].fill(0);
+    for slot in shards[('笑' as usize + 1) * 4..].chunks_exact_mut(4) {
+        slot.copy_from_slice(&2u32.to_le_bytes());
+    }
     let lm = file(
         b"LYM1",
         1,
         21,
         &[
             (4, &shards),
-            (12, &[0; 24]),
-            (2, &[]),
-            (1, &[]),
+            (12, &[0, 0, 0, 0, 0, 0, 0, 0, 1u32].map(u32::to_le_bytes).concat()),
+            (2, &(c as u16).to_le_bytes()),
+            (1, &[1]),
             (2, &(-10240i16).to_le_bytes().repeat(65536)),
             (2, &[0, 1, 2, 3, 4, 5].map(u16::to_le_bytes).concat()),
             (2, &[]),
@@ -1057,24 +1069,57 @@ fn tiny_assets(prior: u8) -> (Vec<u8>, Vec<u8>) {
 }
 
 #[test]
-fn initial_frequency_floor_does_not_apply_to_full_spellings() {
-    let floor = solver::policy::V1Policy::INITIAL_PRIOR_THREE as u8;
+fn initial_frequency_floor_preserves_alternate_readings_and_full_spellings() {
+    let floor = solver::policy::V1Policy::INITIAL_PRIOR as u8;
     let assets = assets();
-    for prior in [floor - 1, floor] {
+    for prior in [floor - 1, floor, floor + 10] {
         let (base, lm) = tiny_assets(prior);
         let engine = CandidateEngine::new(
             Lexicon::load(&base).unwrap(),
             StatBrain::load(&lm).unwrap(),
             Default::default(),
         );
-        for raw in ["hhh", "hahaha", "ha'ha'ha"] {
+        for (raw, expected) in [
+            ("hhh", prior >= floor + 10),
+            ("hhg", prior >= floor),
+            ("hahaha", true),
+            ("ha'ha'ha", true),
+            ("hahage", true),
+        ] {
             let q = query(raw, &assets);
             let page = engine.offline(&q, true, true);
             assert_eq!(page, engine.cold_check(&q));
             assert_eq!(
-                page.items().iter().any(Action::trusted_lexical_long),
-                raw != "hhh" || prior >= floor,
+                page.items().iter().any(|a| a.trusted_lexical_long() && &*a.display == "哈哈蛤"),
+                expected,
                 "{raw} at {prior}"
+            );
+        }
+    }
+}
+
+#[test]
+fn only_authorized_history_can_resolve_a_crowded_key() {
+    let assets = assets();
+    for prior in [99, 100, 110] {
+        let (base, lm) = tiny_assets(prior);
+        let engine = CandidateEngine::new(
+            Lexicon::load(&base).unwrap(),
+            StatBrain::load(&lm).unwrap(),
+            Default::default(),
+        );
+        for (left, allowed) in [("", true), ("笑", true), ("笑。", true), ("笑", false)] {
+            let mut q = query("hhh", &assets);
+            q.context.left = left;
+            q.grant.context = allowed;
+            q.stamp.grant = q.grant;
+            let page = engine.offline(&q, true, true);
+            assert_eq!(page, engine.cold_check(&q));
+            let expected = prior >= 110 || prior >= 100 && allowed && left == "笑";
+            assert_eq!(
+                page.items().iter().any(Action::trusted_lexical_long),
+                expected,
+                "{prior} {left} {allowed}"
             );
         }
     }

@@ -303,14 +303,24 @@ impl<'a> Lexicon<'a> {
         ids.shrink_to_fit();
         self.initials = ids;
     }
-    pub(super) fn abbreviated(&self, raw: &[u8]) -> impl Iterator<Item = (&Word, i32)> {
+    fn initial_tail(&self, raw: &[u8]) -> ([u8; 8], &[u32]) {
         let mut key = [0; 8];
         key[..raw.len()].copy_from_slice(raw);
         let first = self
             .initials
             .partition_point(|&i| self.initial_key(i) < key);
-        self.initials[first..]
-            .iter()
+        (key, &self.initials[first..])
+    }
+    // Admission needs the size before beam truncation. Pay for the upper
+    // bound only on the complete input, never for every span in the graph.
+    pub(super) fn initial_readings(&self, raw: &[u8]) -> impl ExactSizeIterator<Item = &Word> {
+        let (key, tail) = self.initial_tail(raw);
+        let end = tail.partition_point(|&i| self.initial_key(i) == key);
+        tail[..end].iter().map(|&i| &self.words[i as usize])
+    }
+    pub(super) fn abbreviated(&self, raw: &[u8]) -> impl Iterator<Item = (&Word, i32)> {
+        let (key, tail) = self.initial_tail(raw);
+        tail.iter()
             .take_while(move |&&i| self.initial_key(i) == key)
             .filter_map(move |&i| {
                 let row = &self.words[i as usize];

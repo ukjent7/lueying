@@ -375,31 +375,17 @@ pub(super) fn project_inner(
     let is_phrase = |a: &Action| {
         matches!(a.quality.reason, Reason::HeuristicFirst | Reason::Heuristic)
     };
-    // A later-only dictionary effect can inherit the rank of a stronger
-    // duplicate. Enforce its placement after deduplication and before slot
-    // reservations so the ordinary leader is protected even on a full page.
-    // Every deferred dictionary effect is moved as one stable block behind
-    // the protected ordinary group before slots are allocated. The old
-    // per-item rotation reversed a run of deferred words, causing the
-    // weakest one to win the sole deferred slot.
-    let mut deferred = Vec::new();
-    let mut ordinary = Vec::with_capacity(pool.len());
-    for a in pool {
-        if a.quality.reason.deferred_dictionary() {
-            deferred.push(a);
-        } else {
-            ordinary.push(a);
-        }
-    }
-    let leader = ordinary
-        .iter()
-        .position(|a| !a.alias() && !is_phrase(a) && a.quality.route != Route::PassLater);
-    if let Some(j) = leader {
+    // A duplicate can lend a deferred word its rank. Remove the whole
+    // block after deduplication so fallback and relative order are stable.
+    // No second ordinary pool is needed, including on full spelling pages.
+    let deferred: Vec<_> = pool
+        .extract_if(.., |a| a.quality.reason.deferred_dictionary())
+        .collect();
+    let fallback = pool.iter().position(|a| !a.alias() && !is_phrase(a));
+    if let Some(j) = fallback && !deferred.is_empty() {
         use super::solver::policy::V1Policy;
-        // Prefix scores include the price of the remaining input. Compare
-        // shorts with each other, never directly with a complete write.
-        // Move one dictionary word at a time, preserving the relative order
-        // of all deferred words when several share the same input.
+        // Compare shorts at the same cut. Their suffix costs make a
+        // direct score comparison with a complete word misleading.
         let gap = if deferred
             .iter()
             .any(|a| a.quality.reason == Reason::DictionaryReserve)
@@ -412,7 +398,7 @@ pub(super) fn project_inner(
         // Protect a distinct leading group, not a flat list of ties.
         // Compare adjacent alternatives consuming the same input: a
         // reserved single-character fallback can be far below all pairs.
-        let mut shorts = ordinary.iter().enumerate().filter(|(_, a)| short(a));
+        let mut shorts = pool.iter().enumerate().filter(|(_, a)| short(a));
         let mut end = j;
         if let Some((k, best)) = shorts.next() {
             let mut previous = (k, best);
@@ -427,25 +413,12 @@ pub(super) fn project_inner(
                 previous = (index, next);
             }
         }
-        let insert = end.saturating_add(1).min(ordinary.len());
-        ordinary.splice(insert..insert, deferred);
-        pool = ordinary;
-    } else {
-        // There is no ordinary leader to protect. Keep the original classes
-        // available for the later projection rules, with deferred words last.
-        ordinary.extend(deferred);
-        pool = ordinary;
+        pool.splice(end + 1..end + 1, deferred);
+    } else if !gate {
+        pool.extend(deferred);
     }
     let mut chosen = vec![false; pool.len()];
     let mut slots = 5;
-    // Deferred dictionary words are recall material, but their score is not
-    // sufficient evidence for an implicit first choice. Keep the first slot
-    // available to a short candidate or a fully admitted dictionary winner.
-    let fallback = pool.iter().position(|a| {
-        !a.alias()
-            && !is_phrase(a)
-            && !a.quality.reason.deferred_dictionary()
-    });
     if let Some(i) = fallback {
         chosen[i] = true;
         slots -= 1;
@@ -486,7 +459,7 @@ pub(super) fn project_inner(
         if a.quality.reason.deferred_dictionary() {
             // One deferred word may be a useful secondary choice, while all
             // additional deferred words remain outside the initial window.
-            if deferred_taken || !chosen.iter().any(|&take| take) {
+            if deferred_taken || fallback.is_none() {
                 continue;
             }
             deferred_taken = true;
@@ -512,13 +485,8 @@ pub(super) fn project_inner(
     }
     let mut items = vec![];
     let mut groups: [std::collections::VecDeque<Action>; 3] = Default::default();
-    let show_deferred = chosen.iter().any(|&take| take);
     for (a, take) in pool.into_iter().zip(chosen) {
-        if !take
-            && gate
-            && (is_phrase(&a)
-                || (a.quality.reason.deferred_dictionary() && !show_deferred))
-        {
+        if !take && gate && is_phrase(&a) {
             continue;
         }
         if take || a.flags.pin.is_some() {

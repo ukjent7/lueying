@@ -127,6 +127,21 @@ fn later_dictionary_word_cannot_inherit_space_from_a_duplicate() {
 }
 
 #[test]
+fn an_alias_is_not_a_space_fallback_for_a_deferred_word() {
+    let raw = "abc";
+    let mut word = action(raw, 3, "甲乙丙", 20);
+    word.flags.exact = false;
+    word.flags.lexical_dictionary = true;
+    word.evidence[0].source = SourceId(2);
+    word.quality.reason = Reason::DictionaryLater;
+    let mut alias = action(raw, 2, "甲乙", 10);
+    alias.evidence[0].tier = Tier::AuditedAlias;
+    let page = action::project(stamp(raw), [word, alias], &[]);
+    assert_eq!(page.items().len(), 1);
+    assert!(page.first_window()[0].alias());
+}
+
+#[test]
 fn reserve_word_keeps_short_order_even_with_a_higher_scoring_duplicate() {
     let raw = "abc";
     let mut word = action(raw, 3, "甲乙丙", 20);
