@@ -1,0 +1,5 @@
+Package {
+    name: "memory_retention"
+    version: "0.1.0"
+    entry: "memory_retention.main"
+}

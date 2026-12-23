@@ -1,0 +1,167 @@
+/// Memory retention curve and scope-gain fusion (Blood port of the pure-math
+/// slice of `lueying-memory`'s `retention` module).
+///
+/// Retention `R(t, S) = (1 + (19/81) * t/S)^-0.5`; the constant 19/81 comes
+/// from "at t = S retention is 0.9", and S is measured in days. Effective
+/// level is `max(0, uses*R - 1)`: a first use is exposure, not evidence.
+/// Correction evidence decays with a 42-day half-life by default. Scope gain
+/// is `max(global, domain) + lambda * independent`; when independence is
+/// unproven the caller passes 0 (or uses the unproven variant), so one event
+/// is never counted twice.
+///
+/// This module is pure computation: no clock reads, no lexicon access, and
+/// all boundary cases fail closed (non-finite or non-positive stability
+/// yields no personal gain rather than NaN or infinite bonus).
+namespace memory_retention
+
+/// Seconds per day. Index timestamps use absolute seconds; curves use days.
+pub const SECS_PER_DAY: u64 = 86400
+
+/// Default correction-evidence half-life, in days.
+pub const DEFAULT_CORRECTION_HALF_LIFE_DAYS: f64 = 42.0
+
+/// FSRS power-law forgetting exponent C = -0.5.
+pub const FORGET_C: f64 = -0.5
+
+/// F = 0.9^(1/C) - 1 = 19/81.
+pub const FORGET_F: f64 = 19.0 / 81.0
+
+/// Days from `last_secs` to `now_secs`; clock rollback counts as 0.
+pub fn days_between(last_secs: u64, now_secs: u64) -> f64 {
+    if now_secs >= last_secs {
+        (now_secs - last_secs).to_f64() / SECS_PER_DAY.to_f64()
+    } else {
+        0.0
+    }
+}
+
+/// Retention after `days` at the given `stability` in days, fail-closed:
+/// `days <= 0` keeps everything (1.0); non-positive, non-finite or NaN inputs yield 0.0.
+pub fn retention(days: f64, stability: f64) -> f64 {
+    if std.f64.is_nan(days) || !std.f64.is_finite(days) {
+        return 0.0
+    }
+    if days <= 0.0 {
+        return 1.0
+    }
+    if !std.f64.is_finite(stability) || stability <= 0.0 {
+        return 0.0
+    }
+    std.f64.pow(1.0 + FORGET_F * days / stability, FORGET_C)
+}
+
+/// Effective level from use count and retention: first use is not evidence.
+pub fn level(uses: u64, days: f64, stability: f64) -> f64 {
+    if uses == 0u64 {
+        return 0.0
+    }
+    let kept: f64 = uses.to_f64() * retention(days, stability) - 1.0
+    if kept > 0.0 { kept } else { 0.0 }
+}
+
+/// Decay coefficient of one correction evidence at `half_life` days:
+/// non-positive/non-finite half-life or NaN days yield 0; `days <= 0` yields 1.
+pub fn correction_decay(days: f64, half_life: f64) -> f64 {
+    if std.f64.is_nan(days) || !std.f64.is_finite(half_life) || half_life <= 0.0 {
+        return 0.0
+    }
+    if days <= 0.0 {
+        return 1.0
+    }
+    std.f64.pow(0.5, days / half_life)
+}
+
+/// Effective weight of correction evidence (single correction weight is 1).
+pub fn corrected_level(count: u64, days: f64, half_life: f64) -> f64 {
+    if count == 0u64 {
+        return 0.0
+    }
+    count.to_f64() * correction_decay(days, half_life)
+}
+
+priv fn finite_non_negative(value: f64) -> f64 {
+    if std.f64.is_finite(value) && value > 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
+/// Fuses global and domain gains, adding only the lambda-weighted independent
+/// extra. `independent` may only contain source-disjoint supplementary
+/// evidence. Negative, NaN and non-finite inputs count as 0.
+pub fn fuse_scope_gain(global: f64, domain: f64, independent: f64, lambda: f64) -> f64 {
+    let base: f64 = std.f64.max(finite_non_negative(global), finite_non_negative(domain))
+    base + finite_non_negative(independent) * finite_non_negative(lambda)
+}
+
+/// Conservative fusion when independence is unproven: the same event counts
+/// only at the larger of global/domain.
+pub fn fuse_scope_gain_unproven(global: f64, domain: f64) -> f64 {
+    fuse_scope_gain(global, domain, 0.0, 0.0)
+}
+
+/// Placeholder entry: this package is a pure library slice.
+pub fn main() -> u8 {
+    0u8
+}
+
+priv fn approx_eq(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) < 0.000000000001
+}
+
+test "zero elapsed keeps everything and first use is not evidence" {
+    assert retention(0.0, 2.0) == 1.0
+    assert retention(-1.0, 2.0) == 1.0
+    assert level(0, 0.0, 2.0) == 0.0
+    assert level(1, 0.0, 2.0) == 0.0
+    assert level(3, 0.0, 2.0) == 2.0
+}
+
+test "non-positive or non-finite stability never yields gain" {
+    let cases: Vec<f64> = [0.0, -1.0, std.f64.NAN, -std.f64.INFINITY]
+    for stability in cases {
+        assert retention(1.0, stability) == 0.0
+        assert level(9, 1.0, stability) == 0.0
+    }
+    assert retention(1.0, std.f64.INFINITY) == 0.0
+}
+
+test "stability point is ninety percent retention" {
+    assert approx_eq(retention(5.0, 5.0), 0.9)
+    assert approx_eq(retention(10.0, 5.0), std.f64.pow(1.0 + 2.0 * FORGET_F, FORGET_C))
+    assert retention(5.0, 10.0) > retention(5.0, 5.0)
+}
+
+test "correction half life defaults to six weeks" {
+    assert DEFAULT_CORRECTION_HALF_LIFE_DAYS == 42.0
+    assert approx_eq(correction_decay(42.0, DEFAULT_CORRECTION_HALF_LIFE_DAYS), 0.5)
+    assert approx_eq(correction_decay(84.0, DEFAULT_CORRECTION_HALF_LIFE_DAYS), 0.25)
+    assert correction_decay(0.0, 42.0) == 1.0
+    assert correction_decay(-7.0, 42.0) == 1.0
+    assert correction_decay(42.0, 0.0) == 0.0
+    assert correction_decay(42.0, std.f64.NAN) == 0.0
+    assert corrected_level(0, 42.0, 42.0) == 0.0
+    assert corrected_level(2, 0.0, 42.0) == 2.0
+}
+
+test "same source is counted once" {
+    assert fuse_scope_gain_unproven(3.0, 5.0) == 5.0
+    assert fuse_scope_gain_unproven(5.0, 3.0) == 5.0
+    assert fuse_scope_gain_unproven(5.0, 5.0) == 5.0
+    assert fuse_scope_gain(3.0, 5.0, 0.0, 0.5) == fuse_scope_gain_unproven(3.0, 5.0)
+}
+
+test "independent sources add only the lambda-weighted extra" {
+    assert approx_eq(fuse_scope_gain(3.0, 5.0, 2.0, 0.5), 6.0)
+    assert approx_eq(fuse_scope_gain(3.0, 5.0, 2.0, 0.0), 5.0)
+    assert fuse_scope_gain(std.f64.NAN, -4.0, std.f64.NAN, 0.5) == 0.0
+    assert fuse_scope_gain(1.0, 2.0, -9.0, 0.5) == 2.0
+    assert fuse_scope_gain(1.0, 2.0, 9.0, -0.5) == 2.0
+}
+
+test "day conversion saturates on clock rollback" {
+    assert days_between(0, SECS_PER_DAY) == 1.0
+    assert days_between(SECS_PER_DAY, 0) == 0.0
+    assert days_between(7, 7) == 0.0
+}
