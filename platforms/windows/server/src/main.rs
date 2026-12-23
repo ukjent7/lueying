@@ -4,6 +4,16 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 fn main() {
+    #[cfg(debug_assertions)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--v1-switchover-test")) {
+        use lueying_server::v1_switch::{Stop, test_host};
+        let args = std::env::args().skip(2).collect::<Vec<_>>();
+        std::process::exit(match test_host(&args) {
+            Ok(()) => 0,
+            Err(Stop::Legacy) => 2,
+            Err(Stop::Resnapshot) => 3,
+        });
+    }
     #[cfg(windows)]
     {
         // 选择面板自检:独立进程建窗、注入按键、验证焦点归还,不碰管道。

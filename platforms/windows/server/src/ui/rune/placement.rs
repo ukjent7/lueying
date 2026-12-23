@@ -148,7 +148,7 @@ pub(super) fn place(s: &mut Candidate, tx: &mut Tx, instant_motion: bool) {
     // 组合在但没有候选可画(裸 v/u 的表达式与问字空档、v1x 打到运算
     // 符还没出结果):空条渲染出来就是一根牙签。按组合结束同一条路径
     // 收起;键补上候选时 fresh 取消排队中的 Hide,候选窗正常出现。
-    if view.candidates.is_empty() {
+    if view.candidates.is_empty() && published.readings.is_none() {
         retract(s, tx);
         return;
     }
@@ -245,7 +245,12 @@ pub(super) fn place(s: &mut Candidate, tx: &mut Tx, instant_motion: bool) {
         let work = place::work_area_at(l.min(r), b);
         (work.right - work.left).max(1) as f32
     });
-    let geom = geom_of(s, view, available);
+    let mut geom = geom_of(s, view, available);
+    if view.candidates.is_empty() {
+        // Reserve one non-selectable status line even in the vertical layout.
+        geom.height = panel::rows_height(1, &geom.metrics);
+        geom.fit = view.page_size;
+    }
     // 展开/收起是形态变化;先记下来,选中同步需要据此决定是否飞胶囊。
     let toggled = !fresh
         && s.fx

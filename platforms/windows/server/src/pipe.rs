@@ -2210,7 +2210,11 @@ fn handle_legacy(
                     wire.version(),
                     caps.bits()
                 );
-                crate::imp::neutral(state)
+                let mut hello = crate::imp::neutral(state);
+                if state.v1.is_some() && wire.version() == PROTOCOL_VERSION {
+                    hello.publication_revision = lueying_protocol::v1::PAIRED_KEYS;
+                }
+                hello
             }
             Err(error) => {
                 println!("拒绝 Hello({}):pid={pid}", error.as_str());
@@ -2331,7 +2335,7 @@ fn handle_v6(
                 println!("拒绝 v6 Hello({}):pid={pid}", error.as_str());
                 return (V6Reply::rejected(0, V6Status::Denied), false);
             }
-            let reply = server.accept(
+            let mut reply = server.accept(
                 V6_PROTOCOL_VERSION,
                 session,
                 &host,
@@ -2354,7 +2358,11 @@ fn handle_v6(
                 record.instance,
                 Some(record),
             ) {
-                Ok(_) => {
+                Ok(mut hello) => {
+                    if state.v1.is_some() {
+                        hello.publication_revision = lueying_protocol::v1::PAIRED_KEYS;
+                        reply.reply = Some(hello);
+                    }
                     *owner = Some(record);
                     // 新会话/重连:旧会话的原回包一条都不留。
                     outcomes.bind(session);
@@ -2402,6 +2410,25 @@ fn handle_v6(
             preempt_inflight_enhancement(state, &current, &body);
             // 隐私切换/失焦/下线在求值前就把短时原回包清掉,旧文档的写回
             // 之后再也核实不了。
+            if state.v1.is_some()
+                && matches!(
+                    body,
+                    Request::Context { .. }
+                        | Request::Focus { .. }
+                        | Request::CompositionTerminated { .. }
+                        | Request::Goodbye { .. }
+                        | Request::V1 {
+                            op: lueying_protocol::v1::Operation::Snapshot { .. }
+                                | lueying_protocol::v1::Operation::Undo(_)
+                                | lueying_protocol::v1::Operation::DeleteAuto
+                                | lueying_protocol::v1::Operation::CancelWrite,
+                            ..
+                        }
+                )
+            {
+                outcomes.clear();
+                server.forget_v1_pages();
+            }
             if clears_outcome_cache(&body) {
                 outcomes.clear();
             }
@@ -2439,7 +2466,40 @@ fn handle_v6(
             else {
                 return (V6Reply::rejected(next_seq, V6Status::Unresolved), true);
             };
-            let out = server.dispatch(&previous, next_seq, intent, &body_for_v6, reply);
+            let mut out = server.dispatch(&previous, next_seq, intent, &body_for_v6, reply);
+            if matches!(
+                body_for_v6,
+                Request::V1 {
+                    op: lueying_protocol::v1::Operation::DeleteAuto,
+                    ..
+                }
+            ) {
+                use lueying_protocol::{V6DeletionLevel, V6DeletionReceipt, V6DeletionStatus};
+                let watermark = out
+                    .reply
+                    .as_ref()
+                    .and_then(|r| r.ext.as_ref())
+                    .filter(|e| e.ok)
+                    .and_then(|e| e.value["watermark"].as_u64())
+                    .filter(|v| *v != 0);
+                out.deletion = Some(V6DeletionReceipt {
+                    status: if watermark.is_some() {
+                        V6DeletionStatus::Applied
+                    } else {
+                        V6DeletionStatus::Rejected
+                    },
+                    level: if watermark.is_some() {
+                        V6DeletionLevel::Logical
+                    } else {
+                        V6DeletionLevel::None
+                    },
+                    generation: out.ticket.map_or(0, |t| t.policy_gen),
+                    watermark: watermark.unwrap_or(0),
+                });
+            }
+            if state.v1.is_some() {
+                server.retain_current_v1_page();
+            }
             let status = out.effective_status();
             let close = status == V6Status::Unresolved;
             if status == V6Status::Accepted {
@@ -2550,7 +2610,16 @@ fn handle_v6(
             let Some(pinned) = state.pin_owned(current.session, conn, current.instance) else {
                 return (V6Reply::rejected(seq, V6Status::Unresolved), false);
             };
-            let document = pinned.lock().context_epoch;
+            let document = {
+                let s = pinned.lock();
+                if s.v1.is_some()
+                    && (s.private
+                        || state.shared_memory.read_stamp().visible_gen != s.memory_visible_gen)
+                {
+                    return (V6Reply::rejected(seq, V6Status::Unresolved), false);
+                }
+                s.context_epoch
+            };
             match outcomes.query_at(Instant::now(), original_connection, instance, seq, document) {
                 Some(original) => (original, false),
                 None => (V6Reply::rejected(seq, V6Status::Unresolved), false),
@@ -3373,6 +3442,235 @@ mod wire_e2e_tests {
                 seq,
             ))
         }
+    }
+
+    #[test]
+    #[ignore = "signed local fixture"]
+    fn stage5_wire() {
+        use lueying_protocol::v1::{Operation, RangePart};
+        let mut h = Harness::open();
+        let dir = std::path::PathBuf::from(std::env::var_os("V1_ASSETS").unwrap());
+        Arc::get_mut(&mut h.state).unwrap().v1 =
+            Some(lueying_server::v1_switch::Releases::test_fixture(&dir).unwrap());
+        assert_eq!(
+            h.hello().reply.unwrap().publication_revision,
+            lueying_protocol::v1::PAIRED_KEYS
+        );
+        let session = SESSION;
+        let op = |op| Request::V1 { session, op };
+        h.dispatch(Request::Focus {
+            session,
+            focused: true,
+        });
+        h.dispatch(normal(session, 1));
+        h.dispatch(op(Operation::Snapshot {
+            document: 8,
+            revision: 4,
+            anchor: 1,
+            position: 10,
+        }));
+        let mut page = Reply::default();
+        for (i, c) in "nihao".chars().enumerate() {
+            let paired = |test| {
+                op(Operation::Key {
+                    test,
+                    sequence: i as u64 + 1,
+                    vk: c as u16,
+                    scan: 1,
+                    repeat: 1,
+                    modifiers: 0,
+                    key: KeyMsg::Letter(c),
+                })
+            };
+            assert_eq!(
+                h.dispatch(paired(true)).reply.unwrap().preedit,
+                page.preedit
+            );
+            page = h.dispatch(paired(false)).reply.unwrap();
+        }
+        let slot = page.candidates.iter().position(|s| s == "你好").unwrap();
+        let pick = |publication_revision| Request::PickAt {
+            session,
+            slot,
+            publication_revision,
+        };
+        let stale = h.dispatch(pick(0)).reply.unwrap();
+        assert!(stale.commits.is_empty());
+        let write = h.dispatch(pick(page.publication_revision)).reply.unwrap();
+        assert_eq!(write.commits, ["你好"]);
+        assert_eq!(h.query(h.seq).reply.unwrap().commits, write.commits);
+        let p = &write.commit_parts[0];
+        let part = RangePart {
+            id: p.commit_id,
+            ordinal: 0,
+            utf16_len: 2,
+            status: lueying_protocol::WireWriteProof::Applied,
+            document: 8,
+            anchor: 1,
+            revision: 5,
+            start: 10,
+            end: 12,
+        };
+        let ack = h.dispatch(op(Operation::Applied {
+            meta: write.commit_batch.unwrap(),
+            parts: vec![part.clone()],
+        }));
+        assert_eq!(ack.status, V6Status::Accepted);
+        let facts = |h: &Harness| {
+            h.state
+                .session(session)
+                .unwrap()
+                .lock()
+                .v1
+                .as_ref()
+                .unwrap()
+                .facts()
+        };
+        // Multiple segmentations of 你好 carry no unique learning policy.
+        assert_eq!(facts(&h), 0);
+        for c in "ni".chars() {
+            page = h
+                .dispatch(Request::Key {
+                    session,
+                    key: KeyMsg::Letter(c),
+                })
+                .reply
+                .unwrap();
+        }
+        let slot = page.candidates.iter().position(|s| s == "你").unwrap();
+        let write = h
+            .dispatch(Request::PickAt {
+                session,
+                slot,
+                publication_revision: page.publication_revision,
+            })
+            .reply
+            .unwrap();
+        let part = RangePart {
+            id: write.commit_parts[0].commit_id,
+            utf16_len: 1,
+            revision: 6,
+            start: 12,
+            end: 13,
+            ..part
+        };
+        for _ in 0..2 {
+            let ack = h.dispatch(op(Operation::Applied {
+                meta: write.commit_batch.unwrap(),
+                parts: vec![part.clone()],
+            }));
+            assert_eq!(ack.status, V6Status::Accepted);
+            assert_eq!(facts(&h), 1);
+        }
+        h.dispatch(op(Operation::Undo(part)));
+        assert_eq!(facts(&h), 0);
+        h.dispatch(Request::Context {
+            session,
+            payload: lueying_protocol::ContextPayload {
+                epoch: 2,
+                sequence: 2,
+                privacy: lueying_protocol::WirePrivacyState::Private,
+                ..Default::default()
+            },
+        });
+        assert!(
+            h.dispatch(Request::Key {
+                session,
+                key: KeyMsg::Letter('n')
+            })
+            .reply
+            .unwrap()
+            .passthrough
+        );
+        assert!(
+            h.state
+                .session(session)
+                .unwrap()
+                .lock()
+                .view
+                .candidates
+                .is_empty()
+        );
+        let status = h
+            .dispatch(op(Operation::ProfileStatus))
+            .reply
+            .unwrap()
+            .ext
+            .unwrap();
+        assert_eq!(status.value["state"], "Volatile");
+        let deleted = h.dispatch(op(Operation::DeleteAuto)).deletion.unwrap();
+        assert_eq!(deleted.level, lueying_protocol::V6DeletionLevel::Logical);
+        assert!(deleted.watermark > 0);
+        // Real v5 negotiation and paired key route; basic-only even with Normal.
+        let mut owner = None;
+        let session = SESSION + 1;
+        let conn = CONN + 1;
+        h.peer.bound_conn = Some(conn);
+        let mut send = |req| {
+            let mut frame = lueying_protocol::encode(&req).unwrap();
+            let req = lueying_protocol::decode(
+                &lueying_protocol::take_frame(&mut frame).unwrap().unwrap(),
+            )
+            .unwrap();
+            handle_legacy(
+                &h.state,
+                Wire::V5,
+                conn,
+                PID,
+                Some(&h.peer),
+                Some(CapabilitySet::BASIC_INPUT),
+                Some("lueying.exe"),
+                crate::imp::SessionGrant::basic_only(conn, PROTOCOL_VERSION),
+                &mut owner,
+                req,
+            )
+        };
+        assert_eq!(
+            send(Request::Hello {
+                session,
+                host: "lueying.exe".into()
+            })
+            .publication_revision,
+            lueying_protocol::v1::PAIRED_KEYS
+        );
+        send(normal(session, 1));
+        let key = |test, sequence, key| Request::V1 {
+            session,
+            op: Operation::Key {
+                test,
+                sequence,
+                key,
+                vk: 78,
+                scan: 1,
+                repeat: 1,
+                modifiers: 0,
+            },
+        };
+        let mut raw = String::new();
+        for (i, c) in "nihao".chars().enumerate() {
+            let k = KeyMsg::Letter(c);
+            let seq = i as u64 + 1;
+            assert_eq!(send(key(true, seq, k)).preedit, raw);
+            raw.push(c);
+            page = send(key(false, seq, k));
+            assert_eq!(page.preedit, raw);
+        }
+        let slot = page.candidates.iter().position(|s| s == "你好").unwrap();
+        crate::imp::handle(
+            &h.state,
+            Request::PickAt {
+                session,
+                slot,
+                publication_revision: page.publication_revision,
+            },
+        );
+        let sync = send(Request::Sync { session });
+        assert_eq!(sync.commits, ["你好"]);
+        assert!(sync.publication_revision > page.publication_revision);
+        assert!(send(Request::Sync { session }).commits.is_empty());
+        let (record, handle) = h.state.release_connection(conn).unwrap();
+        cleanup_session(&h.state, record, handle, "test");
+        assert!(h.state.session(session).is_none());
     }
 
     fn normal(session: u64, epoch: u64) -> Request {

@@ -94,6 +94,7 @@ fn shot_state(
         panel: rect,
     };
     s.fx.last = Some(Arc::new(imp::Published {
+        readings: None,
         view: session,
         private: false,
         host_draws: false,

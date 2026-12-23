@@ -1,0 +1,40 @@
+#[path = "../tests/support/release.rs"]
+mod cases;
+use super::copy_v1_release;
+use lueying_core::v1::generation::hex;
+use std::fs;
+
+#[test]
+fn packages_exact_signed_bytes_and_records_lengths() {
+    for (model, f) in cases::profiles() {
+        let root = tempfile::tempdir().unwrap();
+        let key = cases::write(root.path(), 10, f);
+        let payload = root.path().join("payload");
+        let mut files = Vec::new();
+        copy_v1_release(root.path(), &payload, &hex(&key), &mut files).unwrap();
+        assert_eq!(files.len(), 4, "{model}");
+        for name in ["manifest.json", "manifest.sig", "base.lyb", "language.lym"] {
+            let path = format!("v1/10/{name}");
+            let expected = fs::read(root.path().join("10").join(name)).unwrap();
+            let actual = fs::read(payload.join(&path)).unwrap();
+            assert!(actual == expected, "{model}: {path}");
+            assert!(
+                files.contains(&(path, expected.len() as u64)),
+                "{model}: {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rejects_invalid_release_before_publishing_any_file() {
+    cases::invalid_cases(|case, root, key| {
+        let payload = root.join("payload");
+        let mut files = Vec::new();
+        assert!(
+            copy_v1_release(root, &payload, &hex(&key), &mut files).is_err(),
+            "{case}"
+        );
+        assert!(files.is_empty() && !payload.exists(), "{case}");
+    });
+}

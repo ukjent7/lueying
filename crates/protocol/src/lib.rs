@@ -1113,8 +1113,16 @@ impl V6Intent {
     /// 从原 Request 推断意图;`Hello` 不能出现在 Dispatch 里。
     pub fn classify(request: &Request) -> Result<Self, V6Rejection> {
         match request {
+            Request::V1 {
+                op: v1::Operation::DeleteAuto | v1::Operation::ProfileStatus,
+                ..
+            } => Ok(Self::Manage),
             Request::Hello { .. } => Err(V6Rejection::InvalidHello),
-            Request::Key { .. } => Ok(Self::Input),
+            Request::V1 {
+                op: v1::Operation::Key { test: true, .. },
+                ..
+            } => Ok(Self::Control),
+            Request::Key { .. } | Request::V1 { .. } => Ok(Self::Input),
             Request::Sync { .. } => Ok(Self::Sync),
             Request::Context { .. } => Ok(Self::Context),
             Request::Page { .. } | Request::ScrollTo { .. } => Ok(Self::Page),
@@ -2021,6 +2029,19 @@ impl V6Server {
         self.last_ticket
     }
 
+    /// Drop document material without rolling back connection counters.
+    pub fn forget_v1_pages(&mut self) {
+        self.current_page = None;
+        self.pages.clear();
+        self.batches.clear();
+        self.acked_batches.clear();
+    }
+    /// Range receipts are owned by V1 Session. Never keep a second ACK path.
+    pub fn retain_current_v1_page(&mut self) {
+        self.pages.retain(|id, _| Some(*id) == self.current_page);
+        self.batches.clear();
+        self.acked_batches.clear();
+    }
     pub fn current_page(&self) -> Option<&V6PageTable> {
         self.current_page
             .and_then(|page_id| self.pages.get(&page_id))
@@ -2211,7 +2232,7 @@ pub enum KeyMsg {
 }
 
 /// DLL → Server。
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Request {
     /// 会话上线(会话号 = 宿主进程 id 高 32 位 + 线程 id 低 32 位;
     /// host 为宿主 exe 名,兼容性判断用)。
@@ -2327,6 +2348,8 @@ pub enum Request {
     /// v5 宿主写回证明批次。只含提交身份与状态,不含正文;
     /// 编排与学习事务在 Server 侧(T05),这里先安全应答。
     CommitAck(CommitAckBatch),
+    /// Append-only. Older readers never receive this request.
+    V1 { session: u64, op: v1::Operation },
 }
 
 /// 回落宿主 → 常驻服务的窗口消息:宿主线程当前选中的输入法是否为本产品。
@@ -2395,12 +2418,17 @@ impl Request {
             Self::PinIndexAt { .. } => "PinIndexAt",
             Self::DemoteIndexAt { .. } => "DemoteIndexAt",
             Self::CommitAck(_) => "CommitAck",
+            Self::V1 { .. } => "V1",
         }
     }
 
     /// 请求的特权层级。`TogglePunct` 等是用户按键,都归 [`Privilege::Host`]。
     pub fn privilege(&self) -> Privilege {
         match self {
+            Request::V1 {
+                op: v1::Operation::DeleteAuto | v1::Operation::ProfileStatus,
+                ..
+            } => Privilege::Manage,
             Request::Status => Privilege::Read,
             Request::ReloadConfig
             | Request::ExportUser
@@ -2419,6 +2447,16 @@ impl Request {
     /// 只拿到基础输入时它们只完成安全打字,不会因此被整条拒绝。
     pub fn required_capabilities(&self) -> CapabilitySet {
         match self {
+            Self::V1 {
+                op: v1::Operation::DeleteAuto,
+                ..
+            } => CapabilitySet::BASIC_INPUT
+                .union(CapabilitySet::PERSONAL_WRITE)
+                .union(CapabilitySet::MANAGE),
+            Self::V1 {
+                op: v1::Operation::ProfileStatus,
+                ..
+            } => CapabilitySet::BASIC_INPUT.union(CapabilitySet::MANAGE),
             Self::ExportUser => CapabilitySet::BASIC_INPUT
                 .union(CapabilitySet::PERSONAL_READ)
                 .union(CapabilitySet::MANAGE),
@@ -2472,6 +2510,7 @@ impl Request {
             | Self::PinIndexAt { session, .. }
             | Self::DemoteIndexAt { session, .. } => Some(*session),
             Self::CommitAck(batch) => Some(batch.session),
+            Self::V1 { session, .. } => Some(*session),
             Self::ReloadConfig
             | Self::TogglePunct
             | Self::ExportUser
@@ -2814,3 +2853,95 @@ mod frame_tests;
 #[cfg(test)]
 #[path = "compat_tests.rs"]
 mod compat_tests;
+
+/// V1 event extensions. PageTicket stays process-local.
+pub mod v1 {
+    /// v5 Hello has no page. A nonzero marker negotiates paired key events.
+    pub const PAIRED_KEYS: u64 = 0x4c59315f4b455953;
+    use super::*;
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub enum Operation {
+        Snapshot {
+            document: u64,
+            revision: u64,
+            anchor: u64,
+            position: u32,
+        },
+        Readings,
+        Key {
+            test: bool,
+            sequence: u64,
+            vk: u16,
+            scan: u16,
+            modifiers: u16,
+            repeat: u16,
+            key: KeyMsg,
+        },
+        Applied {
+            meta: CommitBatchMeta,
+            parts: Vec<RangePart>,
+        },
+        CancelWrite,
+        Undo(RangePart),
+        DeleteAuto,
+        ProfileStatus,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RangePart {
+        pub id: WireCommitId,
+        pub ordinal: u32,
+        pub utf16_len: u32,
+        pub status: WireWriteProof,
+        pub document: u64,
+        pub revision: u64,
+        pub anchor: u64,
+        pub start: u32,
+        pub end: u32,
+    }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct PageTicket {
+        pub connection: u64,
+        pub instance: u64,
+        pub page_id: u64,
+        pub viewport_gen: u64,
+        pub index: usize,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Origin {
+        Keyboard,
+        Mouse,
+        Uia,
+        Host,
+    }
+}
+
+#[cfg(test)]
+mod v1_tests {
+    use super::v1::PageTicket;
+
+    #[test]
+    fn v1_identity() {
+        let ticket = PageTicket {
+            connection: 1,
+            instance: 2,
+            page_id: 3,
+            viewport_gen: 4,
+            index: 0,
+        };
+        assert_ne!(
+            ticket,
+            PageTicket {
+                viewport_gen: 5,
+                ..ticket
+            }
+        );
+        assert_ne!(
+            ticket,
+            PageTicket {
+                instance: 3,
+                ..ticket
+            }
+        );
+    }
+}

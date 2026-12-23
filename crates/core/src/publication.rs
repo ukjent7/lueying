@@ -1966,6 +1966,9 @@ mod seal_tests {
     /// 逐位一致;同一帧只能封一次。
     #[test]
     fn a_sealed_enhanced_page_matches_the_synchronous_publisher_bit_for_bit() {
+        let _guard = DRAFT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut reference = fixture();
         let mut sealed = fixture();
         let frame = sealed.prepare_ranking_frame().expect("有组合");
@@ -2482,6 +2485,9 @@ mod seal_tests {
     /// 策略快照变化(页大小)必须拒换页;不是哈希或指针比较。
     #[test]
     fn a_policy_snapshot_change_rejects_the_prepared_page() {
+        let _guard = DRAFT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut engine = fixture();
         let frame = engine.prepare_ranking_frame().expect("有组合");
         let keep = frame.pool.iter().next().expect("有候选").id;

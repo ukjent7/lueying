@@ -90,9 +90,9 @@ impl ITfEditSession_Impl for ContextProbe_Impl {
             // v6 授权与本地焦点隐私必须在读正文之前核实:未授权的连接、
             // 已切换的焦点/文档一律按 Unknown 只发状态,绝不读左右文。
             let authorized = match state.client.try_borrow() {
-                Ok(guard) => guard
-                    .as_ref()
-                    .is_some_and(|client| client.authorization().permits_outbound()),
+                Ok(guard) => guard.as_ref().is_some_and(|client| {
+                    client.can_probe() && client.authorization().permits_outbound()
+                }),
                 Err(_) => false,
             };
             // 焦点代已在上面的 epoch 检查里;这里只要求当前上下文仍有
@@ -151,9 +151,31 @@ impl ITfEditSession_Impl for ContextProbe_Impl {
             } else {
                 0
             };
+            if reads_host
+                && (!state.shared.receipts.borrow().is_empty()
+                    || (state.shared.anchor.get().is_some() && state.shared.composing()))
+            {
+                return Ok(());
+            }
+            let anchor = if reads_host
+                && crate::client::v6_enabled()
+                && state.shared.paired_keys.get()
+                && !state.shared.composing()
+            {
+                crate::edit::caret_acp(&state.context, ec).map(|position| crate::ranges::Anchor {
+                    context: state.context.as_raw() as usize,
+                    document: state.epoch.wrapping_add(1),
+                    revision: state.shared.revision.get(),
+                    anchor: state.sequence,
+                    position,
+                })
+            } else {
+                None
+            };
+            state.shared.clear_ranges();
             let mut guard = state.client.borrow_mut();
             if let Some(client) = guard.as_mut() {
-                let _ = client.round_trip(&Request::Context {
+                let context_reply = client.round_trip(&Request::Context {
                     session: state.session,
                     payload: ContextPayload {
                         left: ContextText::from_known(left),
@@ -169,6 +191,22 @@ impl ITfEditSession_Impl for ContextProbe_Impl {
                         selection_non_empty,
                     },
                 });
+                if context_reply.is_some_and(|r| r.preedit.is_empty())
+                    && let Some(a) = anchor
+                    && client
+                        .round_trip(&Request::V1 {
+                            session: state.session,
+                            op: lueying_protocol::v1::Operation::Snapshot {
+                                document: a.document,
+                                revision: a.revision,
+                                anchor: a.anchor,
+                                position: a.position,
+                            },
+                        })
+                        .is_some()
+                {
+                    state.shared.anchor.set(Some(a));
+                }
             }
             Ok(())
         })

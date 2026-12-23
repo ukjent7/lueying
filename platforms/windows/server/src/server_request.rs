@@ -31,6 +31,15 @@ pub(crate) fn shutdown_ready() -> bool {
 mod tests;
 
 pub(crate) fn toggle_mode(state: &State, session: u64, feedback: ModeFeedback) -> Reply {
+    if state.v1.is_some() {
+        set_global_mode(
+            state,
+            !state.chinese.load(Ordering::Relaxed),
+            None,
+            feedback,
+        );
+        return neutral(state);
+    }
     toggle_mode_with(state, session, None, feedback)
 }
 
@@ -461,6 +470,14 @@ pub(crate) fn dispatch_hello_verified(
     // 证明,提交照常上屏,待确认意图在应答后立即作废。
     lueying_server::commit_coordinator::CommitCoordinator::defer_learning(&mut engine);
     let mut session_state = Session {
+        v1: state.v1.as_ref().map(|g| {
+            Box::new(lueying_server::v1_switch::Service::new(
+                g,
+                session,
+                session_grant.connection,
+                incarnation,
+            ))
+        }),
         session,
         expanded: false,
         grid_clipped_slot: None,
@@ -476,7 +493,11 @@ pub(crate) fn dispatch_hello_verified(
         grant: session_grant,
         engine,
         view: SessionView {
-            host,
+            host: if state.v1.is_some() {
+                policy_host
+            } else {
+                host
+            },
             chinese,
             fullwidth: state.fullwidth.load(Ordering::Relaxed),
             ..SessionView::default()
@@ -488,7 +509,7 @@ pub(crate) fn dispatch_hello_verified(
         focused: true,
         access,
         // 没有个人写入能力的连接不建立神经记忆域;基础打字照常。
-        neural_memory: if session_grant.can_write_personal() {
+        neural_memory: if state.v1.is_none() && session_grant.can_write_personal() {
             state
                 .sync_tx
                 .as_ref()
@@ -520,7 +541,7 @@ pub(crate) fn dispatch_hello_verified(
     // Hello 当帧就安装最新不可变快照;没有个人读取位的连接不得装配。
     // 这里显式再登记一次线上版本:协调器与票据都按同一版本解释。
     session_state.set_wire_version(session_grant.wire_version);
-    if session_grant.can_read_personal() {
+    if state.v1.is_none() && session_grant.can_read_personal() {
         state
             .shared_memory
             .apply_snapshot_to_engine(&mut session_state.engine, session_state.memory_scope);
@@ -602,7 +623,14 @@ fn dispatch_inner(
         );
         return denied_request_reply(state, &req);
     }
+    if state.v1.is_some()
+        && let Some(session) = req.session_id()
+        && !matches!(req, Request::Hello { .. } | Request::Goodbye { .. })
+    {
+        return dispatch_v1(state, &pinned, session, &req);
+    }
     match req {
+        Request::V1 { .. } => denied_request_reply(state, &req),
         Request::Hello { session, host } => {
             // 没有连接上下文的 Hello 默认是服务进程内部信任;回落通道例外:
             // 它服务的全是系统 shell/输入宿主(AppContainer/低完整性),
@@ -1952,4 +1980,188 @@ fn send_typing(state: &State, s: &mut Session) {
     if !sentences.is_empty() {
         let _ = state.typing_tx.send(sentences);
     }
+}
+
+fn dispatch_v1(
+    state: &State,
+    pinned: &Option<PinnedSession>,
+    session: u64,
+    req: &Request,
+) -> Reply {
+    use lueying_core::v1::Grant;
+    use lueying_protocol::{WirePrivacyState, v1::Operation};
+    if let Request::V1 {
+        op: op @ (Operation::DeleteAuto | Operation::ProfileStatus),
+        ..
+    } = req
+    {
+        let Some(p) = pinned else {
+            return denied_request_reply(state, req);
+        };
+        let releases = state.v1.as_ref().unwrap();
+        let deleting = matches!(op, Operation::DeleteAuto);
+        let mut watermark = releases.watermark();
+        let mut ok = {
+            let Some(mut owner) = p.handle.lock_live(p.instance) else {
+                return denied_request_reply(state, req);
+            };
+            if !owner.grant.can_manage() {
+                return denied_request_reply(state, req);
+            }
+            let service = owner.v1.as_mut().unwrap();
+            let success = !deleting || service.delete_auto();
+            watermark = watermark.max(service.watermark());
+            success
+        };
+        if deleting {
+            for (_, handle) in state.all_sessions() {
+                let mut s = handle.lock();
+                if s.session != session
+                    && releases.profile_status().0
+                        == lueying_core::v1::profile::ProfileStateKind::Volatile
+                {
+                    ok &= s.v1.as_mut().unwrap().delete_auto();
+                }
+                s.fence_v1();
+                handle.publish(&s);
+            }
+            touch_view(state);
+        }
+        let (kind, level) = releases.profile_status();
+        return Reply {
+            ext: Some(lueying_protocol::ExtReply {
+                ok,
+                error: if ok {
+                    String::new()
+                } else {
+                    "profile unavailable or commit failed".into()
+                },
+                value: serde_json::json!({"state":format!("{kind:?}"),"durability":format!("{level:?}"),"watermark":if ok{watermark}else{0}}),
+            }),
+            ..neutral(state)
+        };
+    }
+    match req {
+        Request::Focus { focused: true, .. } => state.activate(session),
+        Request::Focus { focused: false, .. } => {
+            state.active.blur(session);
+        }
+        Request::ToggleMode { .. }
+        | Request::Key {
+            key: KeyMsg::Shift, ..
+        } => return toggle_mode(state, session, ModeFeedback::Toolbar),
+        Request::SetMode { chinese, .. } => {
+            set_global_mode(state, *chinese, None, ModeFeedback::Toolbar);
+            return neutral(state);
+        }
+        Request::SetFullwidth { fullwidth, .. } => {
+            set_global_fullwidth(state, *fullwidth);
+            return neutral(state);
+        }
+        Request::ToggleFullwidth { .. } => {
+            set_global_fullwidth(state, !state.fullwidth.load(Ordering::Relaxed));
+            return neutral(state);
+        }
+        _ => {}
+    }
+    with_pinned(state, pinned, session, |s| {
+        match req {
+            Request::Focus { focused, .. } => {
+                s.focused = *focused;
+                s.private = true;
+                s.ui_reply = None;
+            }
+            Request::Context { payload, .. } => {
+                s.private =
+                    payload.privacy != WirePrivacyState::Normal || !s.grant.can_read_personal();
+                s.ui_reply = None;
+            }
+            Request::CompositionTerminated { .. } => s.ui_reply = None,
+            Request::Caret {
+                left,
+                top,
+                right,
+                bottom,
+                ..
+            } => {
+                s.view.caret = Some((*left, *top, *right, *bottom));
+                return neutral(state);
+            }
+            Request::UiMode { host_draws, .. } => s.host_draws = *host_draws,
+            _ => {}
+        }
+        let (cfg, scheme) = {
+            let c = state.config.read().unwrap();
+            (c.long_term_memory, c.scheme)
+        };
+        let personal = s.grant.personal_scope_authorized()
+            && cfg.expose
+            && cfg.word_level
+            && s.app_learning != LearningMode::Disabled;
+        let access = Grant {
+            select: s.focused && s.view.chinese,
+            context: s.grant.can_read_personal() && s.focused,
+            personal,
+            learn: personal,
+            ..Default::default()
+        };
+        let service = s.v1.as_mut().expect("startup switch");
+        service.output_mode(
+            s.view.fullwidth,
+            state.config.read().unwrap().chinese_punct,
+            &s.view.host,
+        );
+        service.scheme(scheme);
+        let mut r = service.handle(req, access);
+        s.private = service.private();
+        if matches!(
+            req,
+            Request::Context { .. }
+                | Request::Focus { .. }
+                | Request::CompositionTerminated { .. }
+                | Request::V1 {
+                    op: lueying_protocol::v1::Operation::Snapshot { .. }
+                        | lueying_protocol::v1::Operation::CancelWrite
+                        | lueying_protocol::v1::Operation::Undo(_),
+                    ..
+                }
+        ) {
+            s.context_epoch = s.context_epoch.saturating_add(1);
+        }
+        r.chinese = s.view.chinese;
+        r.fullwidth = s.view.fullwidth;
+        s.view.raw = r.preedit.clone();
+        s.view.preedit = r.preedit.clone();
+        s.view.candidates = r.candidates.clone();
+        s.view.page_size = r.page_size.max(1);
+        s.view.highlight = r.highlight;
+        s.view.publication_revision = r.publication_revision;
+        if pinned.is_none()
+            && matches!(req, Request::PickAt { .. } | Request::PickIndexAt { .. })
+            && !r.commits.is_empty()
+        {
+            s.ui_reply = Some(r.clone());
+        } else if matches!(
+            req,
+            Request::Sync { .. }
+                | Request::Key { .. }
+                | Request::V1 {
+                    op: lueying_protocol::v1::Operation::Key { test: false, .. },
+                    ..
+                }
+        ) && let Some(carried) = s.ui_reply.take()
+        {
+            if r.commits.is_empty() {
+                r.commits = carried.commits;
+                r.commit_parts = carried.commit_parts;
+                r.commit_batch = carried.commit_batch;
+                r.passthrough = false;
+            } else {
+                // Only unproven hosts can issue another write before Sync.
+                r.merge_carried(carried);
+            }
+        }
+        r
+    })
+    .unwrap_or_else(|| denied_request_reply(state, req))
 }

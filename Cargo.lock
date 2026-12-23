@@ -2266,6 +2266,7 @@ dependencies = [
 name = "lueying-core"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "lueying-dict",
  "lueying-memory",
  "lueying-protocol",
@@ -2273,6 +2274,7 @@ dependencies = [
  "lueying-rerank",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -2361,6 +2363,7 @@ dependencies = [
 name = "lueying-server"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "libmimalloc-sys",
  "lueying-core",
  "lueying-dict",
@@ -2371,7 +2374,9 @@ dependencies = [
  "lueying-render",
  "lueying-rerank",
  "lueying-win-keys",
+ "memmap2",
  "mimalloc",
+ "postcard",
  "rayon",
  "rune",
  "rune-fx",
@@ -2379,6 +2384,7 @@ dependencies = [
  "rune-text",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "toml",
  "wgpu",
@@ -6768,11 +6774,14 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
+ "lueying-core",
  "lueying-ext",
  "lueying-ranking",
  "rustix 1.1.6",
  "semver",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
 ]
 

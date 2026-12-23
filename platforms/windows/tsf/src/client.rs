@@ -1807,6 +1807,7 @@ impl PendingReport {
 }
 
 struct Core {
+    personal: AtomicBool,
     inbox: Mutex<Inbox>,
     wake: Condvar,
     revoked: AtomicBool,
@@ -1819,6 +1820,7 @@ struct Core {
 impl Core {
     fn new() -> Self {
         Self {
+            personal: AtomicBool::new(false),
             inbox: Mutex::new(Inbox {
                 jobs: VecDeque::new(),
                 acks: transport::AckPump::new(transport::ACK_TRANSPORT_CAPACITY),
@@ -2124,7 +2126,12 @@ fn reclaim_loop(reclaim: Arc<Reclaimer>) {
 }
 
 /// 单连接有序异步 I/O 所有者。只被 FIFO 工作线程持有/访问。
+pub(crate) fn v6_enabled() -> bool {
+    static V6: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V6.get_or_init(|| std::env::var_os("LUEYING_V1_TSF").is_some_and(|v| v == "1"))
+}
 struct IoOwner {
+    ticket: Option<lueying_protocol::V6Ticket>,
     pipe: Arc<File>,
     /// 已读到但还没凑成完整帧的字节(管道是字节流)。
     pending: Vec<u8>,
@@ -2135,6 +2142,7 @@ struct IoOwner {
 impl IoOwner {
     fn new(pipe: File) -> Self {
         Self {
+            ticket: None,
             pipe: Arc::new(pipe),
             pending: Vec::new(),
             stopped: false,
@@ -2233,6 +2241,25 @@ impl IoOwner {
                 Err(_) => {
                     self.poison();
                     return None;
+                }
+                Ok(Some(body)) if v6_enabled() => {
+                    use lueying_protocol::{V6Reply, V6Status};
+                    let r: V6Reply = lueying_protocol::decode(&body).ok()?;
+                    let next = r.ticket?;
+                    if r.effective_status() != V6Status::Accepted
+                        || r.seq != next.request_seq
+                        || self.ticket.map_or(r.seq != 0, |t| {
+                            t.connection_id != next.connection_id
+                                || t.instance_gen != next.instance_gen
+                                || t.session_id != next.session_id
+                                || t.request_seq.checked_add(1) != Some(r.seq)
+                                || t.capability_mask != next.capability_mask
+                        })
+                    {
+                        return None;
+                    }
+                    self.ticket = Some(next);
+                    return r.reply;
                 }
                 Ok(Some(body)) => match lueying_protocol::decode(&body) {
                     Ok(reply) => return Some(reply),
@@ -2365,7 +2392,11 @@ impl Client {
             .custom_flags(
                 SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0 | FILE_FLAG_OVERLAPPED.0,
             )
-            .open(lueying_protocol::pipe_name())
+            .open(if v6_enabled() {
+                lueying_protocol::pipe_name_v6()
+            } else {
+                lueying_protocol::pipe_name()
+            })
             .ok()?;
         if Instant::now() >= deadline {
             return None;
@@ -2612,6 +2643,9 @@ impl Client {
     }
 
     /// 当前授权快照(只读,不碰管道)。工作线程停止后返回 revoked。
+    pub(crate) fn can_probe(&self) -> bool {
+        !v6_enabled() || self.core.personal.load(Ordering::Acquire)
+    }
     pub(crate) fn authorization(&self) -> transport::Authorization {
         let mut authorization = self.authorization;
         if self.core.revoked.load(Ordering::Acquire) || self.core.stopped.load(Ordering::Acquire) {
@@ -2782,7 +2816,29 @@ fn run_worker(mut io: IoOwner, core: Arc<Core>) {
     }
 }
 
-fn run_job(job: Job, io: &mut IoOwner, core: &Arc<Core>) {
+fn wrap_v6(frame: &[u8], ticket: Option<lueying_protocol::V6Ticket>) -> Option<Vec<u8>> {
+    use lueying_protocol::{CapabilitySet as Caps, V6Intent, V6Request};
+    let req = lueying_protocol::decode::<Request>(frame.get(4..)?).ok()?;
+    let wire = match (ticket, req) {
+        (None, Request::Hello { session, host }) => V6Request::hello(
+            session,
+            host,
+            Caps::BASIC_INPUT
+                .union(Caps::PERSONAL_READ)
+                .union(Caps::PERSONAL_WRITE),
+        ),
+        (Some(_), Request::CommitAck(_)) => return None,
+        (Some(t), body) => V6Request::dispatch(
+            t,
+            t.request_seq.checked_add(1)?,
+            V6Intent::classify(&body).ok()?,
+            body,
+        ),
+        _ => return None,
+    };
+    lueying_protocol::encode(&wire).ok()
+}
+fn run_job(mut job: Job, io: &mut IoOwner, core: &Arc<Core>) {
     if !job.cell.ticket.claim() {
         // 调用方在排队期间撤单:没有写内核,直接结束。
         return;
@@ -2803,6 +2859,17 @@ fn run_job(job: Job, io: &mut IoOwner, core: &Arc<Core>) {
         );
         return;
     }
+    if v6_enabled() {
+        let Some(frame) = wrap_v6(&job.frame, io.ticket) else {
+            finish_job(
+                &job,
+                JobEnd::NotSubmitted(transport::Denial::EncodeFailed),
+                0,
+            );
+            return;
+        };
+        job.frame = frame;
+    }
     let progress = transport::FrameProgress::new(job.frame.len());
     match io.write_frame(
         &job.frame,
@@ -2811,7 +2878,16 @@ fn run_job(job: Job, io: &mut IoOwner, core: &Arc<Core>) {
         Some(&progress),
     ) {
         WriteEnd::Complete => match io.read_reply(job.deadline) {
-            Some(reply) => finish_job(&job, JobEnd::Reply(reply), progress.written()),
+            Some(reply) => {
+                if let Some(t) = io.ticket {
+                    core.personal.store(
+                        t.capability_mask
+                            .contains(lueying_protocol::CapabilitySet::PERSONAL_READ),
+                        Ordering::Release,
+                    );
+                }
+                finish_job(&job, JobEnd::Reply(reply), progress.written())
+            }
             None => {
                 stop_link(io, core);
                 finish_job(&job, JobEnd::Uncertain, progress.written());
@@ -2868,6 +2944,10 @@ fn stop_link(io: &mut IoOwner, core: &Arc<Core>) {
 }
 
 fn pump_acks(io: &mut IoOwner, core: &Arc<Core>, acks: Vec<CommitAckBatch>) {
+    if v6_enabled() {
+        ack_not_learned(core, acks.len());
+        return;
+    }
     if io.stopped || core.stopped.load(Ordering::Acquire) {
         return;
     }
@@ -3300,6 +3380,31 @@ mod tests {
     };
     use super::{Client, OwnedPendingOp, remaining_ms, transport};
 
+    #[test]
+    fn v6_worker_binds_dispatch_to_ticket_and_rejects_ordinary_ack() {
+        use lueying_protocol::{
+            CapabilitySet, Request, V6Request, V6Ticket, decode, encode, v1::Operation,
+        };
+        let r = Request::V1 {
+            session: 3,
+            op: Operation::CancelWrite,
+        };
+        let frame = encode(&r).unwrap();
+        assert!(super::wrap_v6(&frame, None).is_none());
+        let t = V6Ticket::issue(1, 3, 4, CapabilitySet::BASIC_INPUT);
+        let wrapped = super::wrap_v6(&frame, Some(t)).unwrap();
+        assert!(matches!(decode::<V6Request>(&wrapped[4..]).unwrap(),
+            V6Request::Dispatch{previous,next_seq:1,body:Request::V1{session:3,op:Operation::CancelWrite},..} if previous==t));
+        let ack = Request::CommitAck(lueying_protocol::CommitAckBatch {
+            session: 3,
+            incarnation: 4,
+            focus_epoch: 0,
+            batch_id: 1,
+            outcomes: vec![],
+        });
+        assert!(super::wrap_v6(&encode(&ack).unwrap(), Some(t)).is_none());
+    }
+
     const ITERATIONS: usize = 128;
     const SERVER: &str = r"C:\Program Files\Lueying\lueying-server.exe";
 
@@ -3708,7 +3813,24 @@ mod tests {
     /// 全程没有 `mem::forget`、没有 INFINITE、没有 join。
     #[test]
     fn worker_owns_pipe_and_key_thread_never_waits_unbounded() {
-        let source = include_str!("client.rs");
+        // Test drivers join their own threads. Audit production code only,
+        // excluding line comments that describe the banned operations.
+        let normalized = include_str!("client.rs").replace("\r\n", "\n");
+        let (production, _) = normalized
+            .split_once("// PKG11_CLIENT_TESTS_BEGIN")
+            .unwrap();
+        let (before, tests) = production
+            .split_once("    #[cfg(test)]\n    mod tests {")
+            .unwrap();
+        let (_, after) = tests
+            .split_once("\n    }\n}\n// R18I_TRANSPORT_PURE_END")
+            .unwrap();
+        let source = before
+            .lines()
+            .chain(after.lines())
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let start = source
             .find("pub(crate) struct Client {")
             .expect("应存在 Client 定义");
@@ -3722,7 +3844,7 @@ mod tests {
             );
         }
         let forget = concat!("mem::", "forget");
-        assert!(!source.contains(forget), "禁止 mem::forget 泄漏在途对象");
+        assert!(!source.contains(forget), "禁止泄漏在途对象");
         let infinite = concat!("IN", "FINITE");
         assert!(!source.contains(infinite), "禁止无界等待");
         let join = concat!(".", "join()");

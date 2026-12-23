@@ -11,12 +11,12 @@ use lueying_protocol::{Reply, Request};
 use windows::Win32::Foundation::FALSE;
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::TextServices::{
-    ITfComposition, ITfContext, ITfDisplayAttributeProvider, ITfFunctionProvider, ITfKeyEventSink,
-    ITfKeystrokeMgr, ITfLangBarItemButton, ITfLangBarItemSink, ITfSource, ITfSourceSingle,
-    ITfTextInputProcessor, ITfTextInputProcessor_Impl, ITfTextInputProcessorEx,
-    ITfTextInputProcessorEx_Impl, ITfTextLayoutSink, ITfThreadFocusSink, ITfThreadFocusSink_Impl,
-    ITfThreadMgr, ITfUIElementMgr, TF_LBI_ICON, TF_LBI_TEXT, TF_LBI_TOOLTIP, TF_MOD_CONTROL,
-    TF_PRESERVEDKEY, TF_TMAE_SECUREMODE,
+    ITfComposition, ITfContext, ITfDisplayAttributeProvider, ITfEditRecord, ITfFunctionProvider,
+    ITfKeyEventSink, ITfKeystrokeMgr, ITfLangBarItemButton, ITfLangBarItemSink, ITfSource,
+    ITfSourceSingle, ITfTextEditSink, ITfTextEditSink_Impl, ITfTextInputProcessor,
+    ITfTextInputProcessor_Impl, ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl,
+    ITfTextLayoutSink, ITfThreadFocusSink, ITfThreadFocusSink_Impl, ITfThreadMgr, ITfUIElementMgr,
+    TF_LBI_ICON, TF_LBI_TEXT, TF_LBI_TOOLTIP, TF_MOD_CONTROL, TF_PRESERVEDKEY, TF_TMAE_SECUREMODE,
 };
 use windows::core::{BOOL, GUID, IUnknown, IUnknownImpl, Interface, Ref, Result, implement};
 
@@ -98,6 +98,17 @@ pub(crate) struct Shared {
     /// 最近一次按键请求已完整写出但没有拿到应答:已消费待核实,
     /// 禁止本地透传同一键(防重复输入),用下一轮 `Sync` 对齐文档。
     pub consumed_unverified: std::cell::Cell<bool>,
+    pub paired_keys: Cell<bool>,
+    pub anchor: Cell<Option<crate::ranges::Anchor>>,
+    pub receipts: RefCell<std::collections::VecDeque<lueying_protocol::v1::Operation>>,
+    pub tracked: RefCell<
+        Option<(
+            windows::Win32::UI::TextServices::ITfRange,
+            lueying_protocol::v1::RangePart,
+            u32,
+        )>,
+    >,
+    key_sequence: Cell<u64>,
     /// 最近一次已知的 Server 会话实例代 / 焦点代(0 = 未知)。
     pub wire_incarnation: std::cell::Cell<u64>,
     pub wire_focus_epoch: std::cell::Cell<u64>,
@@ -142,7 +153,19 @@ impl Shared {
         self.revision.set(self.revision.get().wrapping_add(1));
     }
 
+    pub fn clear_ranges(&self) {
+        self.anchor.set(None);
+        self.tracked.borrow_mut().take();
+        self.receipts.borrow_mut().clear();
+    }
+    pub fn cancel_range(&self) {
+        self.clear_ranges();
+        self.receipts
+            .borrow_mut()
+            .push_back(lueying_protocol::v1::Operation::CancelWrite);
+    }
     pub(crate) fn bump_context_epoch(&self) {
+        self.clear_ranges();
         self.context_epoch
             .set(self.context_epoch.get().wrapping_add(1));
         self.context_sequence.set(0);
@@ -192,6 +215,7 @@ impl Shared {
 
     /// 重连:连接代递增,旧连接的所有封页/回包作废。
     pub(crate) fn note_new_connection(&self) {
+        self.clear_ranges();
         self.connection_epoch
             .set(self.connection_epoch.get().wrapping_add(1));
         self.seal.borrow_mut().clear();
@@ -380,6 +404,12 @@ impl Shared {
         let Some(ack) = ack else {
             return false;
         };
+        if crate::client::v6_enabled() && self.paired_keys.get() {
+            if self.anchor.get().is_some() && !self.receipts.borrow().iter().any(|op|matches!(op,lueying_protocol::v1::Operation::Applied{meta,..} if meta.batch_id==ack.batch_id && meta.incarnation==ack.incarnation)){
+                self.cancel_range();
+            }
+            return true;
+        }
         let result = self
             .pending_acks
             .borrow_mut()
@@ -583,6 +613,7 @@ pub(crate) type SharedClient = Rc<RefCell<Option<Client>>>;
 
 /// TestKeyDown 缓存、待 KeyDown 写文档的应答。
 struct Pending {
+    paired: Option<(u64, lueying_protocol::v1::Operation)>,
     context: ITfContext,
     reply: Reply,
     /// 产生这条应答的虚拟键;OnKeyDown 必须对得上才应用。
@@ -599,6 +630,7 @@ struct Pending {
     ITfDisplayAttributeProvider,
     ITfFunctionProvider,
     ITfTextLayoutSink,
+    ITfTextEditSink,
     Agile = false
 )]
 pub(crate) struct TextService {
@@ -621,6 +653,7 @@ struct TextServiceState {
     /// 向 TSF 登记 Function Provider 的通道;Chromium/QQNT 据此识别为完整 IME。
     function_source: RefCell<Option<ITfSourceSingle>>,
     /// 当前输入框的布局监听;宿主滚动时重摆候选窗。
+    edits: RefCell<Option<(ITfSource, u32)>>,
     layout: RefCell<Option<(ITfContext, ITfSource, u32)>>,
     /// Caps Lock 亮起前的模式,灭灯后恢复。
     caps_restore: Cell<Option<bool>>,
@@ -687,6 +720,11 @@ impl TextServiceState {
                 pending_acks: RefCell::new(AckQueue::default()),
                 seal: RefCell::new(PageSeal::default()),
                 ledger: RefCell::new(CommitLedger::new()),
+                paired_keys: Cell::new(false),
+                anchor: Cell::new(None),
+                receipts: RefCell::default(),
+                tracked: RefCell::default(),
+                key_sequence: Cell::new(0),
                 consumed_unverified: std::cell::Cell::new(false),
                 wire_incarnation: std::cell::Cell::new(0),
                 wire_focus_epoch: std::cell::Cell::new(0),
@@ -705,6 +743,7 @@ impl TextServiceState {
             langbar: RefCell::new(None),
             mode_advice: RefCell::new(Vec::new()),
             function_source: RefCell::new(None),
+            edits: RefCell::new(None),
             layout: RefCell::new(None),
             caps_restore: Cell::new(None),
             caps_seen: Cell::new(None),
@@ -785,6 +824,7 @@ impl TextServiceState {
             self.shared.seal.borrow_mut().observe(identity);
         }
         *self.pending.borrow_mut() = Some(Pending {
+            paired: None,
             context: context.clone(),
             reply,
             vk,
@@ -993,7 +1033,10 @@ impl Drop for TextServiceState {
 /// 回调类别与预算。首个相关回调据此建立绝对截止。
 fn callback_budget(req: &Request) -> (CallbackKind, u64) {
     match req {
-        Request::Key { .. } | Request::ToggleFullwidth { .. } | Request::ToggleMode { .. } => {
+        Request::V1 { .. }
+        | Request::Key { .. }
+        | Request::ToggleFullwidth { .. }
+        | Request::ToggleMode { .. } => {
             (CallbackKind::Key, crate::writeback::KEY_CALLBACK_BUDGET_MS)
         }
         Request::Sync { .. } => (
@@ -1032,7 +1075,8 @@ pub(crate) fn request_with(client: &SharedClient, shared: &Shared, req: Request)
     // 只有真正由本键触发的请求才需要「已消费待核实」保护。
     let carries_key = matches!(
         &req,
-        Request::Key { .. }
+        Request::V1 { .. }
+            | Request::Key { .. }
             | Request::ToggleFullwidth { .. }
             | Request::ToggleMode { .. }
             | Request::SetMode { .. }
@@ -1042,31 +1086,35 @@ pub(crate) fn request_with(client: &SharedClient, shared: &Shared, req: Request)
     let ticket = shared.begin_callback(kind, budget);
     // Hello 的应答带全局中/英状态;先放开连接锁再写 compartment,
     // 因为 SetValue 可能同步回调 OnChange,回调里还要借同一个客户端。
-    let hello_chinese = {
-        let mut guard = client.borrow_mut();
-        if guard.is_none() {
-            // 管道打开很快;连不上就直通这一键。拉起进程的节流在 client 内部,
-            // 不能因为“刚试过”就让用户在接下来两秒里一直打不出中文。
-            if let Some(mut new_client) = Client::connect() {
-                let hello = new_client.round_trip(&Request::Hello {
-                    session: shared.session,
-                    host: host_app_name(),
-                });
-                // Hello 没回来就别把连接留下:管道里可能还躺着它的应答,
-                // 下一次请求会把旧帧当成自己的回复。
-                if hello.is_some() {
-                    *guard = Some(new_client);
-                    // 新连接:连接代递增,旧封页与旧序号一律作废。
-                    shared.note_new_connection();
+    let hello_chinese =
+        {
+            let mut guard = client.borrow_mut();
+            if guard.is_none() {
+                // 管道打开很快;连不上就直通这一键。拉起进程的节流在 client 内部,
+                // 不能因为“刚试过”就让用户在接下来两秒里一直打不出中文。
+                if let Some(mut new_client) = Client::connect() {
+                    let hello = new_client.round_trip(&Request::Hello {
+                        session: shared.session,
+                        host: host_app_name(),
+                    });
+                    // Hello 没回来就别把连接留下:管道里可能还躺着它的应答,
+                    // 下一次请求会把旧帧当成自己的回复。
+                    shared.paired_keys.set(hello.as_ref().is_some_and(|r| {
+                        r.publication_revision == lueying_protocol::v1::PAIRED_KEYS
+                    }));
+                    if hello.is_some() {
+                        *guard = Some(new_client);
+                        // 新连接:连接代递增,旧封页与旧序号一律作废。
+                        shared.note_new_connection();
+                    }
+                    hello.map(|reply| (reply.chinese, reply.fullwidth))
+                } else {
+                    None
                 }
-                hello.map(|reply| (reply.chinese, reply.fullwidth))
             } else {
                 None
             }
-        } else {
-            None
-        }
-    };
+        };
     if let Some((chinese, fullwidth)) = hello_chinese {
         shared.set_chinese(chinese);
         shared.set_fullwidth(fullwidth);
@@ -1079,6 +1127,22 @@ pub(crate) fn request_with(client: &SharedClient, shared: &Shared, req: Request)
     let remaining = ticket.remaining_ms(crate::client::now_ms()).max(1);
     let deadline = Instant::now() + Duration::from_millis(remaining);
     // 键/模式/焦点请求都在编辑锁之外;ACK 已由 R18I 后台泵独立发送。
+    // Only a successful Hello can enable paired events. Never retry an
+    // acceptance against a new Legacy connection.
+    let req = match req {
+        Request::V1 {
+            session,
+            op:
+                lueying_protocol::v1::Operation::Key {
+                    test: true, key, ..
+                },
+        } if !shared.paired_keys.get() => Request::Key { session, key },
+        Request::V1 {
+            op: lueying_protocol::v1::Operation::Key { test: false, .. },
+            ..
+        } if !shared.paired_keys.get() => return None,
+        other => other,
+    };
     match connection.request_until(&req, deadline) {
         crate::client::Outcome::Reply { seq, reply } => {
             shared.note_ticket(ticket, seq);
@@ -1213,6 +1277,11 @@ impl TextServiceState {
             return;
         };
         let identity = object.as_interface::<IUnknown>();
+        if crate::client::v6_enabled()
+            && let Ok(cookie) = unsafe { source.AdviseSink(&ITfTextEditSink::IID, identity) }
+        {
+            *self.edits.borrow_mut() = Some((source.clone(), cookie));
+        }
         if let Ok(cookie) = unsafe { source.AdviseSink(&ITfTextLayoutSink::IID, identity) } {
             *self.layout.borrow_mut() = Some((context.clone(), source, cookie));
             log("登记布局监听");
@@ -1220,6 +1289,11 @@ impl TextServiceState {
     }
 
     fn unadvise_layout(&self) {
+        if let Some((source, cookie)) = self.edits.borrow_mut().take() {
+            unsafe {
+                let _ = source.UnadviseSink(cookie);
+            }
+        }
         if let Some((_, source, cookie)) = self.layout.borrow_mut().take() {
             unsafe {
                 let _ = source.UnadviseSink(cookie);
@@ -1542,6 +1616,74 @@ impl ITfTextInputProcessorEx_Impl for TextService_Impl {
     }
 }
 
+impl ITfTextEditSink_Impl for TextService_Impl {
+    fn OnEndEdit(
+        &self,
+        pic: windows::core::Ref<ITfContext>,
+        ec: u32,
+        record: windows::core::Ref<ITfEditRecord>,
+    ) -> Result<()> {
+        self.state.call(|s| {
+            let shared = &s.shared;
+            let tracked = shared.tracked.borrow_mut().take();
+            if let Ok(ctx) = pic.ok()
+                && let Some(a) = shared.anchor.get()
+                && a.context == ctx.as_raw() as usize
+                && shared.privacy.get().reads_host()
+                && !shared.composing()
+                && let Some((range, p, total)) = tracked
+            {
+                let extent = crate::ranges::extent(&range);
+                let end = crate::edit::doc_end(ctx, ec);
+                let caret = crate::edit::caret_acp(ctx, ec);
+                let changed = (|| {
+                    use windows::Win32::UI::TextServices::TF_GTP_INCL_TEXT;
+                    let updates = unsafe {
+                        record
+                            .ok()
+                            .ok()?
+                            .GetTextAndPropertyUpdates(TF_GTP_INCL_TEXT, &[])
+                            .ok()?
+                    };
+                    let mut ranges = [None, None];
+                    let mut fetched = 0;
+                    unsafe { updates.Next(&mut ranges, &mut fetched).ok()? };
+                    if fetched != 1 {
+                        return None;
+                    }
+                    crate::ranges::extent(ranges[0].as_ref()?)
+                })();
+                if shared.anchor.get() != Some(a) {
+                    return Ok(());
+                }
+                if changed == Some((p.start, 0))
+                    && extent == changed
+                    && caret == Some(p.start)
+                    && end == total.checked_sub(p.utf16_len)
+                    && end.is_some()
+                {
+                    shared
+                        .receipts
+                        .borrow_mut()
+                        .push_back(lueying_protocol::v1::Operation::Undo(p));
+                    shared.anchor.set(None);
+                } else if extent == Some((p.start, p.utf16_len))
+                    && end == Some(total)
+                    && caret == Some(p.end)
+                {
+                    shared.tracked.replace(Some((range, p, total)));
+                } else {
+                    shared.anchor.set(None);
+                    shared
+                        .receipts
+                        .borrow_mut()
+                        .push_back(lueying_protocol::v1::Operation::CancelWrite);
+                }
+            }
+            Ok(())
+        })
+    }
+}
 impl ITfThreadFocusSink_Impl for TextService_Impl {
     /// 线程焦点:切窗口时 ITfKeyEventSink::OnSetFocus 不触发,走这条。
     /// 失焦侧清组合(由 Server 落定),避免拼音串跟随到下一个窗口。

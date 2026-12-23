@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use lueying_core::v1::generation::{Manifest, public_key};
 use lueying_ext::manifest::sha256::sha256_reader;
 use lueying_ranking::features::FEATURE_SCHEMA_VERSION;
 
@@ -18,6 +19,8 @@ pub(crate) struct PackArgs {
     root: Option<PathBuf>,
     allow_missing_data: bool,
     server_signed: bool,
+    v1_release_dir: Option<PathBuf>,
+    v1_public_key: Option<String>,
 }
 
 pub(crate) fn parse_pack(it: &mut impl Iterator<Item = String>) -> PackArgs {
@@ -29,6 +32,8 @@ pub(crate) fn parse_pack(it: &mut impl Iterator<Item = String>) -> PackArgs {
         root: None,
         allow_missing_data: false,
         server_signed: false,
+        v1_release_dir: None,
+        v1_public_key: None,
     };
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -39,6 +44,8 @@ pub(crate) fn parse_pack(it: &mut impl Iterator<Item = String>) -> PackArgs {
             "--root" => args.root = it.next().map(PathBuf::from).or(args.root),
             "--allow-missing-data" => args.allow_missing_data = true,
             "--server-signed" => args.server_signed = true,
+            "--v1-release-dir" => args.v1_release_dir = it.next().map(PathBuf::from),
+            "--v1-public-key" => args.v1_public_key = it.next(),
             other => {
                 eprintln!("未知参数: {other}");
                 std::process::exit(2);
@@ -56,25 +63,12 @@ const PACK_BINS: &[&str] = &[
     "lueying-user.exe",
 ];
 const PACK_DLL: &str = "lueying_tsf.dll";
-/// 发布包自带词典、搭配表和单阶段重排模型。
-const PACK_DATA: &[&str] = &[
-    "main.pyd4",
-    "collocation.bin",
-    "rerank-unified.safetensors",
-    "rerank-head.safetensors",
-];
-/// 可选生产资产:数据目录里有就一并打入,没有不阻断既有流程。
-///
-/// 这些是条件模型、加速索引与两级训练排序模型;运行时缺失时按清单里的
-/// 允许降级行为退回标量查询或确定性融合。
-const PACK_OPTIONAL_DATA: &[&str] = &[
-    "conditional.bin",
-    "conditional.lyci",
-    "rank-fast-v1.bin",
-    "rank-fusion-v1.bin",
-    "rank-intent-v1.bin",
-    "rank-calibration-v1.bin",
-];
+#[path = "../../platforms/windows/server/src/asset_catalog.rs"]
+#[allow(dead_code)]
+mod catalog;
+use catalog::{
+    AssetRequirement, ID_RANK_FAST, ID_RANK_FUSION, PRODUCTION_ASSETS, V1_RELEASE_ASSETS,
+};
 
 /// 正式资产清单文件名(与可执行文件同目录)。
 const ASSETS_MANIFEST: &str = "assets-manifest.json";
@@ -83,96 +77,85 @@ const ASSETS_MANIFEST_SCHEMA: u64 = 1;
 /// 模型兼容组:不同组的主词典/模型不能混装。
 const ASSETS_COMPAT_GROUP: &str = "lueying-assets-v1";
 
-/// 一条正式资产:逻辑 ID 与物理文件名解耦。
-///
-/// 与 server 侧的 `PRODUCTION_ASSETS` 一一对应。xtask 不依赖 server crate
-/// (会把窗口栈拖进打包工具),所以这里留一份表;两边的清单由
-/// `verify-assets` 与运行时清单校验共同约束。
-struct AssetSpec {
-    id: &'static str,
-    file: &'static str,
-    requirement: &'static str,
-    degrade: &'static str,
-    /// 模型自带特征表版本(只有训练排序模型有)。
-    feature_schema: bool,
-}
-
-const ASSET_SPECS: &[AssetSpec] = &[
-    AssetSpec {
-        id: "main-dict-v4",
-        file: "main.pyd4",
-        requirement: "required",
-        degrade: "refuse",
-        feature_schema: false,
-    },
-    AssetSpec {
-        id: "collocation-v2",
-        file: "collocation.bin",
-        requirement: "recommended",
-        degrade: "fallback_deterministic",
-        feature_schema: false,
-    },
-    AssetSpec {
-        id: "conditional-v1",
-        file: "conditional.bin",
-        requirement: "optional",
-        degrade: "fallback_scalar",
-        feature_schema: false,
-    },
-    AssetSpec {
-        id: "conditional-index-v1",
-        file: "conditional.lyci",
-        requirement: "optional",
-        degrade: "fallback_scalar",
-        feature_schema: false,
-    },
-    AssetSpec {
-        id: "rerank-unified-v1",
-        file: "rerank-unified.safetensors",
-        requirement: "recommended",
-        degrade: "fallback_deterministic",
-        feature_schema: false,
-    },
-    AssetSpec {
-        id: "rerank-head-v1",
-        file: "rerank-head.safetensors",
-        requirement: "optional",
-        degrade: "fallback_deterministic",
-        feature_schema: false,
-    },
-    AssetSpec {
-        id: "rank-fast-v1",
-        file: "rank-fast-v1.bin",
-        requirement: "optional",
-        degrade: "fallback_deterministic",
-        feature_schema: true,
-    },
-    AssetSpec {
-        id: "rank-fusion-v1",
-        file: "rank-fusion-v1.bin",
-        requirement: "optional",
-        degrade: "fallback_deterministic",
-        feature_schema: true,
-    },
-    AssetSpec {
-        id: "rank-intent-v1",
-        file: "rank-intent-v1.bin",
-        requirement: "optional",
-        degrade: "fallback_deterministic",
-        feature_schema: false,
-    },
-    AssetSpec {
-        id: "rank-calibration-v1",
-        file: "rank-calibration-v1.bin",
-        requirement: "optional",
-        degrade: "fallback_scalar",
-        feature_schema: false,
-    },
-];
 /// 发布体积门禁:只带词典后发布目录约 80 MiB、安装包约 25 MB。
 /// 产品上限是安装包 200 MB;发布目录按当前压缩比约一半折算,只防失控。
 const MAX_PAYLOAD_BYTES: u64 = 400 * 1024 * 1024;
 const MAX_SETUP_BYTES: u64 = 200 * 1000 * 1000;
+
+fn copy_assets(
+    data: &Path,
+    payload: &Path,
+    allow_missing_data: bool,
+    files: &mut Vec<(String, u64)>,
+) -> Result<(), String> {
+    for &(_, name, requirement, _) in PRODUCTION_ASSETS {
+        let source = [data.join(name), data.join("rerank").join(name)]
+            .into_iter()
+            .find(|path| path.is_file());
+        match source {
+            Some(source) => copy_file(&source, payload, name, files)?,
+            None if requirement != AssetRequirement::Required || allow_missing_data => {
+                println!("警告: 缺少 {} 数据文件 {name},跳过", requirement.as_str())
+            }
+            None => return Err(format!("缺少数据文件 {name}")),
+        }
+    }
+
+    Ok(())
+}
+
+fn copy_v1_release(
+    root: &Path,
+    payload: &Path,
+    key_text: &str,
+    files: &mut Vec<(String, u64)>,
+) -> Result<(), String> {
+    let mut candidates = Vec::new();
+    for entry in std::fs::read_dir(root).map_err(|e| format!("读取 V1 发布根: {e}"))? {
+        let entry = entry.map_err(|e| format!("读取 V1 发布根: {e}"))?;
+        if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+            let name = entry.file_name();
+            if let Ok(n) = name.to_string_lossy().parse::<u64>()
+                && n > 0
+                && name == std::ffi::OsStr::new(&n.to_string())
+            {
+                candidates.push((n, entry.path()));
+            }
+        }
+    }
+    candidates.sort_by_key(|x| x.0);
+    let (generation_id, dir) = candidates.pop().ok_or("V1 发布根缺少规范十进制代号目录")?;
+    let read = |name: &str, max: u64| -> Result<Vec<u8>, String> {
+        use std::io::Read;
+        let file = std::fs::File::open(dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
+        let mut data = Vec::new();
+        file.take(max + 1)
+            .read_to_end(&mut data)
+            .map_err(|e| format!("{name}: {e}"))?;
+        if data.len() as u64 > max {
+            return Err(format!("{name} too large"));
+        }
+        Ok(data)
+    };
+    let &[manifest_name, signature_name, base_name, language_name] = V1_RELEASE_ASSETS else {
+        return Err("V1 asset catalog".into());
+    };
+    let raw = read(manifest_name, 65536)?;
+    let sig = read(signature_name, 64)?;
+    let manifest = Manifest::release(&raw, &sig, public_key(key_text)?)?;
+    manifest.check_directory(&generation_id.to_string())?;
+    let base = read(base_name, 536870912)?;
+    let language = read(language_name, 536870912)?;
+    manifest.load(&base, &language)?;
+    // Publish exactly the buffers verified above, even if the source changes.
+    let dest = payload.join(format!("v1/{generation_id}"));
+    std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+    for (name, bytes) in V1_RELEASE_ASSETS.iter().zip([raw, sig, base, language]) {
+        std::fs::write(dest.join(name), &bytes).map_err(|e| e.to_string())?;
+        files.push((format!("v1/{generation_id}/{name}"), bytes.len() as u64));
+    }
+    Ok(())
+}
 
 pub(crate) fn pack(args: PackArgs) -> Result<(), String> {
     let version =
@@ -192,25 +175,12 @@ pub(crate) fn pack(args: PackArgs) -> Result<(), String> {
     for name in PACK_BINS.iter().copied().chain([PACK_DLL]) {
         copy_file(&args.bin.join(name), &payload, name, &mut files)?;
     }
-    for &name in PACK_DATA {
-        let source = [args.data.join(name), args.data.join("rerank").join(name)]
-            .into_iter()
-            .find(|path| path.is_file());
-        match source {
-            Some(source) => copy_file(&source, &payload, name, &mut files)?,
-            None if args.allow_missing_data => println!("警告: 缺少数据文件 {name},跳过"),
-            None => return Err(format!("缺少数据文件 {name}")),
-        }
+    copy_assets(&args.data, &payload, args.allow_missing_data, &mut files)?;
+    if args.v1_release_dir.is_some() != args.v1_public_key.is_some() {
+        return Err("--v1-release-dir 与 --v1-public-key 必须同时提供".into());
     }
-    // 可选生产资产:有则随包,没有也不阻断既有发布流程。
-    for &name in PACK_OPTIONAL_DATA {
-        let source = [args.data.join(name), args.data.join("rerank").join(name)]
-            .into_iter()
-            .find(|path| path.is_file());
-        match source {
-            Some(source) => copy_file(&source, &payload, name, &mut files)?,
-            None => println!("可选资产 {name} 不在数据目录,跳过"),
-        }
+    if let (Some(dir), Some(key)) = (&args.v1_release_dir, &args.v1_public_key) {
+        copy_v1_release(dir, &payload, key, &mut files)?;
     }
 
     // 许可与第三方署名随二进制分发。主程序 GPL 放根目录;LM 运行时与两档
@@ -324,6 +294,7 @@ b8f84f0b80c529de40b4fbb3544b84fa7233a513);\
         &root,
         &version,
         args.server_signed,
+        args.v1_release_dir.is_some(),
     )?;
     let mut installer =
         tempfile::NamedTempFile::new_in(parent).map_err(|e| format!("暂存安装包: {e}"))?;
@@ -351,8 +322,8 @@ fn write_assets_manifest(payload: &Path, files: &mut Vec<(String, u64)>) -> Resu
     }
     let mut assets = Vec::new();
     let mut dict_digest = String::new();
-    for spec in ASSET_SPECS {
-        let path = payload.join(spec.file);
+    for &(id, name, requirement, degrade) in PRODUCTION_ASSETS {
+        let path = payload.join(name);
         if !path.is_file() {
             continue;
         }
@@ -363,18 +334,18 @@ fn write_assets_manifest(payload: &Path, files: &mut Vec<(String, u64)>) -> Resu
         let bytes = std::fs::metadata(&path)
             .map_err(|e| format!("读取 {} 大小: {e}", path.display()))?
             .len();
-        if spec.file == "main.pyd4" {
+        if name == "main.pyd4" {
             dict_digest = sha256.clone();
         }
         let mut entry = serde_json::json!({
-            "id": spec.id,
-            "path": spec.file,
-            "requirement": spec.requirement,
-            "degrade": spec.degrade,
+            "id": id,
+            "path": name,
+            "requirement": requirement.as_str(),
+            "degrade": degrade.as_str(),
             "bytes": bytes,
             "sha256": sha256,
         });
-        if spec.feature_schema {
+        if matches!(id, ID_RANK_FAST | ID_RANK_FUSION) {
             entry["feature_schema"] = serde_json::json!(FEATURE_SCHEMA_VERSION);
         }
         assets.push(entry);
@@ -662,6 +633,7 @@ fn compile_setup(
     root: &Path,
     version: &semver::Version,
     server_signed: bool,
+    v1_build: bool,
 ) -> Result<PathBuf, String> {
     let iscc = iscc_path()?;
     let script = root.join("installer/lueying.iss");
@@ -675,6 +647,9 @@ fn compile_setup(
         .arg(format!("/DVersionInfo={}", version_info(version)));
     if server_signed {
         command.arg("/DServerSigned=1");
+    }
+    if v1_build {
+        command.arg("/DV1Build=1");
     }
     command.arg(&script);
     let output = command
@@ -736,6 +711,9 @@ fn copy_file(
     files: &mut Vec<(String, u64)>,
 ) -> Result<(), String> {
     let target = out.join(name);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建 {}: {e}", parent.display()))?;
+    }
     let bytes =
         std::fs::copy(source, &target).map_err(|e| format!("复制 {}: {e}", source.display()))?;
     files.push((name.to_string(), bytes));
@@ -743,11 +721,106 @@ fn copy_file(
 }
 
 #[cfg(test)]
+#[path = "c1_pack.rs"]
+mod c1_pack;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
 
     fn parse(args: &[&str]) -> PackArgs {
         parse_pack(&mut args.iter().map(|arg| arg.to_string()))
+    }
+
+    fn signed_v1(
+        root: &Path,
+        id: &str,
+        experimental: bool,
+        release_allowed: bool,
+    ) -> (String, SigningKey) {
+        let dir = root.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = b"base bytes";
+        let language = b"language bytes";
+        std::fs::write(dir.join("base.lyb"), base).unwrap();
+        std::fs::write(dir.join("language.lym"), language).unwrap();
+        let digest = |b: &[u8]| sha256_reader(std::io::Cursor::new(b)).unwrap();
+        let manifest = serde_json::json!({
+            "compatibility": "v1-clean-bmp", "generation": "11".repeat(16),
+            "generation_id": id.parse::<u64>().unwrap(), "experimental": experimental,
+            "release_allowed": release_allowed,
+            "files": {"base.lyb": {"sha256": digest(base)}, "language.lym": {"sha256": digest(language)}}
+        });
+        let raw = serde_json::to_vec(&manifest).unwrap();
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        std::fs::write(dir.join("manifest.json"), &raw).unwrap();
+        std::fs::write(dir.join("manifest.sig"), key.sign(&raw).to_bytes()).unwrap();
+        (
+            key.verifying_key()
+                .to_bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+            key,
+        )
+    }
+
+    #[test]
+    fn copy_v1_release_rejects_signed_placeholder_assets() {
+        let root = tempfile::tempdir().unwrap();
+        let (pubkey, _) = signed_v1(root.path(), "7", false, true);
+        let payload = root.path().join("payload");
+        let mut files = Vec::new();
+        assert!(copy_v1_release(root.path(), &payload, &pubkey, &mut files).is_err());
+        assert!(files.is_empty());
+        assert!(!payload.exists());
+    }
+
+    #[test]
+    fn copy_v1_release_rejects_bad_signature_flags_and_noncanonical_dirs() {
+        for (id, experimental, allowed) in
+            [("0", false, true), ("01", false, true), ("2", true, false)]
+        {
+            let root = tempfile::tempdir().unwrap();
+            let (mut pubkey, _) = signed_v1(root.path(), id, experimental, allowed);
+            if id == "2" {
+                pubkey = "00".repeat(32);
+            }
+            let mut files = Vec::new();
+            assert!(
+                copy_v1_release(
+                    root.path(),
+                    root.path().join("payload").as_path(),
+                    &pubkey,
+                    &mut files
+                )
+                .is_err()
+            );
+        }
+        let root = tempfile::tempdir().unwrap();
+        let (pubkey, _) = signed_v1(root.path(), "3", false, true);
+        std::fs::write(root.path().join("3/manifest.sig"), [0u8; 64]).unwrap();
+        assert!(
+            copy_v1_release(
+                root.path(),
+                &root.path().join("payload"),
+                &pubkey,
+                &mut Vec::new()
+            )
+            .is_err()
+        );
+        let root = tempfile::tempdir().unwrap();
+        let (pubkey, _) = signed_v1(root.path(), "4", false, true);
+        std::fs::write(root.path().join("4/base.lyb"), b"tampered").unwrap();
+        let error = copy_v1_release(
+            root.path(),
+            &root.path().join("payload"),
+            &pubkey,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(!error.is_empty());
     }
 
     #[test]
@@ -796,6 +869,62 @@ mod tests {
     fn write_payload(dir: &Path, files: &[(&str, &[u8])]) {
         for (name, bytes) in files {
             std::fs::write(dir.join(name), bytes).unwrap();
+        }
+    }
+
+    #[test]
+    fn production_asset_catalog_matches_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let source = data.path();
+        let mut files = Vec::new();
+        assert!(copy_assets(source, dir.path(), false, &mut files).is_err());
+        std::fs::write(source.join("main.pyd4"), b"dict").unwrap();
+        copy_assets(source, dir.path(), false, &mut files).unwrap();
+        assert_eq!(files.len(), 1);
+
+        let rerank = source.join("rerank");
+        std::fs::create_dir(&rerank).unwrap();
+        let installer = include_str!("../../installer/lueying.iss");
+        for &(_, name, _, _) in PRODUCTION_ASSETS {
+            let prefix = format!("Source: \"{{#PayloadDir}}\\{name}\";");
+            assert!(
+                installer.lines().any(|line| line.starts_with(&prefix)),
+                "{name}"
+            );
+            let parent = if name.starts_with("rerank-") {
+                &rerank
+            } else {
+                source
+            };
+            std::fs::write(parent.join(name), name).unwrap();
+        }
+        copy_assets(source, dir.path(), false, &mut Vec::new()).unwrap();
+        write_assets_manifest(dir.path(), &mut Vec::new()).unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join(ASSETS_MANIFEST)).unwrap())
+                .unwrap();
+        let assets = manifest["assets"].as_array().unwrap();
+        assert_eq!(assets.len(), PRODUCTION_ASSETS.len());
+        let mut ids = std::collections::HashSet::new();
+        let mut paths = std::collections::HashSet::new();
+        for (entry, &(id, path, level, fallback)) in assets.iter().zip(PRODUCTION_ASSETS) {
+            assert!(ids.insert(id) && paths.insert(path));
+            assert_eq!(entry["id"], id);
+            assert_eq!(entry["path"], path);
+            assert_eq!(entry["requirement"], level.as_str());
+            assert_eq!(entry["degrade"], fallback.as_str());
+        }
+        for id in [
+            catalog::ID_RERANK_HEAD,
+            catalog::ID_RERANK_BIDIRECTIONAL,
+            catalog::ID_RERANK_BIDIRECTIONAL_TRANSFORMER,
+        ] {
+            assert!(
+                assets
+                    .iter()
+                    .any(|a| a["id"] == id && a["requirement"] == "optional")
+            );
         }
     }
 

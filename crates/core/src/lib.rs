@@ -50,7 +50,7 @@ mod provenance_tests;
 #[cfg(test)]
 mod prune_tests;
 mod publication;
-mod punct;
+pub mod punct;
 #[cfg(test)]
 mod pyd3_tests;
 mod query;
@@ -67,6 +67,7 @@ pub mod types;
 pub mod typing_log;
 mod user;
 mod user_typing;
+pub mod v1;
 
 use std::sync::{Arc, RwLock};
 

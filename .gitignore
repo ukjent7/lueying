@@ -19,3 +19,5 @@ extensions/voice-asr/extension.wasm
 # 阶段审计与实验脚本只在本机保留;main 只带 bench-accuracy 的 ui-order-eval。
 /crates/bench/examples/*.rs
 !/crates/bench/examples/ui-order-eval.rs
+
+/runs/

@@ -123,7 +123,7 @@ fn poll_once(context: &PollContext) {
     // 编辑会话只把结果留在内存;定时器是离开编辑锁后的固定入队点。
     // 入队是纯内存移动,不写管道、不等应答。
     crate::client::flush_commit_acks(&context.shared, &context.client);
-    if !context.shared.composing() {
+    if !context.shared.composing() && context.shared.receipts.borrow().is_empty() {
         context.shared.seal.borrow_mut().clear();
         return;
     }
@@ -141,14 +141,22 @@ fn poll_once(context: &PollContext) {
         return;
     };
     let started = Instant::now();
-    let (seq, reply) = match client.request_until(
-        &Request::Sync {
+    let receipt = context.shared.receipts.borrow_mut().pop_front();
+    let request = match receipt {
+        Some(op) => Request::V1 {
+            session: context.session,
+            op,
+        },
+        None => Request::Sync {
             session: context.session,
         },
-        deadline,
-    ) {
+    };
+    let (seq, reply) = match client.request_until(&request, deadline) {
         crate::client::Outcome::Reply { seq, reply } => (seq, reply),
         crate::client::Outcome::NotSubmitted => {
+            if let Request::V1 { op, .. } = request {
+                context.shared.receipts.borrow_mut().push_front(op);
+            }
             // 明确未提交:不阻断后续按键,也不改封页。
             return;
         }
@@ -181,6 +189,26 @@ fn poll_once(context: &PollContext) {
     }
     let authorized = client.authorization().permits_outbound();
     drop(guard);
+    if matches!(
+        request,
+        Request::V1 {
+            op: lueying_protocol::v1::Operation::CancelWrite
+                | lueying_protocol::v1::Operation::Undo(_),
+            ..
+        }
+    ) {
+        context.shared.seal.borrow_mut().clear();
+        if let Some(doc) = context.shared.last_context.borrow().clone() {
+            crate::context_probe::request(
+                &doc,
+                context.client_id,
+                context.session,
+                context.shared.clone(),
+                context.client.clone(),
+            );
+        }
+        return;
+    }
     for (original, ok) in resubmit_result {
         if ok {
             context.shared.uncertain.borrow_mut().confirm(original);

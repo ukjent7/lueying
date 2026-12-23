@@ -1,19 +1,24 @@
 [package]
 name = "xtask"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "打包与发布等仓库任务"
 
 [dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
 tempfile = "3.27.0"
 semver = "1.0.28"
 serde_json = "1.0.157"
 # 发布清单签名;与 server 的验签共用同一条 ed25519 实现。
 ed25519-dalek = "3.0.0"
+lueying-core.workspace = true
 # 正式资产清单的 SHA-256 与特征表版本:与运行时共用同一份实现,不手写摘要。
 lueying-ext = { workspace = true, default-features = false }
 lueying-ranking = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1.6", features = ["fs"] }
+
+[dev-dependencies]
+sha2 = "0.10.9"
