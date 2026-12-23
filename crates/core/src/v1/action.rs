@@ -378,47 +378,56 @@ pub(super) fn project_inner(
     // A later-only dictionary effect can inherit the rank of a stronger
     // duplicate. Enforce its placement after deduplication and before slot
     // reservations so the ordinary leader is protected even on a full page.
-    if let Some(i) = pool
-        .iter()
-        .position(|a| a.quality.reason.deferred_dictionary())
-    {
+    // Every deferred dictionary effect is moved behind the protected
+    // ordinary group before slots are allocated.  The old implementation
+    // moved only the first deferred item, so later items could become the
+    // implicit first choice after the ordinary fill loop.
+    loop {
+        let Some(i) = pool
+            .iter()
+            .position(|a| a.quality.reason.deferred_dictionary())
+        else {
+            break;
+        };
         let leader = pool
             .iter()
             .position(|a| !a.alias() && !is_phrase(a) && a.quality.route != Route::PassLater);
-        if let Some(j) = leader {
-            use super::solver::policy::V1Policy;
-            // Prefix scores include the price of the remaining input. Compare
-            // shorts with each other, never directly with a complete write.
-            // Move only the dictionary word, before allocating scarce slots.
-            let gap = if pool[i].quality.reason == Reason::DictionaryReserve {
-                V1Policy::INITIAL_RESERVE_GAP
-            } else {
-                V1Policy::INITIAL_SHORT_GAP
-            };
-            let short = |a: &Action| !a.alias() && a.quality.route == Route::Short;
-            // Protect a distinct leading group, not a flat list of ties.
-            // Compare adjacent alternatives consuming the same input: a
-            // reserved single-character fallback can be far below all pairs.
-            let mut shorts = pool.iter().enumerate().filter(|(_, a)| short(a));
-            let mut end = j;
-            if let Some((k, best)) = shorts.next() {
-                let mut previous = (k, best);
-                for (index, next) in shorts.filter(|(_, a)| a.cut() == best.cut()).take(5) {
-                    if previous.1.score.saturating_sub(next.score) >= V1Policy::INITIAL_SHORT_GAP {
-                        end = end.max(previous.0);
-                        break;
-                    }
-                    if best.score.saturating_sub(next.score) > gap {
-                        break;
-                    }
-                    previous = (index, next);
-                }
-            }
-            if i < end {
-                pool[i..=end].rotate_left(1);
-            }
+        let Some(j) = leader else {
+            break;
+        };
+        use super::solver::policy::V1Policy;
+        // Prefix scores include the price of the remaining input. Compare
+        // shorts with each other, never directly with a complete write.
+        // Move one dictionary word at a time, preserving the relative order
+        // of all deferred words when several share the same input.
+        let gap = if pool[i].quality.reason == Reason::DictionaryReserve {
+            V1Policy::INITIAL_RESERVE_GAP
         } else {
-            pool.remove(i);
+            V1Policy::INITIAL_SHORT_GAP
+        };
+        let short = |a: &Action| !a.alias() && a.quality.route == Route::Short;
+        // Protect a distinct leading group, not a flat list of ties.
+        // Compare adjacent alternatives consuming the same input: a
+        // reserved single-character fallback can be far below all pairs.
+        let mut shorts = pool.iter().enumerate().filter(|(_, a)| short(a));
+        let mut end = j;
+        if let Some((k, best)) = shorts.next() {
+            let mut previous = (k, best);
+            for (index, next) in shorts.filter(|(_, a)| a.cut() == best.cut()).take(5) {
+                if previous.1.score.saturating_sub(next.score) >= V1Policy::INITIAL_SHORT_GAP {
+                    end = end.max(previous.0);
+                    break;
+                }
+                if best.score.saturating_sub(next.score) > gap {
+                    break;
+                }
+                previous = (index, next);
+            }
+        }
+        if i < end {
+            pool[i..=end].rotate_left(1);
+        } else {
+            break;
         }
     }
     let mut chosen = vec![false; pool.len()];
@@ -466,7 +475,16 @@ pub(super) fn project_inner(
         slots -= 1
     }
     let mut replaceable = None;
+    let mut deferred_taken = false;
     for (i, a) in pool.iter().enumerate() {
+        if a.quality.reason.deferred_dictionary() {
+            // One deferred word may be a useful secondary choice, while all
+            // additional deferred words remain outside the initial window.
+            if deferred_taken || !chosen.iter().any(|&take| take) {
+                continue;
+            }
+            deferred_taken = true;
+        }
         if slots > 0 && !chosen[i] && !a.alias() && !is_phrase(a) {
             chosen[i] = true;
             slots -= 1;
@@ -488,8 +506,13 @@ pub(super) fn project_inner(
     }
     let mut items = vec![];
     let mut groups: [std::collections::VecDeque<Action>; 3] = Default::default();
+    let show_deferred = chosen.iter().any(|&take| take);
     for (a, take) in pool.into_iter().zip(chosen) {
-        if !take && gate && is_phrase(&a) {
+        if !take
+            && gate
+            && (is_phrase(&a)
+                || (a.quality.reason.deferred_dictionary() && !show_deferred))
+        {
             continue;
         }
         if take || a.flags.pin.is_some() {

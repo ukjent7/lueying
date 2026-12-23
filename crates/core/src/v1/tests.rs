@@ -186,6 +186,41 @@ fn dictionary_competes_before_short_slots_are_allocated() {
 }
 
 #[test]
+fn several_deferred_dictionary_words_cannot_fill_the_first_window() {
+    let raw = "abc";
+    let mut words = Vec::new();
+    for (i, text) in ["甲乙丙", "丁戊己", "庚辛壬"].into_iter().enumerate() {
+        let mut word = action(raw, 3, text, 100 - i as i64);
+        word.flags.exact = false;
+        word.flags.lexical_dictionary = true;
+        word.evidence[0].source = SourceId(2);
+        word.quality.reason = Reason::DictionaryLater;
+        words.push(word);
+    }
+    let input = words
+        .into_iter()
+        .chain([action(raw, 2, "甲乙", 10), action(raw, 1, "甲", 9)]);
+    let page = action::project(stamp(raw), input, &[]);
+    assert!(!matches!(
+        page.first_window()[0].quality.reason,
+        Reason::DictionaryLater | Reason::DictionaryReserve
+    ));
+    assert!(page
+        .first_window()
+        .iter()
+        .filter(|a| {
+            matches!(
+                a.quality.reason,
+                Reason::DictionaryLater | Reason::DictionaryReserve
+            )
+        })
+        .count()
+        <= 1);
+    assert!(page.items().iter().any(|a| a.display.as_ref() == "丁戊己"));
+    assert!(page.items().iter().any(|a| a.display.as_ref() == "庚辛壬"));
+}
+
+#[test]
 fn rejected_prefix_cannot_promote_a_dictionary_word() {
     // A complete write competes with other complete effects at its best
     // score. For a prefix the lexical explanation must stand on its own.
