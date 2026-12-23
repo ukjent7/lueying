@@ -395,18 +395,24 @@ fn composition_reason(
         }
     }
     let cap = V1Policy::COMPOSED_CONTEXT_CAP;
-    if total + adjustment.clamp(-cap, cap) < floor {
-        return Reason::OutOfDomain;
-    }
+    let strong_lead = weak == 0 && margin >= V1Policy::COMPOSED_FIRST_MARGIN;
+    let min_join = if total + adjustment.clamp(-cap, cap) < floor {
+        // The unconditional first token can dominate a short phrase's mean.
+        // For later slots only, accept the transitions alone with first-slot
+        // evidence everywhere else. Never override adverse left context.
+        let body = total - steps[0].1;
+        if !strong_lead || adjustment < 0 || body < V1Policy::COMPOSED_MIN_MEAN * (len as i32 - 1) {
+            return Reason::OutOfDomain;
+        }
+        V1Policy::COMPOSED_JOIN_STEP
+    } else {
+        0
+    };
 
     let join = weakest_join(steps, gaps, &score);
-    if join < 0 || (weak != 0 && margin < V1Policy::COMPOSED_WEAK_MARGIN - i64::from(join)) {
+    if join < min_join || (weak != 0 && margin < V1Policy::COMPOSED_WEAK_MARGIN - i64::from(join)) {
         Reason::OutOfDomain
-    } else if weak == 0
-        && total >= floor
-        && margin >= V1Policy::COMPOSED_FIRST_MARGIN
-        && join >= V1Policy::COMPOSED_JOIN_STEP
-    {
+    } else if strong_lead && total >= floor && join >= V1Policy::COMPOSED_JOIN_STEP {
         Reason::HeuristicFirst
     } else {
         Reason::Heuristic
@@ -552,6 +558,31 @@ mod tests {
     }
 
     #[test]
+    fn transition_mean_only_rescues_strong_later_candidates() {
+        let assets = stage3::assets();
+        let mut q = stage3::query("abc", &assets);
+        let mean = V1Policy::COMPOSED_MIN_MEAN;
+        let lead = V1Policy::COMPOSED_FIRST_MARGIN;
+        let step = V1Policy::COMPOSED_JOIN_STEP;
+        let check = |q: &Query, margin, deficit, gain| {
+            composition_reason(q, "甲乙丙", margin, |h, t| match (h, t) {
+                (0, t) if t == token('丙') => (mean - gain, 0),
+                (0, _) => (-4000, 0),
+                (_, t) if t == token('甲') => (-4001, 1),
+                (_, t) if t == token('乙') => (mean - deficit, 1),
+                _ => (mean, coherent(h, t).1),
+            })
+        };
+        assert_eq!(check(&q, lead, 0, step), Reason::Heuristic);
+        assert_eq!(check(&q, i64::MAX, 0, step), Reason::Heuristic);
+        assert_eq!(check(&q, lead - 1, 0, step), Reason::OutOfDomain);
+        assert_eq!(check(&q, lead, 1, step), Reason::OutOfDomain);
+        assert_eq!(check(&q, lead, 0, step - 1), Reason::OutOfDomain);
+        q.context.left = "左";
+        assert_eq!(check(&q, lead, 0, step), Reason::OutOfDomain);
+    }
+
+    #[test]
     fn context_is_bounded_permissioned_and_cannot_promote_to_first() {
         let assets = stage3::assets();
         let mut q = stage3::query("abc", &assets);
@@ -559,7 +590,10 @@ mod tests {
         let check = |q: &Query, deficit| {
             composition_reason(q, "甲乙丙", 4096, |h, t| {
                 if t == '甲' as u16 && h == 0 {
-                    (3 * V1Policy::COMPOSED_MIN_MEAN + 3000 - deficit, 0)
+                    (3 * V1Policy::COMPOSED_MIN_MEAN + 5200 - deficit, 0)
+                } else if h != 0 && t != token('甲') {
+                    // Keep the transition mean below the independent display floor.
+                    (-2600, coherent(h, t).1)
                 } else {
                     coherent(h, t)
                 }
