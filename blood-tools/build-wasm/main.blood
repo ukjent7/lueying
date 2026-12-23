@@ -1,0 +1,501 @@
+/// build-wasm (Blood port of tools/build_wasm.py): build the official
+/// extensions and Rust test fixtures as Wasm components.
+namespace build_wasm
+
+/// A Cargo build outcome carrying compiler-artifact filenames.
+pub struct BuildResult {
+    pub ok: bool
+    pub returncode: i64
+    pub artifacts: Vec<str>
+    pub error: str
+}
+
+/// Outcome of a `wasm-tools component new` invocation.
+pub struct ComponentResult {
+    pub ok: bool
+    pub returncode: i64
+    pub error: str
+}
+
+/// Parse one Cargo stdout line: compiler-artifact filenames, ignored message, or
+/// invalid JSON.
+pub enum LineParse {
+    Invalid,
+    Ignored,
+    Artifacts { filenames: Vec<str> }
+}
+
+pub fn official() -> Vec<str> {
+    ["shot-ocr", "clipboard-history", "voice-asr"]
+}
+
+pub fn fixture_names() -> Vec<str> {
+    ["fixture-a", "fixture-b"]
+}
+
+pub fn fixture_features(name: str) -> Vec<str> {
+    if name == "fixture-b" {
+        ["--features", "variant-b"]
+    } else {
+        []
+    }
+}
+
+pub fn build_args() -> Vec<str> {
+    ["--release", "--locked", "--target", "wasm32-unknown-unknown"]
+}
+
+pub fn fixture_manifest() -> str {
+    "crates/ext/tests/fixture-guest/Cargo.toml"
+}
+
+pub fn module_filename(name: str) -> str {
+    "${name.replace("-", "_")}.wasm"
+}
+
+pub fn extension_output(name: str) -> str {
+    "extensions/${name}/extension.wasm"
+}
+
+pub fn fixture_output(name: str) -> str {
+    "target/${name}.wasm"
+}
+
+/// Official extension names selected by `requested`, in the Python order.
+pub fn selected_extensions(requested: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in official() {
+        if in_strs(requested, "official") || in_strs(requested, name) {
+            out.push(name.clone())
+        }
+    }
+    out
+}
+
+/// Fixture names selected by `requested`, in the Python dict order.
+pub fn selected_fixtures(requested: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in fixture_names() {
+        if in_strs(requested, name) {
+            out.push(name.clone())
+        }
+    }
+    out
+}
+
+priv fn in_strs(items: [str], value: str) -> bool {
+    for item in items {
+        if item == value {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_artifact_line(line: str) -> LineParse {
+    let bytes: Vec<u8> = std.bytes.of_str(line)
+    let value: std.json.Value = match try { std.json.decode_value_bytes(bytes.view_of(), 128u64)? } catch {
+        std.json.Bad { .. } => return .Invalid,
+    } {
+        v => v,
+    }
+    match value {
+        std.json.Value.Object { keys, values } => {
+            let reason: str = ""
+            let filenames: Vec<str> = []
+            for i in 0..keys.len() {
+                if keys[i] == "reason" {
+                    match values[i] {
+                        std.json.Value.Str { value } => reason = value.clone(),
+                        _ => (),
+                    }
+                }
+                if keys[i] == "filenames" {
+                    match values[i] {
+                        std.json.Value.List { items } => {
+                            for j in 0..items.len() {
+                                match items[j] {
+                                    std.json.Value.Str { value } => filenames.push(value.clone()),
+                                    _ => (),
+                                }
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+            }
+            if reason == "compiler-artifact" {
+                .Artifacts { filenames: filenames.clone() }
+            } else {
+                .Ignored
+            }
+        },
+        _ => .Ignored,
+    }
+}
+
+priv fn write_err(bytes: [u8]) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_err_bytes(bytes)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn consume_line(line: str, mut artifacts: Vec<str>) needs { std.sys.Stdio } {
+    match parse_artifact_line(line) {
+        .Invalid => write_err(std.bytes.of_str(line).view_of()),
+        .Ignored => (),
+        .Artifacts { filenames } => {
+            for f in filenames {
+                artifacts.push(f.clone())
+            }
+        },
+    }
+}
+
+priv fn exit_code_of(status: std.sys.Exit) -> i64 {
+    match status {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        std.sys.Exit.Signal { number } => -number.to_i64(),
+        std.sys.Exit.Unknown => -1i64,
+    }
+}
+
+/// Run `cargo build --message-format=json-render-diagnostics ...`.
+pub fn build(cargo_args: Vec<str>) -> BuildResult needs { std.sys.Stdio, std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("cargo")
+    std.sys.arg(mut cmd, "build")
+    std.sys.arg(mut cmd, "--message-format=json-render-diagnostics")
+    for arg in cargo_args {
+        std.sys.arg(mut cmd, arg)
+    }
+    cmd.stderr = std.sys.Stream.Inherit
+    let out: std.sys.Output = match try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => {
+            let detail: str = match kind {
+                std.sys.IoKind.NotFound => "[Errno 2] No such file or directory: 'cargo'",
+                _ => "cannot run cargo",
+            }
+            return BuildResult { ok: false, returncode: 1i64, artifacts: [], error: detail }
+        },
+    } {
+        v => v,
+    }
+    let artifacts: Vec<str> = []
+    let bytes: Vec<u8> = std.bytes.of_str(out.stdout)
+    let line: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        line.push_byte(b)
+        if b == 10u8 {
+            let text: str = std.text.from_utf8_lossy(line.view_of())
+            consume_line(text, mut artifacts)
+            line.clear()
+        }
+    }
+    if line.len() > 0u64 {
+        let tail: str = std.text.from_utf8_lossy(line.view_of())
+        consume_line(tail, mut artifacts)
+    }
+    let code: i64 = exit_code_of(out.status)
+    if code != 0i64 {
+        return BuildResult { ok: false, returncode: code, artifacts: artifacts.clone(), error: "" }
+    }
+    BuildResult { ok: true, returncode: 0i64, artifacts: artifacts.clone(), error: "" }
+}
+
+priv fn base_name(path: str) -> str {
+    let parts: Vec<str> = path.split("/")
+    if parts.len() == 0u64 {
+        return ""
+    }
+    parts[parts.len() - 1].clone()
+}
+
+priv fn resolve_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    let target: str = if path.len() == 0u64 { "." } else { path.clone() }
+    let outcome: std.Result<str, std.sys.IoError> = try {
+        std.Result.Ok(std.path.resolve(target)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    match outcome {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let st: std.sys.Stat = match try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false } {
+        v => v,
+    }
+    st.kind is std.sys.FileKind.File
+}
+
+priv fn sorted_strs(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = items.clone()
+    out.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+    out
+}
+
+priv fn join_strs(items: Vec<str>, sep: str) -> str {
+    std.text.join(items, sep)
+}
+
+/// Locate exactly one artifact named `filename`, matching cargo_artifact.py.
+pub fn find_artifact(filenames: [str], filename: str) -> Result<str, str> needs { std.sys.Fs } {
+    let candidates: Vec<str> = []
+    for path in filenames {
+        if base_name(path) == filename {
+            match resolve_path(path) {
+                .Some(resolved) => {
+                    let known: bool = in_strs(candidates.view_of(), resolved)
+                    if !known {
+                        candidates.push(resolved.clone())
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    if candidates.len() != 1u64 {
+        let found: str = if candidates.len() == 0u64 {
+            "none"
+        } else {
+            join_strs(sorted_strs(candidates), ", ")
+        }
+        return .Err("Expected one Cargo artifact named ${filename}; found ${found}")
+    }
+    let artifact: str = candidates[0].clone()
+    if !is_regular_file(artifact) {
+        return .Err("Cargo reported a missing artifact: ${artifact}")
+    }
+    .Ok(artifact)
+}
+
+/// Python `Path.parent.mkdir(parents=True, exist_ok=True)`.
+pub fn make_parent(path: str) -> bool needs { std.sys.Fs } {
+    let parent: str = match try { std.path.parent(path)? } catch { std.NotFound { .. } => "." } {
+        v => v,
+    }
+    if parent.len() == 0u64 || parent == "." || parent == "/" {
+        return true
+    }
+    let ok: bool = match try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false } {
+        v => v,
+    }
+    ok
+}
+
+/// Run `wasm-tools component new module -o output`.
+pub fn component(module: str, output: str) -> ComponentResult needs { std.sys.Fs, std.sys.Process } {
+    if !make_parent(output) {
+        return ComponentResult { ok: false, returncode: 1i64, error: "cannot create output directory for ${output}" }
+    }
+    let cmd: std.sys.Command = std.sys.command("wasm-tools")
+    std.sys.arg(mut cmd, "component")
+    std.sys.arg(mut cmd, "new")
+    std.sys.arg(mut cmd, module)
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, output)
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+    let out: std.sys.Output = match try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => {
+            let detail: str = match kind {
+                std.sys.IoKind.NotFound => "[Errno 2] No such file or directory: 'wasm-tools'",
+                _ => "cannot run wasm-tools",
+            }
+            return ComponentResult { ok: false, returncode: 1i64, error: detail }
+        },
+    } {
+        v => v,
+    }
+    let code: i64 = exit_code_of(out.status)
+    if code != 0i64 {
+        return ComponentResult { ok: false, returncode: code, error: "Command '['wasm-tools', 'component', 'new', '${module}', '-o', '${output}']' returned non-zero exit status ${code}." }
+    }
+    ComponentResult { ok: true, returncode: 0i64, error: "" }
+}
+
+priv fn choices() -> Vec<str> {
+    ["official", "shot-ocr", "clipboard-history", "voice-asr", "fixture-a", "fixture-b"]
+}
+
+priv fn usage_line() -> str {
+    "usage: build-wasm [-h] components [components ...]"
+}
+
+priv fn usage_error(detail: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(usage_line())
+    std.sys.Stdio.eprintln("build-wasm: error: ${detail}")
+    2u8
+}
+
+priv fn help_text() -> str {
+    "usage: build-wasm [-h] components [components ...]\n\nBuild the official extensions and Rust test fixtures as Wasm components.\n\npositional arguments:\n  components\n\noptions:\n  -h, --help  show this help message and exit\n"
+}
+
+/// CLI entry point.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let args: Vec<str> = std.os.args()
+    let requested: Vec<str> = []
+    for arg in args {
+        if arg == "-h" || arg == "--help" {
+            let _ = write_stdout(help_text())
+            return 0u8
+        }
+        if !in_strs(choices().view_of(), arg) {
+            return usage_error("argument components: invalid choice: '${arg}' (choose from 'official', 'shot-ocr', 'clipboard-history', 'voice-asr', 'fixture-a', 'fixture-b')")
+        }
+        requested.push(arg.clone())
+    }
+    if requested.len() == 0u64 {
+        return usage_error("the following arguments are required: components")
+    }
+    let extensions: Vec<str> = selected_extensions(requested.view_of())
+    if extensions.len() > 0u64 {
+        let cargo_args: Vec<str> = []
+        for a in build_args() {
+            cargo_args.push(a.clone())
+        }
+        for name in extensions.clone() {
+            cargo_args.push("--package")
+            cargo_args.push(name.clone())
+        }
+        let built: BuildResult = build(cargo_args)
+        if built.error.len() > 0u64 {
+            std.sys.Stdio.eprintln(built.error)
+            return 1u8
+        }
+        if !built.ok {
+            return code_of(built.returncode)
+        }
+        for name in extensions {
+            let filename: str = module_filename(name)
+            let module: str = match find_artifact(built.artifacts.view_of(), filename) {
+                .Ok(v) => v,
+                .Err(m) => {
+                    std.sys.Stdio.eprintln(m)
+                    return 1u8
+                },
+            }
+            let comp: ComponentResult = component(module, extension_output(name))
+            if comp.error.len() > 0u64 {
+                std.sys.Stdio.eprintln(comp.error)
+                return 1u8
+            }
+            if !comp.ok {
+                return code_of(comp.returncode)
+            }
+        }
+    }
+    for name in selected_fixtures(requested.view_of()) {
+        let cargo_args: Vec<str> = []
+        for a in build_args() {
+            cargo_args.push(a.clone())
+        }
+        cargo_args.push("--manifest-path")
+        cargo_args.push(fixture_manifest())
+        for f in fixture_features(name) {
+            cargo_args.push(f.clone())
+        }
+        let built: BuildResult = build(cargo_args)
+        if built.error.len() > 0u64 {
+            std.sys.Stdio.eprintln(built.error)
+            return 1u8
+        }
+        if !built.ok {
+            return code_of(built.returncode)
+        }
+        let module: str = match find_artifact(built.artifacts.view_of(), "fixture_guest.wasm") {
+            .Ok(v) => v,
+            .Err(m) => {
+                std.sys.Stdio.eprintln(m)
+                return 1u8
+            },
+        }
+        let comp: ComponentResult = component(module, fixture_output(name))
+        if comp.error.len() > 0u64 {
+            std.sys.Stdio.eprintln(comp.error)
+            return 1u8
+        }
+        if !comp.ok {
+            return code_of(comp.returncode)
+        }
+    }
+    0u8
+}
+
+priv fn code_of(raw_code: i64) -> u8 {
+    if raw_code < 0i64 {
+        255u8
+    } else if raw_code > 255i64 {
+        (raw_code % 256i64).to_u8()
+    } else {
+        raw_code.to_u8()
+    }
+}
+
+priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    let ok: bool = try { std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())?; true } catch { std.sys.IoError { .. } => false }
+    ok
+}
+
+priv fn write_payload(path: str, text: str) -> bool needs { std.sys.Fs } {
+    if !make_parent(path) {
+        return false
+    }
+    let ok: bool = match try { std.sys.write_text(path, text)?; true } catch { std.sys.IoError { .. } => false } {
+        v => v,
+    }
+    ok
+}
+
+test "official selection preserves official order" {
+    let ext: Vec<str> = selected_extensions(["voice-asr", "shot-ocr"])
+    assert ext.len() == 2u64
+    assert ext[0] == "shot-ocr"
+    assert ext[1] == "voice-asr"
+    let all: Vec<str> = selected_extensions(["official"])
+    assert all.len() == 3u64
+    assert all[2] == "voice-asr"
+}
+
+test "fixture selection and names" {
+    assert selected_fixtures(["fixture-b", "fixture-a"]).len() == 2u64
+    assert selected_fixtures(["fixture-b"])[0] == "fixture-b"
+    assert module_filename("shot-ocr") == "shot_ocr.wasm"
+    assert extension_output("shot-ocr") == "extensions/shot-ocr/extension.wasm"
+    assert fixture_output("fixture-a") == "target/fixture-a.wasm"
+    assert fixture_features("fixture-b")[0] == "--features"
+    assert fixture_features("fixture-a").len() == 0u64
+}
+
+test "find artifact and cargo line parse" {
+    provide { std.sys.MemFs } {
+        let _a: bool = write_payload("target/shot_ocr.wasm", "wasm")
+        match find_artifact(["target/shot_ocr.wasm"], "shot_ocr.wasm") {
+            .Ok(v) => assert base_name(v) == "shot_ocr.wasm",
+            .Err(_) => assert false,
+        }
+        match find_artifact(["target/shot_ocr.wasm"], "missing.wasm") {
+            .Ok(_) => assert false,
+            .Err(m) => assert m.contains("found none"),
+        }
+    }
+    match parse_artifact_line("{\"reason\":\"compiler-artifact\",\"filenames\":[\"a.wasm\"]}") {
+        .Artifacts { filenames } => assert filenames.len() == 1u64,
+        _ => assert false,
+    }
+    match parse_artifact_line("not json") {
+        .Invalid => (),
+        _ => assert false,
+    }
+    match parse_artifact_line("{\"reason\":\"build-finished\"}") {
+        .Ignored => (),
+        _ => assert false,
+    }
+}
+
+test "help lists components" {
+    let h: str = help_text()
+    assert h.contains("components")
+}
