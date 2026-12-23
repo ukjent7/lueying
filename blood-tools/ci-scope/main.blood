@@ -1,0 +1,604 @@
+/// ci-scope (Blood port of tools/ci_scope.py): classify a commit diff into CI
+/// scenarios without hiding unknown changes.
+///
+/// The classifier is deliberately conservative: dependency manifests, toolchain
+/// and workflow files, and any path it does not recognize force a full run.
+/// Categories are additive, so a mixed change gets the union of the affected
+/// checks. Behaviour, flag output, exit codes and the `::notice::` line mirror
+/// the Python original; `--root` defaults to `.` (the Python version defaults
+/// to the absolute cwd, which only shows in git-failure messages). A missing
+/// `GITHUB_OUTPUT` environment variable reports an error instead of raising.
+namespace ci_scope
+
+/// Scenario flags for a set of changed paths, in output order.
+pub struct Flags {
+    pub docs_only: bool
+    pub core: bool
+    pub ui_cost: bool
+    pub packaging: bool
+    pub win_e2e: bool
+    pub windows: bool
+    pub full: bool
+    pub reason: str
+}
+
+priv fn outputs() -> Vec<str> {
+    ["docs_only", "core", "ui_cost", "packaging", "win_e2e", "windows", "full"]
+}
+
+priv fn bool_text(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn in_list(list: Vec<str>, value: str) -> bool {
+    for item in list {
+        if item == value {
+            return true
+        }
+    }
+    false
+}
+
+priv fn starts_with_any(path: str, prefixes: Vec<str>) -> bool {
+    for prefix in prefixes {
+        if path.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn base_name(path: str) -> str {
+    let parts: Vec<str> = path.split("/")
+    if parts.len() == 0u64 {
+        return ""
+    }
+    parts[parts.len() - 1].clone()
+}
+
+priv fn segment(path: str, index: u64) -> str {
+    let parts: Vec<str> = path.split("/")
+    if index < parts.len() {
+        parts[index].clone()
+    } else {
+        ""
+    }
+}
+
+/// Normalizes separators to `/` and removes one leading `./`.
+pub fn normalize(path: str) -> str {
+    let unix: str = path.replace("\\", "/")
+    if unix.starts_with("./") {
+        unix[2..].clone()
+    } else {
+        unix
+    }
+}
+
+priv fn is_docs(path: str) -> bool {
+    path == "README.md" || path == "ARCHITECTURE.md" || (path.starts_with("docs/") && path.ends_with(".md"))
+}
+
+priv fn is_global(path: str) -> bool {
+    if in_list(["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"], path) {
+        return true
+    }
+    let name: str = base_name(path)
+    if name == "Cargo.toml" || name == "Cargo.lock" {
+        return true
+    }
+    path == ".cargo" || path.starts_with(".cargo/") || path == ".github" || path.starts_with(".github/")
+}
+
+priv fn core_tools() -> Vec<str> {
+    let base: Vec<str> = [
+        "tools/bench_accuracy.py",
+        "tools/bench_data_manifest.json",
+        "tools/bench_shared.py",
+        "tools/bench_shard.sh",
+        "tools/check_bench_data.py",
+        "tools/fetch_dict.sh",
+        "tools/fetch_ppocr.sh",
+        "tools/fetch_rerank.sh",
+        "tools/freeze_accuracy_base.py",
+        "tools/make_dev_v4.py",
+        "tools/make_eval_v3.py",
+        "tools/property-gate.tsv",
+        "tools/property_gate.py",
+        "tools/accuracy-base-nightly.json.gz",
+        "tools/accuracy-base-release.json.gz",
+    ]
+    base
+}
+
+priv fn ui_files() -> Vec<str> {
+    [
+        "crates/bench/examples/ui-order-eval.rs",
+        "dicts/eval-shared-v1.tsv",
+        "tools/bench_ui_baseline.json",
+        "tools/bench_ui_cost.py",
+        "tools/fetch_dict.sh",
+    ]
+}
+
+priv fn windows_tools() -> Vec<str> {
+    ["tools/build_wasm.py", "tools/cargo_artifact.py", "tools/ci_windows_bundle.py"]
+}
+
+priv fn is_known(path: str) -> bool {
+    if is_docs(path) || is_global(path) {
+        return true
+    }
+    if in_list(core_tools(), path) || in_list(ui_files(), path) || in_list(windows_tools(), path) {
+        return true
+    }
+    if path.starts_with("crates/") {
+        return in_list(
+            ["bench", "cli", "core", "dict", "ext", "memory", "protocol", "ranking", "render", "rerank", "win-keys"],
+            segment(path, 1).clone(),
+        )
+    }
+    if path.starts_with("platforms/windows/") {
+        return in_list(["ext-host", "installer", "server", "settings", "tsf", "win-e2e"], segment(path, 2).clone())
+    }
+    if path.starts_with("tools/") {
+        return false
+    }
+    starts_with_any(path, ["dicts/", "extensions/", "installer/", "licenses/", "xtask/"])
+}
+
+/// Scenario flags for `paths`; a missing baseline forces a full run.
+pub fn classify(paths: Vec<str>, baseline_missing: bool, reason: str) -> Flags {
+    let normalized: Vec<str> = []
+    for p in paths {
+        if p.len() > 0u64 {
+            normalized.push(normalize(p).clone())
+        }
+    }
+    let full: bool = baseline_missing
+    for path in normalized.view_of() {
+        if is_global(path) || !is_known(path) {
+            full = true
+        }
+    }
+    let docs_only: bool = false
+    if normalized.len() > 0u64 && !full {
+        docs_only = true
+        for path in normalized.view_of() {
+            if !is_docs(path) {
+                docs_only = false
+            }
+        }
+    }
+    let core: bool = false
+    let ui_cost: bool = false
+    let packaging: bool = false
+    let win_e2e: bool = false
+    let windows: bool = false
+    for path in normalized.view_of() {
+        if starts_with_any(
+            path,
+            ["crates/bench/", "crates/core/", "crates/dict/", "crates/memory/", "crates/protocol/", "crates/ranking/", "crates/rerank/", "dicts/"],
+        ) || in_list(core_tools(), path) {
+            core = true
+        }
+        if starts_with_any(
+            path,
+            ["crates/core/", "crates/dict/", "crates/render/", "crates/bench/src/render/", "platforms/windows/server/src/ui/"],
+        ) || in_list(ui_files(), path) || path.starts_with("platforms/windows/server/src/candidate_panel") {
+            ui_cost = true
+        }
+        if starts_with_any(path, ["installer/", "licenses/", "platforms/windows/installer/", "xtask/"]) {
+            packaging = true
+        }
+        if path.starts_with("platforms/windows/win-e2e/") {
+            win_e2e = true
+        }
+        if starts_with_any(path, ["crates/cli/", "crates/ext/", "crates/win-keys/", "extensions/", "platforms/windows/"]) || in_list(windows_tools(), path) {
+            windows = true
+        }
+    }
+    if full {
+        docs_only = false
+    }
+    Flags {
+        docs_only: docs_only,
+        core: core,
+        ui_cost: ui_cost,
+        packaging: packaging,
+        win_e2e: win_e2e,
+        windows: windows,
+        full: full,
+        reason: reason.clone(),
+    }
+}
+
+/// Forced full-suite flags carrying the given reason.
+pub fn forced(reason: str) -> Flags {
+    classify([], true, reason)
+}
+
+/// Splits NUL-separated `git diff -z` output into paths.
+pub fn parse_diff_z(data: str) -> Vec<str> {
+    let bytes: Vec<u8> = std.bytes.of_str(data)
+    let out: Vec<str> = []
+    let current: std.bytes.Bytes = std.bytes.Bytes.new()
+    let idx: u64 = loop (i: u64 = 0) {
+        if i >= bytes.len() {
+            break i
+        }
+        let b: u8 = bytes[i]
+        if b == 0u8 {
+            if current.len() > 0u64 {
+                let item: str = std.text.from_utf8_lossy(current.view_of())
+                out.push(item)
+                current.clear()
+            }
+            continue(i + 1)
+        }
+        current.push_byte(b)
+        continue(i + 1)
+    }
+    let _done: u64 = idx
+    if current.len() > 0u64 {
+        let item2: str = std.text.from_utf8_lossy(current.view_of())
+        out.push(item2)
+    }
+    out
+}
+
+priv fn flag_value(flags: Flags, name: str) -> bool {
+    if name == "docs_only" {
+        flags.docs_only
+    } else if name == "core" {
+        flags.core
+    } else if name == "ui_cost" {
+        flags.ui_cost
+    } else if name == "packaging" {
+        flags.packaging
+    } else if name == "win_e2e" {
+        flags.win_e2e
+    } else if name == "windows" {
+        flags.windows
+    } else {
+        flags.full
+    }
+}
+
+/// The `name=true|false` lines appended to stdout or `GITHUB_OUTPUT`.
+pub fn render_flags(flags: Flags) -> str {
+    let out: str = ""
+    for name in outputs() {
+        out.push("${name}=${bool_text(flag_value(flags, name.clone()))}\n")
+    }
+    out
+}
+
+/// The one-line stderr summary (`CI scope: docs_only=false, ...` minus the prefix).
+priv fn render_summary(flags: Flags) -> str {
+    let out: str = ""
+    let names: Vec<str> = outputs()
+    let idx: u64 = loop (i: u64 = 0) {
+        if i >= names.len() {
+            break i
+        }
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push("${names[i]}=${bool_text(flag_value(flags, names[i].clone()))}")
+        continue(i + 1)
+    }
+    let _done: u64 = idx
+    out
+}
+
+priv fn print_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    let ok: bool = try { std.sys.Stdio.write_out(text)?; true } catch { std.sys.IoError { .. } => false }
+    ok
+}
+
+priv fn eprint_line(text: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+    true
+}
+
+
+priv fn read_existing(path: str) -> Option<str> needs { std.sys.Fs } {
+    let here: bool = match try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => return .None } {
+        v => v,
+    }
+    if !here {
+        return .Some("")
+    }
+    match try { std.sys.Fs.read_text(path.clone())? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    } {
+        v => .Some(v),
+    }
+}
+
+/// Writes flags to `stream_path` (or stdout when empty), the notice to stdout,
+/// and the summary to stderr, as the Python `write_outputs` does.
+priv fn write_outputs(flags: Flags, stream_path: str) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+    let rendered: str = render_flags(flags.clone())
+    if stream_path.len() > 0u64 {
+        let existing: str = match read_existing(stream_path.clone()) {
+            .Some(t) => t,
+            .None => return false,
+        }
+        let combined: str = "${existing}${rendered}"
+        let written: bool = match try { std.sys.write_text(stream_path.clone(), combined)?; true } catch { std.sys.IoError { .. } => false } {
+            v => v,
+        }
+        if !written {
+            return false
+        }
+    } else {
+        print_stdout(rendered.clone())
+    }
+    if flags.reason.len() > 0u64 {
+        print_stdout("::notice::CI scope: ${flags.reason}\n")
+    }
+    eprint_line("CI scope: ${render_summary(flags)}")
+    true
+}
+
+priv fn exit_code_of(status: std.sys.Exit) -> i64 {
+    match status {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        std.sys.Exit.Signal { number } => -number.to_i64(),
+        std.sys.Exit.Unknown => -1i64,
+    }
+}
+
+/// Outcome of `git diff`: files on success, otherwise the Python-style error text.
+pub struct DiffResult {
+    pub ok: bool
+    pub files: Vec<str>
+    pub error: str
+}
+
+/// Runs `git diff --no-renames --name-only -z base head` under `root`.
+pub fn changed_files(root: str, base: str, head: str) -> DiffResult needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, root.clone())
+    std.sys.arg(mut cmd, "diff")
+    std.sys.arg(mut cmd, "--no-renames")
+    std.sys.arg(mut cmd, "--name-only")
+    std.sys.arg(mut cmd, "-z")
+    std.sys.arg(mut cmd, base.clone())
+    std.sys.arg(mut cmd, head.clone())
+    let out: std.sys.Output = match try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => {
+            let detail: str = match kind {
+                std.sys.IoKind.NotFound => "[Errno 2] No such file or directory: 'git'",
+                _ => "git spawn failed",
+            }
+            return DiffResult { ok: false, files: [], error: detail }
+        },
+    } {
+        v => v,
+    }
+    let code: i64 = exit_code_of(out.status)
+    if code != 0i64 {
+        let text: str = "Command '['git', '-C', '${root}', 'diff', '--no-renames', '--name-only', '-z', '${base}', '${head}']' returned non-zero exit status ${code}."
+        return DiffResult { ok: false, files: [], error: text }
+    }
+    DiffResult { ok: true, files: parse_diff_z(out.stdout.clone()), error: "" }
+}
+
+priv fn help_text() -> str {
+    "usage: ci-scope [-h] [--root ROOT] [--base BASE] [--head HEAD] [--full]\n              [--github-actions]\n\nClassify a commit diff into CI scenarios without hiding unknown changes.\n\nThe classifier is deliberately conservative: dependency manifests, toolchain\nand workflow files, and any path it does not recognize force a full run.\nCategories are additive, so a mixed change gets the union of the affected\nchecks.\n\noptions:\n  -h, --help            show this help message and exit\n  --root ROOT\n  --base BASE           Baseline commit for git diff\n  --head HEAD\n  --full                Force a full run\n  --github-actions      Append the boolean outputs to GITHUB_OUTPUT\n"
+}
+
+priv fn usage_error(detail: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: ci-scope [-h] [--root ROOT] [--base BASE] [--head HEAD] [--full]\n              [--github-actions]")
+    std.sys.Stdio.eprintln("ci-scope: error: ${detail}")
+    2u8
+}
+
+/// CLI entry point: classify the diff (or a forced full run) and print flags.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let args: Vec<str> = std.os.args()
+    let root: str = "."
+    let base: str = ""
+    let head: str = "HEAD"
+    let force_full: bool = false
+    let github_actions: bool = false
+    let i: u64 = loop (idx: u64 = 0) {
+        if idx >= args.len() {
+            break idx
+        }
+        let arg: str = args[idx].clone()
+        if arg == "--help" || arg == "-h" {
+            print_stdout(help_text())
+            return 0u8
+        }
+        if arg == "--root" {
+            if idx + 1 >= args.len() {
+                return usage_error("argument ${arg}: expected one argument")
+            }
+            root = args[idx + 1].clone()
+            continue(idx + 2)
+        }
+        if arg == "--base" {
+            if idx + 1 >= args.len() {
+                return usage_error("argument ${arg}: expected one argument")
+            }
+            base = args[idx + 1].clone()
+            continue(idx + 2)
+        }
+        if arg == "--head" {
+            if idx + 1 >= args.len() {
+                return usage_error("argument ${arg}: expected one argument")
+            }
+            head = args[idx + 1].clone()
+            continue(idx + 2)
+        }
+        if arg == "--full" {
+            force_full = true
+            continue(idx + 1)
+        }
+        if arg == "--github-actions" {
+            github_actions = true
+            continue(idx + 1)
+        }
+        return usage_error("unrecognized arguments: ${arg}")
+    }
+    let _seen_args: u64 = i
+
+    let flags: Flags = if force_full {
+        forced("forced full run")
+    } else if base.len() == 0u64 {
+        forced("no baseline commit; running the full suite")
+    } else {
+        let result: DiffResult = changed_files(root.clone(), base.clone(), head.clone())
+        if result.ok {
+            classify(result.files.clone(), false, "${result.files.len()} changed file(s)")
+        } else {
+            forced("git diff failed (${result.error}); running the full suite")
+        }
+    }
+
+    if github_actions {
+        let target: str = match std.sys.Env.var("GITHUB_OUTPUT") {
+            .Some(v) => v,
+            .None => {
+                eprint_line("GITHUB_OUTPUT is not set")
+                return 1u8
+            },
+        }
+        if !write_outputs(flags, target) {
+            return 1u8
+        }
+        return 0u8
+    }
+    if !write_outputs(flags, "") {
+        return 1u8
+    }
+    0u8
+}
+
+test "docs only diff" {
+    let flags: Flags = classify(["README.md", "docs/benchmark-design.md"], false, "")
+    assert flags.docs_only
+    assert !flags.full
+    assert !flags.core
+}
+
+test "empty diff is not docs only" {
+    let flags: Flags = classify([], false, "")
+    assert !flags.docs_only
+    assert !flags.full
+}
+
+test "mixed docs and code runs code" {
+    let flags: Flags = classify(["README.md", "crates/core/src/lib.rs"], false, "")
+    assert !flags.docs_only
+    assert flags.core
+    assert flags.ui_cost
+}
+
+test "core and dictionary" {
+    let flags: Flags = classify(["crates/dict/src/lib.rs", "dicts/eval-shared-v1.tsv"], false, "")
+    assert flags.core
+    assert flags.ui_cost
+    assert !flags.windows
+}
+
+test "render is ui cost not core" {
+    let flags: Flags = classify(["crates/render/src/lib.rs"], false, "")
+    assert flags.ui_cost
+    assert !flags.core
+}
+
+test "ui server and candidate panel files" {
+    assert classify(["platforms/windows/server/src/ui/panel.rs"], false, "").ui_cost
+    assert classify(["platforms/windows/server/src/candidate_panel.rs"], false, "").ui_cost
+}
+
+test "packaging paths" {
+    for path in ["installer/lueying.iss", "platforms/windows/installer/src/lib.rs", "xtask/src/pack.rs", "licenses/CC-BY-4.0.txt"] {
+        let flags: Flags = classify([path.clone()], false, "")
+        assert flags.packaging
+        assert !flags.full
+    }
+}
+
+test "win e2e" {
+    let flags: Flags = classify(["platforms/windows/win-e2e/src/install.rs"], false, "")
+    assert flags.win_e2e
+    assert flags.windows
+    assert !flags.full
+}
+
+test "windows products and extensions" {
+    for path in ["platforms/windows/server/src/main.rs", "platforms/windows/settings/src/main.rs", "platforms/windows/tsf/src/lib.rs", "crates/win-keys/src/lib.rs", "crates/ext/src/lib.rs", "extensions/shot-ocr/src/lib.rs", "tools/build_wasm.py", "tools/cargo_artifact.py"] {
+        let flags: Flags = classify([path.clone()], false, "")
+        assert flags.windows
+        assert !flags.full
+    }
+}
+
+test "global and toolchain files force full" {
+    for path in ["Cargo.toml", "crates/foo/Cargo.toml", "Cargo.lock", ".cargo/config.toml", "rust-toolchain.toml", ".github/workflows/ci.yml"] {
+        let flags: Flags = classify([path.clone()], false, "")
+        assert flags.full
+        assert !flags.docs_only
+    }
+}
+
+test "unknown paths force full" {
+    for path in ["new-file.txt", "docs/visual-audit/evidence/shot.png", "docs/visual-audit/check.py", "tools/unknown.py", "crates/newcrate/src/lib.rs", "platforms/windows/unknown/src/lib.rs"] {
+        let flags: Flags = classify([path.clone()], false, "")
+        assert flags.full
+    }
+}
+
+test "union of categories" {
+    let flags: Flags = classify(["crates/core/src/lib.rs", "platforms/windows/server/src/ui/panel.rs", "installer/lueying.iss"], false, "")
+    assert flags.core
+    assert flags.ui_cost
+    assert flags.windows
+    assert flags.packaging
+    assert !flags.full
+}
+
+test "baseline missing is full" {
+    let flags: Flags = classify(["README.md"], true, "")
+    assert flags.full
+    assert !flags.docs_only
+}
+
+test "normalize windows separators and dot prefix" {
+    assert normalize(".\\crates\\core\\src\\x.rs") == "crates/core/src/x.rs"
+    assert normalize("./docs/a.md") == "docs/a.md"
+    assert normalize(".github/workflows/ci.yml") == ".github/workflows/ci.yml"
+}
+
+test "parse diff z" {
+    let items: Vec<str> = parse_diff_z("a.rs\u{0}dir/b.md\u{0}\u{0}")
+    assert items.len() == 2u64
+    assert items[0] == "a.rs"
+    assert items[1] == "dir/b.md"
+}
+
+test "classify reason is retained" {
+    let flags: Flags = classify(["README.md"], false, "1 changed file(s)")
+    assert flags.reason == "1 changed file(s)"
+}
+
+test "render flags uses github booleans" {
+    let text: str = render_flags(classify(["docs/benchmark-design.md"], false, ""))
+    assert text.contains("docs_only=true\n")
+    assert text.contains("full=false\n")
+    assert text.contains("windows=false\n")
+}
+
+test "forced full outputs every key" {
+    let text: str = render_flags(forced("no baseline"))
+    assert text.contains("full=true\n")
+    assert text.contains("docs_only=false\n")
+}
