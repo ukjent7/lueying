@@ -1,0 +1,53 @@
+# Blood 工具门禁:blood-tools/ 下每个包跑 test + check + lint + build。
+# 未迁移的 Python 工具与 Rust crate 不在此列,迁移一批加一包。
+name: blood-tools
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "blood-tools/**"
+      - ".github/workflows/blood-tools.yml"
+  pull_request:
+    paths:
+      - "blood-tools/**"
+      - ".github/workflows/blood-tools.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-tools-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  blood-tools:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 安装 Clang
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+      - name: 安装 Blood
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Blood 工具门禁 (test + check + lint + build)
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood --version
+          for d in blood-tools/*/; do
+            echo "== $d"
+            (cd "$d" && blood test && blood check && blood lint && blood build -o "/tmp/$(basename "$d")-blood")
+          done
