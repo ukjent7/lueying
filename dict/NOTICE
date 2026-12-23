@@ -5,12 +5,12 @@
 - FineWeb-2: ODC-By, https://huggingface.co/datasets/HuggingFaceFW/fineweb-2
 - LCCC: MIT, https://github.com/thu-coai/CDial-GPT
 - Common Crawl 2025–2026 快照: https://commoncrawl.org/terms-of-use
+- Steam 简中评论（adde023/steam-reviews）: 上游未声明许可证，仅用于词频统计，不随包分发原文
 
 读音：
 - 《通用规范汉字表》：国务院公布的官方文件
 - pinyin-data、phrase-pinyin-data: MIT, https://github.com/mozillazg
 - CC-CEDICT: CC BY-SA 4.0, https://cc-cedict.org/wiki/
-- g2pW 模型: Apache-2.0（历史缺音注音辅助）
 
 工具：jieba 分词 (MIT)。
 

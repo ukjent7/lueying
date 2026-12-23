@@ -230,8 +230,8 @@ pub(crate) fn pack(args: PackArgs) -> Result<(), String> {
 - Rune UI 框架(候选窗与设置窗界面层):MIT,https://github.com/ukjent7/rune;全文见 Rune-MIT.txt 与 Rune-THIRD-PARTY-NOTICES.md。
 
 - 掠影词典:GPL-3.0-or-later,https://github.com/ukjent7/lueying-dict;\
-词频来自 Ultra-FineWeb(Apache-2.0)、FineWeb-2(ODC-By)、LCCC(MIT)与 Common Crawl,\
-读音来自 pinyin-data、phrase-pinyin-data(MIT)、CC-CEDICT(CC BY-SA 4.0)与 g2pW 模型(Apache-2.0);\
+词频来自 Ultra-FineWeb(Apache-2.0)、FineWeb-2(ODC-By)、LCCC(MIT)、Common Crawl 与 Steam 简中评论(无上游许可证,仅取词频),\
+读音来自 pinyin-data、phrase-pinyin-data(MIT)与 CC-CEDICT(CC BY-SA 4.0);\
 新词候选的词形来自万象词库(CC BY 4.0,作者 amzxyz,https://github.com/amzxyz/rime-wanxiang)\
 与白霜词库(GPL-3.0,https://github.com/gaboolic/rime-frost),词频与读音不取自这两者。
 - 掠影搭配表 (LYCL):GPL-3.0-or-later,https://github.com/ukjent7/lueying-dict;\

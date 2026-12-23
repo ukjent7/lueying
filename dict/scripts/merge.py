@@ -197,9 +197,8 @@ QUOTA = {
     "mnbvc": 0.10,
     "bili": 0.05,
 }
-# 可分发性：词典随软件分发，只能收可再分发的源；模型权重不分发语料，五个源都行。
-# Steam 无 license 字段、B站 AGPL-3.0，这两个不进词典产物。
-REDISTRIBUTABLE = {"ultra", "zhihu", "mnbvc"}
+# 可分发性：词典随软件分发；Steam 按项目决定纳入词频统计（不分发原文），B站 AGPL-3.0 仍排除。
+REDISTRIBUTABLE = {"ultra", "zhihu", "mnbvc", "steam"}
 
 
 MNBVC_LIWU = "forum/20230253/liwu.20230253.1.论坛/liwu_253874_com.jsonl.gz"
