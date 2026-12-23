@@ -21,6 +21,7 @@ pub fn capture(engine: &Engine, stamp: InputStamp) -> Result<FrozenPage, Failure
         .collect::<Result<Vec<_>, _>>()?;
     Ok(FrozenPage {
         stamp,
+        next: None,
         first_len: items.len().min(engine.page_size()),
         items: items.into(),
     })

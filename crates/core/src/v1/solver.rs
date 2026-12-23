@@ -235,9 +235,19 @@ enum Resume {
 }
 #[derive(Default)]
 struct Tickets {
-    key: Option<InputStamp>,
+    key: Option<(InputStamp, Epoch, Option<ProfileId>)>,
     seq: u64,
     map: HashMap<Cursor, Resume>,
+    // Replaying a slice (PageUp) returns the same successor without a
+    // linear search through every earlier dictionary position.
+    steps: HashMap<(Option<Cursor>, u32), Cursor>,
+}
+impl Tickets {
+    fn clear(&mut self) {
+        self.key = None;
+        self.map.clear();
+        self.steps.clear();
+    }
 }
 struct LmStampCache {
     bi_stamps: Vec<u16>,
@@ -498,9 +508,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
     pub fn clear(&self) {
         self.cache.replace(None);
         self.encode_cache.borrow_mut().0.clear();
-        let mut t = self.tickets.borrow_mut();
-        t.map.clear();
-        t.key = None;
+        self.tickets.borrow_mut().clear();
     }
     pub fn literal_action(&self, q: &Query) -> Option<Action> {
         if !valid(q) || q.raw.is_empty() || q.goal != Goal::Compose {
@@ -2354,7 +2362,10 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             || !q.profile.index.is_some_and(|i| i.id == q.stamp.profile)
         {
             q.profile.index = None;
-            self.clear();
+            // run_inner invalidates reading tickets on every ordinary solve.
+            // Public readings retain only their own stamp-bound continuation.
+            self.cache.take();
+            self.encode_cache.borrow_mut().0.clear();
             return self.run(&q, false, false, true);
         }
         self.run_inner(&q, true, false, true, Some((snap, now)))
@@ -2501,13 +2512,9 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                     },
                     ScanLimit(128),
                 )
-                .items;
+                .into_page();
         }
-        {
-            let mut tickets = self.tickets.borrow_mut();
-            tickets.map.clear();
-            tickets.key = None;
-        }
+        self.tickets.borrow_mut().clear();
         if !reuse {
             self.cache.take();
         }
@@ -2724,9 +2731,10 @@ impl<B: Proposer> ReadingIndex for CandidateEngine<'_, B> {
             *after = None
         }
         let mut tickets = self.tickets.borrow_mut();
-        if tickets.key.as_ref() != Some(&stamp) {
-            tickets.map.clear();
-            tickets.key = Some(stamp)
+        let key = (stamp, q.profile.permission_epoch, q.profile.index.map(|i| i.id));
+        if tickets.key.as_ref() != Some(&key) {
+            tickets.clear();
+            tickets.key = Some(key)
         }
         let resume = match after {
             None => Resume::Personal(0),
@@ -2851,16 +2859,19 @@ impl<B: Proposer> ReadingIndex for CandidateEngine<'_, B> {
             rendered.push(a)
         }
         let next = pending.map(|c| {
-            if let Some((&k, _)) = tickets.map.iter().find(|(_, v)| **v == c) {
+            let step = (after, work.0);
+            if let Some(&k) = tickets.steps.get(&step) {
                 return k;
             }
             tickets.seq = tickets.seq.checked_add(1).unwrap();
             let k = Cursor(tickets.seq);
+            tickets.steps.insert(step, k);
             tickets.map.insert(k, c);
             k
         });
         let items = FrozenPage {
             stamp: q.stamp.clone(),
+            next: None,
             first_len: rendered.len().min(5),
             items: rendered.into(),
         };

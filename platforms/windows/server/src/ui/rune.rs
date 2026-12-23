@@ -674,6 +674,13 @@ impl Candidate {
         let Some(published) = self.state.active_published() else {
             return false;
         };
+        if let Some(nav) = published.readings {
+            let Some(request) = nav.wheel(session, step) else {
+                return false;
+            };
+            self.request(request);
+            return true;
+        }
         let (expanded, len) = (published.view.expanded, published.view.candidates.len());
         if len <= 1 {
             return false;

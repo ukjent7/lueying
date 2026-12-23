@@ -121,8 +121,14 @@ pub struct FrozenPage {
     pub(crate) stamp: InputStamp,
     pub(crate) items: Arc<[Action]>,
     pub(crate) first_len: usize,
+    pub(crate) next: Option<Cursor>,
 }
 impl FrozenPage {
+    /// A scan can yield no matches and still have unread dictionary rows.
+    pub fn next_reading(&self) -> Option<Cursor> {
+        self.next
+    }
+
     /// A sparse first window must not be backfilled from later alias pages.
     pub fn first_window(&self) -> &[Action] {
         &self.items[..self.first_len]
@@ -517,6 +523,7 @@ pub(super) fn project_inner(
     FrozenPage {
         stamp,
         first_len,
+        next: None,
         items: items.into(),
     }
 }

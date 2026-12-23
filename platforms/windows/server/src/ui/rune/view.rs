@@ -79,7 +79,21 @@ pub(super) fn view(s: &Candidate, cx: &mut rune::Cx<Candidate>) -> El {
     };
     let mut body =
         lueying_server::candidate_panel::shell(body_frame, radius, scale, &look, s.material, glass);
-    body = body.child(content(s, geom, &look));
+    if let Some(last) = &s.fx.last
+        && last.view.candidates.is_empty()
+        && let Some(nav) = last.readings
+    {
+        // Keep the wheel target, without creating a numbered or clickable slot.
+        let font = 14.0 * scale / dpi;
+        body = body.child(
+            text(nav.empty_hint())
+                .absolute(14.0 * scale / dpi, ink_y(h, font))
+                .font(TextStyle::new(font, 400.0))
+                .color(look.word_ink(false, false)),
+        );
+    } else {
+        body = body.child(content(s, geom, &look));
+    }
     root = root.child(body);
     if let Menu::Open { gidx, text, .. } = &s.fx.menu
         && s.fx

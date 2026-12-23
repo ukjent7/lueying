@@ -84,6 +84,14 @@ pub struct SlicePage {
     pub next: Option<Cursor>,
     pub scanned: u32,
 }
+impl SlicePage {
+    /// Freeze the continuation together with the actions that will be published.
+    /// Filtering a scan down to zero actions must not end the traversal.
+    pub fn into_page(mut self) -> FrozenPage {
+        self.items.next = self.next;
+        self.items
+    }
+}
 pub trait ReadingIndex {
     fn enumerate(&self, q: &ReadingQuery, after: Option<Cursor>, work: ScanLimit) -> SlicePage;
 }

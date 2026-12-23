@@ -538,6 +538,7 @@ impl Session {
 /// 会话向只读读者发布的状态:候选窗、徽标与扩展宿主只看这里。
 #[derive(Clone, PartialEq)]
 pub(super) struct Published {
+    pub(super) readings: Option<lueying_server::v1_switch::ReadingNavigation>,
     pub(super) view: SessionView,
     pub(super) private: bool,
     pub(super) host_draws: bool,
@@ -549,6 +550,7 @@ impl Published {
     fn of(s: &Session) -> Self {
         Self {
             view: s.view.clone(),
+            readings: s.v1.as_ref().and_then(|service| service.reading_navigation()),
             private: s.private,
             host_draws: s.host_draws,
             composing: s.composing(),
@@ -560,6 +562,7 @@ impl Published {
         self.private == s.private
             && self.host_draws == s.host_draws
             && self.composing == s.composing()
+            && self.readings == s.v1.as_ref().and_then(|service| service.reading_navigation())
             && self.view == s.view
     }
 }
@@ -1039,6 +1042,7 @@ impl SessionHandle {
         view.highlight = 0;
         view.grid_scroll = 0;
         let published = Arc::new(Published {
+            readings: None,
             view,
             private: s.private,
             host_draws: s.host_draws,

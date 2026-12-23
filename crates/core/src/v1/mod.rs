@@ -24,6 +24,8 @@ pub mod profile;
 pub mod quality;
 pub mod solver;
 #[cfg(test)]
+mod reading_tests;
+#[cfg(test)]
 mod stage3;
 #[cfg(test)]
 mod tests;

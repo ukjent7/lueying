@@ -6,6 +6,32 @@ use lueying_protocol::{
 };
 use profile::ConfirmContext;
 
+/// UI-only navigation, published together with the corresponding candidate window.
+/// A scan with zero matches can still have rows to visit in either direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadingNavigation {
+    pub page: usize,
+    pub next: bool,
+}
+impl ReadingNavigation {
+    pub fn empty_hint(self) -> String {
+        if self.next {
+            format!("查音 · 第 {} 页无结果，向下滚动继续", self.page)
+        } else if self.page > 1 {
+            format!("查音 · 第 {} 页已是末页，向上滚动返回", self.page)
+        } else {
+            "查音 · 未找到匹配读音".into()
+        }
+    }
+
+    pub fn wheel(self, session: u64, step: i32) -> Option<Request> {
+        ((step < 0 && self.page > 1) || (step > 0 && self.next)).then_some(Request::Page {
+            session,
+            delta: step,
+        })
+    }
+}
+
 pub struct Service {
     id: u64,
     publication: u64,
@@ -20,8 +46,6 @@ pub struct Service {
     releases: std::sync::Arc<Releases>,
     c: Composition<'static>,
     bridge: ProfileBridge,
-    page: Option<FrozenPage>,
-    start: usize,
     left: String,
     context: (u64, u64),
     ranges: bool,
@@ -61,8 +85,6 @@ impl Service {
             bridge: ProfileBridge::isolated_volatile(&stamp),
             releases: g.clone(),
             c,
-            page: None,
-            start: 0,
             left: String::new(),
             context: (0, 0),
             ranges: false,
@@ -163,8 +185,6 @@ impl Service {
         self.c.dispatch.discard();
         self.draft = None;
         self.pending = None;
-        self.page = None;
-        self.start = 0;
         s.profile_revision = self.bridge.revision();
         s.deletion = self.bridge.durable_deletion_watermark();
         self.c
@@ -231,21 +251,16 @@ impl Service {
             return;
         }
         let s = self.stamp();
-        self.start = 0;
-        self.page = if s.raw.is_empty() {
-            None
-        } else {
-            Some(
-                self.c
-                    .page(
-                        &s,
-                        &mut self.bridge,
-                        &self.left,
-                        crate::commit_coordinator::now_secs(),
-                    )
-                    .expect("live session"),
-            )
-        };
+        if !s.raw.is_empty() {
+            self.c
+                .page(
+                    &s,
+                    &mut self.bridge,
+                    &self.left,
+                    crate::commit_coordinator::now_secs(),
+                )
+                .expect("live session");
+        }
     }
     fn view(&self) -> Reply {
         let mut r = Reply {
@@ -254,35 +269,27 @@ impl Service {
             preedit: self.session().stamp().raw.to_string(),
             ..Default::default()
         };
-        if let Some(p) = &self.page {
-            r.candidates = p
-                .items()
-                .iter()
-                .enumerate()
-                .skip(self.start)
-                .take_while(|(i, _)| self.c.ticket(*i).is_some())
-                .map(|(_, a)| a.display.to_string())
-                .collect();
-            r.page_size = r.candidates.len().max(1);
-            r.highlight = self.session().highlight().unwrap_or(self.start) - self.start;
-        }
+        let session = self.session();
+        r.candidates = session
+            .visible_actions()
+            .iter()
+            .map(|a| a.display.to_string())
+            .collect();
+        r.page_size = r.candidates.len().max(1);
+        r.highlight = session
+            .highlight()
+            .map_or(0, |h| h - session.window().start);
         r
     }
+    pub fn reading_navigation(&self) -> Option<ReadingNavigation> {
+        let s = self.session();
+        Some(ReadingNavigation {
+            page: s.reading_page()?,
+            next: s.scroll(true).is_some(),
+        })
+    }
     fn scroll(&self, delta: i32) -> Option<Intent> {
-        let p = self.page.as_ref()?;
-        let first = p.first_window().len();
-        let next = if delta > 0 {
-            if self.start == 0 {
-                first
-            } else {
-                self.start + 5
-            }
-        } else if self.start <= first {
-            0
-        } else {
-            self.start - 5
-        };
-        (next < p.items().len()).then_some(Intent::Scroll(self.c.ticket(self.start)?, next))
+        self.session().scroll(delta > 0)
     }
     fn key(&self, k: K) -> Option<Intent> {
         let s = self.session().stamp();
@@ -332,7 +339,10 @@ impl Service {
             {
                 Intent::Type(c)
             }
-            K::Digit(n @ 1..=9) => Intent::Select(self.c.ticket(self.start + n as usize - 1)?),
+            K::Digit(n @ 1..=9) => Intent::Select(
+                self.c
+                    .ticket(self.session().window().start + n as usize - 1)?,
+            ),
             K::Space => Intent::Select(self.c.ticket(h?)?),
             K::Enter if !s.raw.is_empty() => Intent::Literal,
             K::Esc if !s.raw.is_empty() => Intent::Cancel,
@@ -344,6 +354,8 @@ impl Service {
             K::End if !s.raw.is_empty() => Intent::Move(s.raw.len()),
             K::Down => Intent::View(self.c.ticket(h? + 1)?),
             K::Up => Intent::View(self.c.ticket(h?.checked_sub(1)?)?),
+            // TSF sends bare Tab through the paired Key test/accept path.
+            K::Tab if !s.raw.is_empty() && s.goal == Goal::Compose => Intent::Readings,
             K::PageDown | K::Tab => self.scroll(1)?,
             K::PageUp => self.scroll(-1)?,
             _ => return None,
@@ -703,13 +715,17 @@ impl Service {
                 ..
             } => {
                 event.origin = Origin::Mouse;
-                self.start
+                self.session()
+                    .window()
+                    .start
                     .checked_add(*slot)
                     .and_then(|i| self.c.ticket(i))
                     .filter(|_| self.publication == *publication_revision)
                     .map(Intent::Select)
             }
             Request::SelectIndex { index, .. } => self
+                .session()
+                .window()
                 .start
                 .checked_add(*index)
                 .and_then(|i| self.c.ticket(i))
@@ -796,14 +812,7 @@ impl Service {
         };
         match result {
             Ok(Effects::Edit) => self.solve(),
-            Ok(Effects::View) => {
-                self.publish();
-                let mut i = self.session().highlight().unwrap();
-                while i > 0 && self.c.ticket(i - 1).is_some() {
-                    i -= 1
-                }
-                self.start = i;
-            }
+            Ok(Effects::View) => self.publish(),
             Ok(Effects::Passthrough) => {
                 let mut r = self.view();
                 r.passthrough = true;
@@ -816,8 +825,6 @@ impl Service {
                     _ => {}
                 }
                 self.publish();
-                self.page = None;
-                self.start = 0;
                 self.last = None;
                 let receipt = b.expected();
                 let meta = CommitBatchMeta {
@@ -863,6 +870,349 @@ impl Service {
 mod tests {
     use super::*;
     use lueying_protocol::ContextPayload;
+    #[test]
+    fn readings_wheel_directions_and_empty_hints() {
+        let first = ReadingNavigation {
+            page: 1,
+            next: true,
+        };
+        let last = ReadingNavigation {
+            page: 2,
+            next: false,
+        };
+        let only = ReadingNavigation {
+            page: 1,
+            next: false,
+        };
+        assert!(first.empty_hint().contains("继续"));
+        assert!(last.empty_hint().contains("末页"));
+        assert!(only.empty_hint().contains("未找到"));
+        assert!(first.wheel(1, -1).is_none());
+        assert!(last.wheel(1, 1).is_none());
+        assert!(only.wheel(1, 1).is_none());
+        assert!(matches!(
+            first.wheel(7, 1),
+            Some(Request::Page {
+                session: 7,
+                delta: 1
+            })
+        ));
+        assert!(matches!(
+            last.wheel(7, -1),
+            Some(Request::Page {
+                session: 7,
+                delta: -1
+            })
+        ));
+    }
+
+    // Force a one-scan boundary; the production index may otherwise finish in
+    // one pass. Exercise both a one-item slice and a filtered empty slice with
+    // the same valid continuation through the normal Service::handle path.
+    #[test]
+    #[ignore = "V1_READINGS_FIXTURE=signed generation with test.pub"]
+    fn readings_wheel_across_sparse_slices() {
+        let path = std::path::PathBuf::from(std::env::var_os("V1_READINGS_FIXTURE").unwrap());
+        let g = Releases::test_fixture(&path).unwrap();
+        let mut h = Service::new(&g, 1, 2, 3);
+        let access = Grant {
+            select: true,
+            ..Default::default()
+        };
+        for c in "xian".chars() {
+            h.handle(
+                &Request::Key {
+                    session: 1,
+                    key: K::Letter(c),
+                },
+                access,
+            );
+        }
+        assert!(h.reading_navigation().is_none());
+        let start = Request::V1 {
+            session: 1,
+            op: Op::Readings,
+        };
+        for filtered in [false, true] {
+            h.handle(&start, access);
+            let stamp = h.stamp();
+            // Backward navigation solves with the normal 128-scan budget.
+            // Record its last window before substituting the one-scan slice.
+            let normal = h.c.page(&stamp, &mut h.bridge, "", 0).unwrap();
+            let last_page = normal.items().len().div_ceil(5).max(1);
+            let snapshot = h.bridge.project(
+                ProfileScope::from_v1_scope(stamp.scope),
+                stamp.grant,
+                h.c.privacy,
+            );
+            let query = Query {
+                raw: &stamp.raw,
+                cursor: RawPos::new(&stamp.raw, stamp.cursor).unwrap(),
+                goal: stamp.goal.clone(),
+                scheme: stamp.scheme,
+                context: AuthorizedContext {
+                    left: "",
+                    right: "",
+                },
+                options: &Options {
+                    digest: stamp.options,
+                },
+                grant: stamp.grant,
+                assets: &h.c.assets,
+                profile: snapshot.contract_view(),
+                stamp: stamp.clone(),
+            };
+            let index: &dyn ReadingIndex = match &h.c.engine {
+                Engine::Idle => unreachable!(),
+                Engine::Stat(e) => e,
+                Engine::Phrase(e) => e,
+                Engine::Neural(e) => e,
+            };
+            let mut slice = index.enumerate(&query, None, ScanLimit(1));
+            for _ in 0..100_000 {
+                if !slice.items.items().is_empty() {
+                    break;
+                }
+                assert!(slice.next.is_some());
+                slice = index.enumerate(&query, slice.next, ScanLimit(1));
+            }
+            assert_eq!(slice.items.items().len(), 1);
+            let cursor = slice.next.expect("at least two different readings");
+            if filtered {
+                slice.items = project(stamp.clone(), [], &[]);
+            }
+            h.c.active
+                .as_mut()
+                .unwrap()
+                .install(slice.into_page())
+                .unwrap();
+            h.publish();
+            let r = h.view();
+            assert_eq!(r.preedit, "xian");
+            assert_eq!(r.candidates.len(), usize::from(!filtered));
+            assert!(r.commits.is_empty());
+            let nav = h.reading_navigation().unwrap();
+            assert!(nav.next);
+            assert_eq!(nav.page, 1);
+            if filtered {
+                assert!(
+                    h.handle(
+                        &Request::PickAt {
+                            session: 1,
+                            slot: 0,
+                            publication_revision: r.publication_revision,
+                        },
+                        access
+                    )
+                    .commits
+                    .is_empty()
+                );
+            }
+            let next = h.handle(&nav.wheel(1, 1).unwrap(), access);
+            assert_ne!(next.publication_revision, r.publication_revision);
+            assert!(matches!(h.stamp().goal, Goal::Readings { after: Some(k), .. } if k == cursor));
+            assert_eq!(next.preedit, "xian");
+            assert!(next.commits.is_empty());
+            if filtered {
+                // Also exercise an empty last page: the wheel can still go back.
+                let terminal = project(h.stamp(), [], &[]);
+                h.c.active.as_mut().unwrap().install(terminal).unwrap();
+                h.publish();
+                assert!(h.view().candidates.is_empty());
+                assert!(
+                    h.reading_navigation()
+                        .unwrap()
+                        .empty_hint()
+                        .contains("末页")
+                );
+            }
+            let nav = h.reading_navigation().unwrap();
+            assert_eq!(nav.page, 2);
+            let back = nav.wheel(1, -1).unwrap();
+            let back = h.handle(&back, access);
+            assert_eq!(h.stamp(), stamp);
+            assert_eq!(h.reading_navigation().unwrap().page, last_page);
+            assert_eq!(
+                h.session().visible_actions(),
+                &normal.items()[(last_page - 1) * 5..]
+            );
+            assert_eq!(back.preedit, "xian");
+            assert!(back.commits.is_empty());
+        }
+    }
+
+    #[test]
+    #[ignore = "V1_READINGS_FIXTURE=signed generation with test.pub"]
+    fn readings_paired_scroll() {
+        let path = std::path::PathBuf::from(std::env::var_os("V1_READINGS_FIXTURE").unwrap());
+        let g = Releases::test_fixture(&path).unwrap();
+        let mut h = Service::new(&g, 1, 2, 3);
+        let access = Grant {
+            select: true,
+            ..Default::default()
+        };
+        let mut sequence = 0;
+        let mut press = |h: &mut Service, key| {
+            sequence += 1;
+            let op = |test| Request::V1 {
+                session: 1,
+                op: Op::Key {
+                    test,
+                    sequence,
+                    vk: match key {
+                        K::Tab => 9,
+                        K::PageDown => 34,
+                        K::PageUp => 33,
+                        K::Esc => 27,
+                        K::Letter(c) => c.to_ascii_uppercase() as u16,
+                        _ => unreachable!(),
+                    },
+                    scan: 1,
+                    modifiers: 0,
+                    repeat: 1,
+                    key,
+                },
+            };
+            let old = h.view();
+            let preview = h.handle(&op(true), access);
+            assert_eq!(preview.publication_revision, old.publication_revision);
+            assert_eq!(preview.candidates, old.candidates);
+            assert!(!preview.passthrough, "{key:?}");
+            h.handle(&op(false), access)
+        };
+        for c in "nihaoma".chars() {
+            press(&mut h, K::Letter(c));
+        }
+        // Ordinary typing must still publish the solver's original first window.
+        let ordinary = h.view();
+        let stamp = h.stamp();
+        let page =
+            h.c.page(
+                &stamp,
+                &mut h.bridge,
+                &h.left,
+                crate::commit_coordinator::now_secs(),
+            )
+            .unwrap();
+        assert_eq!(
+            ordinary.candidates,
+            page.first_window()
+                .iter()
+                .map(|a| a.display.to_string())
+                .collect::<Vec<_>>()
+        );
+        eprintln!("nihaoma first window: {:?}", ordinary.candidates);
+        press(&mut h, K::Esc);
+        for raw in ["hang", "xing"] {
+            for c in raw.chars() {
+                press(&mut h, K::Letter(c));
+            }
+            let mut r = press(&mut h, K::Tab);
+            for _ in 0..10000 {
+                if r.candidates.iter().any(|word| word == "行") {
+                    break;
+                }
+                assert!(h.session().scroll(true).is_some(), "{raw} missing 行");
+                r = press(&mut h, K::PageDown);
+            }
+            assert!(r.candidates.iter().any(|word| word == "行"));
+            press(&mut h, K::Esc);
+        }
+        for c in "xian".chars() {
+            press(&mut h, K::Letter(c));
+        }
+        assert_eq!(h.stamp().goal, Goal::Compose);
+        let mut r = press(&mut h, K::Tab);
+        assert!(matches!(h.stamp().goal, Goal::Readings { after: None, .. }));
+        let mut seen = std::collections::HashSet::new();
+        let mut reversed = false;
+        for page in 1..=10000 {
+            assert_eq!(h.reading_navigation().unwrap().page, page);
+            for word in &r.candidates {
+                assert!(seen.insert(word.clone()), "{word} repeated");
+            }
+            if h.session().scroll(true).is_none() {
+                break;
+            }
+            let previous = r;
+            let before = h.stamp();
+            r = press(&mut h, K::PageDown);
+            assert_ne!(r.publication_revision, previous.publication_revision);
+            assert!(
+                h.handle(
+                    &Request::PickAt {
+                        session: 1,
+                        slot: 0,
+                        publication_revision: previous.publication_revision,
+                    },
+                    access
+                )
+                .commits
+                .is_empty()
+            );
+            if !reversed && before != h.stamp() {
+                let back = press(&mut h, K::PageUp);
+                assert_eq!(back.candidates, previous.candidates);
+                assert_eq!(h.reading_navigation().unwrap().page, page);
+                assert_eq!(before, h.stamp());
+                assert_eq!(press(&mut h, K::Tab).candidates, r.candidates);
+                reversed = true;
+            }
+        }
+        assert!(h.session().scroll(true).is_none());
+        assert!(seen.contains("西安"));
+        let revision = h.view().publication_revision;
+        assert_eq!(
+            h.handle(
+                &Request::Page {
+                    session: 1,
+                    delta: 1
+                },
+                access
+            )
+            .publication_revision,
+            revision
+        );
+        let restart = Request::V1 {
+            session: 1,
+            op: Op::Readings,
+        };
+        let mut r = h.handle(&restart, access);
+        assert!(h.reading_navigation().is_some());
+        assert!(press(&mut h, K::Esc).preedit.is_empty());
+        assert!(h.reading_navigation().is_none());
+        for c in "xian".chars() {
+            press(&mut h, K::Letter(c));
+        }
+        let old = r.publication_revision;
+        r = h.handle(&restart, access);
+        assert_ne!(old, r.publication_revision);
+        for _ in 0..10000 {
+            if let Some(slot) = r.candidates.iter().position(|word| word == "西安") {
+                let pick = |publication_revision| Request::PickAt {
+                    session: 1,
+                    slot,
+                    publication_revision,
+                };
+                assert!(h.handle(&pick(old), access).commits.is_empty());
+                assert_eq!(
+                    h.handle(&pick(r.publication_revision), access).commits,
+                    ["西安"]
+                );
+                return;
+            }
+            let next = h.handle(
+                &Request::Page {
+                    session: 1,
+                    delta: 1,
+                },
+                access,
+            );
+            assert_ne!(next.publication_revision, r.publication_revision);
+            r = next;
+        }
+        panic!("西安 unreachable via Request::Page");
+    }
     #[test]
     #[ignore = "signed local fixture"]
     fn service_matrix() {

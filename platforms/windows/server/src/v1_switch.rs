@@ -5,7 +5,7 @@ pub use release::{Generation, Releases};
 mod personal;
 mod service;
 use lueying_core::v1::brain_neural::NeuralBrain;
-pub use service::Service;
+pub use service::{ReadingNavigation, Service};
 enum Engine<'a> {
     Idle,
     Stat(CandidateEngine<'a, StatBrain<'a>>),

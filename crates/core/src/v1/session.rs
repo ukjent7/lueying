@@ -54,6 +54,12 @@ pub struct Plan {
     next: InputStamp,
     pub effects: Effects,
 }
+// A previous slice is outside this slice's local index space.
+const PREVIOUS_SLICE: usize = usize::MAX;
+struct PreviousSlice {
+    after: Option<Cursor>,
+    last_page: usize,
+}
 pub struct Session {
     pub(super) stamp: InputStamp,
     generation: u64,
@@ -64,6 +70,8 @@ pub struct Session {
     window: std::ops::Range<usize>,
     reset_gen: u64,
     page: Option<FrozenPage>,
+    previous: Vec<PreviousSlice>,
+    land_at_end: bool,
     pub(super) pending: Option<Batch>,
     pub(super) chain: AnchorChain,
     pub(super) recovering: bool,
@@ -85,6 +93,8 @@ impl Session {
             window: 0..0,
             reset_gen: 0,
             page: None,
+            previous: Vec::new(),
+            land_at_end: false,
             pending: None,
             chain: Default::default(),
             recovering: false,
@@ -132,8 +142,18 @@ impl Session {
         self.bump()?;
         self.page_id = PageId(self.generation);
         self.viewport = ViewportGen(self.generation);
-        self.highlight = 0;
-        self.window = 0..page.first_len;
+        let start = if self.land_at_end && page.items.len() > page.first_len {
+            page.first_len + (page.items.len() - page.first_len - 1) / 5 * 5
+        } else {
+            0
+        };
+        self.land_at_end = false;
+        self.highlight = start;
+        self.window = if start == 0 {
+            0..page.first_len
+        } else {
+            start..page.items.len()
+        };
         self.page = Some(page);
         Ok(())
     }
@@ -146,13 +166,66 @@ impl Session {
             return None;
         }
         self.page.as_ref()?.items.get(index)?;
-        Some(PageTicket {
+        Some(self.viewport_ticket(index))
+    }
+    fn viewport_ticket(&self, index: usize) -> PageTicket {
+        PageTicket {
             connection: self.stamp.connection.0,
             instance: self.stamp.instance.0,
             page_id: self.page_id.0,
             viewport_gen: self.viewport.0,
             index,
-        })
+        }
+    }
+    pub fn window(&self) -> std::ops::Range<usize> {
+        if self.page.is_some() {
+            self.window.clone()
+        } else {
+            0..0
+        }
+    }
+    pub fn visible_actions(&self) -> &[Action] {
+        self.page
+            .as_ref()
+            .map_or(&[], |p| &p.items[self.window.clone()])
+    }
+    /// One-based visible page across scan boundaries. An empty scan occupies
+    /// one page, so consecutive empty windows still show progress.
+    pub fn reading_page(&self) -> Option<usize> {
+        if !matches!(self.stamp.goal, Goal::Readings { .. }) {
+            return None;
+        }
+        let page = self.page.as_ref()?;
+        let local = if self.window.start == 0 {
+            1
+        } else {
+            2 + (self.window.start - page.first_len) / 5
+        };
+        Some(self.previous.last().map_or(0, |p| p.last_page) + local)
+    }
+    /// Scroll tickets bind to the viewport even for an empty scan. Only
+    /// ticket() can authorize a candidate selection or highlight.
+    pub fn scroll(&self, forward: bool) -> Option<Intent> {
+        let page = self.page.as_ref()?;
+        let start = if forward {
+            if self.window.end == page.items.len() && page.next.is_none() {
+                return None;
+            }
+            self.window.end
+        } else if self.window.start == 0 {
+            if self.previous.is_empty() {
+                return None;
+            }
+            PREVIOUS_SLICE
+        } else if self.window.start <= page.first_len {
+            0
+        } else {
+            self.window.start.saturating_sub(5).max(page.first_len)
+        };
+        Some(Intent::Scroll(
+            self.viewport_ticket(self.window.start),
+            start,
+        ))
     }
     fn lookup(&self, t: PageTicket) -> Result<&Action> {
         if self.ticket(t.index) != Some(t) {
@@ -175,6 +248,8 @@ impl Session {
         self.reset_gen = self.generation;
         self.stamp = stamp;
         self.page = None;
+        self.previous.clear();
+        self.land_at_end = false;
         self.pending = None;
         self.chain = Default::default();
         self.recovering = false;
@@ -207,12 +282,27 @@ pub fn reduce(s: &Session, event: Event, grant: Grant) -> Result<Plan> {
     };
     let effects = match event.intent {
         Intent::Scroll(t, start) => {
-            s.lookup(t)?;
             let page = s.page.as_ref().ok_or(Stale)?;
-            if start >= page.items.len() || start != 0 && start < page.first_len {
-                return Err(Stale);
+            if start == PREVIOUS_SLICE || start == page.items.len() {
+                if s.scroll(start != PREVIOUS_SLICE) != Some(event.intent.clone()) {
+                    return Err(Stale);
+                }
+                let Goal::Readings { after, .. } = &mut next.goal else {
+                    return Err(Stale);
+                };
+                *after = if start == PREVIOUS_SLICE {
+                    s.previous.last().ok_or(Stale)?.after
+                } else {
+                    Some(page.next.ok_or(Stale)?)
+                };
+                Effects::Edit
+            } else {
+                s.lookup(t)?;
+                if start >= page.items.len() || start != 0 && start < page.first_len {
+                    return Err(Stale);
+                }
+                Effects::View
             }
-            Effects::View
         }
         Intent::View(t) => {
             s.lookup(t)?;
@@ -393,7 +483,21 @@ impl Dispatcher {
         }
         s.bump()?;
         s.request = token.request;
-        if let Intent::Scroll(_, start) = event.intent {
+        if let Intent::Scroll(_, start) = event.intent
+            && p.effects == Effects::Edit
+        {
+            s.land_at_end = start == PREVIOUS_SLICE;
+            if s.land_at_end {
+                s.previous.pop();
+            } else if let Goal::Readings { after, .. } = s.stamp.goal {
+                s.previous.push(PreviousSlice {
+                    after,
+                    last_page: s.reading_page().expect("validated readings scroll"),
+                });
+            }
+            s.page = None;
+            s.stamp = p.next.clone();
+        } else if let Intent::Scroll(_, start) = event.intent {
             let page = s.page.as_ref().expect("validated page");
             s.window = if start == 0 {
                 0..page.first_len
@@ -407,6 +511,8 @@ impl Dispatcher {
             s.viewport = ViewportGen(s.generation)
         } else {
             s.page = None;
+            s.previous.clear();
+            s.land_at_end = false;
             s.stamp = p.next.clone()
         }
         if let Effects::Write(b) = &p.effects {
