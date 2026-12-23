@@ -94,7 +94,7 @@ def read_text_if_exists(path: Path) -> str:
 
 
 def load_pubkey_material(pubkey_spec: str):
-    """Return (keyform, bytes) for openssl pkeyutl verification."""
+    """Return the public key format and bytes for the Core verifier."""
     candidate = Path(pubkey_spec)
     raw_text = None
     if candidate.is_file():
@@ -132,13 +132,8 @@ def verify_release_directory(
     manifest_path = release_dir / "manifest.json"
     legacy_manifest_path = release_dir / "assets-manifest.json"
 
-    if manifest_path.is_file() and (
-        (release_dir / "base.lyb").is_file()
-        or (release_dir / "language.lym").is_file()
-        or (release_dir / "manifest.sig").is_file()
-    ):
-        # Audit uses the exact production verifier, including structural load.
-        # Test keys and experimental acceptance require explicit offline mode.
+    if manifest_path.is_file():
+        # Only an explicitly supplied key enables origin authentication.
         sys.path.insert(0, str(ROOT / "dict/v1"))
         try:
             from verification import read_verified
@@ -147,19 +142,12 @@ def verify_release_directory(
         result = {"kind": "v1_generation", "path": str(release_dir),
                   "errors": errors, "checks": checks}
         try:
-            if pubkey is None and allow_experimental:
-                for name in ("test.pub", "test-only.pub"):
-                    if (release_dir / name).is_file():
-                        pubkey = str(release_dir / name)
-                        break
-            if pubkey is None:
-                raise ValueError("missing trusted --pubkey for manifest.sig verification")
-            _, key = load_pubkey_material(pubkey)
+            key = load_pubkey_material(pubkey)[1] if pubkey is not None else None
             package = read_verified(release_dir, key, candidate=allow_experimental)
             manifest = json.loads(package["manifest.json"])
-            result.update({k: manifest[k] for k in
+            result.update({k: manifest.get(k) for k in
                            ("generation", "compatibility", "experimental", "release_allowed")})
-            checks.update(signature={"ok": True}, files=manifest["files"],
+            checks.update(signature={"ok": True} if key is not None else {"skipped": True}, files=manifest["files"],
                           licenses={"count": len(manifest["licenses"])})
         except (OSError, ValueError, subprocess.CalledProcessError) as exc:
             errors.append(f"V1 generation verification failed: {exc}")
@@ -244,7 +232,7 @@ def audit_asset_catalog(root: Path = ROOT) -> dict:
         "count": len(items),
         "v1_count": sum(1 for x in items if x["is_v1"]),
         "legacy_count": sum(1 for x in items if not x["is_v1"]),
-        "v1_release_catalog_declared": "V1_RELEASE_ASSETS" in src and all(x in src for x in ("manifest.json", "manifest.sig", "base.lyb", "language.lym")),
+        "v1_release_catalog_declared": "V1_RELEASE_ASSETS" in src and all(x in src for x in ("manifest.json", "base.lyb", "language.lym")),
         "entries": items,
     }
 
@@ -270,7 +258,7 @@ def audit_xtask_pack(root: Path = ROOT) -> dict:
         "requires_main_pyd4": 'payload.join("main.pyd4")' in src,
         "references_rank_fast_fusion": ("ID_RANK_FAST" in src and "ID_RANK_FUSION" in src),
         "supports_v1_release_opt_in": "--v1-release-dir" in src and "--v1-public-key" in src,
-        "verifies_v1_signature_and_layout": "Manifest::release" in src and "manifest.load" in src and "规范十进制代号目录" in src,
+        "verifies_v1_integrity_and_layout": "Manifest::release" in src and "manifest.load" in src and "规范十进制代号目录" in src,
         "v1_release_assets": "V1_RELEASE_ASSETS" in src,
         "bundled_license_files": sorted(set(license_files)),
     }
@@ -649,12 +637,12 @@ def run_release_inventory(argv, root: Path = ROOT) -> int:
     parser.add_argument(
         "--pubkey",
         default=None,
-        help="Trusted Ed25519 public key (PEM file, 64-hex file, or 64-hex literal).",
+        help="Require signature verification with this Ed25519 public key (PEM file, 64-hex file, or 64-hex literal).",
     )
     parser.add_argument(
         "--allow-experimental",
         action="store_true",
-        help="Allow experimental/test-signed release generation fixtures.",
+        help="Use the offline candidate profile, including uncalibrated fixtures.",
     )
     args = parser.parse_args(argv)
 
@@ -723,7 +711,7 @@ def run_release_inventory(argv, root: Path = ROOT) -> int:
             unavailable_ids.append("release_dir")
             checks_expected += 1
         if args.allow_experimental:
-            failed_ids.append("release_dir.experimental_forbidden_in_gate_mode")
+            failed_ids.append("release_dir.candidate_profile_forbidden_in_gate_mode")
 
     if failed_ids:
         code = 1

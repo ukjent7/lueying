@@ -1,4 +1,4 @@
-//! Online release selection and bounded retirement. The verification key belongs to the server build, never the asset directory.
+//! Online release selection and bounded retirement. The optional verification key belongs to the server build, never the asset directory.
 use super::*;
 use generation::{LoadedBrain, Manifest, public_key};
 use std::{
@@ -34,9 +34,9 @@ fn stable_files_view(files: &Arc<Files>) -> &'static Files {
 impl Files {
     #[cfg(test)]
     fn open(dir: &Path, key: Digest, fixture: bool) -> Option<Self> {
-        Self::try_open(dir, key, fixture).ok()
+        Self::try_open(dir, Some(key), fixture).ok()
     }
-    fn try_open(dir: &Path, key: Digest, fixture: bool) -> Result<Self, String> {
+    fn try_open(dir: &Path, key: Option<Digest>, fixture: bool) -> Result<Self, String> {
         let read = |name: &str, max: u64| {
             let mut options = File::options();
             options.read(true);
@@ -57,11 +57,12 @@ impl Files {
             unsafe { memmap2::Mmap::map(&file) }.map_err(io_error)
         };
         let raw = read("manifest.json", 65536)?;
-        let sig = read("manifest.sig", 64)?;
+        let signature = key.map(|_| read("manifest.sig", 64)).transpose()?;
+        let sig = signature.as_deref().unwrap_or_default();
         let manifest = if fixture {
-            Manifest::candidate(&raw, &sig, key)
+            Manifest::candidate(&raw, sig, key)
         } else {
-            Manifest::release(&raw, &sig, key)
+            Manifest::release(&raw, sig, key)
         }?;
         let name = dir
             .file_name()
@@ -108,11 +109,11 @@ pub struct Releases {
 impl Releases {
     #[cfg(any(debug_assertions, test))]
     fn load(dir: &Path, key: Digest, fixture: bool) -> Option<Arc<Generation<'static>>> {
-        Self::try_load(dir, key, fixture).ok()
+        Self::try_load(dir, Some(key), fixture).ok()
     }
     fn try_load(
         dir: &Path,
-        key: Digest,
+        key: Option<Digest>,
         fixture: bool,
     ) -> Result<Arc<Generation<'static>>, String> {
         let files = Arc::new(Files::try_open(dir, key, fixture)?);
@@ -152,7 +153,7 @@ impl Releases {
     // Keep only one diagnostic regardless of the number of directories.
     fn select(
         root: &Path,
-        key: Digest,
+        key: Option<Digest>,
         fixture: bool,
         after: u64,
         rejection: &mut Option<String>,
@@ -179,14 +180,14 @@ impl Releases {
     }
     #[cfg(test)]
     fn scan(&self, root: &Path, key: Digest, fixture: bool) {
-        self.scan_with_diagnostics(root, key, fixture, &mut None);
+        self.scan_with_diagnostics(root, Some(key), fixture, &mut None);
     }
     // Immutable decimal release directories. A pending directory stays on
     // disk, no third mapping or partially validated engine can be published.
     fn scan_with_diagnostics(
         &self,
         root: &Path,
-        key: Digest,
+        key: Option<Digest>,
         fixture: bool,
         previous: &mut Option<String>,
     ) {
@@ -216,8 +217,9 @@ impl Releases {
         }
         let root = std::path::PathBuf::from(root);
         let key = option_env!("LUEYING_V1_PUBLIC_KEY")
-            .ok_or("server built without LUEYING_V1_PUBLIC_KEY")?;
-        let key = public_key(key).map_err(|e| format!("LUEYING_V1_PUBLIC_KEY: {e}"))?;
+            .map(public_key)
+            .transpose()
+            .map_err(|e| format!("LUEYING_V1_PUBLIC_KEY: {e}"))?;
         let mut rejection = None;
         let (n, g) = match Self::select(&root, key, false, 0, &mut rejection) {
             Some(selected) => selected,
@@ -255,7 +257,7 @@ impl Releases {
     }
     #[cfg(test)]
     fn open_root_for_test(root: &Path, key: Digest, fixture: bool) -> Option<(u64, Arc<Self>)> {
-        let (n, g) = Self::select(root, key, fixture, 0, &mut None)?;
+        let (n, g) = Self::select(root, Some(key), fixture, 0, &mut None)?;
         Some((n, Arc::new(Self::new(g, n))))
     }
     #[cfg(test)]
@@ -397,7 +399,7 @@ mod tests {
         let dir = std::path::PathBuf::from(std::env::var_os("V1_ASSETS").unwrap()).join("neural");
         let key = public_key(&std::fs::read_to_string(dir.join("test.pub")).unwrap()).unwrap();
         assert!(Files::open(&dir, [0; 32], true).is_none());
-        assert!(Files::open(&dir, key, false).is_none());
+        assert!(Files::open(&dir, key, false).is_some());
         let tmp = tempfile::tempdir().unwrap();
         for name in ["manifest.json", "manifest.sig", "base.lyb", "language.lym"] {
             std::fs::copy(dir.join(name), tmp.path().join(name)).unwrap();

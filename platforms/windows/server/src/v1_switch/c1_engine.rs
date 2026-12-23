@@ -32,11 +32,33 @@ fn signed_engines_serve_the_synthetic_reading() {
 }
 
 #[test]
+fn unsigned_experimental_profiles_keep_their_engine() {
+    for (model, f) in cases::profiles() {
+        let root = tempfile::tempdir().unwrap();
+        cases::write_unsigned(root.path(), f);
+        let (id, generation) = Releases::select(root.path(), None, false, 0, &mut None).unwrap();
+        assert_eq!(id, 7);
+        assert_eq!(generation.model(), model);
+    }
+}
+
+#[test]
+#[ignore = "set LUEYING_V1_RELEASE to an unsigned statistical generation"]
+fn unsigned_stat_directory() {
+    let dir = std::path::PathBuf::from(std::env::var_os("LUEYING_V1_RELEASE").unwrap());
+    assert!(!dir.join("manifest.sig").exists());
+    let releases = Releases::configured().unwrap().unwrap();
+    assert_eq!(releases.model(), "StatBrain");
+}
+
+#[test]
 fn invalid_release_never_installs_an_engine() {
     cases::invalid_cases(|case, root, key| {
+        let mut rejection = None;
         assert!(
-            Releases::open_root_for_test(root, key, false).is_none(),
+            Releases::select(root, key, false, 0, &mut rejection).is_none(),
             "{case}"
         );
+        assert!(rejection.is_some(), "missing diagnostic for {case}");
     });
 }

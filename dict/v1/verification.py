@@ -41,14 +41,16 @@ def public_hex(public):
 
 def verify(package, public, directory, *, candidate=False):
     mode = "candidate" if candidate else "release"
-    key = public_hex(public)
-    command = [verifier(), mode, key, directory]
+    command = [verifier(), mode]
+    if public is not None:
+        command.append(public_hex(public))
+    command.append(directory)
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE) as proc:
         try:
             with proc.stdin:
                 for name in ("manifest.json", "manifest.sig", "base.lyb", "language.lym"):
-                    data = package[name]
+                    data = b"" if name == "manifest.sig" and public is None else package[name]
                     proc.stdin.write(struct.pack("<I", len(data)))
                     proc.stdin.write(data)
         except BrokenPipeError:
@@ -60,10 +62,12 @@ def verify(package, public, directory, *, candidate=False):
             raise ValueError(error.decode(errors="replace") or "generation rejected")
 
 
-def read_verified(path, public, *, candidate=False):
+def read_verified(path, public=None, *, candidate=False):
     package = {}
     for name, limit in (("manifest.json", 65536), ("manifest.sig", 64),
                         ("base.lyb", 536870912), ("language.lym", 536870912)):
+        if name == "manifest.sig" and public is None:
+            continue
         with (path / name).open("rb") as f:
             data = f.read(limit + 1)
         if len(data) > limit:

@@ -1,5 +1,5 @@
-//! Offline adapter for the signed Core loader. The caller supplies the trust
-//! anchor and passes the exact immutable buffers it will use, in wire order.
+//! Offline Core loader. Use MODE [KEY] DIRECTORY. The four frames are
+//! manifest, signature (empty without KEY), base and language.
 use lueying_core::v1::generation::{Manifest, public_key};
 use std::io::{self, Read};
 
@@ -24,10 +24,11 @@ fn verify() -> Result<(), &'static str> {
         println!("verified");
         return Ok(());
     }
-    let [mode, key, directory] = args.as_slice() else {
-        return Err("expected mode, key, directory");
+    let (mode, key, directory) = match args.as_slice() {
+        [mode, directory] => (mode, None, directory),
+        [mode, key, directory] => (mode, Some(public_key(key)?), directory),
+        _ => return Err("expected mode, optional key, directory"),
     };
-    let key = public_key(key)?;
     let raw = frame(&mut stream, 65536)?;
     let sig = frame(&mut stream, 64)?;
     let manifest = match mode.as_str() {

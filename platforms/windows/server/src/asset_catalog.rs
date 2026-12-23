@@ -175,5 +175,4 @@ pub const PRODUCTION_ASSETS: &[(&str, &str, AssetRequirement, DegradeBehavior)] 
 ];
 
 /// V1 发布代资产。它们独立于 Legacy 清单，由 xtask 在显式 opt-in 时校验并装入。
-pub const V1_RELEASE_ASSETS: &[&str] =
-    &["manifest.json", "manifest.sig", "base.lyb", "language.lym"];
+pub const V1_RELEASE_ASSETS: &[&str] = &["manifest.json", "base.lyb", "language.lym"];

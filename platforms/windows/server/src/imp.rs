@@ -1852,7 +1852,7 @@ pub(super) fn real_main() {
     });
     if let Some(g) = &v1 {
         println!(
-            "V1 启用，模型 {}，个人库 {:?}",
+            "V1 完整性与结构校验通过，模型 {}，个人库 {:?}",
             g.model(),
             g.profile_status()
         );

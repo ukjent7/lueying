@@ -1,4 +1,4 @@
-//! Signed release boundary shared by the service and offline verifier.
+//! V1 release boundary shared by the service and offline verifier.
 use super::{
     brain_neural::{Bundle, NeuralBrain, Probe},
     brain_phrase::PhraseBrain,
@@ -17,7 +17,7 @@ pub enum LoadedBrain<'a> {
     Phrase(Box<PhraseBrain<'a>>),
 }
 
-// Only offline calibration tests consume a bare pair without a signed manifest.
+// Only offline calibration tests consume a bare pair without a manifest.
 #[cfg(test)]
 pub(crate) fn load_generation<'a>(
     base: &'a [u8],
@@ -129,38 +129,7 @@ fn token_digest(index: &lueying_dict::v1::ReadingIndex) -> Digest {
     sha(&bytes)
 }
 
-fn release_policy(m: &Value) -> Result<(), &'static str> {
-    if m["experimental"] != false
-        || m["release_allowed"] != true
-        || m["retraining_required"] != false
-    {
-        return Err("experimental or release forbidden");
-    }
-    if m["licenses"].as_object().is_none_or(|licenses| {
-        licenses.is_empty()
-            || licenses.values().any(|v| {
-                v["distribution"] != true
-                    || v.get("quarantine").is_some_and(|q| q != false)
-                    || v.get("license").is_some_and(|l| {
-                        l.as_str().is_none_or(|x| {
-                            matches!(
-                                x.trim().to_ascii_lowercase().as_str(),
-                                "" | "unknown" | "unverified"
-                            )
-                        })
-                    })
-                    || v.get("release_allowed").is_some_and(|a| a != true)
-            })
-    }) || m.get("quarantine").is_some_and(|q| q != false)
-        || m.get("distribution").is_some_and(|v| v != true)
-    {
-        return Err("non-distributable licenses");
-    }
-    Ok(())
-}
-
-// A signed object must have one meaning. serde_json::Value alone silently
-// overwrites duplicate fields, including nested distribution and file claims.
+// Reject duplicate keys even in nested file and component claims.
 struct Unique(Value);
 
 impl<'de> serde::Deserialize<'de> for Unique {
@@ -215,18 +184,27 @@ impl<'de> serde::Deserialize<'de> for Unique {
 pub struct Manifest(Value);
 
 impl Manifest {
-    pub fn release(raw: &[u8], sig: &[u8], key: Digest) -> Result<Self, &'static str> {
-        let m = Self::authenticate(raw, sig, key)?;
-        release_policy(&m)?;
-        if m["compatibility"] != "v1-clean-bmp" {
+    /// A supplied key always requires a valid signature. Without a key the
+    /// manifest binds the files but does not authenticate their origin.
+    pub fn release(
+        raw: &[u8],
+        sig: &[u8],
+        key: impl Into<Option<Digest>>,
+    ) -> Result<Self, &'static str> {
+        let m = Self::parse(raw, sig, key.into())?;
+        if m["compatibility"] != "v1-clean-bmp" || m["retraining_required"] != false {
             return Err("unsupported release compatibility");
         }
         Ok(Self(m))
     }
 
     /// Explicit offline/test path. Never selected by manifest contents in production.
-    pub fn candidate(raw: &[u8], sig: &[u8], key: Digest) -> Result<Self, &'static str> {
-        let m = Self::authenticate(raw, sig, key)?;
+    pub fn candidate(
+        raw: &[u8],
+        sig: &[u8],
+        key: impl Into<Option<Digest>>,
+    ) -> Result<Self, &'static str> {
+        let m = Self::parse(raw, sig, key.into())?;
         if m["experimental"] != true
             || m["release_allowed"] != false
             || m["retraining_required"] != (m["compatibility"] == "v1-qrich-bmp")
@@ -236,13 +214,15 @@ impl Manifest {
         Ok(Self(m))
     }
 
-    fn authenticate(raw: &[u8], sig: &[u8], key: Digest) -> Result<Value, &'static str> {
+    fn parse(raw: &[u8], sig: &[u8], key: Option<Digest>) -> Result<Value, &'static str> {
         if raw.len() > 65536 {
             return Err("manifest size");
         }
-        VerifyingKey::from_bytes(&key)
-            .and_then(|k| k.verify_strict(raw, &Signature::from_slice(sig)?))
-            .map_err(|_| "invalid signature")?;
+        if let Some(key) = key {
+            VerifyingKey::from_bytes(&key)
+                .and_then(|k| k.verify_strict(raw, &Signature::from_slice(sig)?))
+                .map_err(|_| "invalid signature")?;
+        }
         let Unique(m) = serde_json::from_slice(raw).map_err(|_| "manifest JSON")?;
         if !matches!(
             m["compatibility"].as_str(),
@@ -372,7 +352,7 @@ impl Manifest {
             {
                 return Err("neural contract");
             }
-            // Raw GPU-kit collection may precede calibration. A signed
+            // Raw GPU-kit collection may precede calibration. A deployed
             // generation always needs usable calibration evidence.
             let loaded = assemble(stat)?;
             if let LoadedBrain::Neural(net) = &loaded

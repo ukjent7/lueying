@@ -1,4 +1,4 @@
-//! C1: signed bytes through the public generation boundary.
+//! C1: generation bytes through the public generation boundary.
 mod c1;
 use c1::*;
 use lueying_core::v1::generation::{Generation, LoadedBrain, Manifest};
@@ -42,54 +42,23 @@ fn signature_covers_exact_bytes_and_uses_trusted_key() {
 }
 
 #[test]
-fn experimental_requires_explicit_candidate_path() {
-    let mut f = fixture(stat());
-    let (raw, sig, key) = sign(&f.manifest);
-    assert!(Manifest::candidate(&raw, &sig, key).is_err());
-    f.manifest["experimental"] = json!(true);
-    f.manifest["release_allowed"] = json!(false);
-    let (raw, sig, key) = sign(&f.manifest);
-    assert!(Manifest::release(&raw, &sig, key).is_err());
-    let candidate = Manifest::candidate(&raw, &sig, key).unwrap();
-    assert!(matches!(
-        candidate.load(&f.base, &f.language).unwrap().brain,
-        LoadedBrain::Stat(_)
-    ));
-}
-
-#[test]
-fn signed_policy_violations_are_rejected() {
-    let f = fixture(stat());
-    for (field, value) in [
-        ("experimental", true),
-        ("release_allowed", false),
-        ("retraining_required", true),
-        ("distribution", false),
-        ("quarantine", true),
-    ] {
-        let mut m = f.manifest.clone();
-        m[field] = json!(value);
-        let (raw, sig, key) = sign(&m);
-        assert!(Manifest::release(&raw, &sig, key).is_err(), "{field}");
-    }
-    let mut control = f.manifest.clone();
-    control["licenses"]["second-test-input"] = json!({"distribution":true});
-    let (raw, sig, key) = sign(&control);
-    Manifest::release(&raw, &sig, key).unwrap();
-    for license in [
-        json!({}),
-        json!({"distribution":false}),
-        json!({"distribution":true,"quarantine":true}),
-        json!({"distribution":true,"license":"unknown"}),
-        json!({"distribution":true,"release_allowed":false}),
-    ] {
-        let mut m = control.clone();
-        m["licenses"]["second-test-input"] = license;
-        let (raw, sig, key) = sign(&m);
-        assert!(
-            Manifest::release(&raw, &sig, key).is_err(),
-            "{}",
-            m["licenses"]["second-test-input"]
+fn unsigned_experimental_profiles_load_without_changing_brain() {
+    for parts in [stat(), phrase(), neural()] {
+        let mut f = fixture(parts);
+        f.manifest["experimental"] = json!(true);
+        f.manifest["release_allowed"] = json!(false);
+        f.manifest["licenses"]["synthetic-test-only"] =
+            json!({"distribution":false,"quarantine":true,"license":"unverified"});
+        f.manifest["generation_id"] = json!(7);
+        let raw = serde_json::to_vec(&f.manifest).unwrap();
+        let m = Manifest::release(&raw, &[], None).unwrap();
+        m.check_directory("7").unwrap();
+        assert!(m.check_directory("8").is_err());
+        let unsigned = m.load(&f.base, &f.language).unwrap();
+        let signed = load(&f).unwrap();
+        assert_eq!(
+            std::mem::discriminant(&unsigned.brain),
+            std::mem::discriminant(&signed.brain)
         );
     }
 }
@@ -99,6 +68,7 @@ fn signed_release_rejects_incompatible_profiles_and_legacy_fields() {
     let f = fixture(neural());
     let m = &f.manifest;
     for (field, value) in [
+        ("retraining_required", json!(true)),
         ("compatibility", json!("v2-unknown")),
         ("compatibility", json!("v1-qrich-bmp")),
         ("brain", json!("neural")),

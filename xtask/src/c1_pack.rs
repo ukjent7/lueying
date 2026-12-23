@@ -11,7 +11,7 @@ fn packages_exact_signed_bytes_and_records_lengths() {
         let key = cases::write(root.path(), 10, f);
         let payload = root.path().join("payload");
         let mut files = Vec::new();
-        copy_v1_release(root.path(), &payload, &hex(&key), &mut files).unwrap();
+        copy_v1_release(root.path(), &payload, Some(&hex(&key)), &mut files).unwrap();
         assert_eq!(files.len(), 4, "{model}");
         for name in ["manifest.json", "manifest.sig", "base.lyb", "language.lym"] {
             let path = format!("v1/10/{name}");
@@ -27,12 +27,32 @@ fn packages_exact_signed_bytes_and_records_lengths() {
 }
 
 #[test]
+fn packages_unsigned_experimental_profiles() {
+    for (model, f) in cases::profiles() {
+        let root = tempfile::tempdir().unwrap();
+        cases::write_unsigned(root.path(), f);
+        let payload = root.path().join("payload");
+        let mut files = Vec::new();
+        copy_v1_release(root.path(), &payload, None, &mut files).unwrap();
+        assert_eq!(files.len(), 3, "{model}");
+        assert!(!payload.join("v1/7/manifest.sig").exists());
+        for name in ["manifest.json", "base.lyb", "language.lym"] {
+            assert!(
+                fs::read(root.path().join("7").join(name)).unwrap()
+                    == fs::read(payload.join("v1/7").join(name)).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
 fn rejects_invalid_release_before_publishing_any_file() {
     cases::invalid_cases(|case, root, key| {
         let payload = root.join("payload");
         let mut files = Vec::new();
+        let public = key.map(|key| hex(&key));
         assert!(
-            copy_v1_release(root, &payload, &hex(&key), &mut files).is_err(),
+            copy_v1_release(root, &payload, public.as_deref(), &mut files).is_err(),
             "{case}"
         );
         assert!(files.is_empty() && !payload.exists(), "{case}");

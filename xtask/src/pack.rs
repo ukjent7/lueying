@@ -45,7 +45,7 @@ pub(crate) fn parse_pack(it: &mut impl Iterator<Item = String>) -> PackArgs {
             "--allow-missing-data" => args.allow_missing_data = true,
             "--server-signed" => args.server_signed = true,
             "--v1-release-dir" => args.v1_release_dir = it.next().map(PathBuf::from),
-            "--v1-public-key" => args.v1_public_key = it.next(),
+            "--v1-public-key" => args.v1_public_key = Some(it.next().unwrap_or_default()),
             other => {
                 eprintln!("未知参数: {other}");
                 std::process::exit(2);
@@ -107,7 +107,7 @@ fn copy_assets(
 fn copy_v1_release(
     root: &Path,
     payload: &Path,
-    key_text: &str,
+    key_text: Option<&str>,
     files: &mut Vec<(String, u64)>,
 ) -> Result<(), String> {
     let mut candidates = Vec::new();
@@ -137,12 +137,13 @@ fn copy_v1_release(
         }
         Ok(data)
     };
-    let &[manifest_name, signature_name, base_name, language_name] = V1_RELEASE_ASSETS else {
+    let &[manifest_name, base_name, language_name] = V1_RELEASE_ASSETS else {
         return Err("V1 asset catalog".into());
     };
     let raw = read(manifest_name, 65536)?;
-    let sig = read(signature_name, 64)?;
-    let manifest = Manifest::release(&raw, &sig, public_key(key_text)?)?;
+    let key = key_text.map(public_key).transpose()?;
+    let sig = key.map(|_| read("manifest.sig", 64)).transpose()?;
+    let manifest = Manifest::release(&raw, sig.as_deref().unwrap_or_default(), key)?;
     manifest.check_directory(&generation_id.to_string())?;
     let base = read(base_name, 536870912)?;
     let language = read(language_name, 536870912)?;
@@ -150,7 +151,12 @@ fn copy_v1_release(
     // Publish exactly the buffers verified above, even if the source changes.
     let dest = payload.join(format!("v1/{generation_id}"));
     std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
-    for (name, bytes) in V1_RELEASE_ASSETS.iter().zip([raw, sig, base, language]) {
+    for (name, bytes) in V1_RELEASE_ASSETS
+        .iter()
+        .copied()
+        .zip([raw, base, language])
+        .chain(sig.map(|bytes| ("manifest.sig", bytes)))
+    {
         std::fs::write(dest.join(name), &bytes).map_err(|e| e.to_string())?;
         files.push((format!("v1/{generation_id}/{name}"), bytes.len() as u64));
     }
@@ -176,11 +182,10 @@ pub(crate) fn pack(args: PackArgs) -> Result<(), String> {
         copy_file(&args.bin.join(name), &payload, name, &mut files)?;
     }
     copy_assets(&args.data, &payload, args.allow_missing_data, &mut files)?;
-    if args.v1_release_dir.is_some() != args.v1_public_key.is_some() {
-        return Err("--v1-release-dir 与 --v1-public-key 必须同时提供".into());
-    }
-    if let (Some(dir), Some(key)) = (&args.v1_release_dir, &args.v1_public_key) {
-        copy_v1_release(dir, &payload, key, &mut files)?;
+    if let Some(dir) = &args.v1_release_dir {
+        copy_v1_release(dir, &payload, args.v1_public_key.as_deref(), &mut files)?;
+    } else if args.v1_public_key.is_some() {
+        return Err("--v1-public-key 需要 --v1-release-dir".into());
     }
 
     // 许可与第三方署名随二进制分发。主程序 GPL 放根目录;LM 运行时与两档
@@ -772,13 +777,13 @@ mod tests {
         let (pubkey, _) = signed_v1(root.path(), "7", false, true);
         let payload = root.path().join("payload");
         let mut files = Vec::new();
-        assert!(copy_v1_release(root.path(), &payload, &pubkey, &mut files).is_err());
+        assert!(copy_v1_release(root.path(), &payload, Some(&pubkey), &mut files).is_err());
         assert!(files.is_empty());
         assert!(!payload.exists());
     }
 
     #[test]
-    fn copy_v1_release_rejects_bad_signature_flags_and_noncanonical_dirs() {
+    fn copy_v1_release_rejects_bad_signature_and_noncanonical_dirs() {
         for (id, experimental, allowed) in
             [("0", false, true), ("01", false, true), ("2", true, false)]
         {
@@ -792,7 +797,7 @@ mod tests {
                 copy_v1_release(
                     root.path(),
                     root.path().join("payload").as_path(),
-                    &pubkey,
+                    Some(&pubkey),
                     &mut files
                 )
                 .is_err()
@@ -805,7 +810,7 @@ mod tests {
             copy_v1_release(
                 root.path(),
                 &root.path().join("payload"),
-                &pubkey,
+                Some(&pubkey),
                 &mut Vec::new()
             )
             .is_err()
@@ -816,7 +821,7 @@ mod tests {
         let error = copy_v1_release(
             root.path(),
             &root.path().join("payload"),
-            &pubkey,
+            Some(&pubkey),
             &mut Vec::new(),
         )
         .unwrap_err();

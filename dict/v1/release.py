@@ -82,14 +82,14 @@ def signature(data, key):
         return openssl("pkeyutl", "-sign", "-rawin", "-inkey", key, "-in", p)
 
 
-def load(path, public):
-    """Production only. Propagate I/O and verification failures to the caller."""
+def load(path, public=None):
+    """Load a clean generation. Supplying a key requires a valid signature."""
     package = read_verified(path, public, candidate=False)
     return {name: package[name] for name in (BASE, LM)}
 
 
 def load_candidate(path, public):
-    """Offline store only. Experimental signatures cannot authorize release."""
+    """Offline store only. Candidate paths must match the embedded generation."""
     try:
         package = read_verified(path, public, candidate=True)
         check(package[BASE][24:40].hex() == path.name, "candidate store path")
@@ -99,7 +99,7 @@ def load_candidate(path, public):
 
 
 def phrase_brain(data):
-    """Offline inspection only. The production loader verifies signed components."""
+    """Offline inspection only. The production loader verifies embedded components."""
     if len(data) > 64 * 1024**2:
         return False
     result = subprocess.run([verifier(), "phrase"], capture_output=True,
@@ -124,7 +124,7 @@ def sync(path):
 
 
 class CandidateStore:
-    def __init__(self, root, public):
+    def __init__(self, root, public=None):
         self.root = root
         root.mkdir(exist_ok=True)
         self.public = public
@@ -197,6 +197,8 @@ class CandidateStore:
         tmp = Path(tempfile.mkdtemp(dir=self.root))
         point()
         for name in (BASE, LM, "manifest.json", "manifest.sig"):
+            if name == "manifest.sig" and self.public is None:
+                continue
             persist(tmp / name, package[name])
             point()
         sync(tmp)

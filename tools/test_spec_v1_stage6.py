@@ -58,7 +58,7 @@ def make_minimal_v1_binary(magic: bytes, gen: bytes, tok: bytes, rdg: bytes, pay
     return bytes(header) + entry + payload
 
 
-def make_signed_release_dir(
+def make_release_dir(
     folder: Path,
     root: Path = s6.ROOT,
     *,
@@ -116,6 +116,10 @@ def make_signed_release_dir(
     }
     raw = json.dumps(manifest, sort_keys=True).encode("utf-8")
     (folder / "manifest.json").write_bytes(raw)
+
+
+def make_signed_release_dir(folder, **kwargs):
+    make_release_dir(folder, **kwargs)
     key = folder / "signing.pem"
     pub_pem = folder / "signing.pub"
     subprocess.check_call(
@@ -201,6 +205,32 @@ class ReleaseInventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"\S"):
             clean.rel.load(path, pem.read_bytes())
 
+    def test_unsigned_experimental_release(self):
+        path = self.tmp / "7"
+        make_release_dir(path, experimental=True, release_allowed=False, distribution=False)
+        result = s6.verify_release_directory(path)
+        self.assertTrue(result["ok"], result["errors"])
+        self.assertEqual(result["checks"]["signature"], {"skipped": True})
+        self.assertEqual(clean.rel.load(path), {
+            name: (path / name).read_bytes() for name in ("base.lyb", "language.lym")
+        })
+        manifest = json.loads((path / "manifest.json").read_bytes())
+        manifest["generation_id"] = 8
+        (path / "manifest.json").write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "generation_id mismatch"):
+            clean.rel.load(path)
+        manifest["generation_id"] = 7
+        (path / "manifest.json").write_text(json.dumps(manifest))
+        language = path / "language.lym"
+        with language.open("r+b") as stream:
+            stream.seek(144)
+            stream.write(b"TAMPERED")
+        with self.assertRaisesRegex(ValueError, "sha256 mismatch"):
+            clean.rel.load(path)
+        language.unlink()
+        with self.assertRaises(FileNotFoundError):
+            clean.rel.load(path)
+
     def test_signed_stat_release_and_rejections(self):
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
@@ -215,7 +245,7 @@ class ReleaseInventoryTests(unittest.TestCase):
             self.assertFalse(res_hex["experimental"])
             self.assertTrue(res_hex["release_allowed"])
             self.assertTrue(res_hex["checks"]["signature"]["ok"])
-            self.assertFalse(s6.verify_release_directory(good)["ok"])
+            self.assertTrue(s6.verify_release_directory(good)["ok"])
             expected = {name: (good / name).read_bytes() for name in ("base.lyb", "language.lym")}
             self.assertEqual(clean.rel.load(good, pub_pem.read_bytes()), expected)
             self.assertEqual(clean.rel.load(good, bytes.fromhex(pub_hex)), expected)
@@ -251,21 +281,21 @@ class ReleaseInventoryTests(unittest.TestCase):
             self.assertFalse(res_mixed["ok"])
             self.assertTrue(any("generation" in e for e in res_mixed["errors"]))
 
-            # The same valid profile is restricted to candidate verification when experimental.
+            # Release flags are metadata, even with explicit signature verification.
             exp = base / "exp"
             _, exp_hex = make_signed_release_dir(exp, experimental=True, release_allowed=False, distribution=False)
-            self.assertFalse(s6.verify_release_directory(exp, root=s6.ROOT, pubkey=exp_hex)["ok"])
-            with self.assertRaisesRegex(ValueError, "experimental or release forbidden"):
-                clean.rel.load(exp, bytes.fromhex(exp_hex))
+            self.assertTrue(s6.verify_release_directory(exp, pubkey=exp_hex)["ok"])
+            self.assertFalse(s6.verify_release_directory(exp, pubkey=pub_hex)["ok"])
             candidate = s6.verify_release_directory(exp, pubkey=exp_hex, allow_experimental=True)
             self.assertTrue(candidate["ok"], candidate["errors"])
 
-            # Non-distributable license rejected in release mode.
+            (exp / "manifest.sig").unlink()
+            self.assertFalse(s6.verify_release_directory(exp, pubkey=exp_hex)["ok"])
+
             nodist = base / "nodist"
             _, nodist_hex = make_signed_release_dir(nodist, experimental=False, release_allowed=True, distribution=False)
             res_nodist = s6.verify_release_directory(nodist, root=s6.ROOT, pubkey=nodist_hex)
-            self.assertFalse(res_nodist["ok"])
-            self.assertTrue(any("non-distributable" in e for e in res_nodist["errors"]))
+            self.assertTrue(res_nodist["ok"], res_nodist["errors"])
 
     def test_legacy_payload_verification(self):
         with tempfile.TemporaryDirectory() as folder:
