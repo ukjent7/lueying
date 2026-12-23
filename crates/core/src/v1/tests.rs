@@ -194,7 +194,11 @@ fn several_deferred_dictionary_words_cannot_fill_the_first_window() {
         word.flags.exact = false;
         word.flags.lexical_dictionary = true;
         word.evidence[0].source = SourceId(2);
-        word.quality.reason = Reason::DictionaryLater;
+        word.quality.reason = if i == 1 {
+            Reason::DictionaryReserve
+        } else {
+            Reason::DictionaryLater
+        };
         words.push(word);
     }
     let input = words

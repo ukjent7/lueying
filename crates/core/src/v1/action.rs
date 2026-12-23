@@ -401,8 +401,8 @@ pub(super) fn project_inner(
         // Move one dictionary word at a time, preserving the relative order
         // of all deferred words when several share the same input.
         let gap = if deferred
-            .first()
-            .is_some_and(|a| a.quality.reason == Reason::DictionaryReserve)
+            .iter()
+            .any(|a| a.quality.reason == Reason::DictionaryReserve)
         {
             V1Policy::INITIAL_RESERVE_GAP
         } else {
