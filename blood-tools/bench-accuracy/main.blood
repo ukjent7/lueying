@@ -1,0 +1,2248 @@
+// bench-accuracy: accuracy-v2 suites, overlapping-source gates, shards and product-path checks.
+namespace bench_accuracy
+
+pub struct ArmData { pub binary: str, pub seconds: f64, pub rows: Map<str, ArmRow>, pub cached: bool }
+
+
+@derive(Copy)
+pub struct ArmRow {
+    pub rank: i64, pub rank_8m: i64, pub rank_settled: i64,
+    pub strict_rank: i64, pub strict_rank_8m: i64, pub strict_rank_settled: i64,
+    pub picks: i64, pub pages: i64, pub error_pos: i64,
+}
+
+
+pub const BASE_REV: str = "a51ba9e8b91f370d6c460c0768391422766506ad"
+
+
+pub struct Case {
+    pub corpus: str, pub row: u64, pub category: str, pub source: str,
+    pub keys: str, pub gold: str, pub context: str, pub ref: str,
+    pub gold_norm: str, pub ctx_tail: str,
+}
+
+
+pub struct CaseSel { pub case: Case, pub settle: bool }
+
+
+pub struct ChooseData { pub cases: Vec<CaseSel>, pub known_overlap: u64, pub flagged_overlap: u64, pub flags: Map<str, u8> }
+
+
+pub struct Contract { pub protocol: str, pub manifest: str, pub assets: Map<str, str>, pub revision: str }
+
+
+pub const FULL_ALPHA: f64 = 0.025
+
+
+pub const FULL_MARGIN: f64 = -0.02
+
+
+pub const KYSS_MARGIN: f64 = -0.02
+
+
+@derive(Copy)
+pub struct KyssStat { pub n: u64, pub before: f64, pub after: f64, pub observed: f64, pub lo: f64, pub hi: f64, pub base_stuck: u64, pub head_stuck: u64 }
+
+
+pub struct OverlapData { pub flags: Map<str, u8>, pub known: u64, pub flagged: u64, pub flat: Map<str, Vec<str>> }
+
+
+pub const PRODUCT_APPLY: str = "lueying_core::Engine::apply_unified_decision"
+
+
+pub const PRODUCT_BASELINE_SCHEMA: str = "product-path-baseline-v1"
+
+
+pub const PRODUCT_DRIVER: str = "lueying_core::session::decide_unified"
+
+
+pub const PRODUCT_HEAD_PRUNED_BUDGET: f64 = 0.01
+
+
+pub const PRODUCT_KSPC_MARGIN: f64 = 0.02
+
+
+pub const PRODUCT_MODE: str = "product-path"
+
+
+pub const PRODUCT_ORACLE_MARGIN: f64 = 0.02
+
+
+pub const PRODUCT_TOP1_MARGIN: f64 = 0.01
+
+
+pub const PRODUCT_TOP5_MARGIN: f64 = 0.02
+
+
+pub const PROTOCOL: str = "accuracy-v2"
+
+
+@derive(Copy)
+pub struct PairStat { pub old: u64, pub new: u64, pub up: u64, pub down: u64, pub delta: f64, pub p: f64, pub lo: f64, pub hi: f64 }
+
+
+priv struct Partial {
+    suite: str,
+    contract: Contract,
+    at: u64,
+    total: u64,
+    head_binary: str,
+    base_binary: str,
+    head: Map<str, ArmRow>,
+    base: Map<str, ArmRow>,
+}
+
+
+pub fn assets(data_root: str) -> Result<Map<str, str>, str> needs { std.sys.Fs } {
+    let dict_text: str = match read_text("tools/fetch_dict.sh") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let r_text: str = match read_text("tools/fetch_rerank.sh") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let dict_pins: Map<str, str> = Map.new()
+    parse_sha_tokens(dict_text, mut dict_pins)
+    let r_pins: Map<str, str> = Map.new()
+    parse_sha_tokens(r_text, mut r_pins)
+    let result: Map<str, str> = Map.new()
+    for name in ["main.pyd4", "collocation.bin"] {
+        let path: str = std.path.join(data_root, name)
+        let actual: str = match digest(path) { .Ok(v) => v, .Err(e) => return .Err("asset missing: ${path}: ${e}") }
+        let pin: str = match dict_pins.lookup_str(name.clone()) { .Some(v) => v, .None => return .Err("asset missing pin: ${path}") }
+        if pin != actual { return .Err("asset checksum mismatch: ${path} (${actual})") }
+        result.insert(name.clone(), actual)
+    }
+    let req: [str; 6] = ["rerank-8m.ort", "rerank-8m.model.json", "rerank-8m.vocab.json", "rerank-25m.ort", "rerank-25m.model.json", "rerank-25m.vocab.json"]
+    for name in req {
+        let rel: str = "rerank/"; rel.push(name)
+        let path: str = std.path.join(data_root, rel)
+        let actual: str = match digest(path) { .Ok(v) => v, .Err(e) => return .Err("asset missing: ${path}: ${e}") }
+        let pin: str = match r_pins.lookup_str(name.clone()) { .Some(v) => v, .None => return .Err("asset missing pin: ${path}") }
+        if pin != actual { return .Err("asset checksum mismatch: ${path} (${actual})") }
+        result.insert(rel, actual)
+    }
+    .Ok(result)
+}
+
+
+pub fn binomial_upper(n: u64, k: u64, tail: f64) -> f64 {
+    if k == n { return 1.0 }
+    if k == 0 { return -std.f64.expm1(std.f64.ln(tail) / n.to_f64()) }
+    let lo: f64 = k.to_f64() / n.to_f64()
+    let hi: f64 = 1.0
+    let logfac: Vec<f64> = Vec.filled<f64>(n + 1u64, 0.0)
+    for i in 1u64..n + 1u64 {
+        let prev: f64 = logfac[i - 1u64]
+        let _ls: bool = match try { logfac.set(i, prev + std.f64.ln(i.to_f64()))?; true } catch { std.NotFound { .. } => false } { v => v }
+    }
+    let start_zero: bool = k + 1u64 <= n - k
+    let start: u64 = if start_zero { 0u64 } else { k + 1u64 }
+    let end: u64 = if start_zero { k + 1u64 } else { n + 1u64 }
+    let target: f64 = if start_zero { tail } else { 1.0 - tail }
+    let logfac_n: f64 = logfac[n]
+    for _ in 0u64..35u64 {
+        let p: f64 = (lo + hi) / 2.0
+        let log_p: f64 = std.f64.ln(p)
+        let log_q: f64 = std.f64.ln(1.0 - p)
+        let prob: f64 = 0.0
+        for i in start..end {
+            prob += std.f64.exp(logfac_n - logfac[i] - logfac[n - i] + i.to_f64() * log_p + (n - i).to_f64() * log_q)
+        }
+        let beyond: bool = if start_zero { prob < target } else { prob > target }
+        if beyond { hi = p } else { lo = p }
+    }
+    hi
+}
+
+
+pub fn build_overlap() -> Result<OverlapData, str> needs { std.sys.Fs } {
+    let exposed_names: [str; 7] = ["eval-v2-dev.tsv", "eval-v3-dev.tsv", "eval-dev-v4.tsv", "eval-shared-v1.tsv", "eval-extra-v1.tsv", "eval.txt", "eval-words.tsv"]
+    let test_names: [str; 2] = ["eval-v2-test.tsv", "eval-v3-test.tsv"]
+    let tests: Vec<Case> = Vec.new()
+    for name in test_names {
+        let rows: Vec<Case> = match load_corpus(name) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        for r in rows { tests.push(r.clone()) }
+    }
+    let flags: Map<str, u8> = Map.new()
+    let flat: Map<str, Vec<str>> = Map.new()
+    for name in exposed_names {
+        let rows: Vec<Case> = match load_corpus(name) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let exact: Set<str> = Set.new()
+        let keyed: Set<str> = Set.new()
+        let contextual: Set<str> = Set.new()
+        for c in rows {
+            exact.insert("${c.keys}\x1f${c.gold_norm}\x1f${c.ctx_tail}")
+            keyed.insert("${c.keys}\x1f${c.gold_norm}")
+            if c.ctx_tail.len() > 0u64 { contextual.insert("${c.gold_norm}\x1f${c.ctx_tail}") }
+        }
+        for ti in 0u64..tests.len() {
+            let c: Case = tests[ti].clone()
+            let kind: str = if exact.contains_str("${c.keys}\x1f${c.gold_norm}\x1f${c.ctx_tail}") {
+                "same_key_gold_context"
+            } else if c.ctx_tail.len() > 0u64 && contextual.contains_str("${c.gold_norm}\x1f${c.ctx_tail}") {
+                "same_gold_context"
+            } else if keyed.contains_str("${c.keys}\x1f${c.gold_norm}") {
+                "same_key_gold_only"
+            } else { "" }
+            if kind.len() > 0u64 {
+                flat.push_entry("${c.ref}\x1f${kind}", name.clone())
+                let f: u8 = match flags.lookup_str(c.ref.clone()) { .Some(v) => v, .None => 0u8 }
+                if kind == "same_key_gold_context" { f = f | 1u8 }
+                else if kind == "same_gold_context" { f = f | 2u8 }
+                else { f = f | 4u8 }
+                flags.insert(c.ref.clone(), f)
+            }
+        }
+    }
+    let known: u64 = 0u64
+    let flagged: u64 = 0u64
+    let keys: Vec<str> = flags.keys()
+    for r in keys {
+        let f: u8 = match flags.lookup_str(r.clone()) { .Some(v) => v, .None => 0u8 }
+        if (f & 3u8) != 0u8 { known += 1u64 } else if (f & 4u8) != 0u8 { flagged += 1u64 }
+    }
+    .Ok(OverlapData { flags: flags, known: known, flagged: flagged, flat: flat })
+}
+
+
+pub fn cache_file(suite: str, c: Contract, binary_sha: str, shard_at: u64, shard_total: u64) -> str {
+    let key_input: str = "{\"binary\":"
+    key_input.push(json_str(binary_sha))
+    key_input.push(",\"contract\":"); key_input.push(contract_json(c))
+    key_input.push(",\"shard\":["); key_input.push_u64(shard_at); key_input.push(","); key_input.push_u64(shard_total)
+    key_input.push("],\"suite\":"); key_input.push(json_str(suite)); key_input.push("}")
+    let key: str = sha_hex(std.bytes.of_str(key_input))
+    let out: str = "target/accuracy-cache/"; out.push(suite); out.push("-"); out.push(key); out.push(".json")
+    out
+}
+
+
+pub struct CaseRefInput { pub category: str, pub source: str, pub keys: str, pub gold: str, pub context: str }
+pub fn case_ref(corpus: str, row: u64, input: CaseRefInput) -> str {
+    let text: str = "["
+    text.push(json_str(corpus)); text.push(", "); text.push_u64(row); text.push(", ")
+    text.push(json_str(input.category)); text.push(", "); text.push(json_str(input.source)); text.push(", ")
+    text.push(json_str(input.keys)); text.push(", "); text.push(json_str(input.gold)); text.push(", ")
+    text.push(json_str(input.context)); text.push("]")
+    sha_hex(std.bytes.of_str(text))
+}
+
+
+pub fn choose(suite: str) -> Result<ChooseData, str> needs { std.sys.Fs } {
+    if suite != "nightly" && suite != "release" { return .Err("unknown suite: ${suite}") }
+    let names: Vec<str> = Vec.new()
+    if suite == "release" { names.push("eval-v2-test.tsv"); names.push("eval-v3-test.tsv") }
+    else { names.push("eval-v2-dev.tsv"); names.push("eval-v3-dev.tsv"); names.push("eval-shared-v1.tsv") }
+    let all: Vec<Case> = Vec.new()
+    for name in names {
+        let rows: Vec<Case> = match load_corpus(name) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        for r in rows { all.push(r.clone()) }
+    }
+    let overlap: OverlapData = if suite == "release" {
+        match build_overlap() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    } else { OverlapData { flags: Map.new(), known: 0u64, flagged: 0u64, flat: Map.new() } }
+    let used: Set<str> = Set.new()
+    let picked: Vec<CaseSel> = Vec.new()
+    let groups: Vec<str> = Vec.new()
+    let counts: Vec<u64> = Vec.new()
+    if suite == "nightly" {
+        groups.push("segment"); counts.push(300u64)
+        groups.push("noise"); counts.push(500u64)
+        groups.push("mixed"); counts.push(600u64)
+        groups.push("daily"); counts.push(80u64)
+        groups.push("clean"); counts.push(520u64)
+    } else {
+        groups.push("segment"); counts.push(300u64)
+        groups.push("noise"); counts.push(500u64)
+        groups.push("mixed"); counts.push(600u64)
+        groups.push("clean"); counts.push(600u64)
+    }
+    for gi in 0u64..groups.len() {
+        let group: str = groups[gi].clone()
+        let count: u64 = counts[gi]
+        let domains: Vec<str> = Vec.new()
+        if group == "daily" { domains.push("daily") } else { domains.push("writing"); domains.push("dialog") }
+        for domain in domains {
+            let quota: u64 = if domain == "daily" { count } else { count / 2u64 }
+            let candidates: Vec<Case> = Vec.new()
+            for ci in 0u64..all.len() {
+                let c: Case = all[ci].clone()
+                if group_of(c.category) != group { continue }
+                if domain != "daily" {
+                    let suffix: str = "-"
+                    suffix.push(domain)
+                    if !c.category.ends_with(suffix) { continue }
+                }
+                if !is_lower_ascii_keys(c.keys) { continue }
+                candidates.push(c)
+            }
+            candidates.sort_by(|a: Case, b: Case| -> std.Ordering { std.Ord.cmp(a.ref, b.ref) })
+            let added: u64 = 0u64
+            for ci in 0u64..candidates.len() {
+                if added == quota { break }
+                let c: Case = candidates[ci].clone()
+                let intent: str = "${c.gold_norm}\x1f${c.ctx_tail}"
+                if used.contains_str(intent) { continue }
+                if suite == "release" {
+                    let f: u8 = match overlap.flags.lookup_str(c.ref.clone()) { .Some(v) => v, .None => 0u8 }
+                    if (f & 3u8) != 0u8 { continue }
+                }
+                picked.push(CaseSel { case: c, settle: true })
+                used.insert(intent)
+                added += 1u64
+            }
+            if added != quota { return .Err("${suite}/${group}/${domain}: ${added} of ${quota} required unique targets") }
+        }
+    }
+    .Ok(ChooseData { cases: picked, known_overlap: overlap.known, flagged_overlap: overlap.flagged, flags: overlap.flags })
+}
+
+
+priv fn completion_line(label: str, arm: Map<str, ArmRow>, all_cases: Vec<Case>) -> str {
+    let completed: u64 = 0u64; let keys: u64 = 0u64; let chars: u64 = 0u64
+    let total: u64 = all_cases.len()
+    for c in all_cases {
+        let r: ArmRow = match arm.lookup_str(c.ref.clone()) { .Some(v) => v, .None => empty_row() }
+        if r.picks >= 0i64 {
+            completed += 1u64
+            keys += std.text.char_count(c.keys) + r.picks.to_u64() + r.pages.to_u64()
+            chars += std.text.char_count(c.gold)
+        }
+    }
+    if completed == 0u64 { return "" }
+    let line: str = "- "; line.push(label)
+    line.push(": conditional oracle keys/character "); line.push(std.text.fmt_f64_fixed(keys.to_f64() / chars.to_f64(), 3u64))
+    line.push("; stuck "); line.push_u64(total - completed); line.push("/"); line.push_u64(total); line.push(".")
+    line
+}
+pub fn compare(suite: str, cases: Vec<CaseSel>, base: Map<str, ArmRow>, head: Map<str, ArmRow>) -> (Vec<str>, Vec<str>) {
+    let lines: Vec<str> = Vec.new()
+    let failures: Vec<str> = Vec.new()
+    let decisions: Vec<str> = Vec.new()
+    let all_cases: Vec<Case> = Vec.new()
+    let clean: Vec<Case> = Vec.new()
+    let settled_cases: Vec<Case> = Vec.new()
+    for cs in cases.clone() {
+        all_cases.push(cs.case.clone())
+        let g: str = group_of(cs.case.category)
+        if g == "daily" || g == "clean" { clean.push(cs.case.clone()) }
+        if cs.settle { settled_cases.push(cs.case.clone()) }
+    }
+    lines.push("### Paired accuracy")
+    lines.push("")
+    lines.push("| Scope | Metric | n | Base hits | Head hits | + | - | Delta pp | Paired CI pp | Exact p |")
+    lines.push("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+    let stages: [(str, str, str); 3] = [("engine", "rank", "strict_rank"), ("8m", "rank_8m", "strict_rank_8m"), ("settled", "rank_settled", "strict_rank_settled")]
+    for stage_entry in stages {
+        let stage: str = stage_entry.0
+        let norm_metric: str = stage_entry.1
+        let strict_metric: str = stage_entry.2
+        let scope_all: Vec<Case> = if stage == "settled" { settled_cases.clone() } else { all_cases.clone() }
+        let labels: [str; 2] = ["all", "clean"]
+        let scopes: [Vec<Case>; 2] = [scope_all, clean.clone()]
+        for li in 0u64..2u64 {
+            let scope: Vec<Case> = scopes[li].clone()
+            let label: str = labels[li].clone()
+            let modes: [str; 2] = ["normalized", "strict"]
+            for mi in 0u64..2u64 {
+                let mode: str = modes[mi].clone()
+                for k in [1i64, 5i64] {
+                    let primary: bool = mode == "normalized" && stage == "settled" && k == 1i64 && li < 2u64
+                    let alpha: f64 = if primary { FULL_ALPHA } else { 0.05 }
+                    let st: PairStat = if mode == "normalized" { pair_scope(scope, base, head, norm_metric, k, alpha) } else { pair_scope(scope, base, head, strict_metric, k, alpha) }
+                    let row: str = "| "; row.push(stage); row.push("/"); row.push(label)
+                    row.push(" | "); row.push(mode); row.push(" P@"); row.push_i64(k)
+                    if primary { row.push(" *") }
+                    row.push(" | "); row.push_u64(scope.len())
+                    row.push(" | "); row.push_u64(st.old); row.push(" | "); row.push_u64(st.new)
+                    row.push(" | "); row.push_u64(st.up); row.push(" | "); row.push_u64(st.down)
+                    row.push(" | "); row.push(fmt_signed_pct(st.delta))
+                    row.push(" | "); if primary { row.push("97.5%") } else { row.push("95%") }
+                    row.push(" ["); row.push(fmt_signed_pct(st.lo)); row.push(", "); row.push(fmt_signed_pct(st.hi)); row.push("]")
+                    row.push(" | "); row.push(fmt_p(st.p)); row.push(" |")
+                    lines.push(row)
+                    if primary {
+                        let name: str = stage.clone(); name.push("/"); name.push(label); name.push(" P@"); name.push_i64(k)
+                        if st.hi < FULL_MARGIN {
+                            let msg: str = name; msg.push(": upper bound "); msg.push(fmt_signed_pct(st.hi)); msg.push(" below -2 pp")
+                            failures.push(msg)
+                        } else if st.lo > FULL_MARGIN {
+                            let msg: str = name; msg.push(": proxy non-inferiority above -2 pp")
+                            decisions.push(msg)
+                        } else {
+                            let msg: str = name; msg.push(": inconclusive at -2 pp")
+                            if suite == "release" { failures.push(msg) } else { decisions.push(msg) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let oracle: PairStat = pair_scope(all_cases, base, head, "picks", 0i64, 0.05)
+    let orow: str = "| settled/all | Oracle completion | "; orow.push_u64(all_cases.len())
+    orow.push(" | "); orow.push_u64(oracle.old); orow.push(" | "); orow.push_u64(oracle.new)
+    orow.push(" | "); orow.push_u64(oracle.up); orow.push(" | "); orow.push_u64(oracle.down)
+    orow.push(" | "); orow.push(fmt_signed_pct(oracle.delta))
+    orow.push(" | 95% ["); orow.push(fmt_signed_pct(oracle.lo)); orow.push(", "); orow.push(fmt_signed_pct(oracle.hi)); orow.push("]")
+    orow.push(" | "); orow.push(fmt_p(oracle.p)); orow.push(" |")
+    lines.push(orow)
+    lines.push("")
+    lines.push("Oracle-completion losses are newly stuck cases; these are not measured user costs.")
+    let lb: str = completion_line("Base", base, all_cases)
+    if lb.len() > 0u64 { lines.push(lb) }
+    let lh: str = completion_line("Head", head, all_cases)
+    if lh.len() > 0u64 { lines.push(lh) }
+    for l in selection_report(all_cases, base, head) { lines.push(l.clone()) }
+    let kyss: KyssStat = kyss_stats(all_cases, base, head)
+    if kyss.n > 0u64 && kyss.hi < KYSS_MARGIN {
+        let msg: str = "all KySS: upper bound "; msg.push(fmt_signed_pct(kyss.hi)); msg.push(" below -2 pp (base ")
+        msg.push(std.text.fmt_f64_fixed(kyss.before, 3u64)); msg.push(", head "); msg.push(std.text.fmt_f64_fixed(kyss.after, 3u64))
+        msg.push(", delta "); msg.push(fmt_signed_pct(kyss.observed)); msg.push(" pp)")
+        failures.push(msg)
+    }
+    lines.push("")
+    lines.push("### Diagnostic cells (no gates)")
+    lines.push("")
+    lines.push("| Cell | n | Base/Head P@1 hits | P@1 delta 95% CI pp | + / - P@1 | Base/Head P@5 hits | P@5 delta 95% CI pp | + / - P@5 | Warning |")
+    lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---|")
+    let cats_set: Set<str> = Set.new()
+    for c in all_cases.clone() { cats_set.insert(c.category.clone()) }
+    let cats: Vec<str> = cats_set.items(); cats.sort()
+    for cat in cats {
+        let subset: Vec<Case> = Vec.new()
+        for c in all_cases.clone() { if c.category == cat { subset.push(c.clone()) } }
+        let st1: PairStat = pair_scope(subset, base, head, "rank_settled", 1i64, 0.05)
+        let st5: PairStat = pair_scope(subset, base, head, "rank_settled", 5i64, 0.05)
+        let row: str = "| "; row.push(cat); row.push(" | "); row.push_u64(subset.len()); row.push(" | ")
+        row.push_u64(st1.old); row.push("/"); row.push_u64(st1.new); row.push(" | [")
+        row.push(fmt_signed_pct(st1.lo)); row.push(", "); row.push(fmt_signed_pct(st1.hi)); row.push("] | ")
+        row.push_u64(st1.up); row.push(" / "); row.push_u64(st1.down); row.push(" | ")
+        row.push_u64(st5.old); row.push("/"); row.push_u64(st5.new); row.push(" | [")
+        row.push(fmt_signed_pct(st5.lo)); row.push(", "); row.push(fmt_signed_pct(st5.hi)); row.push("] | ")
+        row.push_u64(st5.up); row.push(" / "); row.push_u64(st5.down); row.push(" | ")
+        if subset.len() < 50u64 { row.push("small n; one case = "); row.push(std.text.fmt_f64_fixed(100.0 / subset.len().to_f64(), 2u64)); row.push(" pp") }
+        row.push(" |")
+        lines.push(row)
+    }
+    lines.push("")
+    for d in decisions { let line: str = "- "; line.push(d); lines.push(line) }
+    (lines, failures)
+}
+
+
+priv fn contract_from_value(v: std.json.Value) -> Result<Contract, str> {
+    let protocol: str = match jstr_of(v, "protocol") { .Some(x) => x, .None => return .Err("partial contract missing protocol") }
+    let manifest: str = match jstr_of(v, "manifest") { .Some(x) => x, .None => return .Err("partial contract missing manifest") }
+    let rev: str = match jstr_of(v, "reference_revision") { .Some(x) => x, .None => return .Err("partial contract missing reference_revision") }
+    let assets_map: Map<str, str> = jmap_str(jget(v, "assets"))
+    .Ok(Contract { protocol: protocol, manifest: manifest, assets: assets_map, revision: rev })
+}
+
+
+pub fn contract_json(c: Contract) -> str {
+    let out: str = "{\"assets\":"
+    out.push(map_json_sorted(c.assets))
+    out.push(",\"manifest\":"); out.push(json_str(c.manifest))
+    out.push(",\"protocol\":"); out.push(json_str(c.protocol))
+    out.push(",\"reference_revision\":"); out.push(json_str(c.revision))
+    out.push("}")
+    out
+}
+
+
+fn contract_to_value(c: Contract) -> std.json.Value {
+    let o = std.json.object()
+    o.push("protocol", std.json.Value.Str { value: c.protocol.clone() })
+    o.push("manifest", std.json.Value.Str { value: c.manifest.clone() })
+    o.push("assets", map_to_value(c.assets))
+    o.push("reference_revision", std.json.Value.Str { value: c.revision.clone() })
+    std.json.ObjectBuilder.finish(move o)
+}
+
+
+pub fn digest(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let bytes: Vec<u8> = match try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .Err("cannot read ${path}") } { v => v }
+    .Ok(sha_hex(bytes))
+}
+
+
+pub fn emit_report(lines: Vec<str>, report_path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let text: str = ""
+    for l in lines { text.push(l); text.push("\n") }
+    if report_path.len() > 0u64 { let _w: bool = write_text_ok(report_path, text) }
+    print_out(text)
+}
+
+
+priv fn empty_row() -> ArmRow {
+    ArmRow { rank: -1, rank_8m: -1, rank_settled: -1, strict_rank: -1, strict_rank_8m: -1, strict_rank_settled: -1, picks: -1, pages: 0, error_pos: -1 }
+}
+
+
+priv fn eval_fail(lines: Vec<str>, failures: Vec<str>, e: str, report_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let msg: str = "Incomplete evaluation: "; msg.push(e)
+    let failures2: Vec<str> = failures.clone(); failures2.push(msg)
+    let lines2: Vec<str> = lines.clone()
+    for l in report_footer(failures2, "evaluation only") { lines2.push(l.clone()) }
+    emit_report(lines2, report_path)
+    1u8
+}
+
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    match try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false } { v => v }
+}
+
+
+priv fn field(row: Map<str, str>, key: str) -> str { match row.lookup_str(key) { .Some(v) => v, .None => "" } }
+
+
+priv fn find_opt(s: str, needle: str) -> Option<u64> {
+    match try { std.text.find(s, needle)? } catch { std.NotFound { .. } => return .None } { v => .Some(v) }
+}
+
+
+priv fn fmt_margin_pct(x: f64) -> str {
+    let text: str = std.text.fmt_f64_fixed(x * 100.0, 2u64)
+    if x > 0.0 { let r: str = "+"; r.push(text); r.push(" pp"); r } else { let r: str = text; r.push(" pp"); r }
+}
+
+
+priv fn fmt_p(p: f64) -> str {
+    std.text.fmt_f64_fixed(p, 4u64)
+}
+
+
+priv fn fmt_signed_pct(x: f64) -> str {
+    let text: str = std.text.fmt_f64_fixed(x * 100.0, 2u64)
+    if x >= 0.0 { let r: str = "+"; r.push(text); r } else { text }
+}
+
+
+pub fn group_of(category: str) -> str {
+    if category == "daily" { return "daily" }
+    if category.starts_with("chunk-full-") { return "segment" }
+    if category.starts_with("chunk-fuzzy-") || category.starts_with("chunk-typo-")
+        || category.starts_with("fuzzy-clause-") || category.starts_with("typo-clause-") { return "noise" }
+    if category.starts_with("word-initials-") || category.starts_with("word-mixed-") || category.starts_with("clause-mixed-") { return "mixed" }
+    if category.starts_with("word-full-") || category.starts_with("clause-full-") { return "clean" }
+    ""
+}
+
+
+priv fn help_text() -> str {
+    "usage: bench-accuracy SUITE [options]
+
+SUITE: nightly | release | overlap | product-path
+options: --bin PATH --base-bin PATH --data DIR --shard I/N --partial-out FILE --merge FILE... --report FILE
+         --mode legacy|product-path --product-path --corpus FILE --baseline FILE --save-baseline FILE
+"
+}
+
+
+priv fn is_lower_ascii_keys(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for b in std.bytes.of_str(s) { if b < 97u8 || b > 122u8 { return false } }
+    true
+}
+
+
+priv fn jarray(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    match jget(v, key) {
+        .Some(arr) => { let n: u64 = arr.len(); for i in 0u64..n { match std.json.Value.at_view(arr, i) { .Some(item) => out.push(item.to_owned()), .None => {} } } },
+        .None => {},
+    }
+    out
+}
+
+
+priv fn jfloat_of(v: std.json.Value, key: str) -> Option<f64> {
+    match jget(v, key) { .Some(found) => found.as_f64(), .None => .None }
+}
+
+
+priv fn jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match std.json.Value.get_view(v, key) { .Some(found) => .Some(found.to_owned()), .None => .None }
+}
+
+
+priv fn jint_of(v: std.json.Value, key: str) -> Option<i64> {
+    match jget(v, key) { .Some(found) => match found.as_i64() { .Some(i) => .Some(i), .None => match found.as_u64() { .Some(u) => .Some(u.to_i64()), .None => .None } }, .None => .None }
+}
+
+
+priv fn jmap_str(v: Option<std.json.Value>) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    match v {
+        .Some(obj) => match obj {
+            .Object { keys, values } => {
+                let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                for i in 0u64..n {
+                    let k: str = keys.get(i).clone()
+                    let val: str = match values.get(i).as_str() { .Some(s) => s, .None => "" }
+                    m.insert(k, val)
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    m
+}
+
+
+priv fn json_list(vals: Vec<std.json.Value>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for v in vals { items.push(v.clone()) }
+    std.json.Value.List { items: move items }
+}
+
+
+priv fn json_str(s: str) -> str {
+    let v: std.json.Value = std.json.Value.Str { value: s.clone() }
+    std.json.encode(v)
+}
+
+
+priv fn json_wrap(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+
+priv fn jstr_of(v: std.json.Value, key: str) -> Option<str> {
+    match jget(v, key) { .Some(found) => found.as_str(), .None => .None }
+}
+
+
+priv fn kyss_row(label: str, scope: Vec<Case>, base: Map<str, ArmRow>, head: Map<str, ArmRow>) -> str {
+    let s: KyssStat = kyss_stats(scope, base, head)
+    let out: str = "| "; out.push(label)
+    if s.n == 0u64 {
+        out.push(" | 0 | - | - | - | - | "); out.push_u64(s.base_stuck); out.push(" | "); out.push_u64(s.head_stuck); out.push(" |"); return out
+    }
+    out.push(" | "); out.push_u64(s.n)
+    out.push(" | "); out.push(std.text.fmt_f64_fixed(s.before, 3u64))
+    out.push(" | "); out.push(std.text.fmt_f64_fixed(s.after, 3u64))
+    out.push(" | "); out.push(fmt_signed_pct(s.observed))
+    out.push(" | ["); out.push(fmt_signed_pct(s.lo)); out.push(", "); out.push(fmt_signed_pct(s.hi)); out.push("]")
+    out.push(" | "); out.push_u64(s.base_stuck); out.push(" | "); out.push_u64(s.head_stuck); out.push(" |")
+    out
+}
+
+
+priv fn kyss_stats(scope: Vec<Case>, base: Map<str, ArmRow>, head: Map<str, ArmRow>) -> KyssStat {
+    let bpicks: Vec<i64> = Vec.new(); let bpages: Vec<i64> = Vec.new(); let hpicks: Vec<i64> = Vec.new(); let hpages: Vec<i64> = Vec.new()
+    let base_stuck: u64 = 0u64; let head_stuck: u64 = 0u64
+    for c in scope {
+        let b: ArmRow = match base.lookup_str(c.ref) { .Some(v) => v, .None => empty_row() }
+        let h: ArmRow = match head.lookup_str(c.ref) { .Some(v) => v, .None => empty_row() }
+        if b.picks < 0i64 { base_stuck += 1u64 }; if h.picks < 0i64 { head_stuck += 1u64 }
+        if b.picks >= 0i64 && h.picks >= 0i64 { bpicks.push(b.picks); bpages.push(b.pages); hpicks.push(h.picks); hpages.push(h.pages) }
+    }
+    let n: u64 = bpicks.len()
+    if n == 0u64 { return KyssStat { n: 0u64, before: 0.0, after: 0.0, observed: 0.0, lo: 0.0, hi: 0.0, base_stuck: base_stuck, head_stuck: head_stuck } }
+    let bk: f64 = 0.0; let bg: f64 = 0.0; let hk: f64 = 0.0; let hg: f64 = 0.0
+    for i in 0u64..n { bk += bpicks[i].to_f64(); bg += bpages[i].to_f64(); hk += hpicks[i].to_f64(); hg += hpages[i].to_f64() }
+    let before: f64 = bk / (bk + bg); let after: f64 = hk / (hk + hg); let observed: f64 = after - before
+    let rng: std.rand.Rng = std.rand.seeded(20261129u64)
+    let boot: Vec<f64> = Vec.new()
+    for _ in 0u64..500u64 {
+        let sbk: f64 = 0.0; let sbg: f64 = 0.0; let shk: f64 = 0.0; let shg: f64 = 0.0
+        for _j in 0u64..n { let idx: u64 = rng.below(n); sbk += bpicks[idx].to_f64(); sbg += bpages[idx].to_f64(); shk += hpicks[idx].to_f64(); shg += hpages[idx].to_f64() }
+        boot.push(shk / (shk + shg) - sbk / (sbk + sbg))
+    }
+    boot.sort_by(|a: f64, b: f64| -> std.Ordering { std.Ord.cmp(a, b) })
+    let lo_idx: u64 = (0.025 * (boot.len() - 1u64).to_f64()).to_u64()
+    let hi_idx: u64 = (0.975 * (boot.len() - 1u64).to_f64()).to_u64()
+    KyssStat { n: n, before: before, after: after, observed: observed, lo: boot[lo_idx], hi: boot[hi_idx], base_stuck: base_stuck, head_stuck: head_stuck }
+}
+
+
+pub fn load_base_snapshot(suite: str, c: Contract) -> Result<Map<str, ArmRow>, str> needs { std.sys.Fs } {
+    let path: str = "tools/accuracy-base-"; path.push(suite); path.push(".json.gz")
+    let compressed: Vec<u8> = match try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .Err("cannot read base snapshot ${path}") } { v => v }
+    let raw: Vec<u8> = match try { std.compress.gzip.decompress(compressed, std.u64.MAX)? } catch { e => return .Err("cannot decompress base snapshot ${path}: ${e}") } { v => v }
+    let text: str = match try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => return .Err("base snapshot invalid UTF-8") } { v => v }
+    let parsed: std.json.Value = match try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return .Err("invalid base snapshot JSON") } { v => v }
+    let acc: bool = match jstr_of(parsed, "schema") { .Some(v) => v == "accuracy-base-v1", .None => false }
+    let acc: bool = acc && match jstr_of(parsed, "suite") { .Some(v) => v == suite, .None => false }
+    let acc: bool = acc && match jstr_of(parsed, "protocol") { .Some(v) => v == c.protocol, .None => false }
+    let acc: bool = acc && match jstr_of(parsed, "revision") { .Some(v) => v == c.revision, .None => false }
+    let acc: bool = acc && match jstr_of(parsed, "manifest") { .Some(v) => v == c.manifest, .None => false }
+    if !acc { return .Err("base snapshot contract mismatch: ${path}") }
+    match jget(parsed, "rows") { .Some(rowsv) => rows_from_json(rowsv), .None => .Err("invalid base snapshot rows: ${path}") }
+}
+
+
+pub fn load_corpus(name: str) -> Result<Vec<Case>, str> needs { std.sys.Fs } {
+    let path: str = "dicts/"
+    path.push(name)
+    let text: str = match read_text(path) { .Ok(v) => v, .Err(_) => return .Err("${name}: cannot read corpus") }
+    let result: Vec<Case> = Vec.new()
+    for line in std.text.split(text, "\n") {
+        if line.len() == 0u64 || line.starts_with("#") { continue }
+        let fields: Vec<str> = std.text.split(line, "\t")
+        if (name == "eval.txt" || name == "eval-words.tsv") && fields.len() == 2u64 {
+            let nf: Vec<str> = Vec.new()
+            nf.push("legacy"); nf.push(name.clone()); nf.push(fields[0].clone()); nf.push(fields[1].clone())
+            fields = nf
+        }
+        if (fields.len() != 4u64 && fields.len() != 5u64) || fields[0].len() == 0u64 || fields[1].len() == 0u64
+            || fields[2].len() == 0u64 || fields[3].len() == 0u64 || line.contains("\r") {
+            return .Err("${name}: malformed input at effective row ${result.len() + 1u64}")
+        }
+        let context: str = if fields.len() == 5u64 { fields[4].clone() } else { "" }
+        let row_index: u64 = result.len()
+        let ref: str = case_ref(name, row_index, CaseRefInput { category: fields[0].clone(), source: fields[1].clone(), keys: fields[2].clone(), gold: fields[3].clone(), context: context.clone() })
+        result.push(Case { corpus: name.clone(), row: row_index, category: fields[0].clone(), source: fields[1].clone(),
+            keys: fields[2].clone(), gold: fields[3].clone(), context: context.clone(), ref: ref,
+            gold_norm: normalize_gold(fields[3].clone()), ctx_tail: tail_chars(context, 64u64) })
+    }
+    if result.len() == 0u64 { return .Err("${name}: empty corpus") }
+    .Ok(result)
+}
+
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let args: Vec<str> = std.os.args()
+    let suite: str = ""
+    let bin: str = ""
+    let base_bin: str = ""
+    let data: str = "data"
+    let report_path: str = ""
+    let partial_out: str = ""
+    let mode: str = ""
+    let product_flag: bool = false
+    let product_path_suite: bool = false
+    let shard_text: str = ""
+    let shard_at: u64 = 0u64
+    let shard_total: u64 = 1u64
+    let shard_given: bool = false
+    let merge_paths: Vec<str> = Vec.new()
+    let corpus_opt: str = ""
+    let corpus_given: bool = false
+    let baseline_opt: str = ""
+    let baseline_given: bool = false
+    let save_opt: str = ""
+    let save_given: bool = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" { print_out(help_text()); return 0u8 }
+        if a == "--bin" && i + 1u64 < args.len() { bin = args[i + 1u64].clone(); i += 2u64; continue }
+        if a == "--base-bin" && i + 1u64 < args.len() { base_bin = args[i + 1u64].clone(); i += 2u64; continue }
+        if a == "--data" && i + 1u64 < args.len() { data = args[i + 1u64].clone(); i += 2u64; continue }
+        if a == "--report" && i + 1u64 < args.len() { report_path = args[i + 1u64].clone(); i += 2u64; continue }
+        if a == "--partial-out" && i + 1u64 < args.len() { partial_out = args[i + 1u64].clone(); i += 2u64; continue }
+        if a == "--mode" && i + 1u64 < args.len() { mode = args[i + 1u64].clone(); i += 2u64; continue }
+        if a == "--product-path" { product_flag = true; i += 1u64; continue }
+        if a == "--shard" && i + 1u64 < args.len() { shard_text = args[i + 1u64].clone(); shard_given = true; i += 2u64; continue }
+        if a == "--corpus" && i + 1u64 < args.len() { corpus_opt = args[i + 1u64].clone(); corpus_given = true; i += 2u64; continue }
+        if a == "--baseline" && i + 1u64 < args.len() { baseline_opt = args[i + 1u64].clone(); baseline_given = true; i += 2u64; continue }
+        if a == "--save-baseline" && i + 1u64 < args.len() { save_opt = args[i + 1u64].clone(); save_given = true; i += 2u64; continue }
+        if a == "--merge" {
+            i += 1u64
+            let before: u64 = merge_paths.len()
+            while i < args.len() && !args[i].starts_with("-") {
+                merge_paths.push(args[i].clone()); i += 1u64
+            }
+            if merge_paths.len() == before { print_err("error: --merge needs paths"); return 2u8 }
+            continue
+        }
+        if a.starts_with("-") { let msg: str = "error: unrecognized argument "; msg.push(a); print_err(msg); return 2u8 }
+        if suite.len() == 0u64 { suite = a } else { let msg: str = "error: unexpected argument "; msg.push(a); print_err(msg); return 2u8 }
+        i += 1u64
+    }
+    if shard_given {
+        match parse_shard(shard_text) {
+            .Ok(v) => { shard_at = v.0; shard_total = v.1 },
+            .Err(e) => { print_err(e); return 2u8 },
+        }
+    }
+    let product: bool = product_flag || mode == PRODUCT_MODE
+    if suite == PRODUCT_MODE { product = true; product_path_suite = true }
+    if mode.len() > 0u64 && mode != "legacy" && mode != PRODUCT_MODE {
+        print_err("error: --mode must be legacy or product-path")
+        return 2u8
+    }
+    if mode == "legacy" && (product_flag || product_path_suite) {
+        print_err("error: --mode legacy cannot be combined with --product-path")
+        return 2u8
+    }
+    if suite == "overlap" {
+        match overlap_json() {
+            .Ok(text) => { print_line(text); return 0u8 },
+            .Err(e) => { print_err(e); return 1u8 },
+        }
+    }
+    if product {
+        if suite == "overlap" { print_err("error: overlap is not a product-path suite"); return 2u8 }
+        if merge_paths.len() > 0u64 || partial_out.len() > 0u64 || shard_at != 0u64 || shard_total != 1u64 || base_bin.len() > 0u64 {
+            print_err("error: --merge/--shard/--partial-out/--base-bin are not supported with --product-path")
+            return 2u8
+        }
+        if bin.len() == 0u64 { print_err("error: --bin is required"); return 2u8 }
+        let ps: str = if suite.len() == 0u64 || product_path_suite { "nightly" } else { suite }
+        return run_product_mode(ProductArgs { suite: ps, bin: bin, data: data, report_path: report_path, corpus_opt: corpus_opt, corpus_given: corpus_given, baseline_opt: baseline_opt, baseline_given: baseline_given, save_opt: save_opt, save_given: save_given })
+    }
+    if baseline_given || save_given { print_err("error: --baseline/--save-baseline require --product-path"); return 2u8 }
+    if merge_paths.len() > 0u64 {
+        if suite.len() == 0u64 { print_err("error: suite is required with --merge"); return 2u8 }
+        return run_merge(suite, merge_paths, report_path)
+    }
+    if suite.len() == 0u64 {
+        print_err("error: suite is required (nightly or release), or use --product-path")
+        return 2u8
+    }
+    if bin.len() == 0u64 { print_err("error: --bin is required"); return 2u8 }
+    if (shard_at != 0u64 || shard_total != 1u64) && partial_out.len() == 0u64 {
+        print_err("error: --partial-out is required with --shard")
+        return 2u8
+    }
+    run_legacy_eval(LegacyArgs { suite: suite, bin: bin, base_bin: base_bin, data: data, report_path: report_path, shard_at: shard_at, shard_total: shard_total, partial_out: partial_out })
+}
+
+
+priv fn make_arm_row(values: Vec<i64>) -> ArmRow {
+    ArmRow { rank: values[0], rank_8m: values[1], rank_settled: values[2], strict_rank: values[3],
+        strict_rank_8m: values[4], strict_rank_settled: values[5], picks: values[6], pages: values[7], error_pos: values[8] }
+}
+
+
+pub fn make_contract(suite: str, assets_map: Map<str, str>, manifest: str) -> Contract {
+    let p: str = PROTOCOL.clone()
+    let rev: str = BASE_REV.clone()
+    let _s: str = suite.clone()
+    Contract { protocol: p, manifest: manifest.clone(), assets: assets_map.clone(), revision: rev }
+}
+
+
+priv fn make_dir(path: str) -> bool needs { std.sys.Fs } {
+    match try { std.sys.Fs.make_dir_all(path)?; true } catch { std.sys.IoError { .. } => false } { v => v }
+}
+
+
+pub fn manifest_of(suite: str) -> str {
+    if suite == "nightly" { "a94ef65b63c6e11f6d22e76582f1b2654652c23c8592f8d2ecd0e14271a4dcc7" }
+    else { "ed9dfaeb46ae98a5c0664c85e8edcf63bc7408d8e10f1b1af73fd2f8b3b9b4c3" }
+}
+
+
+pub fn map_json_sorted(m: Map<str, str>) -> str {
+    let keys: Vec<str> = m.keys()
+    keys.sort()
+    let out: str = "{"
+    for i in 0u64..keys.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(json_str(keys[i].clone())); out.push(":")
+        let v: str = match m.lookup_str(keys[i].clone()) { .Some(x) => x, .None => "" }
+        out.push(json_str(v))
+    }
+    out.push("}")
+    out
+}
+
+
+fn map_to_value(m: Map<str, str>) -> std.json.Value {
+    let keys: Vec<str> = m.keys(); keys.sort()
+    let o = std.json.object()
+    for k in keys {
+        let v: str = match m.lookup_str(k.clone()) { .Some(x) => x, .None => "" }
+        o.push(k, std.json.Value.Str { value: v })
+    }
+    std.json.ObjectBuilder.finish(move o)
+}
+
+
+pub fn mcnemar_exact(rescue: u64, breakage: u64) -> f64 {
+    let discordant: u64 = rescue + breakage
+    if discordant == 0u64 { return 1.0 }
+    let m: u64 = rescue
+    if breakage < m { m = breakage }
+    let n: f64 = discordant.to_f64()
+    let ln2: f64 = std.f64.ln(2.0)
+    let max_log: f64 = -n * ln2
+    let scaled: f64 = 1.0
+    let log_term: f64 = max_log
+    let k: u64 = 1u64
+    while k <= m {
+        log_term += std.f64.ln((discordant - k + 1u64).to_f64()) - std.f64.ln(k.to_f64())
+        if log_term > max_log { scaled = scaled * std.f64.exp(max_log - log_term) + 1.0; max_log = log_term }
+        else { scaled += std.f64.exp(log_term - max_log) }
+        k += 1u64
+    }
+    let p: f64 = 2.0 * scaled * std.f64.exp(max_log)
+    if p > 1.0 { 1.0 } else { p }
+}
+
+
+priv fn merge_body(suite: str, paths: Vec<str>) -> Result<(Vec<str>, Vec<str>), str> needs { std.sys.Fs } {
+    if paths.len() == 0u64 { return .Err("no partial files") }
+    let parts: Vec<Partial> = Vec.new()
+    for p in paths {
+        let pr: Partial = match parse_partial(p) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        parts.push(pr)
+    }
+    let head_bin: str = parts[0].head_binary.clone()
+    let base_bin: str = parts[0].base_binary.clone()
+    let contract_s: str = contract_json(parts[0].contract.clone())
+    let total: u64 = parts[0].total
+    let seen: Set<u64> = Set.new()
+    let base_all: Map<str, ArmRow> = Map.new()
+    let head_all: Map<str, ArmRow> = Map.new()
+    for pi in 0u64..parts.len() {
+        let part: Partial = parts[pi].clone()
+        if part.suite != suite { return .Err("partial suite differs") }
+        if contract_json(part.contract) != contract_s { return .Err("partial contract differs") }
+        if part.total != total { return .Err("partial shard count differs") }
+        if seen.contains(part.at) { return .Err("duplicate shard") }
+        seen.insert(part.at)
+        if part.head_binary != head_bin { return .Err("mixed head_binary identities") }
+        if part.base_binary != base_bin { return .Err("mixed base_binary identities") }
+        let hkeys: Vec<str> = part.head.keys()
+        for r in hkeys {
+            if head_all.contains_str(r.clone()) { return .Err("duplicate case: ${r}") }
+            let row: ArmRow = match part.head.lookup_str(r.clone()) { .Some(v) => v, .None => empty_row() }
+            head_all.insert(r.clone(), row)
+        }
+        let bkeys: Vec<str> = part.base.keys()
+        for r in bkeys {
+            if base_all.contains_str(r.clone()) { return .Err("duplicate case: ${r}") }
+            let row: ArmRow = match part.base.lookup_str(r.clone()) { .Some(v) => v, .None => empty_row() }
+            base_all.insert(r.clone(), row)
+        }
+    }
+    if seen.len() != total { return .Err("shards do not cover 0..n-1") }
+    let ch: ChooseData = match choose(suite) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if sha_hex(std.bytes.of_str(payload(ch.cases))) != manifest_of(suite) { return .Err("case manifest mismatch") }
+    let expected: Map<str, bool> = Map.new()
+    for cs in ch.cases.clone() { expected.insert(cs.case.ref.clone(), cs.settle) }
+    match validate_rows(base_all, expected) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+    match validate_rows(head_all, expected) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+    let lines: Vec<str> = report_head(suite, ch.cases, parts[0].contract.clone(), ch)
+    let sl: str = "- Shards: "; sl.push_u64(total); sl.push("; merged "); sl.push_u64(base_all.len()); sl.push(" base / "); sl.push_u64(head_all.len()); sl.push(" head rows; head binary `"); sl.push(head_bin); sl.push("`; base binary `"); sl.push(base_bin); sl.push("`.")
+    lines.push(sl); lines.push("")
+    let cmp: (Vec<str>, Vec<str>) = compare(suite, ch.cases, base_all, head_all)
+    for l in cmp.0 { lines.push(l.clone()) }
+    .Ok((lines, cmp.1))
+}
+
+
+pub fn normalize_gold(s: str) -> str {
+    let out: str = std.text.replace(s, "其它", "其他")
+    out = std.text.replace(out, "她", "他")
+    out = std.text.replace(out, "它", "他")
+    out = std.text.replace(out, "地", "的")
+    out = std.text.replace(out, "得", "的")
+    out
+}
+
+
+pub fn overlap_json() -> Result<str, str> needs { std.sys.Fs } {
+    let ov: OverlapData = match build_overlap() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let refs: Set<str> = Set.new()
+    let keys: Vec<str> = ov.flat.keys()
+    for k in keys {
+        let sep: u64 = match find_opt(k, "\x1f") { .Some(v) => v, .None => 0u64 }
+        refs.insert(k[0u64..sep].clone())
+    }
+    let sorted_refs: Vec<str> = refs.items(); sorted_refs.sort()
+    let root = std.json.object()
+    let kinds: [str; 3] = ["same_gold_context", "same_key_gold_context", "same_key_gold_only"]
+    for ri in 0u64..sorted_refs.len() {
+        let r: str = sorted_refs[ri].clone()
+        let obj = std.json.object()
+        for ki in 0u64..3u64 {
+            let fk: str = "${r}\x1f${kinds[ki]}"
+            match ov.flat.lookup_str(fk) {
+                .Some(names) => {
+                    let arr: Vec<std.json.Value> = Vec.new()
+                    for ni in 0u64..names.len() { arr.push(std.json.Value.Str { value: names[ni].clone() }) }
+                    obj.push(kinds[ki].clone(), json_list(arr))
+                },
+                .None => {},
+            }
+        }
+        root.push(r, std.json.ObjectBuilder.finish(move obj))
+    }
+    .Ok(std.json.encode(std.json.ObjectBuilder.finish(move root)))
+}
+
+
+pub fn pair_scope(cases: Vec<Case>, base: Map<str, ArmRow>, head: Map<str, ArmRow>, metric: str, k: i64, alpha: f64) -> PairStat {
+    let old: u64 = 0u64; let new: u64 = 0u64; let up: u64 = 0u64; let down: u64 = 0u64
+    for c in cases {
+        let arow: ArmRow = match base.lookup_str(c.ref) { .Some(v) => v, .None => empty_row() }
+        let brow: ArmRow = match head.lookup_str(c.ref) { .Some(v) => v, .None => empty_row() }
+        let a: i64 = row_metric(arow, metric); let b: i64 = row_metric(brow, metric)
+        let was: bool = if metric == "picks" { a >= 0i64 } else { a >= 0i64 && a < k }
+        let now: bool = if metric == "picks" { b >= 0i64 } else { b >= 0i64 && b < k }
+        if was { old += 1u64 }; if now { new += 1u64 }; if now && !was { up += 1u64 }; if was && !now { down += 1u64 }
+    }
+    let n: u64 = cases.len()
+    let ci: (f64, f64) = paired_interval(n, up, down, alpha)
+    let delta: f64 = if n == 0u64 { 0.0 } else { (up.to_i64() - down.to_i64()).to_f64() / n.to_f64() }
+    PairStat { old: old, new: new, up: up, down: down, delta: delta, p: mcnemar_exact(up, down), lo: ci.0, hi: ci.1 }
+}
+
+
+pub fn paired_interval(n: u64, up: u64, down: u64, alpha: f64) -> (f64, f64) {
+    let tail: f64 = alpha / 4.0
+    let up_lo: f64 = 1.0 - binomial_upper(n, n - up, tail)
+    let up_hi: f64 = binomial_upper(n, up, tail)
+    let down_lo: f64 = 1.0 - binomial_upper(n, n - down, tail)
+    let down_hi: f64 = binomial_upper(n, down, tail)
+    let lo: f64 = up_lo - down_hi
+    let hi: f64 = up_hi - down_lo
+    (if lo < -1.0 { -1.0 } else { lo }, if hi > 1.0 { 1.0 } else { hi })
+}
+
+
+priv fn parse_f64_field(text: str) -> Option<f64> {
+    if text.len() == 0u64 { return .None }
+    match try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => return .None } { v => .Some(v) }
+}
+
+
+priv fn parse_i64_field(text: str) -> i64 {
+    if text.len() == 0u64 { return -1i64 }
+    match try { std.text.parse_i64(text)? } catch { std.Malformed { .. } => -1i64, std.Overflow { .. } => -1i64 } { v => v }
+}
+
+
+priv fn parse_json_file(path: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let text: str = match read_text(path) { .Ok(v) => v, .Err(_) => return .Err("cannot read ${path}") }
+    match try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return .Err("invalid JSON: ${path}") } { v => .Ok(v) }
+}
+
+
+priv fn parse_partial(path: str) -> Result<Partial, str> needs { std.sys.Fs } {
+    let v: std.json.Value = match parse_json_file(path) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let suite: str = match jstr_of(v, "suite") { .Some(x) => x, .None => return .Err("partial missing suite") }
+    let c: Contract = match jget(v, "contract") {
+        .Some(cv) => match contract_from_value(cv) { .Ok(x) => x, .Err(e) => return .Err(e) },
+        .None => return .Err("partial missing contract"),
+    }
+    let sh: Vec<std.json.Value> = jarray(v, "shard")
+    if sh.len() != 2u64 { return .Err("partial shard must be [i,n]") }
+    let at: u64 = match sh[0].as_u64() { .Some(x) => x, .None => return .Err("partial shard i invalid") }
+    let total: u64 = match sh[1].as_u64() { .Some(x) => x, .None => return .Err("partial shard n invalid") }
+    let head_binary: str = match jstr_of(v, "head_binary") { .Some(x) => x, .None => return .Err("partial is missing head_binary") }
+    let base_binary: str = match jstr_of(v, "base_binary") { .Some(x) => x, .None => return .Err("partial is missing base_binary") }
+    if head_binary.len() == 0u64 || base_binary.len() == 0u64 { return .Err("partial binary identity is empty") }
+    let head: Map<str, ArmRow> = match jget(v, "head") { .Some(hv) => match rows_from_json(hv) { .Ok(x) => x, .Err(e) => return .Err(e) }, .None => return .Err("partial missing head rows") }
+    let base: Map<str, ArmRow> = match jget(v, "base") { .Some(bv) => match rows_from_json(bv) { .Ok(x) => x, .Err(e) => return .Err(e) }, .None => return .Err("partial missing base rows") }
+    .Ok(Partial { suite: suite, contract: c, at: at, total: total, head_binary: head_binary, base_binary: base_binary, head: head, base: base })
+}
+
+
+priv fn parse_sha_tokens(text: str, mut pins: Map<str, str>) {
+    for raw_line in std.text.split(text, "\n") {
+        let line: str = raw_line.trim().clone()
+        let fields: Vec<str> = std.text.split_whitespace(line)
+        if fields.len() < 3u64 { continue }
+        if fields[0] == "fetch" && fields.len() >= 3u64 && fields[1].len() == 64u64 {
+            pins.insert(fields[2].clone(), fields[1].clone())
+        } else if fields[0] == "fetch_from" && fields.len() >= 4u64 && fields[2].len() == 64u64 {
+            pins.insert(fields[3].clone(), fields[2].clone())
+        }
+    }
+}
+
+
+pub fn parse_shard(text: str) -> Result<(u64, u64), str> {
+    let parts: Vec<str> = std.text.split(text, "/")
+    if parts.len() != 2u64 { return .Err("--shard must be I/N") }
+    let at: i64 = match try { std.text.parse_i64(parts[0].clone())? } catch { std.Malformed { .. } => return .Err("--shard must be I/N"), std.Overflow { .. } => return .Err("--shard must be I/N") } { v => v }
+    let total: i64 = match try { std.text.parse_i64(parts[1].clone())? } catch { std.Malformed { .. } => return .Err("--shard must be I/N"), std.Overflow { .. } => return .Err("--shard must be I/N") } { v => v }
+    if total < 1i64 || at < 0i64 || at >= total { return .Err("--shard must be I/N with 0 <= I < N") }
+    .Ok((at.to_u64(), total.to_u64()))
+}
+
+
+priv fn partial_value(suite: str, c: Contract, at: u64, total: u64, head: ArmData, base: ArmData) -> std.json.Value {
+    let o = std.json.object()
+    o.push("suite", std.json.Value.Str { value: suite.clone() })
+    o.push("contract", contract_to_value(c))
+    let sh: Vec<std.json.Value> = Vec.new()
+    sh.push(std.json.Value.from_u64(at)); sh.push(std.json.Value.from_u64(total))
+    o.push("shard", json_list(sh))
+    o.push("head_binary", std.json.Value.Str { value: head.binary.clone() })
+    o.push("base_binary", std.json.Value.Str { value: base.binary.clone() })
+    o.push("head", rows_to_json(head.rows))
+    o.push("base", rows_to_json(base.rows))
+    std.json.ObjectBuilder.finish(move o)
+}
+
+
+pub fn payload(cases: Vec<CaseSel>) -> str {
+    let out: str = ""
+    for cs in cases {
+        let c: Case = cs.case
+        out.push(c.category); out.push("\t"); out.push(c.ref); out.push("\t"); out.push(c.keys)
+        out.push("\t"); out.push(c.gold); out.push("\t"); out.push(c.context); out.push("\t")
+        if cs.settle { out.push("1") } else { out.push("0") }
+        out.push("\n")
+    }
+    out
+}
+
+
+priv fn print_err(text: str) needs { std.sys.Stdio } {
+    let s: str = text.clone(); s.push("\n")
+    let _ok: bool = match try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(s).view_of())?; true } catch { std.sys.IoError { .. } => false } { v => v }
+}
+
+
+priv fn print_line(text: str) needs { std.sys.Stdio } {
+    let s: str = text.clone(); s.push("\n"); print_out(s)
+}
+
+
+priv fn print_out(text: str) needs { std.sys.Stdio } {
+    let _ok: bool = match try { std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())?; true } catch { std.sys.IoError { .. } => false } { v => v }
+}
+
+
+pub fn provenance(suite: str) -> Result<Map<str, str>, str> needs { std.sys.Fs } {
+    let uniq: Set<str> = Set.new()
+    if suite == "release" {
+        for n in ["eval-v2-test.tsv", "eval-v3-test.tsv", "eval-v2-dev.tsv", "eval-v3-dev.tsv", "eval-dev-v4.tsv", "eval-shared-v1.tsv", "eval-extra-v1.tsv", "eval.txt", "eval-words.tsv"] { uniq.insert(n.clone()) }
+    } else {
+        uniq.insert("eval-v2-dev.tsv"); uniq.insert("eval-v3-dev.tsv"); uniq.insert("eval-shared-v1.tsv")
+    }
+    let sorted: Vec<str> = uniq.items()
+    sorted.sort()
+    let out: Map<str, str> = Map.new()
+    for name in sorted {
+        let path: str = "dicts/"; path.push(name)
+        let d: str = match digest(path) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        out.insert(name.clone(), d)
+    }
+    .Ok(out)
+}
+
+
+priv fn read_result_lite(path: str) -> Result<(Map<str, str>, str, Vec<Map<str, str>>), str> needs { std.sys.Fs } {
+    let text: str = match read_text(path) { .Ok(v) => v, .Err(_) => return .Err("cannot read result TSV: ${path}") }
+    let meta: Map<str, str> = Map.new()
+    let header: Vec<str> = Vec.new()
+    let header_seen: bool = false
+    let rows: Vec<Map<str, str>> = Vec.new()
+    for line in std.text.split(text, "\n") {
+        if line.len() == 0u64 { continue }
+        if line.starts_with("#") {
+            let body: str = line[1u64..].trim().clone()
+            match try { std.text.find(body, "=")? } catch { std.NotFound { .. } => continue } {
+                at => { meta.insert(body[0u64..at].trim().clone(), body[at + 1u64..].trim().clone()) },
+            }
+            continue
+        }
+        let fields: Vec<str> = std.text.split(line, "\t")
+        if !header_seen { for f in fields { header.push(f.clone()) }; header_seen = true; continue }
+        if fields.len() != header.len() { return .Err("result row width mismatch") }
+        let row: Map<str, str> = Map.new()
+        for i in 0u64..header.len() { row.insert(header[i].clone(), fields[i].clone()) }
+        rows.push(row)
+    }
+    let kind: str = match meta.lookup_str("kind") { .Some(v) => v, .None => "" }
+    .Ok((meta, kind, rows))
+}
+
+
+priv fn read_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    match try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .Err("${path}: cannot read file"),
+        std.Malformed { .. } => return .Err("${path}: invalid UTF-8"),
+    } { v => .Ok(v) }
+}
+
+
+pub fn report_footer(failures: Vec<str>, label: str) -> Vec<str> {
+    let lines: Vec<str> = Vec.new()
+    lines.push("")
+    lines.push("* denotes a co-primary gate metric. No significance gates on diagnostic cells.")
+    lines.push("Full gate: normalized settled P@1 overall and clean, with simultaneous 97.5% paired intervals per endpoint and a -2 pp margin. Crossing the margin is inconclusive (warning in nightly, stop in release).")
+    lines.push("Selection-cost guardrail: corpus-level KySS all may not fall more than 2 pp below base (bootstrap 95% upper bound must stay above -2 pp).")
+    lines.push("Intervals: paired difference from Bonferroni-combined exact binomial bounds; intervals and exact McNemar p-values use an independent proxy-unit model, not independent users/sessions.")
+    lines.push("Power illustration (two-sided alpha=.05, 80%, no multiplicity adjustment): at 10% discordance, 300 independent pairs detect ~5.1 pp and 2,000 ~2.0 pp; at 20%, ~7.2 pp and ~2.8 pp. This is not power for non-inferiority.")
+    let wt: str = "Wall time ("; wt.push(label); wt.push("): 0.00s.")
+    lines.push(wt); lines.push("")
+    for f in failures.clone() { let m: str = "FAIL: "; m.push(f); lines.push(m) }
+    if failures.len() > 0u64 { lines.push("Result: FAIL") } else { lines.push("Result: PASS") }
+    lines
+}
+
+
+pub fn report_head(suite: str, cases: Vec<CaseSel>, c: Contract, overlap: ChooseData) -> Vec<str> needs { std.sys.Fs } {
+    let lines: Vec<str> = Vec.new()
+    let title: str = "# Accuracy: "; title.push(suite); title.push(" ("); title.push(PROTOCOL.clone()); title.push(")")
+    lines.push(title); lines.push("")
+    let l1: str = "- Manifest SHA-256: `"; l1.push(c.manifest); l1.push("`"); lines.push(l1)
+    let l2: str = "- Pinned comparison revision: `"; l2.push(BASE_REV.clone()); l2.push("`"); lines.push(l2)
+    let settled: u64 = 0u64
+    let flagged_sel: u64 = 0u64
+    for cs in cases {
+        if cs.settle { settled += 1u64 }
+        let f: u8 = match overlap.flags.lookup_str(cs.case.ref.clone()) { .Some(v) => v, .None => 0u8 }
+        if (f & 4u8) != 0u8 { flagged_sel += 1u64 }
+    }
+    let l3: str = "- Cases: "; l3.push_u64(cases.len()); l3.push(" unique normalized target/context proxies; 8M enabled "); l3.push_u64(cases.len()); l3.push(", 25M enabled "); l3.push_u64(settled); l3.push(".")
+    lines.push(l3)
+    if suite == "release" {
+        let pool: u64 = 0u64
+        for name in ["eval-v2-test.tsv", "eval-v3-test.tsv"] {
+            match load_corpus(name) { .Ok(rows) => { pool += rows.len() }, .Err(_) => {} }
+        }
+        let lr: str = "- Public test pool: "; lr.push_u64(pool); lr.push("; known exact overlaps excluded: "); lr.push_u64(overlap.known_overlap)
+        lr.push("; key/gold-only flags: "); lr.push_u64(overlap.flagged_overlap); lr.push(" pool, "); lr.push_u64(flagged_sel); lr.push(" selected; private acceptance not run.")
+        lines.push(lr)
+    } else {
+        lines.push("- Dev/public regression data only; not an independent holdout.")
+    }
+    let la: str = "- Assets: `"; la.push(map_json_sorted(c.assets)); la.push("`"); lines.push(la); lines.push("")
+    let prov: Map<str, str> = match provenance(suite) { .Ok(v) => v, .Err(_) => Map.new() }
+    let lp: str = "- Input files: `"; lp.push(map_json_sorted(prov)); lp.push("`"); lines.push(lp); lines.push("")
+    lines
+}
+
+
+priv fn round2(x: f64) -> f64 { std.f64.round(x * 100.0) / 100.0 }
+
+
+priv fn row_from_json(v: std.json.Value) -> Result<ArmRow, str> {
+    let names: [str; 9] = ["rank", "rank_8m", "rank_settled", "strict_rank", "strict_rank_8m", "strict_rank_settled", "picks", "pages", "error_pos"]
+    let vals: Vec<i64> = Vec.new()
+    for name in names {
+        let val: i64 = match jint_of(v, name) { .Some(i) => i, .None => return .Err("missing row field ${name}") }
+        vals.push(val)
+    }
+    .Ok(make_arm_row(vals))
+}
+
+
+priv fn row_metric(row: ArmRow, metric: str) -> i64 {
+    if metric == "rank" { row.rank } else if metric == "rank_8m" { row.rank_8m }
+    else if metric == "rank_settled" { row.rank_settled } else if metric == "strict_rank" { row.strict_rank }
+    else if metric == "strict_rank_8m" { row.strict_rank_8m } else if metric == "strict_rank_settled" { row.strict_rank_settled }
+    else if metric == "picks" { row.picks } else { -1i64 }
+}
+
+
+fn row_to_json(r: ArmRow) -> std.json.Value {
+    let o = std.json.object()
+    o.push("rank", std.json.Value.from_i64(r.rank)); o.push("rank_8m", std.json.Value.from_i64(r.rank_8m))
+    o.push("rank_settled", std.json.Value.from_i64(r.rank_settled)); o.push("strict_rank", std.json.Value.from_i64(r.strict_rank))
+    o.push("strict_rank_8m", std.json.Value.from_i64(r.strict_rank_8m)); o.push("strict_rank_settled", std.json.Value.from_i64(r.strict_rank_settled))
+    o.push("picks", std.json.Value.from_i64(r.picks)); o.push("pages", std.json.Value.from_i64(r.pages)); o.push("error_pos", std.json.Value.from_i64(r.error_pos))
+    std.json.ObjectBuilder.finish(move o)
+}
+
+
+fn rows_from_json(v: std.json.Value) -> Result<Map<str, ArmRow>, str> {
+    let rows: Map<str, ArmRow> = Map.new()
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                let k: str = keys.get(i).clone()
+                let rv: std.json.Value = values.get(i).clone()
+                let row: ArmRow = match row_from_json(rv) { .Ok(x) => x, .Err(e) => return .Err(e) }
+                rows.insert(k, row)
+            }
+        },
+        _ => return .Err("rows must be an object"),
+    }
+    .Ok(rows)
+}
+
+
+fn rows_to_json(rows: Map<str, ArmRow>) -> std.json.Value {
+    let keys: Vec<str> = rows.keys(); keys.sort()
+    let o = std.json.object()
+    for k in keys {
+        let r: ArmRow = match rows.lookup_str(k.clone()) { .Some(v) => v, .None => empty_row() }
+        o.push(k, row_to_json(r))
+    }
+    std.json.ObjectBuilder.finish(move o)
+}
+
+
+pub fn run_arm(binary: str, data_root: str, inputs: str, cases: Vec<CaseSel>, suite: str, c: Contract, shard_at: u64, shard_total: u64) -> Result<ArmData, str> needs { std.sys.Fs, std.sys.Process } {
+    let expected: Map<str, bool> = Map.new()
+    for cs in cases.clone() { expected.insert(cs.case.ref.clone(), cs.settle) }
+    let binary_sha: str = match digest(binary) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let cache_path: str = cache_file(suite, c, binary_sha, shard_at, shard_total)
+    if exists(cache_path) {
+        let cached_text: str = match read_text(cache_path) { .Ok(v) => v, .Err(_) => "" }
+        if cached_text.len() > 0u64 {
+            let parsed: std.json.Value = match try { std.json.Value.parse(cached_text)? } catch { std.json.Bad { .. } => .Null } { v => v }
+            let same_bin: bool = match jstr_of(parsed, "binary") { .Some(v) => v == binary_sha, .None => false }
+            let same_contract: bool = match jstr_of(parsed, "contract") { .Some(v) => v == contract_json(c), .None => false }
+            if same_bin && same_contract {
+                let rows_result: Result<Map<str, ArmRow>, str> = match jget(parsed, "rows") { .Some(rv) => rows_from_json(rv), .None => .Err("cached rows missing") }
+                match rows_result { .Ok(rows) => { match validate_rows(rows, expected) { .Ok(()) => {
+                    let secs: f64 = match jfloat_of(parsed, "seconds") { .Some(v) => v, .None => 0.0 }
+                    return .Ok(ArmData { binary: binary_sha, seconds: secs, rows: rows, cached: true }) }, .Err(_) => {} } }, .Err(_) => {} }
+            }
+        }
+    }
+    let work: str = "/tmp/lueying-accuracy-"; work.push_u64(std.sys.Process.pid().to_u64())
+    if exists(work) { let _rm: bool = match try { std.sys.Fs.remove_tree(work)?; true } catch { std.sys.IoError { .. } => false } { v => v } }
+    if !make_dir(work) { return .Err("cannot create temp workdir") }
+    let corpus_path: str = std.path.join(work, "accuracy.tsv")
+    if !write_text_ok(corpus_path, inputs) { return .Err("cannot write accuracy.tsv") }
+    let cmd: std.sys.Command = std.sys.command(binary)
+    std.sys.arg(mut cmd, "--dict"); std.sys.arg(mut cmd, std.path.join(data_root, "main.pyd4"))
+    std.sys.arg(mut cmd, "--gram"); std.sys.arg(mut cmd, std.path.join(data_root, "collocation.bin"))
+    std.sys.arg(mut cmd, "--rerank-dir"); std.sys.arg(mut cmd, std.path.join(data_root, "rerank"))
+    std.sys.arg(mut cmd, "--only-shared"); std.sys.arg(mut cmd, "--accuracy")
+    std.sys.arg(mut cmd, "--corpus"); std.sys.arg(mut cmd, "accuracy.tsv")
+    std.sys.in_dir(mut cmd, work)
+    let run: std.sys.Output = match try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return .Err("cannot run benchmark binary") } { v => v }
+    let code: i64 = match run.status { std.sys.Exit.Code { code } => code.to_i64(), std.sys.Exit.Signal { number } => -number.to_i64(), std.sys.Exit.Unknown => -1i64 }
+    if code != 0i64 { let msg: str = "benchmark binary failed: "; msg.push(run.stderr); let _rm: bool = match try { std.sys.Fs.remove_tree(work)?; true } catch { std.sys.IoError { .. } => false } { v => v }; return .Err(msg) }
+    let out_dir: str = std.path.join(work, "target/bench")
+    let entries: Vec<std.sys.DirEntry> = match try { std.sys.Fs.list(out_dir)? } catch { std.sys.IoError { .. } => return .Err("benchmark did not create target/bench") } { v => v }
+    if entries.len() != 1u64 || entries[0].name != "accuracy.0.tsv" { return .Err("unexpected output set; expected exactly accuracy.0.tsv") }
+    let tsv_path: str = std.path.join(out_dir, "accuracy.0.tsv")
+    let parsed: (Map<str, str>, str, Vec<Map<str, str>>) = match read_result_lite(tsv_path) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let meta: Map<str, str> = parsed.0; let kind: str = parsed.1; let raw_rows: Vec<Map<str, str>> = parsed.2
+    let schema: str = match meta.lookup_str("schema") { .Some(v) => v, .None => "" }
+    let corpus_meta: str = match meta.lookup_str("corpus") { .Some(v) => v, .None => "" }
+    if schema != "lueying-bench-v2" || corpus_meta != "accuracy" || kind != "items" { return .Err("unexpected result schema, corpus or kind") }
+    let results: Map<str, ArmRow> = Map.new()
+    let expected_case: Map<str, CaseSel> = Map.new()
+    for cs in cases { expected_case.insert(cs.case.ref.clone(), cs.clone()) }
+    for rr in raw_rows {
+        let ref: str = field(rr, "case_ref")
+        if results.contains_str(ref.clone()) || !expected_case.contains_str(ref.clone()) { return .Err("duplicate or unexpected case: ${ref}") }
+        let cs: CaseSel = match expected_case.lookup_str(ref.clone()) { .Some(v) => v, .None => return .Err("missing case") }
+        if field(rr, "category") != cs.case.category || field(rr, "input") != cs.case.keys || field(rr, "expected") != cs.case.gold { return .Err("case identity fields differ: ${ref}") }
+        let names: [str; 9] = ["rank", "rank_8m", "rank_settled", "strict_rank", "strict_rank_8m", "strict_rank_settled", "picks", "pages", "error_pos"]
+        let vals: Vec<i64> = Vec.new()
+        for f in names { vals.push(parse_i64_field(field(rr, f))) }
+        let ms_fields: [str; 3] = ["ms", "ms_8m", "ms_25m"]
+        for fi in 0u64..3u64 {
+            let raw_ms: str = field(rr, ms_fields[fi])
+            let ms: f64 = match parse_f64_field(raw_ms) { .Some(v) => v, .None => return .Err("invalid ${ms_fields[fi]}: ${ref}") }
+            if !ms.is_finite() || ms < 0.0 || (fi == 2u64 && !cs.settle && ms != 0.0) { return .Err("invalid ${ms_fields[fi]}: ${ref}") }
+        }
+        results.insert(ref, make_arm_row(vals))
+    }
+    match validate_rows(results, expected) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+    let _md: bool = make_dir("target/accuracy-cache")
+    let cache_obj = std.json.object()
+    cache_obj.push("binary", json_wrap(binary_sha))
+    cache_obj.push("contract", json_wrap(contract_json(c)))
+    cache_obj.push("seconds", std.json.Value.from_f64(0.0))
+    cache_obj.push("rows", rows_to_json(results))
+    let cache_text: str = std.json.encode(std.json.ObjectBuilder.finish(move cache_obj))
+    let _wr: bool = write_text_ok(cache_path, cache_text)
+    let _rm: bool = match try { std.sys.Fs.remove_tree(work)?; true } catch { std.sys.IoError { .. } => false } { v => v }
+    .Ok(ArmData { binary: binary_sha, seconds: 0.0, rows: results, cached: false })
+}
+
+
+pub struct LegacyArgs { pub suite: str, pub bin: str, pub base_bin: str, pub data: str, pub report_path: str, pub shard_at: u64, pub shard_total: u64, pub partial_out: str }
+pub fn run_legacy_eval(args: LegacyArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let suite: str = args.suite.clone(); let bin: str = args.bin.clone(); let base_bin: str = args.base_bin.clone()
+    let data: str = args.data.clone(); let report_path: str = args.report_path.clone()
+    let shard_at: u64 = args.shard_at; let shard_total: u64 = args.shard_total; let partial_out: str = args.partial_out.clone()
+    let lines: Vec<str> = Vec.new()
+    let title: str = "# Accuracy: "; title.push(suite); title.push(" ("); title.push(PROTOCOL.clone()); title.push(")")
+    lines.push(title)
+    lines.push("")
+    let failures: Vec<str> = Vec.new()
+    let ch: ChooseData = match choose(suite) {
+        .Ok(v) => v,
+        .Err(e) => return eval_fail(lines, failures, e, report_path),
+    }
+    let full_payload: str = payload(ch.cases)
+    let manifest: str = sha_hex(std.bytes.of_str(full_payload))
+    if manifest != manifest_of(suite) {
+        let m: str = suite.clone(); m.push(" manifest changed: "); m.push(manifest)
+        return eval_fail(lines, failures, m, report_path)
+    }
+    let assets_map: Map<str, str> = match assets(data) {
+        .Ok(v) => v,
+        .Err(e) => return eval_fail(lines, failures, e, report_path),
+    }
+    let contract: Contract = make_contract(suite, assets_map, manifest)
+    let expected: Map<str, bool> = Map.new()
+    for cs in ch.cases.clone() { expected.insert(cs.case.ref.clone(), cs.settle) }
+    let selected: Vec<CaseSel> = Vec.new()
+    for i in 0u64..ch.cases.len() {
+        if i % shard_total == shard_at { selected.push(ch.cases[i].clone()) }
+    }
+    let inputs: str = payload(selected)
+    let head: ArmData = match run_arm(bin, data, inputs, selected, suite, contract, shard_at, shard_total) {
+        .Ok(v) => v,
+        .Err(e) => return eval_fail(lines, failures, e, report_path),
+    }
+    let base: ArmData = if base_bin.len() > 0u64 {
+        match run_arm(base_bin, data, inputs, selected, suite, contract, shard_at, shard_total) {
+            .Ok(v) => v,
+            .Err(e) => return eval_fail(lines, failures, e, report_path),
+        }
+    } else {
+        let frozen: Map<str, ArmRow> = match load_base_snapshot(suite, contract) {
+            .Ok(v) => v,
+            .Err(e) => return eval_fail(lines, failures, e, report_path),
+        }
+        match validate_rows(frozen, expected) {
+            .Ok(()) => {},
+            .Err(e) => return eval_fail(lines, failures, e, report_path),
+        }
+        let subset: Map<str, ArmRow> = Map.new()
+        for cs in selected.clone() {
+            let row: ArmRow = match frozen.lookup_str(cs.case.ref.clone()) { .Some(v) => v, .None => empty_row() }
+            subset.insert(cs.case.ref.clone(), row)
+        }
+        let bname: str = "snapshot:"; bname.push(BASE_REV.clone())
+        ArmData { binary: bname, seconds: 0.0, rows: subset, cached: true }
+    }
+    if partial_out.len() > 0u64 {
+        match write_partial(partial_out, suite, contract, shard_at, shard_total, head, base) {
+            .Ok(()) => {},
+            .Err(e) => return eval_fail(lines, failures, e, report_path),
+        }
+        let l1: str = "# Accuracy shard "; l1.push_u64(shard_at); l1.push("/"); l1.push_u64(shard_total); l1.push(" ("); l1.push(suite); l1.push(")")
+        print_line(l1)
+        let l2: str = "- Cases: "; l2.push_u64(selected.len()); l2.push("; head "); l2.push(std.text.fmt_f64_fixed(head.seconds, 2u64)); l2.push("s; base "); l2.push(std.text.fmt_f64_fixed(base.seconds, 2u64)); l2.push("s")
+        print_line(l2)
+        return 0u8
+    }
+    let report_lines: Vec<str> = report_head(suite, ch.cases, contract, ch)
+    let head_time: str = ""
+    if head.cached { head_time.push("cached (original "); head_time.push(std.text.fmt_f64_fixed(head.seconds, 2u64)); head_time.push("s)") }
+    else { head_time.push(std.text.fmt_f64_fixed(head.seconds, 2u64)); head_time.push("s") }
+    let base_time: str = ""
+    if base.cached { base_time.push("cached (original "); base_time.push(std.text.fmt_f64_fixed(base.seconds, 2u64)); base_time.push("s)") }
+    else { base_time.push(std.text.fmt_f64_fixed(base.seconds, 2u64)); base_time.push("s") }
+    let hl: str = "- Head run: "; hl.push(head_time); hl.push("; binary SHA-256 `"); hl.push(head.binary); hl.push("`."); report_lines.push(hl)
+    if base_bin.len() > 0u64 {
+        let bl: str = "- Base (local reference arm): "; bl.push(base_time); bl.push("; binary SHA-256 `"); bl.push(base.binary); bl.push("`."); report_lines.push(bl)
+    } else {
+        let bl: str = "- Base: frozen snapshot `"; bl.push(BASE_REV.clone()); bl.push("`; no base compile in CI."); report_lines.push(bl)
+    }
+    report_lines.push("")
+    let cmp: (Vec<str>, Vec<str>) = compare(suite, ch.cases, base.rows, head.rows)
+    for l in cmp.0 { report_lines.push(l.clone()) }
+    for l in report_footer(cmp.1, "evaluation only") { report_lines.push(l.clone()) }
+    emit_report(report_lines, report_path)
+    if cmp.1.len() > 0u64 { 1u8 } else { 0u8 }
+}
+
+
+pub fn run_merge(suite: str, paths: Vec<str>, report_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match merge_body(suite, paths) {
+        .Ok(res) => {
+            let lines: Vec<str> = res.0.clone()
+            let failures: Vec<str> = res.1.clone()
+            for l in report_footer(failures, "merge only") { lines.push(l.clone()) }
+            emit_report(lines, report_path)
+            if failures.len() > 0u64 { 1u8 } else { 0u8 }
+        },
+        .Err(e) => {
+            let lines: Vec<str> = Vec.new()
+            let title: str = "# Accuracy: "; title.push(suite); title.push(" ("); title.push(PROTOCOL.clone()); title.push(")")
+            lines.push(title); lines.push("")
+            let failures: Vec<str> = Vec.new()
+            let msg: str = "Incomplete merge: "; msg.push(e); failures.push(msg)
+            for l in report_footer(failures, "merge only") { lines.push(l.clone()) }
+            emit_report(lines, report_path)
+            1u8
+        },
+    }
+}
+
+
+priv fn selection_report(cases: Vec<Case>, base: Map<str, ArmRow>, head: Map<str, ArmRow>) -> Vec<str> {
+    let lines: Vec<str> = Vec.new()
+    lines.push("### Selection cost (KySS, adaptive candidate strip)")
+    lines.push("")
+    lines.push("KySS = 语料总理想选择键 / 总实际选择键；Delta = Head - Base；CI 为固定种子用例级 bootstrap 95% 区间。")
+    lines.push("")
+    lines.push("| Group | n | Base KySS | Head KySS | Delta pp | 95% CI pp | Base stuck | Head stuck |")
+    lines.push("|---|---:|---:|---:|---:|---:|---:|---:|")
+    let groups_set: Set<str> = Set.new()
+    groups_set.insert("all")
+    for c in cases {
+        let g: str = group_of(c.category)
+        if g.len() == 0u64 { groups_set.insert("other") } else { groups_set.insert(g) }
+    }
+    let groups: Vec<str> = groups_set.items()
+    groups.sort()
+    for g in groups {
+        let scope: Vec<Case> = Vec.new()
+        if g == "all" { for c in cases { scope.push(c.clone()) } }
+        else {
+            for c in cases {
+                let cg: str = group_of(c.category)
+                let label: str = if cg.len() == 0u64 { "other" } else { cg }
+                if label == g { scope.push(c.clone()) }
+            }
+        }
+        lines.push(kyss_row(g, scope, base, head))
+    }
+    lines.push("")
+    lines.push("### KySS by expected length")
+    lines.push("")
+    lines.push("| Chars | n | Base KySS | Head KySS | Delta pp | 95% CI pp | Base stuck | Head stuck |")
+    lines.push("|---|---:|---:|---:|---:|---:|---:|---:|")
+    for bucket in ["1-2", "3-5", "6-10", "11-20", "21+"] {
+        let scope: Vec<Case> = Vec.new()
+        for c in cases {
+            let nchars: u64 = std.text.char_count(c.gold)
+            let b: str = if nchars <= 2u64 { "1-2" } else if nchars <= 5u64 { "3-5" } else if nchars <= 10u64 { "6-10" } else if nchars <= 20u64 { "11-20" } else { "21+" }
+            if b == bucket { scope.push(c.clone()) }
+        }
+        lines.push(kyss_row(bucket, scope, base, head))
+    }
+    lines.push("")
+    lines.push("### First error position")
+    lines.push("")
+    lines.push("| First error | Base misses | Head misses |")
+    lines.push("|---|---:|---:|")
+    for bucket in ["0", "1", "2", "3-5", "6-10", "11+"] {
+        let cbase: u64 = 0u64; let chead: u64 = 0u64
+        for c in cases {
+            for arm_i in 0u64..2u64 {
+                let row: ArmRow = if arm_i == 0u64 { match base.lookup_str(c.ref) { .Some(v) => v, .None => empty_row() } } else { match head.lookup_str(c.ref) { .Some(v) => v, .None => empty_row() } }
+                let pos: i64 = row.error_pos
+                if pos < 0i64 { continue }
+                let hit: bool = if bucket == "0" { pos == 0i64 } else if bucket == "1" { pos == 1i64 } else if bucket == "2" { pos == 2i64 }
+                    else if bucket == "3-5" { pos >= 3i64 && pos <= 5i64 } else if bucket == "6-10" { pos >= 6i64 && pos <= 10i64 } else { pos >= 11i64 }
+                if hit { if arm_i == 0u64 { cbase += 1u64 } else { chead += 1u64 } }
+            }
+        }
+        let row: str = "| "; row.push(bucket); row.push(" | "); row.push_u64(cbase); row.push(" | "); row.push_u64(chead); row.push(" |")
+        lines.push(row)
+    }
+    lines
+}
+
+
+pub fn sha_file(path: str) -> Result<str, str> needs { std.sys.Fs } { digest(path) }
+
+
+pub fn sha_hex(data: [u8]) -> str {
+    let hash: [u8; 32] = std.crypto.sha256(data)
+    let digits: str = "0123456789abcdef"
+    let out: str = ""
+    for i in 0u64..32u64 {
+        let b: u8 = hash[i]
+        let hi: u64 = (b >> 4u8).to_u64()
+        let lo: u64 = (b & 15u8).to_u64()
+        out.push(digits[hi..hi + 1u64].clone())
+        out.push(digits[lo..lo + 1u64].clone())
+    }
+    out
+}
+
+
+priv fn tail_chars(s: str, max: u64) -> str {
+    let parts: Vec<str> = Vec.new()
+    for c: u32 in s.chars() { parts.push(std.text.from_scalar(c)) }
+    let start: u64 = if parts.len() > max { parts.len() - max } else { 0u64 }
+    let out: str = ""
+    for i in start..parts.len() { out.push(parts[i].clone()) }
+    out
+}
+
+
+pub fn validate_rows(rows: Map<str, ArmRow>, expected: Map<str, bool>) -> Result<(), str> {
+    if rows.len() != expected.len() { return .Err("case set differs") }
+    let keys: Vec<str> = expected.keys()
+    for ref in keys {
+        if !rows.contains_str(ref.clone()) { return .Err("case set differs: missing ${ref}") }
+        let row: ArmRow = match rows.lookup_str(ref.clone()) { .Some(v) => v, .None => return .Err("missing row") }
+        let settle: bool = match expected.lookup_str(ref.clone()) { .Some(v) => v, .None => false }
+        let ranks: [i64; 6] = [row.rank, row.rank_8m, row.rank_settled, row.strict_rank, row.strict_rank_8m, row.strict_rank_settled]
+        let names: [str; 6] = ["rank", "rank_8m", "rank_settled", "strict_rank", "strict_rank_8m", "strict_rank_settled"]
+        for i in 0u64..6u64 {
+            if !settle && (i == 2u64 || i == 5u64) {
+                if ranks[i] != -2i64 { return .Err("expected skipped 25M stage: ${ref}") }
+            } else if ranks[i] < -1i64 { return .Err("missing result for ${names[i]}: ${ref}") }
+        }
+        let stages: [i64; 3] = [row.rank, row.rank_8m, row.rank_settled]
+        let stricts: [i64; 3] = [row.strict_rank, row.strict_rank_8m, row.strict_rank_settled]
+        for i in 0u64..3u64 {
+            if stricts[i] >= 0i64 && !(stages[i] >= 0i64 && stages[i] <= stricts[i]) { return .Err("strict/normalized ranks inconsistent: ${ref}") }
+        }
+        if !(row.picks == -1i64 || (row.picks >= 1i64 && row.picks <= 16i64)) || row.pages < 0i64 { return .Err("invalid selection cost: ${ref}") }
+        if row.error_pos < -1i64 { return .Err("invalid error position: ${ref}") }
+    }
+    .Ok(())
+}
+
+
+priv fn write_parent_dir(path: str) needs { std.sys.Fs } {
+    match try { std.path.parent(path)? } catch { std.NotFound { .. } => return } {
+        parent => { let _ok: bool = make_dir(parent) }
+    }
+}
+
+
+pub fn write_partial(path: str, suite: str, c: Contract, at: u64, total: u64, head: ArmData, base: ArmData) -> Result<(), str> needs { std.sys.Fs } {
+    write_parent_dir(path)
+    let val: std.json.Value = partial_value(suite, c, at, total, head, base)
+    let text: str = std.json.encode(val)
+    if !write_text_ok(path, text) { return .Err("cannot write ${path}") }
+    .Ok(())
+}
+
+
+priv fn write_text_ok(path: str, text: str) -> bool needs { std.sys.Fs } {
+    match try { std.sys.write_text(path, text)?; true } catch { std.sys.IoError { .. } => false } { v => v }
+}
+
+
+
+
+// ---- product-path mode ----
+
+pub struct AssetInfo { pub sha256: str, pub bytes: u64, pub path: str }
+pub struct ProductMetrics {
+    pub cases: u64,
+    pub corpus_cases: u64,
+    pub strict_top1: u64,
+    pub strict_top5: u64,
+    pub oracle_recall: u64,
+    pub hit_top5: u64,
+    pub dict_pool_unreachable: u64,
+    pub not_in_lm_window: u64,
+    pub lm_ranked_out_of_top5: u64,
+    pub head_pruned: u64,
+    pub model_skipped: u64,
+    pub unclassified: u64,
+    pub model_applied: u64,
+    pub protected_pinned: u64,
+    pub skipped_no_composition: u64,
+    pub physical_keys: u64,
+    pub letters: u64,
+    pub pages: u64,
+    pub picks: u64,
+    pub correct_committed_chars: u64,
+    pub expected_chars: u64,
+    pub kspc: Option<f64>,
+    pub completed_cases: u64,
+    pub failed_cases: u64,
+    pub completed_only_kspc: Option<f64>,
+    pub assets: Map<str, AssetInfo>,
+    pub asset_sha: Map<str, str>,
+    pub driver: str,
+    pub apply: str,
+    pub head_loaded: bool,
+    pub expanded: bool,
+}
+pub struct GuardRow { pub metric: str, pub baseline: str, pub actual: str, pub allowed: str, pub ok: bool }
+pub struct ProductChecks { pub errors: Vec<str>, pub rows: Vec<GuardRow> }
+pub struct ProductOutcome {
+    pub metrics: ProductMetrics,
+    pub corpus_sha: str,
+    pub corpus_label: str,
+    pub baseline: Option<std.json.Value>,
+    pub rows: Vec<GuardRow>,
+    pub failures: Vec<str>,
+    pub saved: str,
+}
+priv struct KspcParts {
+    physical_keys: u64, letters: u64, pages: u64, picks: u64,
+    correct_committed_chars: u64, expected_chars: u64, kspc: Option<f64>,
+    completed_cases: u64, failed_cases: u64, completed_only: Option<f64>,
+}
+
+priv fn basename_of(path: str) -> str {
+    match find_opt(path, "/") { .Some(v) => path[v + 1u64..].clone(), .None => path.clone() }
+}
+priv fn is_hex64(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for b in std.bytes.of_str(s) {
+        if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) { return false }
+    }
+    true
+}
+pub fn product_assets(data_root: str) -> Result<Map<str, str>, str> needs { std.sys.Fs } {
+    let dict_text: str = match read_text("tools/fetch_dict.sh") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let r_text: str = match read_text("tools/fetch_rerank.sh") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let pins: Map<str, str> = Map.new()
+    let dict_pins: Map<str, str> = Map.new(); parse_sha_tokens(dict_text, mut dict_pins)
+    let r_pins: Map<str, str> = Map.new(); parse_sha_tokens(r_text, mut r_pins)
+    let dk: Vec<str> = dict_pins.keys()
+    for k in dk { match dict_pins.lookup_str(k.clone()) { .Some(v) => pins.insert(k.clone(), v), .None => {} } }
+    let rk: Vec<str> = r_pins.keys()
+    for k in rk { match r_pins.lookup_str(k.clone()) { .Some(v) => pins.insert(k.clone(), v), .None => {} } }
+    let rels: [str; 4] = ["main.pyd4", "collocation.bin", "rerank/rerank-unified.safetensors", "rerank/rerank-head.safetensors"]
+    let result: Map<str, str> = Map.new()
+    for rel in rels {
+        let path: str = std.path.join(data_root, rel)
+        let actual: str = match digest(path) { .Ok(v) => v, .Err(_) => return .Err("production asset missing: ${path}") }
+        let pinned: Option<str> = pins.lookup_str(basename_of(rel))
+        let pin: str = match pinned { .Some(v) => v, .None => return .Err("production asset missing pin: ${path}") }
+        if pin != actual { return .Err("production asset checksum mismatch: ${path} (${actual})") }
+        result.insert(rel.clone(), actual)
+    }
+    .Ok(result)
+}
+pub fn product_corpus(cases: Vec<CaseSel>) -> str {
+    let out: str = ""
+    for cs in cases {
+        let c: Case = cs.case
+        out.push(c.category); out.push("\t"); out.push(c.source); out.push("\t")
+        out.push(c.keys); out.push("\t"); out.push(c.gold); out.push("\t"); out.push(c.context); out.push("\n")
+    }
+    out
+}
+priv fn close_enough(a: f64, b: f64) -> bool {
+    let d: f64 = a - b
+    let ad: f64 = if d < 0.0 { -d } else { d }
+    let aa: f64 = if a < 0.0 { -a } else { a }
+    let ab: f64 = if b < 0.0 { -b } else { b }
+    let m: f64 = if aa > ab { aa } else { ab }
+    ad <= 1e-9 + 1e-9 * m
+}
+priv fn req_obj(v: std.json.Value, key: str, label: str) -> Result<std.json.Value, str> {
+    match jget(v, key) {
+        .Some(x) => if x.is_object() { .Ok(x) } else { .Err("${label} must be an object") },
+        .None => .Err("${label} missing"),
+    }
+}
+priv fn req_str(v: std.json.Value, key: str, label: str) -> Result<str, str> {
+    match jstr_of(v, key) { .Some(x) => .Ok(x), .None => .Err("${label} must be a string") }
+}
+priv fn req_u64(v: std.json.Value, key: str, label: str) -> Result<u64, str> {
+    match jint_of(v, key) {
+        .Some(x) => if x < 0i64 { .Err("${label} must be non-negative") } else { .Ok(x.to_u64()) },
+        .None => .Err("${label} must be a non-negative integer"),
+    }
+}
+priv fn req_f64(v: std.json.Value, key: str, label: str) -> Result<f64, str> {
+    match jfloat_of(v, key) {
+        .Some(x) => if x.is_finite() { .Ok(x) } else { .Err("${label} must be finite") },
+        .None => .Err("${label} must be a number"),
+    }
+}
+priv fn subject_keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n { out.push(keys.get(i).clone()) }
+        },
+        _ => {},
+    }
+    out
+}
+priv fn product_quality(q: std.json.Value, cases: u64) -> Result<(u64, u64, u64), str> {
+    if !q.is_object() { return .Err("report.quality must be an object") }
+    let names: [str; 3] = ["strict_top1", "strict_top5", "oracle_recall"]
+    let hits: Vec<u64> = Vec.new()
+    for name in names {
+        let cell: std.json.Value = match req_obj(q, name, "report.quality.${name}") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let total: u64 = match req_u64(cell, "total", "report.quality.${name}.total") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let hit: u64 = match req_u64(cell, "hits", "report.quality.${name}.hits") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if total != cases { return .Err("report.quality.${name}.total != cases") }
+        if hit > total { return .Err("report.quality.${name}.hits > total") }
+        let pct: f64 = match req_f64(cell, "pct", "report.quality.${name}.pct") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if !close_enough(pct, 100.0 * hit.to_f64() / total.to_f64()) { return .Err("report.quality.${name}.pct mismatch") }
+        hits.push(hit)
+    }
+    if hits[0] > hits[1] { return .Err("strict_top1 hits exceed strict_top5 hits") }
+    if hits[2] < hits[1] { return .Err("oracle_recall hits below strict_top5 hits") }
+    .Ok((hits[0], hits[1], hits[2]))
+}
+priv fn product_attribution(cell: std.json.Value, cases: u64, top5: u64) -> Result<Map<str, u64>, str> {
+    if !cell.is_object() { return .Err("report.attribution must be an object") }
+    let names: [str; 7] = ["hit_top5", "dict_pool_unreachable", "not_in_lm_window", "lm_ranked_out_of_top5", "head_pruned", "model_skipped", "unclassified"]
+    let keys: Vec<str> = subject_keys(cell)
+    if keys.len() != 7u64 { return .Err("report.attribution keys differ") }
+    let expected: Set<str> = Set.new()
+    for n in names { expected.insert(n.clone()) }
+    for k in keys { if !expected.contains_str(k) { return .Err("report.attribution keys differ: extra ${k}") } }
+    let out: Map<str, u64> = Map.new()
+    let sum: u64 = 0u64
+    for n in names {
+        let val: i64 = match jint_of(cell, n) {
+            .Some(x) => x,
+            .None => return .Err("report.attribution.${n} must be a non-negative integer"),
+        }
+        if val < 0i64 { return .Err("report.attribution.${n} must be non-negative") }
+        out.insert(n.clone(), val.to_u64())
+        sum += val.to_u64()
+    }
+    if sum != cases { return .Err("report.attribution sums != cases") }
+    let hit5: u64 = match out.lookup_str("hit_top5") { .Some(v) => v, .None => 0u64 }
+    if hit5 != top5 { return .Err("report.attribution.hit_top5 != strict_top5 hits") }
+    .Ok(out)
+}
+priv fn product_coverage(cell: std.json.Value, cases: u64) -> Result<(u64, u64, u64), str> {
+    if !cell.is_object() { return .Err("report.coverage must be an object") }
+    let den: u64 = match req_u64(cell, "denominator", "report.coverage.denominator") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if den != cases { return .Err("report.coverage.denominator != cases") }
+    let applied: u64 = match req_u64(cell, "model_applied", "report.coverage.model_applied") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let protected: u64 = match req_u64(cell, "protected_pinned", "report.coverage.protected_pinned") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let skipped: u64 = match req_u64(cell, "skipped_no_composition", "report.coverage.skipped_no_composition") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if applied + protected + skipped != cases { return .Err("report.coverage parts != cases") }
+    .Ok((applied, protected, skipped))
+}
+priv fn kspc_value(cell: std.json.Value, key: str, keys: u64, chars: u64, label: str) -> Result<Option<f64>, str> {
+    if chars == 0u64 {
+        match jget(cell, key) {
+            .Some(v) => if v.is_null() { return .Ok(.None) } else { return .Err("${label} must be null") },
+            .None => return .Err("${label} missing"),
+        }
+    }
+    let x: f64 = match req_f64(cell, key, label) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if !close_enough(x, keys.to_f64() / chars.to_f64()) { return .Err("${label} mismatch") }
+    .Ok(.Some(x))
+}
+priv fn product_kspc(cell: std.json.Value, cases: u64) -> Result<KspcParts, str> {
+    if !cell.is_object() { return .Err("report.kspc must be an object") }
+    let keys: u64 = match req_u64(cell, "physical_keys", "report.kspc.physical_keys") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let letters: u64 = match req_u64(cell, "letters", "report.kspc.letters") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let pages: u64 = match req_u64(cell, "pages", "report.kspc.pages") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let picks: u64 = match req_u64(cell, "picks", "report.kspc.picks") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if keys != letters + pages + picks { return .Err("report.kspc.physical_keys != letters + pages + picks") }
+    let committed: u64 = match req_u64(cell, "correct_committed_chars", "report.kspc.correct_committed_chars") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let expected: u64 = match req_u64(cell, "expected_chars", "report.kspc.expected_chars") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if committed > expected { return .Err("report.kspc.correct_committed_chars exceeds expected_chars") }
+    let completed: u64 = match req_u64(cell, "completed_cases", "report.kspc.completed_cases") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let failed: u64 = match req_u64(cell, "failed_cases", "report.kspc.failed_cases") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if completed + failed != cases { return .Err("report.kspc completed+failed != cases") }
+    let overall: Option<f64> = match kspc_value(cell, "kspc", keys, committed, "report.kspc.kspc") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let done_cell: std.json.Value = match req_obj(cell, "completed_only", "report.kspc.completed_only") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let dk: u64 = match req_u64(done_cell, "keys", "report.kspc.completed_only.keys") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let dc: u64 = match req_u64(done_cell, "correct_committed_chars", "report.kspc.completed_only.correct_committed_chars") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let done_kspc: Option<f64> = match kspc_value(done_cell, "kspc", dk, dc, "report.kspc.completed_only.kspc") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    .Ok(KspcParts { physical_keys: keys, letters: letters, pages: pages, picks: picks,
+        correct_committed_chars: committed, expected_chars: expected, kspc: overall,
+        completed_cases: completed, failed_cases: failed, completed_only: done_kspc })
+}
+priv fn product_decision(cell: std.json.Value) -> Result<(), str> {
+    if !cell.is_object() { return .Err("report.decision must be an object") }
+    for name in ["admitted_total", "trie_nodes_total", "pruned_total"] {
+        match req_u64(cell, name, "report.decision.${name}") { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    }
+    .Ok(())
+}
+priv fn attr_get(attr: Map<str, u64>, name: str) -> u64 {
+    match attr.lookup_str(name.clone()) { .Some(v) => v, .None => 0u64 }
+}
+priv fn product_metrics_parse(result: std.json.Value, expected_assets: Map<str, str>) -> Result<ProductMetrics, str> {
+    if !result.is_object() { return .Err("product-path result must be a JSON object") }
+    let mode: str = match jstr_of(result, "mode") { .Some(v) => v, .None => "" }
+    if mode != PRODUCT_MODE { return .Err("product-path result mode mismatch") }
+    let malformed: u64 = match req_u64(result, "malformed", "malformed") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if malformed != 0u64 { return .Err("product-path corpus has malformed rows") }
+    let report: std.json.Value = match req_obj(result, "report", "report") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let cases: u64 = match req_u64(report, "cases", "report.cases") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if cases == 0u64 { return .Err("report.cases must be > 0") }
+    let quality: std.json.Value = match req_obj(report, "quality", "report.quality") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let q: (u64, u64, u64) = match product_quality(quality, cases) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let attr_cell: std.json.Value = match req_obj(report, "attribution", "report.attribution") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let attr: Map<str, u64> = match product_attribution(attr_cell, cases, q.1) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let cov_cell: std.json.Value = match req_obj(report, "coverage", "report.coverage") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let cov: (u64, u64, u64) = match product_coverage(cov_cell, cases) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let kspc_cell: std.json.Value = match req_obj(report, "kspc", "report.kspc") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let ks: KspcParts = match product_kspc(kspc_cell, cases) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let dec_cell: std.json.Value = match req_obj(report, "decision", "report.decision") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    match product_decision(dec_cell) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+    let assets_cell: std.json.Value = match req_obj(result, "assets", "assets") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let roles: [str; 4] = ["dict", "collocation", "lm", "decision_head"]
+    let rels: [str; 4] = ["main.pyd4", "collocation.bin", "rerank/rerank-unified.safetensors", "rerank/rerank-head.safetensors"]
+    let assets: Map<str, AssetInfo> = Map.new()
+    let asset_sha: Map<str, str> = Map.new()
+    for ri in 0u64..4u64 {
+        let role: str = roles[ri].clone(); let rel: str = rels[ri].clone()
+        let cell: std.json.Value = match req_obj(assets_cell, role, "assets.${role}") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let sha: str = match req_str(cell, "sha256", "assets.${role}.sha256") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if !is_hex64(sha) { return .Err("assets.${role}.sha256 is not a SHA-256 digest") }
+        let expected_sha: str = match expected_assets.lookup_str(rel.clone()) { .Some(v) => v, .None => return .Err("assets.${role} has no expected digest") }
+        if sha != expected_sha { return .Err("assets.${role} SHA-256 != pinned (${rel})") }
+        let bytes: u64 = match req_u64(cell, "bytes", "assets.${role}.bytes") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let path: str = match req_str(cell, "path", "assets.${role}.path") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if path.len() == 0u64 { return .Err("assets.${role}.path must be non-empty") }
+        assets.insert(role.clone(), AssetInfo { sha256: sha.clone(), bytes: bytes, path: path })
+        asset_sha.insert(rel.clone(), sha)
+    }
+    let policy: std.json.Value = match req_obj(result, "policy", "policy") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let head_val: std.json.Value = match jget(policy, "head_loaded") { .Some(v) => v, .None => return .Err("policy.head_loaded missing") }
+    let head_loaded: bool = match head_val.as_bool() { .Some(v) => v, .None => return .Err("policy.head_loaded must be bool") }
+    if !head_loaded { return .Err("policy.head_loaded must be true") }
+    let driver: str = match req_str(policy, "driver", "policy.driver") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let apply: str = match req_str(policy, "apply", "policy.apply") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if driver != PRODUCT_DRIVER || apply != PRODUCT_APPLY { return .Err("policy driver/apply is not the Windows production path") }
+    let exp_v: std.json.Value = match jget(policy, "expanded") { .Some(v) => v, .None => return .Err("policy.expanded missing") }
+    let expanded: bool = match exp_v.as_bool() { .Some(v) => v, .None => return .Err("policy.expanded must be bool") }
+    if expanded { return .Err("policy.expanded must be false") }
+    let variables: std.json.Value = match req_obj(result, "variables", "variables") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let corpus_cases: u64 = match req_u64(variables, "corpus_cases", "variables.corpus_cases") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let evaluated: u64 = match req_u64(variables, "evaluated_cases", "variables.evaluated_cases") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if evaluated != cases { return .Err("variables.evaluated_cases != report.cases") }
+    if corpus_cases < cases { return .Err("variables.corpus_cases < report.cases") }
+    .Ok(ProductMetrics {
+        cases: cases, corpus_cases: corpus_cases,
+        strict_top1: q.0, strict_top5: q.1, oracle_recall: q.2,
+        hit_top5: attr_get(attr, "hit_top5"), dict_pool_unreachable: attr_get(attr, "dict_pool_unreachable"),
+        not_in_lm_window: attr_get(attr, "not_in_lm_window"), lm_ranked_out_of_top5: attr_get(attr, "lm_ranked_out_of_top5"),
+        head_pruned: attr_get(attr, "head_pruned"), model_skipped: attr_get(attr, "model_skipped"), unclassified: attr_get(attr, "unclassified"),
+        model_applied: cov.0, protected_pinned: cov.1, skipped_no_composition: cov.2,
+        physical_keys: ks.physical_keys, letters: ks.letters, pages: ks.pages, picks: ks.picks,
+        correct_committed_chars: ks.correct_committed_chars, expected_chars: ks.expected_chars,
+        kspc: ks.kspc, completed_cases: ks.completed_cases, failed_cases: ks.failed_cases,
+        completed_only_kspc: ks.completed_only, assets: assets, asset_sha: asset_sha,
+        driver: driver, apply: apply, head_loaded: head_loaded, expanded: expanded,
+    })
+}
+priv fn baseline_payload(suite: str, corpus_sha: str, m: ProductMetrics) -> std.json.Value {
+    let root = std.json.object()
+    root.push("schema", std.json.Value.Str { value: PRODUCT_BASELINE_SCHEMA })
+    root.push("suite", std.json.Value.Str { value: suite.clone() })
+    root.push("corpus_sha256", std.json.Value.Str { value: corpus_sha.clone() })
+    root.push("assets", map_to_value(m.asset_sha))
+    let met = std.json.object()
+    met.push("cases", std.json.Value.from_u64(m.cases))
+    met.push("strict_top1_hits", std.json.Value.from_u64(m.strict_top1))
+    met.push("strict_top5_hits", std.json.Value.from_u64(m.strict_top5))
+    met.push("oracle_recall_hits", std.json.Value.from_u64(m.oracle_recall))
+    met.push("head_pruned", std.json.Value.from_u64(m.head_pruned))
+    match m.kspc { .Some(v) => met.push("kspc", std.json.Value.from_f64(v)), .None => met.push("kspc", std.json.Value.Null) }
+    met.push("physical_keys", std.json.Value.from_u64(m.physical_keys))
+    met.push("correct_committed_chars", std.json.Value.from_u64(m.correct_committed_chars))
+    met.push("failed_cases", std.json.Value.from_u64(m.failed_cases))
+    let attr = std.json.object()
+    attr.push("hit_top5", std.json.Value.from_u64(m.hit_top5))
+    attr.push("dict_pool_unreachable", std.json.Value.from_u64(m.dict_pool_unreachable))
+    attr.push("not_in_lm_window", std.json.Value.from_u64(m.not_in_lm_window))
+    attr.push("lm_ranked_out_of_top5", std.json.Value.from_u64(m.lm_ranked_out_of_top5))
+    attr.push("head_pruned", std.json.Value.from_u64(m.head_pruned))
+    attr.push("model_skipped", std.json.Value.from_u64(m.model_skipped))
+    attr.push("unclassified", std.json.Value.from_u64(m.unclassified))
+    met.push("attribution", std.json.ObjectBuilder.finish(move attr))
+    root.push("metrics", std.json.ObjectBuilder.finish(move met))
+    std.json.ObjectBuilder.finish(move root)
+}
+priv fn save_baseline(path: str, payload: std.json.Value) -> Result<(), str> needs { std.sys.Fs } {
+    write_parent_dir(path)
+    let text: str = std.json.encode(payload)
+    let out: str = text.clone(); out.push("\n")
+    if !write_text_ok(path, out) { return .Err("cannot write baseline: ${path}") }
+    .Ok(())
+}
+priv fn load_baseline(path: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    match parse_json_file(path) { .Ok(v) => .Ok(v), .Err(e) => .Err(e) }
+}
+priv fn rate_guard(label: str, key: str, margin: f64, m: ProductMetrics, base: std.json.Value, base_metrics: std.json.Value, n: u64) -> Result<GuardRow, str> {
+    let base_hits: u64 = match req_u64(base_metrics, key, "baseline.metrics.${key}") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if base_hits > n { return .Err("baseline.metrics.${key} > baseline cases") }
+    let hits: u64 = if key == "strict_top1_hits" { m.strict_top1 }
+        else if key == "strict_top5_hits" { m.strict_top5 } else { m.oracle_recall }
+    let base_rate: f64 = base_hits.to_f64() / n.to_f64()
+    let rate: f64 = hits.to_f64() / n.to_f64()
+    let ok: bool = rate >= base_rate - margin - 1e-12
+    let _b_unused: bool = base.is_object()
+    let base_s: str = ""; base_s.push_u64(base_hits); base_s.push("/"); base_s.push_u64(n); base_s.push(" ("); base_s.push(std.text.fmt_f64_fixed(100.0 * base_rate, 2u64)); base_s.push("%)")
+    let act_s: str = ""; act_s.push_u64(hits); act_s.push("/"); act_s.push_u64(n); act_s.push(" ("); act_s.push(std.text.fmt_f64_fixed(100.0 * rate, 2u64)); act_s.push("%)")
+    let allowed_s: str = ">= "; allowed_s.push(std.text.fmt_f64_fixed(100.0 * (base_rate - margin), 2u64)); allowed_s.push("%")
+    if !ok {
+        let msg: str = label.clone(); msg.push(" "); msg.push(std.text.fmt_f64_fixed(100.0 * rate, 2u64)); msg.push("% < baseline "); msg.push(std.text.fmt_f64_fixed(100.0 * base_rate, 2u64)); msg.push("% - "); msg.push(std.text.fmt_f64_fixed(100.0 * margin, 2u64)); msg.push(" pp")
+        return .Err(msg)
+    }
+    .Ok(GuardRow { metric: label.clone(), baseline: base_s, actual: act_s, allowed: allowed_s, ok: ok })
+}
+pub fn product_checks(m: ProductMetrics, baseline: std.json.Value, corpus_sha: str, suite: str) -> ProductChecks {
+    let errors: Vec<str> = Vec.new()
+    let rows: Vec<GuardRow> = Vec.new()
+    if !baseline.is_object() {
+        errors.push("product-path baseline is not a JSON object")
+        return ProductChecks { errors: errors, rows: rows }
+    }
+    let schema: str = match jstr_of(baseline, "schema") { .Some(v) => v, .None => "" }
+    if schema != PRODUCT_BASELINE_SCHEMA { errors.push("product-path baseline schema mismatch"); return ProductChecks { errors: errors, rows: rows } }
+    let bs: str = match jstr_of(baseline, "suite") { .Some(v) => v, .None => "" }
+    if bs != suite { let e: str = "baseline suite "; e.push(bs); e.push(" != "); e.push(suite); errors.push(e) }
+    let bsha: str = match jstr_of(baseline, "corpus_sha256") { .Some(v) => v, .None => "" }
+    if bsha != corpus_sha { errors.push("corpus SHA-256 differs from baseline; refresh baseline") }
+    match jget(baseline, "assets") {
+        .Some(av) => if av.is_object() {
+            for rel in ["main.pyd4", "collocation.bin", "rerank/rerank-unified.safetensors", "rerank/rerank-head.safetensors"] {
+                let expect: str = match m.asset_sha.lookup_str(rel.clone()) { .Some(v) => v, .None => "" }
+                let bval: str = match jstr_of(av, rel) { .Some(v) => v, .None => "" }
+                if bval != expect { errors.push("production asset ${rel} changed; refresh baseline with --save-baseline") }
+            }
+        } else { errors.push("baseline assets are missing") },
+        .None => errors.push("baseline assets are missing"),
+    }
+    let base_metrics: std.json.Value = match jget(baseline, "metrics") {
+        .Some(v) => if v.is_object() { v } else { errors.push("baseline metrics are missing"); std.json.Value.Null },
+        .None => { errors.push("baseline metrics are missing"); std.json.Value.Null },
+    };
+    if errors.len() > 0u64 { return ProductChecks { errors: errors, rows: rows } }
+    let n: u64 = match req_u64(base_metrics, "cases", "baseline.metrics.cases") { .Ok(v) => v, .Err(e) => { errors.push(e); return ProductChecks { errors: errors, rows: rows } } }
+    if n == 0u64 { errors.push("baseline.metrics.cases must be > 0"); return ProductChecks { errors: errors, rows: rows } }
+    if m.cases != n { let e: str = "cases "; e.push_u64(m.cases); e.push(" != baseline "); e.push_u64(n); errors.push(e); return ProductChecks { errors: errors, rows: rows } }
+    let checks: [(str, str, f64); 3] = [("Top-1", "strict_top1_hits", PRODUCT_TOP1_MARGIN), ("Top-5", "strict_top5_hits", PRODUCT_TOP5_MARGIN), ("oracle recall", "oracle_recall_hits", PRODUCT_ORACLE_MARGIN)]
+    for c in checks {
+        match rate_guard(c.0, c.1, c.2, m, baseline, base_metrics, n) {
+            .Ok(row) => rows.push(row),
+            .Err(e) => errors.push(e),
+        }
+    }
+    let base_head: u64 = match req_u64(base_metrics, "head_pruned", "baseline.metrics.head_pruned") { .Ok(v) => v, .Err(e) => { errors.push(e); 0u64 } }
+    let budget: u64 = (n + 99u64) / 100u64
+    let allowed_head: u64 = if base_head > budget { base_head } else { budget }
+    let head: u64 = m.head_pruned
+    let ok: bool = head <= allowed_head
+    let bstr: str = ""; bstr.push_u64(base_head)
+    let astr: str = ""; astr.push_u64(head)
+    let allow: str = "<= "; allow.push_u64(allowed_head)
+    rows.push(GuardRow { metric: "head_pruned", baseline: bstr, actual: astr, allowed: allow, ok: ok })
+    if !ok {
+        let e: str = "head_pruned "; e.push_u64(head); e.push(" > allowed "); e.push_u64(allowed_head); errors.push(e)
+    }
+    let has_k: bool = match jget(base_metrics, "kspc") { .Some(_) => true, .None => false }
+    if has_k {
+        let bkv: std.json.Value = match jget(base_metrics, "kspc") { .Some(v) => v, .None => std.json.Value.Null }
+        if !bkv.is_null() {
+            let base_k: f64 = match req_f64(base_metrics, "kspc", "baseline.metrics.kspc") { .Ok(v) => v, .Err(e) => { errors.push(e); return ProductChecks { errors: errors, rows: rows } } }
+            let actual: Option<f64> = m.kspc
+            let okk: bool = match actual { .Some(v) => v <= base_k + PRODUCT_KSPC_MARGIN + 1e-12, .None => false }
+            let bstr2: str = std.text.fmt_f64_fixed(base_k, 3u64)
+            let astr2: str = "n/a"; match actual { .Some(v) => { astr2 = std.text.fmt_f64_fixed(v, 3u64) }, .None => {} }
+            let allowk: str = "<= "; allowk.push(std.text.fmt_f64_fixed(base_k + PRODUCT_KSPC_MARGIN, 3u64))
+            rows.push(GuardRow { metric: "KSPC", baseline: bstr2, actual: astr2.clone(), allowed: allowk, ok: okk })
+            if actual is .None { errors.push("KSPC undefined; no correctly committed characters") }
+            else if !okk { let e: str = "KSPC "; e.push(astr2); e.push(" > baseline + margin"); errors.push(e) }
+        } else if m.kspc is .None { errors.push("KSPC is undefined in current and baseline") }
+    } else if m.kspc is .None { errors.push("KSPC is undefined in current and baseline") }
+    ProductChecks { errors: errors, rows: rows }
+}
+priv fn product_report(m: ProductMetrics, suite: str, corpus_sha: str, corpus_label: str, baseline: Option<std.json.Value>, rows: Vec<GuardRow>, failures: Vec<str>, saved: str) -> Vec<str> {
+    let lines: Vec<str> = Vec.new()
+    let title: str = "# Product-path: "; title.push(suite); title.push(" ("); title.push(PRODUCT_MODE.clone()); title.push(")")
+    lines.push(title); lines.push("")
+    let l1: str = "- Corpus: "; l1.push(corpus_label); l1.push("; "); l1.push_u64(m.cases); l1.push(" evaluated cases; SHA-256 `"); l1.push(corpus_sha); l1.push("`.")
+    lines.push(l1)
+    lines.push("- Windows production path: `lueying-bench pareto product-path` (same decide_unified / apply_unified_decision driver as Windows sync rerank).")
+    let lp: str = "- Policy: driver `"; lp.push(m.driver); lp.push("`, apply `"); lp.push(m.apply); lp.push("`, head loaded `"); lp.push(if m.head_loaded { "true" } else { "false" }); lp.push("`, expanded `"); lp.push(if m.expanded { "true" } else { "false" }); lp.push("`.")
+    lines.push(lp)
+    lines.push("- Scope: no expanded candidate window; transport, queue, gate and UI latency are not modeled.")
+    if saved.len() > 0u64 { let ls: str = "- Baseline saved: `"; ls.push(saved); ls.push("`."); lines.push(ls) }
+    lines.push("")
+    lines.push("### Production assets")
+    lines.push("")
+    lines.push("| Role | Path | Bytes | SHA-256 |")
+    lines.push("|---|---|---:|---|")
+    for role in ["dict", "collocation", "lm", "decision_head"] {
+        let info: AssetInfo = match m.assets.lookup_str(role) { .Some(v) => v, .None => AssetInfo { sha256: "", bytes: 0u64, path: "" } }
+        let l: str = "| "; l.push(role); l.push(" | `"); l.push(info.path); l.push("` | "); l.push_u64(info.bytes); l.push(" | `"); l.push(info.sha256); l.push("` |")
+        lines.push(l)
+    }
+    lines.push("")
+    lines.push("### Quality")
+    lines.push("")
+    lines.push("| Metric | Hits | Total | Pct | 95% one-sided lower |")
+    lines.push("|---|---:|---:|---:|---:|")
+    let qrows: [(str, u64); 3] = [("strict top-1", m.strict_top1), ("strict top-5", m.strict_top5), ("oracle recall", m.oracle_recall)]
+    for qr in qrows {
+        let hits: u64 = qr.1
+        let lower: f64 = 1.0 - binomial_upper(m.cases, m.cases - hits, 0.05)
+        let l: str = "| "; l.push(qr.0); l.push(" | "); l.push_u64(hits); l.push(" | "); l.push_u64(m.cases); l.push(" | ")
+        l.push(std.text.fmt_f64_fixed(100.0 * hits.to_f64() / m.cases.to_f64(), 2u64)); l.push(" | ")
+        l.push(std.text.fmt_f64_fixed(100.0 * lower, 2u64)); l.push(" |")
+        lines.push(l)
+    }
+    let attr_names: [str; 7] = ["hit_top5", "dict_pool_unreachable", "not_in_lm_window", "lm_ranked_out_of_top5", "head_pruned", "model_skipped", "unclassified"]
+    let attr_vals: [u64; 7] = [m.hit_top5, m.dict_pool_unreachable, m.not_in_lm_window, m.lm_ranked_out_of_top5, m.head_pruned, m.model_skipped, m.unclassified]
+    lines.push(""); lines.push("### First-loss attribution"); lines.push("")
+    let base_attr: Option<std.json.Value> = match baseline.clone() {
+        .Some(b) => match jget(b, "metrics") { .Some(mm) => match jget(mm, "attribution") { .Some(av) => if av.is_object() { .Some(av) } else { .None }, .None => .None }, .None => .None },
+        .None => .None,
+    }
+    match base_attr {
+        .Some(ba) => {
+            lines.push("| Layer | Cases | Share | Baseline | Delta |")
+            lines.push("|---|---:|---:|---:|---:|")
+            for i in 0u64..7u64 {
+                let label: str = attr_names[i].clone()
+                let count: u64 = attr_vals[i]
+                let old_v: Option<i64> = jint_of(ba, label)
+                let old_s: str = match old_v { .Some(v) => { let s: str = ""; s.push_i64(v); s }, .None => "-" }
+                let delta_s: str = match old_v { .Some(v) => { let s: str = ""; let d: i64 = count.to_i64() - v; if d >= 0i64 { s.push("+") }; s.push_i64(d); s }, .None => "-" }
+                let l: str = "| "; l.push(label); l.push(" | "); l.push_u64(count); l.push(" | "); l.push(std.text.fmt_f64_fixed(100.0 * count.to_f64() / m.cases.to_f64(), 2u64)); l.push("% | ")
+                l.push(old_s); l.push(" | "); l.push(delta_s); l.push(" |")
+                lines.push(l)
+            }
+        },
+        .None => {
+            lines.push("| Layer | Cases | Share |"); lines.push("|---|---:|---:|")
+            for i in 0u64..7u64 {
+                let l: str = "| "; l.push(attr_names[i].clone()); l.push(" | "); l.push_u64(attr_vals[i]); l.push(" | "); l.push(std.text.fmt_f64_fixed(100.0 * attr_vals[i].to_f64() / m.cases.to_f64(), 2u64)); l.push("% |")
+                lines.push(l)
+            }
+        },
+    }
+    lines.push(""); lines.push("### Physical selection cost (KSPC)"); lines.push("")
+    let lfail: str = "- Failed cases stay in the denominator: "; lfail.push_u64(m.failed_cases); lfail.push(" failed / "); lfail.push_u64(m.completed_cases); lfail.push(" completed of "); lfail.push_u64(m.cases); lfail.push(".")
+    lines.push(lfail)
+    let lkeys: str = "- Physical keys: "; lkeys.push_u64(m.physical_keys); lkeys.push(" = letters "); lkeys.push_u64(m.letters); lkeys.push(" + pages "); lkeys.push_u64(m.pages); lkeys.push(" + picks "); lkeys.push_u64(m.picks); lkeys.push(".")
+    lines.push(lkeys)
+    let lchar: str = "- Correctly committed characters: "; lchar.push_u64(m.correct_committed_chars); lchar.push(" of "); lchar.push_u64(m.expected_chars); lchar.push(" expected.")
+    lines.push(lchar)
+    match m.kspc {
+        .None => lines.push("- KSPC: n/a (no correctly committed characters)."),
+        .Some(v) => {
+            let done: str = match m.completed_only_kspc { .Some(x) => std.text.fmt_f64_fixed(x, 3u64), .None => "n/a" }
+            let l: str = "- KSPC (all cases): "; l.push(std.text.fmt_f64_fixed(v, 3u64)); l.push("; completed-only: "); l.push(done); l.push(".")
+            lines.push(l)
+        },
+    }
+    let lc: str = "- Coverage: model applied "; lc.push_u64(m.model_applied); lc.push(", protected "); lc.push_u64(m.protected_pinned); lc.push(", skipped "); lc.push_u64(m.skipped_no_composition); lc.push("; all "); lc.push_u64(m.cases); lc.push(" stay in every denominator.")
+    lines.push(lc)
+    if rows.len() > 0u64 {
+        lines.push(""); lines.push("### Baseline non-inferiority"); lines.push("")
+        lines.push("| Metric | Baseline | Actual | Allowed | Result |")
+        lines.push("|---|---:|---:|---:|---|")
+        for r in rows.clone() {
+            let l: str = "| "; l.push(r.metric); l.push(" | "); l.push(r.baseline); l.push(" | "); l.push(r.actual); l.push(" | "); l.push(r.allowed); l.push(" | "); l.push(if r.ok { "PASS" } else { "FAIL" }); l.push(" |")
+            lines.push(l)
+        }
+    }
+    lines.push("")
+    lines.push("Guardrails are absolute, not significance tests: Top-1 -1 pp, Top-5 -2 pp, oracle recall -2 pp, head_pruned <= max(baseline, ceil(1% of cases)), KSPC +0.020.")
+    lines.push("Wall time (product-path): 0.00s.")
+    lines.push("")
+    for f in failures.clone() { let l: str = "FAIL: "; l.push(f); lines.push(l) }
+    if failures.len() > 0u64 { lines.push("Result: FAIL") } else { lines.push("Result: PASS") }
+    lines
+}
+pub struct ProductArgs { pub suite: str, pub bin: str, pub data: str, pub report_path: str, pub corpus_opt: str, pub corpus_given: bool, pub baseline_opt: str, pub baseline_given: bool, pub save_opt: str, pub save_given: bool }
+priv fn product_body(args: ProductArgs) -> Result<ProductOutcome, str> needs { std.sys.Fs, std.sys.Process } {
+    let suite: str = args.suite.clone(); let bin: str = args.bin.clone(); let data: str = args.data.clone()
+    let corpus_opt: str = args.corpus_opt.clone(); let corpus_given: bool = args.corpus_given
+    let baseline_opt: str = args.baseline_opt.clone(); let baseline_given: bool = args.baseline_given
+    let save_opt: str = args.save_opt.clone(); let save_given: bool = args.save_given
+    let st: std.sys.Stat = match try { std.sys.Fs.stat(bin)? } catch { std.sys.IoError { .. } => return .Err("bench binary not found: ${bin}") } { v => v }
+    if !(st.kind is std.sys.FileKind.File) { return .Err("bench binary not found: ${bin}") }
+    let expected_assets: Map<str, str> = match product_assets(data) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let corpus_text: str = ""
+    let corpus_label: str = ""
+    let generated: i64 = -1i64
+    if corpus_given {
+        let txt: str = match read_text(corpus_opt) { .Ok(v) => v, .Err(_) => return .Err("cannot read corpus ${corpus_opt}") }
+        corpus_text = txt; corpus_label = corpus_opt.clone()
+    } else {
+        let ch: ChooseData = match choose(suite) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if sha_hex(std.bytes.of_str(payload(ch.cases))) != manifest_of(suite) { return .Err("${suite} manifest changed; production replay needs frozen accuracy suite") }
+        corpus_text = product_corpus(ch.cases)
+        generated = ch.cases.len().to_i64()
+        let lab: str = "frozen "; lab.push(suite); lab.push(" accuracy suite"); corpus_label = lab
+    }
+    let corpus_sha: str = sha_hex(std.bytes.of_str(corpus_text))
+    let work: str = "/tmp/lueying-product-path-"; work.push_u64(std.sys.Process.pid().to_u64())
+    if exists(work) { let _rm: bool = match try { std.sys.Fs.remove_tree(work)?; true } catch { std.sys.IoError { .. } => false } { v => v } }
+    if !make_dir(work) { return .Err("cannot create temp workdir") }
+    let corpus_path: str = corpus_opt.clone()
+    if !corpus_given {
+        corpus_path = std.path.join(work, "corpus.tsv")
+        if !write_text_ok(corpus_path, corpus_text) { return .Err("cannot write corpus.tsv") }
+    }
+    let out: str = std.path.join(work, "product-path.json")
+    let cmd: std.sys.Command = std.sys.command(bin)
+    std.sys.arg(mut cmd, "pareto"); std.sys.arg(mut cmd, PRODUCT_MODE.clone())
+    std.sys.arg(mut cmd, "--dict"); std.sys.arg(mut cmd, std.path.join(data, "main.pyd4"))
+    std.sys.arg(mut cmd, "--gram"); std.sys.arg(mut cmd, std.path.join(data, "collocation.bin"))
+    std.sys.arg(mut cmd, "--rerank-dir"); std.sys.arg(mut cmd, std.path.join(data, "rerank"))
+    std.sys.arg(mut cmd, "--head-file"); std.sys.arg(mut cmd, std.path.join(data, "rerank/rerank-head.safetensors"))
+    std.sys.arg(mut cmd, "--corpus"); std.sys.arg(mut cmd, corpus_path)
+    std.sys.arg(mut cmd, "--out"); std.sys.arg(mut cmd, out)
+    let run: std.sys.Output = match try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return .Err("cannot run product-path binary") } { v => v }
+    let code: i64 = match run.status { std.sys.Exit.Code { code } => code.to_i64(), std.sys.Exit.Signal { number } => -number.to_i64(), std.sys.Exit.Unknown => -1i64 }
+    if code != 0i64 { let m: str = "product-path binary failed: "; m.push(run.stderr); return .Err(m) }
+    let text: str = match read_text(out) { .Ok(v) => v, .Err(_) => return .Err("product-path output missing") }
+    let parsed: std.json.Value = match try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return .Err("product-path output is invalid JSON") } { v => v }
+    let metrics: ProductMetrics = match product_metrics_parse(parsed, expected_assets) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if metrics.corpus_cases != metrics.cases { return .Err("corpus cases != evaluated cases") }
+    if generated >= 0i64 && generated.to_u64() != metrics.cases { return .Err("generated corpus cases != evaluated cases") }
+    let failures: Vec<str> = Vec.new()
+    if metrics.correct_committed_chars == 0u64 { failures.push("no correctly committed characters; KSPC is undefined") }
+    let saved: str = ""
+    if save_given {
+        if failures.len() > 0u64 { return .Err("refusing to save a failing product-path run as baseline") }
+        let payload_v: std.json.Value = baseline_payload(suite, corpus_sha, metrics)
+        match save_baseline(save_opt, payload_v) { .Ok(()) => { saved = save_opt.clone() }, .Err(e) => return .Err(e) }
+    }
+    let baseline: Option<std.json.Value> = .None
+    let rows: Vec<GuardRow> = Vec.new()
+    if baseline_given {
+        let b: std.json.Value = match load_baseline(baseline_opt) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        baseline = .Some(b.clone())
+        let checks: ProductChecks = product_checks(metrics, b, corpus_sha, suite)
+        for e in checks.errors.clone() { failures.push(e.clone()) }
+        rows = checks.rows
+    }
+    let _rm: bool = match try { std.sys.Fs.remove_tree(work)?; true } catch { std.sys.IoError { .. } => false } { v => v }
+    .Ok(ProductOutcome { metrics: metrics, corpus_sha: corpus_sha, corpus_label: corpus_label, baseline: baseline, rows: rows, failures: failures, saved: saved })
+}
+pub fn run_product_mode(args: ProductArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let suite: str = args.suite.clone(); let data: str = args.data.clone(); let report_path: str = args.report_path.clone()
+    match product_body(args) {
+        .Ok(out) => {
+            let lines: Vec<str> = product_report(out.metrics, suite, out.corpus_sha, out.corpus_label, out.baseline, out.rows, out.failures, out.saved)
+            emit_report(lines, report_path)
+            if out.failures.len() > 0u64 { 1u8 } else { 0u8 }
+        },
+        .Err(e) => {
+            let lines: Vec<str> = Vec.new()
+            let title: str = "# Product-path: "; title.push(suite); title.push(" ("); title.push(PRODUCT_MODE.clone()); title.push(")")
+            lines.push(title); lines.push("")
+            let al: str = "- Assets: four pinned production files under `"; al.push(data); al.push("`.")
+            lines.push(al); lines.push("")
+            let msg: str = "Incomplete product-path run: "; msg.push(e)
+            let fl: str = "FAIL: "; fl.push(msg); lines.push(fl); lines.push("Result: FAIL")
+            emit_report(lines, report_path)
+            1u8
+        },
+    }
+}
+test "accuracy helpers and manifests" {
+    assert normalize_gold("其它她地得") == "其他他的的"
+    assert group_of("chunk-full-a") == "segment"
+    assert group_of("chunk-fuzzy-a") == "noise"
+    assert group_of("word-initials-a") == "mixed"
+    assert group_of("clause-full-a") == "clean"
+    assert group_of("other") == ""
+    match parse_shard("1/3") {
+        .Ok(v) => { assert v.0 == 1u64 && v.1 == 3u64 },
+        .Err(_) => assert false,
+    }
+    match parse_shard("3/3") { .Ok(_) => assert false, .Err(_) => {} }
+    match parse_shard("x/3") { .Ok(_) => assert false, .Err(_) => {} }
+    assert manifest_of("nightly") == "a94ef65b63c6e11f6d22e76582f1b2654652c23c8592f8d2ecd0e14271a4dcc7"
+    assert manifest_of("release") == "ed9dfaeb46ae98a5c0664c85e8edcf63bc7408d8e10f1b1af73fd2f8b3b9b4c3"
+}
+
+test "product metrics and baseline guards" {
+    let sha: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let assets: Map<str, str> = Map.new()
+    assets.insert("main.pyd4", sha.clone())
+    assets.insert("collocation.bin", sha.clone())
+    assets.insert("rerank/rerank-unified.safetensors", sha.clone())
+    assets.insert("rerank/rerank-head.safetensors", sha.clone())
+    let text: str = "{\"mode\":\"product-path\",\"malformed\":0,\"report\":{\"cases\":10,\"quality\":{\"strict_top1\":{\"hits\":7,\"total\":10,\"pct\":70.0},\"strict_top5\":{\"hits\":9,\"total\":10,\"pct\":90.0},\"oracle_recall\":{\"hits\":10,\"total\":10,\"pct\":100.0}},\"attribution\":{\"hit_top5\":9,\"dict_pool_unreachable\":0,\"not_in_lm_window\":0,\"lm_ranked_out_of_top5\":0,\"head_pruned\":0,\"model_skipped\":0,\"unclassified\":1},\"coverage\":{\"denominator\":10,\"model_applied\":8,\"protected_pinned\":1,\"skipped_no_composition\":1},\"kspc\":{\"physical_keys\":100,\"letters\":60,\"pages\":20,\"picks\":20,\"correct_committed_chars\":50,\"expected_chars\":60,\"kspc\":2.0,\"completed_cases\":9,\"failed_cases\":1,\"completed_only\":{\"keys\":90,\"correct_committed_chars\":50,\"kspc\":1.8}},\"decision\":{\"admitted_total\":10,\"trie_nodes_total\":100,\"pruned_total\":5}},\"assets\":{\"dict\":{\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bytes\":10,\"path\":\"main.pyd4\"},\"collocation\":{\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bytes\":10,\"path\":\"collocation.bin\"},\"lm\":{\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bytes\":10,\"path\":\"rerank/rerank-unified.safetensors\"},\"decision_head\":{\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bytes\":10,\"path\":\"rerank/rerank-head.safetensors\"}},\"policy\":{\"head_loaded\":true,\"driver\":\"lueying_core::session::decide_unified\",\"apply\":\"lueying_core::Engine::apply_unified_decision\",\"expanded\":false},\"variables\":{\"corpus_cases\":12,\"evaluated_cases\":10}}"
+    let parsed: std.json.Value = match try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => { assert false; std.json.Value.Null } } { v => v }
+    match product_metrics_parse(parsed, assets) {
+        .Ok(m) => {
+            assert m.cases == 10u64
+            assert m.strict_top1 == 7u64 && m.strict_top5 == 9u64 && m.oracle_recall == 10u64
+            assert m.correct_committed_chars == 50u64
+            match m.kspc { .Some(v) => assert v == 2.0, .None => assert false }
+            let base: std.json.Value = baseline_payload("nightly", "corpus-sha", m)
+            let checks: ProductChecks = product_checks(m, base, "corpus-sha", "nightly")
+            assert checks.errors.len() == 0u64
+            assert checks.rows.len() == 5u64
+            let bad: ProductMetrics = m.clone()
+            bad.strict_top1 = 5u64
+            let failed: ProductChecks = product_checks(bad, base, "corpus-sha", "nightly")
+            assert failed.errors.len() > 0u64
+        },
+        .Err(_) => assert false,
+    }
+}
