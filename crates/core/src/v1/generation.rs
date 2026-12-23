@@ -248,7 +248,7 @@ impl Manifest {
             m["compatibility"].as_str(),
             Some("v1-clean-bmp" | "v1-qrich-bmp")
         ) || m["minimum_reader"] != 2
-            || m["units_per_nat"] != 512
+            || m["units_per_nat"] != lueying_dict::v1::UNITS_PER_NAT
             || m["state"] != "last4-le-zero-pad"
             || m["isa"] != "scalar"
             || m["dependencies"] != json!({"language.lym":["base.lyb"]})

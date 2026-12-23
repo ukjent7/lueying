@@ -277,9 +277,15 @@ impl Service {
         };
         let session = self.session();
         r.candidates = session
-            .visible_actions()
-            .iter()
-            .map(|a| a.display.to_string())
+            .visible_with_cut_hints()
+            // Reply labels serve both the candidate window and TSF readers.
+            // Keep complete writes plain. Only the ticket authorizes a write.
+            .map(|(a, hint)| match hint {
+                Some(rest) if !rest.is_empty() => {
+                    format!("{}〔余{}键〕", a.display, rest.chars().count())
+                }
+                _ => a.display.to_string(),
+            })
             .collect();
         r.page_size = r.candidates.len().max(1);
         r.highlight = session
@@ -895,6 +901,63 @@ mod tests {
     use super::*;
     use lueying_protocol::ContextPayload;
     #[test]
+    #[ignore = "V1_READINGS_FIXTURE=signed generation with test.pub"]
+    fn cut_hints_real() {
+        let path = std::path::PathBuf::from(std::env::var_os("V1_READINGS_FIXTURE").unwrap());
+        let g = Releases::test_fixture(&path).unwrap();
+        let access = Grant {
+            select: true,
+            ..Default::default()
+        };
+        let key = |key| Request::Key { session: 1, key };
+        for (raw, word, labels) in [
+            (
+                "nimenzhexie",
+                "你们",
+                [("你们〔余6键〕", 5), ("你们〔余8键〕", 3)],
+            ),
+            ("zheme", "这么", [("这么", 5), ("这么〔余1键〕", 4)]),
+            ("haha", "哈哈", [("哈哈", 4), ("哈哈〔余1键〕", 3)]),
+            ("he", "和", [("和", 2), ("和〔余1键〕", 1)]),
+        ] {
+            for (i, (label, cut)) in labels.into_iter().enumerate() {
+                let mut h = Service::new(&g, 1, 2, 3);
+                for c in raw.chars() {
+                    h.handle(&key(K::Letter(c)), access);
+                }
+                let mut page = h.view();
+                let slot = loop {
+                    if let Some(slot) = page.candidates.iter().position(|t| t == label) {
+                        break slot;
+                    }
+                    assert!(h.session().scroll(true).is_some(), "{raw}: missing {label}");
+                    let next = h.handle(&key(K::PageDown), access);
+                    assert_ne!(next.publication_revision, page.publication_revision);
+                    page = next;
+                };
+                let a = &h.session().visible_actions()[slot];
+                assert_eq!(&*a.display, word);
+                assert_eq!(a.cut().unwrap().byte(), cut);
+                let pick = |publication_revision| Request::PickAt {
+                    session: 1,
+                    slot,
+                    publication_revision,
+                };
+                assert!(h.handle(&pick(0), access).commits.is_empty());
+                let req = if i == 0 {
+                    key(K::Digit(slot as u8 + 1))
+                } else {
+                    pick(page.publication_revision)
+                };
+                let write = h.handle(&req, access);
+                assert_eq!(write.commits, [word]);
+                assert_eq!(write.commit_parts.len(), 1);
+                assert_eq!(write.commit_parts[0].text, word);
+                assert_eq!(write.preedit, &raw[cut..]);
+            }
+        }
+    }
+    #[test]
     fn readings_wheel_directions_and_empty_hints() {
         let first = ReadingNavigation {
             page: 1,
@@ -1109,6 +1172,7 @@ mod tests {
         }
         // Ordinary typing must still publish the solver's original first window.
         let ordinary = h.view();
+        let actions = h.session().visible_actions().to_vec();
         let stamp = h.stamp();
         let page =
             h.c.page(
@@ -1118,13 +1182,8 @@ mod tests {
                 crate::commit_coordinator::now_secs(),
             )
             .unwrap();
-        assert_eq!(
-            ordinary.candidates,
-            page.first_window()
-                .iter()
-                .map(|a| a.display.to_string())
-                .collect::<Vec<_>>()
-        );
+        assert_eq!(actions, page.first_window());
+        assert_eq!(ordinary.candidates, h.view().candidates);
         eprintln!("nihaoma first window: {:?}", ordinary.candidates);
         press(&mut h, K::Esc);
         for raw in ["hang", "xing"] {
@@ -1427,8 +1486,9 @@ mod tests {
         assert_eq!(h.handle(&test(false), access).preedit, "n");
         assert_eq!(h.handle(&test(false), access).preedit, "n");
         let page = input(&mut h, "ihaoma");
-        assert!(page.candidates.iter().all(|t| t.chars().count() <= 2));
-        let slot = page.candidates.iter().position(|t| t == "你好").unwrap();
+        let actions = h.session().visible_actions();
+        assert!(actions.iter().all(|a| a.display.chars().count() <= 2));
+        let slot = actions.iter().position(|a| &*a.display == "你好").unwrap();
         let pick = |publication_revision| Request::PickAt {
             session: 1,
             slot,

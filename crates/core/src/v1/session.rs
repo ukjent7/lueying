@@ -189,6 +189,19 @@ impl Session {
             .as_ref()
             .map_or(&[], |p| &p.items[self.window.clone()])
     }
+    /// Same slots as visible_actions. For competing cuts, also expose the
+    /// exact remainder after selection (including "" for a complete write).
+    /// Compare across windows: the other cut may be on a later page.
+    pub fn visible_with_cut_hints(&self) -> impl Iterator<Item = (&Action, Option<&str>)> {
+        let all = self.page.as_ref().map_or(&[][..], FrozenPage::items);
+        self.visible_actions().iter().map(move |a| {
+            let hint = a.rest(&self.stamp.raw).filter(|_| {
+                all.iter()
+                    .any(|b| b.display == a.display && b.cut().is_some() && b.cut() != a.cut())
+            });
+            (a, hint)
+        })
+    }
     /// One-based visible page across scan boundaries. An empty scan occupies
     /// one page, so consecutive empty windows still show progress.
     pub fn reading_page(&self) -> Option<usize> {

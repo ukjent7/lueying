@@ -151,7 +151,9 @@ fn slot_top(p: &Prepared, end: usize) -> f32 {
     f32::from_le_bytes(b.try_into().unwrap())
 }
 
-/// Learned per-character ranking term in 1/256 nat, evaluated at the
+/// Learned per-character ranking term in 1/256 nat.  Each neural logit unit
+/// contributes 256 graph units (equivalent to 0.5 LM nat), from frozen
+/// weights independent of LYM1, evaluated at the
 /// character's own reading end: `logit(c) - max_v logit(v)` over the whole
 /// vocabulary, i.e. the log-softmax of `c` plus the per-position constant
 /// `logsumexp - max >= 0`.

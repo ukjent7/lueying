@@ -9,6 +9,7 @@ pub enum StateLaw {
     ExactPrefix,
     UniquePath,
 }
+/// Graph units per personal profile point. The asset's LM scale is independent.
 pub struct ScoreScale(pub i32);
 pub struct WorkLimits {
     pub columns: u32,

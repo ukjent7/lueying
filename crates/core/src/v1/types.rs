@@ -48,7 +48,7 @@ impl RawPos {
         self.0
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RawRange(RawPos, RawPos);
 impl RawRange {
     pub fn new(raw: &str, start: usize, end: usize) -> Option<Self> {
@@ -159,7 +159,7 @@ pub struct Query<'a> {
     pub profile: ProfileView<'a>,
     pub stamp: InputStamp,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tier {
     Regular,
     AuditedAlias,
@@ -168,25 +168,25 @@ pub enum Tier {
 }
 /// The sequence ID is useful for comparing paths, but is neither reversible
 /// nor a stable profile key. Only the channel can supply the aligned spelling.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ReadingEvidence {
     pub id: ReadingSeqId,
     pub(super) aligned: Option<Arc<AlignedReading>>,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct AlignedReading {
     pub scheme: SchemeId,
     pub typed: KeySeqId,
     pub rows: Box<[AlignedChar]>,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct AlignedChar {
     pub ch: char,
     pub syllable: TextId,
     /// Absolute end of the actual syllable, before separators or auxiliary keys.
     pub end: u8,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Evidence {
     pub raw: RawRange,
     pub align: AlignId,

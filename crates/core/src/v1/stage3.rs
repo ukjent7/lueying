@@ -177,12 +177,12 @@ fn calibration() {
     let e = CandidateEngine::new(Lexicon::small(&[("a", "甲")]), b, Default::default());
     let a = assets();
     let p = e.offline(&query("aaa", &a), false, true);
-    assert!(p.items().iter().any(|a| a.quality.route == Route::Pass));
+    assert_eq!(p.first_window()[0].quality.route, Route::Short);
     assert!(brain_neural::NeuralBrain::load(stat(), &[], 0).is_err());
     let mut top = p
         .items()
         .iter()
-        .find(|a| a.quality.route == Route::Pass)
+        .find(|a| a.quality.route == Route::PassLater)
         .unwrap()
         .clone();
     let weaker = top.clone();
@@ -191,7 +191,7 @@ fn calibration() {
     assert!(
         project(
             p.stamp().clone(),
-            [top, weaker],
+            [top, weaker, p.first_window()[0].clone()],
             &[Threshold {
                 bucket: BucketId(320),
                 calibration: [0; 32],
@@ -200,7 +200,8 @@ fn calibration() {
             }]
         )
         .items()
-        .is_empty()
+        .iter()
+        .all(|a| a.quality.route == Route::Short)
     );
     let mut opt = Settings::default();
     for (pin, text) in ["甲乙丙", "生僻字"].into_iter().enumerate() {
@@ -979,32 +980,38 @@ fn non_continuable_prefix_pays_suffix_cost() {
     assert_eq!(gated.first_window()[0].rest(raw), Some("jin"));
 }
 
+pub(super) fn asset_file(
+    magic: &[u8; 4],
+    version: u32,
+    first: u32,
+    sections: &[(u32, &[u8])],
+) -> Vec<u8> {
+    let mut bytes = vec![0; 112 + sections.len() * 32];
+    bytes[..4].copy_from_slice(magic);
+    bytes[4..8].copy_from_slice(&version.to_le_bytes());
+    bytes[8..12].copy_from_slice(&0x01020304u32.to_le_bytes());
+    bytes[12..16].copy_from_slice(&(sections.len() as u32).to_le_bytes());
+    bytes[104..108].copy_from_slice(&512u32.to_le_bytes());
+    for (i, &(stride, data)) in sections.iter().enumerate() {
+        bytes.resize(bytes.len().next_multiple_of(8), 0);
+        let offset = bytes.len() as u64;
+        let d = &mut bytes[112 + i * 32..][..32];
+        d[0..4].copy_from_slice(&(first + i as u32).to_le_bytes());
+        d[4..8].copy_from_slice(&1u32.to_le_bytes());
+        d[8..16].copy_from_slice(&offset.to_le_bytes());
+        d[16..24].copy_from_slice(&(data.len() as u64).to_le_bytes());
+        d[24..28].copy_from_slice(&(data.len() as u32 / stride.max(1)).to_le_bytes());
+        d[28..32].copy_from_slice(&stride.to_le_bytes());
+        bytes.extend_from_slice(data);
+    }
+    let len = bytes.len() as u64;
+    bytes[16..24].copy_from_slice(&len.to_le_bytes());
+    bytes
+}
+
 /// Build the smallest dictionary and statistical model needed to exercise
 /// both the indexed initial lookup and the batched LM traversal.
 pub(super) fn tiny_assets(prior: u8) -> (Vec<u8>, Vec<u8>) {
-    fn file(magic: &[u8; 4], version: u32, first: u32, sections: &[(u32, &[u8])]) -> Vec<u8> {
-        let mut bytes = vec![0; 112 + sections.len() * 32];
-        bytes[..4].copy_from_slice(magic);
-        bytes[4..8].copy_from_slice(&version.to_le_bytes());
-        bytes[8..12].copy_from_slice(&0x01020304u32.to_le_bytes());
-        bytes[12..16].copy_from_slice(&(sections.len() as u32).to_le_bytes());
-        bytes[104..108].copy_from_slice(&512u32.to_le_bytes());
-        for (i, &(stride, data)) in sections.iter().enumerate() {
-            bytes.resize(bytes.len().next_multiple_of(8), 0);
-            let offset = bytes.len() as u64;
-            let d = &mut bytes[112 + i * 32..][..32];
-            d[0..4].copy_from_slice(&(first + i as u32).to_le_bytes());
-            d[4..8].copy_from_slice(&1u32.to_le_bytes());
-            d[8..16].copy_from_slice(&offset.to_le_bytes());
-            d[16..24].copy_from_slice(&(data.len() as u64).to_le_bytes());
-            d[24..28].copy_from_slice(&(data.len() as u32 / stride.max(1)).to_le_bytes());
-            d[28..32].copy_from_slice(&stride.to_le_bytes());
-            bytes.extend_from_slice(data);
-        }
-        let len = bytes.len() as u64;
-        bytes[16..24].copy_from_slice(&len.to_le_bytes());
-        bytes
-    }
     let c = '哈' as u32;
     // The second surface has two regular readings. Only hhh is shared.
     let other = '蛤' as u32;
@@ -1012,8 +1019,10 @@ pub(super) fn tiny_assets(prior: u8) -> (Vec<u8>, Vec<u8>) {
     let ge = 2 | (3 << 16);
     let reading = [c, ha, other, ha, other, ge].map(u32::to_le_bytes).concat();
     let metadata = 1 | (u16::from(prior) << 8);
-    let keys = [2, metadata, 1, 1, 1, metadata, 1, 1, 2].map(u16::to_le_bytes).concat();
-    let base = file(
+    let keys = [2, metadata, 1, 1, 1, metadata, 1, 1, 2]
+        .map(u16::to_le_bytes)
+        .concat();
+    let base = asset_file(
         b"LYB1",
         0x10001,
         1,
@@ -1051,7 +1060,7 @@ pub(super) fn tiny_assets(prior: u8) -> (Vec<u8>, Vec<u8>) {
     for slot in shards[('笑' as usize + 1) * 4..].chunks_exact_mut(4) {
         slot.copy_from_slice(&2u32.to_le_bytes());
     }
-    let lm = file(
+    let lm = asset_file(
         b"LYM1",
         1,
         21,

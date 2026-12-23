@@ -2,24 +2,6 @@
 //! intact: they also support prefixes and compete with sentence hypotheses.
 use super::*;
 
-// Some strings of initials are also ordinary full spellings. Preserve the
-// existing page for every exact syllable segmentation, even if the beam
-// dropped all complete exact paths. The caller bounds this walk to 8 bytes.
-fn full_spelling(lex: &Lexicon<'_>, raw: &str) -> bool {
-    let mut reachable = [false; 9];
-    reachable[0] = true;
-    for end in 1..=raw.len() {
-        reachable[end] = (0..end).any(|start| {
-            reachable[start]
-                && lex
-                    .spell
-                    .get(&raw[start..end])
-                    .is_some_and(|sounds| sounds.iter().any(|s| s.cost == 0))
-        });
-    }
-    reachable[raw.len()]
-}
-
 // Raw reading count is a cheap measure of key ambiguity, including the
 // tail outside the proposal budget. A polyphonic word still competes as
 // one write. On sparse long keys keep the historical modal bin.
@@ -35,14 +17,13 @@ fn prior_floor(len: usize, readings: usize) -> u16 {
 // Compare against the same text in isolation. The graph already includes
 // the authorized history, so this difference is never added to its score.
 fn contextual(q: &Query, stat: &brain_stat::StatBrain<'_>, text: &str) -> bool {
-    if !q.grant.context || q.context.left.is_empty() || stat.lm.is_none() {
+    if stat.lm.is_none() {
         return false;
     }
-    let mut left = dict::language_history(q.context.left, |_, _| {});
-    if left == u64::from(dict::BOS) {
+    let Some(mut left) = brain_stat::contextual_history(q) else {
         return false;
-    }
-    let mut neutral = 0;
+    };
+    let mut neutral = brain_stat::NEUTRAL_HISTORY;
     let mut gain = 0;
     for t in text.chars().take(4).map(token) {
         gain += i64::from(stat.score(left, t)) - i64::from(stat.score(neutral, t));
@@ -96,28 +77,38 @@ pub(super) fn restrict(
     if words.is_empty() {
         return;
     }
-    let initials = q.scheme.0 == 0
-        && q.goal == Goal::Compose
-        && q.raw == raw
-        && words.iter().all(|(_, a)| !a.flags.exact)
-        && !full_spelling(lex, raw);
-    let winner = if initials {
-        // Without a full spelling every whole reading has nonzero channel
-        // cost, so these are exactly the graph's bounded proposals. Use the
-        // graph once for ranking, with no second prior bonus or fallback
-        // through weaker words when the strongest fails competition.
-        let readings = lex.initial_readings(raw.as_bytes());
-        let floor = prior_floor(raw.len(), readings.len());
+    // A possible full spelling of the keys says nothing about the reading
+    // that produced a particular word. Only exact paths keep exact trust.
+    let pinyin = q.scheme.0 == 0 && q.goal == Goal::Compose && q.raw == raw;
+    let exact = words
+        .iter()
+        .copied()
+        .filter(|(_, a)| !pinyin || a.flags.exact)
+        .max_by_key(|(_, a)| a.score);
+    let winner = if raw.len() <= 5 && exact.is_some() {
+        // Preserve the single-word cap on short inputs, preferring exact.
+        exact.map(|(i, _)| (i, Reason::Missing))
+    } else if pinyin && words.iter().any(|(_, a)| !a.flags.exact) {
+        // Count the entire key but mirror graph enumeration for the budget:
+        // zero-cost readings do not consume abbreviation slots.
+        let count = lex.initial_readings(raw.as_bytes()).len();
+        let floor = prior_floor(raw.len(), count);
         let minimum = prior_floor(raw.len(), 1);
-        readings
+        lex.abbreviated(raw.as_bytes())
             .take(V1Policy::INITIAL_READINGS)
+            .map(|(row, _)| row)
             .take_while(|row| word_prior(row) >= minimum)
             .filter_map(|row| {
                 let text = lex.surface(word_id(row));
+                let id = reading_id(&row.0[..raw.len()]);
                 let (i, a) = words
                     .iter()
                     .copied()
-                    .filter(|(_, a)| a.display.as_ref() == text)
+                    .filter(|(_, a)| {
+                        !a.flags.exact
+                            && a.display.as_ref() == text
+                            && a.evidence[0].reading.as_ref().is_some_and(|r| r.id == id)
+                    })
                     .min_by_key(|(_, a)| Reverse(a.score))?;
                 Some((i, a, word_prior(row)))
             })
@@ -133,17 +124,10 @@ pub(super) fn restrict(
                 (i, reason)
             })
     } else {
-        // Other modes retain the historical short-input cap only.
-        if raw.len() > 5 {
-            return;
-        }
-        words
-            .into_iter()
-            .max_by_key(|(_, a)| a.score)
-            .map(|(i, _)| (i, Reason::Missing))
+        return;
     };
     for (i, a) in actions.iter_mut().enumerate() {
-        if a.trusted_lexical_long() {
+        if a.trusted_lexical_long() && (raw.len() <= 5 || !a.flags.exact) {
             a.quality.reason = match winner {
                 Some((j, reason)) if i == j => reason,
                 _ => Reason::OutOfDomain,
@@ -155,6 +139,157 @@ pub(super) fn restrict(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Single-key syllables m/n and the split ha/ha coexist with longer readings.
+    fn ambiguous_base(prior: u8) -> Vec<u8> {
+        let rows = [
+            ("a", '啊'),
+            ("ha", '哈'),
+            ("hao", '好'),
+            ("m", '呣'),
+            ("n", '嗯'),
+            ("ming", '明'),
+            ("nian", '年'),
+            ("ni", '你'),
+            ("men", '们'),
+            ("mei", '没'),
+            ("na", '那'),
+            ("me", '么'),
+        ];
+        let mut syllables = Vec::new();
+        let mut chars = Vec::new();
+        let mut readings = Vec::new();
+        let mut trie = Vec::<[u16; 4]>::new();
+        for (i, (name, ch)) in rows.into_iter().enumerate() {
+            let id = i as u16 + 1;
+            syllables.extend_from_slice(name.as_bytes());
+            syllables.resize((i + 1) * 8, 0);
+            chars.extend([ch as u32, ch as u32]);
+            readings.extend([ch as u32, u32::from(id) | (3 << 16)]);
+            let mut node = 0;
+            for key in name.bytes().map(u16::from) {
+                node = if let Some(edge) = trie.iter().find(|e| e[0] == node && e[1] == key) {
+                    edge[2]
+                } else {
+                    let next = trie.len() as u16 + 1;
+                    trie.push([node, key, next, 0]);
+                    next
+                };
+            }
+            trie[node as usize - 1][3] = id;
+        }
+        let readings = readings
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let segments = [
+            4,
+            '好' as u32,
+            0,
+            1,
+            4,
+            '明' as u32,
+            1,
+            2,
+            4,
+            '没' as u32,
+            2,
+            3,
+        ];
+        stage3::asset_file(
+            b"LYB1",
+            0x10001,
+            1,
+            &[
+                (0, "好啊好啊明年你们没你那么".as_bytes()),
+                (4, &[0, 12, 24, 36].map(u32::to_le_bytes).concat()),
+                (
+                    8,
+                    &chars
+                        .into_iter()
+                        .flat_map(u32::to_le_bytes)
+                        .collect::<Vec<_>>(),
+                ),
+                (8, &syllables),
+                (8, &readings),
+                (8, &readings),
+                (
+                    0,
+                    include_bytes!("../../../../../extensions/shuangpin/layouts.json"),
+                ),
+                (0, &[]),
+                (1, &[prior; 3]),
+                (16, &segments.map(u32::to_le_bytes).concat()),
+                (4, &[]),
+                (16, &[]),
+                (6, &[]),
+                (
+                    8,
+                    &trie
+                        .into_iter()
+                        .flatten()
+                        .flat_map(u16::to_le_bytes)
+                        .collect::<Vec<_>>(),
+                ),
+            ],
+        )
+    }
+
+    #[test]
+    fn mnnm_and_haha_cannot_borrow_an_unrelated_exact_cut() {
+        let assets = stage3::assets();
+        let (_, lm) = stage3::tiny_assets(100);
+        for prior in [82, 110] {
+            let base = ambiguous_base(prior);
+            let e = CandidateEngine::new(
+                Lexicon::load(&base).unwrap(),
+                brain_stat::StatBrain::load(&lm).unwrap(),
+                Default::default(),
+            );
+            for (raw, expected) in [
+                ("mnnm", &["明年你们", "没你那么"][..]),
+                ("haha", &["好啊好啊"][..]),
+            ] {
+                let q = stage3::query(raw, &assets);
+                let mut actions = e.search(&q, raw, "", false, false, Ends::All);
+                for &word in expected {
+                    assert!(
+                        actions.iter().any(|a| a.trusted_lexical_long()
+                            && !a.flags.exact
+                            && &*a.display == word),
+                        "{word}"
+                    );
+                }
+                // Isolate the prior floor by supplying a decisive graph lead.
+                // The real page below retains the actual graph competition.
+                let winning =
+                    actions.iter().map(|a| a.score).max().unwrap() + V1Policy::INITIAL_FIRST_MARGIN;
+                actions
+                    .iter_mut()
+                    .find(|a| a.trusted_lexical_long())
+                    .unwrap()
+                    .score = winning;
+                restrict(&q, raw, &e.lex, &e.brain, &mut actions);
+                let admitted = actions
+                    .iter()
+                    .filter(|a| a.trusted_lexical_long() && a.quality.reason != Reason::OutOfDomain)
+                    .count();
+                assert_eq!(admitted, usize::from(prior == 110), "{raw} {prior}");
+                let page = e.offline(&q, true, true);
+                assert_eq!(page, e.cold_check(&q));
+                if prior == 82 || raw == "haha" {
+                    assert!(!page.items().iter().any(Action::trusted_lexical_long));
+                }
+            }
+            let q = stage3::query("haoahaoa", &assets);
+            assert!(
+                e.offline(&q, false, true)
+                    .items()
+                    .iter()
+                    .any(|a| a.flags.exact && &*a.display == "好啊好啊")
+            );
+        }
+    }
 
     #[test]
     fn collision_floor_counts_the_tail_beyond_the_beam() {
@@ -177,14 +312,6 @@ mod tests {
         assert_eq!(placement(4, Some(1024)), Reason::Dictionary);
         assert_eq!(placement(4, None), Reason::DictionaryLater);
         assert_eq!(placement(5, Some(-4000)), Reason::DictionaryLater);
-    }
-
-    #[test]
-    fn full_spelling_allows_alternative_syllable_cuts() {
-        let lex = Lexicon::small(&[("xian", "先"), ("xi", "西"), ("an", "安"), ("nan", "南")]);
-        assert!(full_spelling(&lex, "xianan"));
-        assert!(full_spelling(&lex, "xinan"));
-        assert!(!full_spelling(&lex, "xna"));
     }
 
     #[test]

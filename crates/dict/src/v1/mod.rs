@@ -4,6 +4,8 @@ mod language;
 mod reading;
 pub use language::*;
 pub use reading::*;
+/// LYB1 / LYM1 header field at byte 104 (little-endian u32).
+pub const UNITS_PER_NAT: u32 = 512;
 type Result<T> = std::result::Result<T, &'static str>;
 fn require(x: bool) -> Result<()> {
     if x { Ok(()) } else { Err("invalid asset") }
@@ -26,7 +28,7 @@ impl<'a> Sections<'a> {
                 && u(b, 4) == if base { 0x10001 } else { 1 }
                 && u(b, 8) == 0x01020304
                 && wide(b, 16)? == b.len()
-                && u(b, 104) == 512
+                && u(b, 104) == UNITS_PER_NAT as usize
                 && u(b, 108) == 0,
         )?;
         let n = u(b, 12);

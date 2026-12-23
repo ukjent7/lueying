@@ -171,16 +171,19 @@ struct ArcEdge {
     ends: [u8; 8],
 }
 const NO_ENDS: [u8; 8] = [0; 8];
+fn reading_id(ids: &[u16]) -> ReadingSeqId {
+    ReadingSeqId(
+        ids.iter()
+            .fold(0u64, |h, &s| h.wrapping_mul(521) + u64::from(s)),
+    )
+}
+
 impl ArcEdge {
     fn evidence(&self, q: &Query, lex: &Lexicon) -> Option<Evidence> {
         let span = self.span(q.raw);
         let typed = KeySeqId(id(span.slice(q.raw)?));
         let reading = (!self.ids.is_empty()).then(|| ReadingEvidence {
-            id: ReadingSeqId(
-                self.ids
-                    .iter()
-                    .fold(0u64, |h, &s| h.wrapping_mul(521) + s as u64),
-            ),
+            id: reading_id(&self.ids),
             aligned: self.alignment(q, lex, typed).map(Into::into),
         });
         let tier = if self.source == 4 {
@@ -418,10 +421,7 @@ fn support_prefixes(q: &Query, actions: &mut [Action], prefix: Option<[char; 2]>
         }
     }
 }
-/// Profile scores follow the frozen Brain contract (ScoreScale(256) in V1).
-/// LYB1/LYM1 store 512 units/nat and StatBrain adds those integers directly.
-/// Thus one profile point currently weighs 0.5 LM nat (cap 4 -> 1024).
-/// Changing that relative weight requires revalidation of the ranking policy.
+/// Convert once at the profile boundary; round signed adjustments symmetrically.
 fn profile_delta(scale: &ScoreScale, score: f64) -> i64 {
     (f64::from(scale.0) * score).round() as i64
 }
@@ -1979,22 +1979,25 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                     *guidance = Some(surface::rank(&top, |text| base.contains_surface(text)));
                 }
                 // Retain the original raw tie break (exact before text).
-                // Two linear scans find the two best distinct regular effects.
+                // The runner needs a third distinct effect for its own margin.
                 // Keep *all* their explanations (including losing aliases) so
                 // ambiguity, learning and the winning evidence stay unchanged.
-                let best = |except: Option<&str>| {
+                let best = |except: &[Option<&str>]| {
                     ends.iter()
                         .filter(|(rank, range, _, _)| {
-                            !rank.0 && Some(&texts[range.clone()]) != except
+                            !rank.0 && !except.contains(&Some(&texts[range.clone()]))
                         })
                         .min_by_key(|(rank, range, _, _)| (*rank, &texts[range.clone()]))
                         .map(|(_, range, _, _)| &texts[range.clone()])
                 };
-                let winner = best(None);
-                let runner = best(winner);
+                let winner = best(&[]);
+                let runner = best(&[winner]);
+                let third = best(&[winner, runner]);
                 ends.retain(|(_, range, _, short)| {
                     let text = &texts[range.clone()];
-                    *short || [winner, runner].contains(&Some(text)) || lexical.contains(text)
+                    *short
+                        || [winner, runner, third].contains(&Some(text))
+                        || lexical.contains(text)
                 });
             }
             ends.sort_unstable_by(|a, b| {
@@ -2015,9 +2018,8 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                         return true;
                     }
                     let count = &mut counts[alias as usize];
-                    // Two distinct non-alias winners suffice to measure the
-                    // score gap. Keep short effects independently of that gap.
-                    let compete = mode.measures_margin() && !alias && competitors < 2;
+                    // Keep short effects independently of both score gaps.
+                    let compete = mode.measures_margin() && !alias && competitors < 3;
                     competitors += usize::from(compete);
                     let take = pass && *count < V1Policy::PAGE_LIMIT;
                     *count += usize::from(take);
@@ -3158,6 +3160,22 @@ mod personal_tests {
     };
     use stage3::{assets, query, tiny_assets};
 
+    #[test]
+    fn profile_points_are_half_an_asset_nat() {
+        let (_, mut lm) = stage3::tiny_assets(100);
+        let units = u32::from_le_bytes(lm[104..108].try_into().unwrap());
+        assert_eq!(units, 512);
+        let brain = StatBrain::load(&lm).unwrap();
+        // The fixture's quantized 笑 → 哈 edge is exactly -32 native units.
+        assert_eq!(brain.score(u64::from(token('笑')), token('哈')), -32);
+        let scale = brain.contract().scale;
+        assert_eq!(profile_delta(&scale, 1.), i64::from(units) / 2);
+        assert_eq!(profile_delta(&scale, -1.), -256);
+        assert_eq!(profile_delta(&scale, 4.), 1024);
+        lm[104..108].copy_from_slice(&256u32.to_le_bytes());
+        assert!(StatBrain::load(&lm).is_err());
+    }
+
     fn request<'a>(raw: &'a str, a: &'a Assets, scheme: u64) -> Query<'a> {
         let mut q = query(raw, a);
         q.grant.personal = true;
@@ -3435,17 +3453,18 @@ mod personal_tests {
     }
 
     #[test]
-    fn margin_demotions_recover_third_long_end_before_prefix_support() {
+    fn margin_demotions_recover_fourth_long_end_before_prefix_support() {
         let (_, lm) = tiny_assets(100);
-        let lex = Lexicon::small(&[("ha", "丙乙甲"), ("ba", "笑"), ("ma", "哈")]);
+        let lex = Lexicon::small(&[("ha", "丁丙乙甲"), ("ba", "笑"), ("ma", "哈")]);
         let e = CandidateEngine::new(lex, StatBrain::load(&lm).unwrap(), Default::default());
         let a = assets();
         let mut q = request("habama", &a, 0);
         let mut w = ProfileWriter::new(&q.stamp);
         let raw = q.raw;
         let (before, _) = e.search_ranked(&q, raw, "", false, false, Ends::Margin);
+        assert!(before.iter().any(|a| &*a.display == "乙笑哈"));
         assert!(!before.iter().any(|a| &*a.display == "甲笑哈"));
-        for text in ["丙笑哈", "乙笑哈"] {
+        for text in ["丁笑哈", "丙笑哈", "乙笑哈"] {
             w.upsert_manual(manual("ha'ba'ma", text, ManualKind::Demote { strength: 8 }))
                 .unwrap();
         }
@@ -3467,7 +3486,7 @@ mod personal_tests {
                 .unwrap()
         };
         assert_eq!(
-            prefix(&before, "丙笑") - prefix(&after, "丙笑"),
+            prefix(&before, "丁笑") - prefix(&after, "丁笑"),
             V1Policy::PREFIX_PROTECTION
         );
         assert_eq!(

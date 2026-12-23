@@ -13,21 +13,24 @@ pub struct Calibration {
     pub(super) params: [f32; 4],
 }
 impl Calibration {
+    fn threshold(&self, bucket: BucketId) -> Threshold {
+        Threshold {
+            bucket,
+            calibration: self.digest,
+            min_good: self
+                .bounds
+                .get(&bucket)
+                .map_or(V1Policy::MIN_GOOD_FLOOR_BP, |v| v.0),
+            max_junk: self
+                .bounds
+                .get(&bucket)
+                .map_or(V1Policy::MAX_JUNK_CEIL_BP, |v| v.1),
+        }
+    }
     pub fn thresholds(&self) -> Vec<Threshold> {
         self.validated
             .keys()
-            .map(|&bucket| Threshold {
-                bucket,
-                calibration: self.digest,
-                min_good: self
-                    .bounds
-                    .get(&bucket)
-                    .map_or(V1Policy::MIN_GOOD_FLOOR_BP, |v| v.0),
-                max_junk: self
-                    .bounds
-                    .get(&bucket)
-                    .map_or(V1Policy::MAX_JUNK_CEIL_BP, |v| v.1),
-            })
+            .map(|&bucket| self.threshold(bucket))
             .collect()
     }
     pub(super) fn estimate(&self, b: BucketId) -> Option<Estimate> {
@@ -44,6 +47,7 @@ impl Calibration {
         )
     }
 }
+
 pub struct StatBrain<'a> {
     pub lm: Option<Language<'a>>,
     pub calibration: Calibration,
@@ -75,6 +79,24 @@ impl<'a> StatBrain<'a> {
             .map_or(0, |m| Self::scalar_score(t, m.score(h, t)))
     }
 }
+
+/// A composition with no supplied history is a fragment. BOS requires
+/// evidence of a sentence boundary in authorized text.
+pub(super) const NEUTRAL_HISTORY: u64 = 0;
+fn query_history(q: &Query) -> u64 {
+    if q.grant.context && !q.context.left.is_empty() {
+        lueying_dict::v1::language_history(q.context.left, |_, _| {})
+    } else {
+        NEUTRAL_HISTORY
+    }
+}
+
+/// A sentence reset can guide decoding but supplies no lexical context gain.
+pub(super) fn contextual_history(q: &Query) -> Option<u64> {
+    let h = query_history(q);
+    (h != NEUTRAL_HISTORY && h != u64::from(lueying_dict::v1::BOS)).then_some(h)
+}
+
 impl Brain for StatBrain<'_> {
     fn contract(&self) -> Contract {
         Contract {
@@ -82,7 +104,7 @@ impl Brain for StatBrain<'_> {
             law: StateLaw::Finite {
                 schema: StateSchemaId(1),
             },
-            scale: ScoreScale(256),
+            scale: ScoreScale(V1Policy::PERSONAL_UNITS_PER_POINT),
             tokenizer: self.lm.as_ref().map_or([1; 32], |m| m.tokenizer),
             feature_schema: [3; 32],
             limits: WorkLimits {
@@ -94,11 +116,7 @@ impl Brain for StatBrain<'_> {
         }
     }
     fn prepare(&self, q: &Query, cache: &mut EncodeCache) -> Prepared {
-        let h = if q.grant.context {
-            lueying_dict::v1::language_history(q.context.left, |_, _| {})
-        } else {
-            0
-        };
+        let h = query_history(q);
         cache.0.clear();
         cache.0.extend(h.to_le_bytes());
         cache.0.extend(q.raw.as_bytes());
@@ -245,24 +263,36 @@ pub(super) fn restrict_margin(q: &Query, actions: &mut [Action], calibration: &C
             .filter(|a| a.effect != b.effect)
             .map(|a| a.score)
             .max()?;
-        (b.score - runner >= V1Policy::PREFIX_PROTECTION
+        let lead = b.score.saturating_sub(runner);
+        (lead >= V1Policy::PREFIX_PROTECTION
             && q.context.left.is_empty()
             && q.scheme.0 == 0
             && q.goal == Goal::Compose)
-            .then(|| (b.effect.clone(), b.score - runner))
+            .then(|| (b.effect.clone(), b.score, lead))
     });
     for a in actions {
         // Lexical dictionary words are independently trusted and must remain
         // visible even when margin calibration selects a different winner.
         // They do not lend confidence to composed phrases.
-        if a.trusted_lexical_long() {
+        if a.trusted_lexical_long() || a.quality.reason.rejected() {
             continue;
         }
-        if Some(&a.effect) != allowed.as_ref().map(|v| &v.0) {
+        if let Some(est) = a.quality.estimate
+            && let (Route::Abstain, reason) =
+                quality::admit(est, &[calibration.threshold(est.bucket)])
+        {
+            a.quality.reason = reason;
+            continue;
+        }
+        if !a.flags.exact
+            || a.alias()
+            || Some((&a.effect, a.score)) != allowed.as_ref().map(|v| (&v.0, v.1))
+        {
             a.quality.estimate = None;
-            a.quality.reason = Reason::OutOfDomain;
-        } else if let Some((_, margin)) = allowed.as_ref()
-            && a.flags.exact
+            // No applicable margin estimate. An independent text proof
+            // remains possible; an explicit rejection above is final.
+            a.quality.reason = Reason::Missing;
+        } else if let Some((_, _, margin)) = allowed.as_ref()
             && visible(&a.display) > 2
         {
             // Exact complete effects only. Reconstruct the winning evidence's
@@ -293,9 +323,9 @@ pub(super) fn restrict_margin(q: &Query, actions: &mut [Action], calibration: &C
             let level = ((margin - V1Policy::PREFIX_PROTECTION) / V1Policy::MARGIN_STEP)
                 .min(V1Policy::MARGIN_LEVELS as i64 - 1) as u64;
             let group = key.0 & !3 | 512;
-            a.quality.estimate = (0..=level)
-                .rev()
-                .find_map(|l| calibration.estimate(BucketId(group | l << V1Policy::MARGIN_LEVEL_SHIFT)));
+            a.quality.estimate = (0..=level).rev().find_map(|l| {
+                calibration.estimate(BucketId(group | l << V1Policy::MARGIN_LEVEL_SHIFT))
+            });
             a.quality.reason = if a.quality.estimate.is_some() {
                 Reason::Calibrated
             } else {
@@ -329,7 +359,7 @@ fn weakest_join(
 ) -> i32 {
     let mut weakest = i32::MAX;
     for cut in 1..steps.len() {
-        let gain = -score_delta(0, &steps[cut..], score);
+        let gain = -score_delta(NEUTRAL_HISTORY, &steps[cut..], score);
         if gain <= 0 {
             return -1;
         }
@@ -361,10 +391,10 @@ fn composition_reason(
     {
         return Reason::OutOfDomain;
     }
-    // One key per Han scalar at minimum. Only score the complete winner.
+    // One key per Han scalar at minimum. Only score complete candidates.
     let mut steps = [(0, 0); 80];
     let mut len = 0;
-    let mut history = 0;
+    let mut history = NEUTRAL_HISTORY;
     let mut total = 0;
     let mut gaps = 0u128;
     let mut weak = 0;
@@ -394,13 +424,7 @@ fn composition_reason(
     // Authorized context already affects competition. It may help a
     // fragment reach the display mean, never repair a join or grant first.
     let floor = V1Policy::COMPOSED_MIN_MEAN * len as i32;
-    let mut adjustment = 0;
-    if q.grant.context && !q.context.left.is_empty() {
-        let left = lueying_dict::v1::language_history(q.context.left, |_, _| {});
-        if left != u64::from(lueying_dict::v1::BOS) {
-            adjustment = score_delta(left, steps, &score);
-        }
-    }
+    let adjustment = contextual_history(q).map_or(0, |left| score_delta(left, steps, &score));
     let cap = V1Policy::COMPOSED_CONTEXT_CAP;
     let strong_lead = weak == 0 && margin >= V1Policy::COMPOSED_FIRST_MARGIN;
     let min_join = if margin < V1Policy::COMPOSED_MARGIN {
@@ -440,43 +464,67 @@ pub(super) fn admit_compositions(
     lm: Option<&Language<'_>>,
     surface_lead: i64,
 ) {
-    // Compare complete effects only. Prefix terminals are useful for typing
-    // continuation, but are not competitors for a complete phrase.
-    let complete = actions.iter().filter(|a| {
-        a.rest(q.raw) == Some("") && !a.alias() && a.quality.route != Route::Explicit
-    });
-    let Some(winner) = complete.clone().max_by_key(|a| a.score) else {
-        return;
+    // Measure each of the first two distinct complete writes against its
+    // own next rival. The runner can earn display only; it never inherits
+    // the winner's surface lead. Missing competition is not evidence.
+    let best = |except: &[&Action]| {
+        actions
+            .iter()
+            .filter(|a| {
+                a.rest(q.raw) == Some("")
+                    && !a.alias()
+                    && a.quality.route != Route::Explicit
+                    && !except.iter().any(|b| b.effect == a.effect)
+            })
+            .max_by_key(|a| (a.score, a.flags.exact, std::cmp::Reverse(&a.display)))
     };
-    let best = winner.score;
-    let Some(runner) = complete
-        .filter(|a| a.effect != winner.effect)
-        .map(|a| a.score)
-        .max()
-    else {
-        return;
-    };
-    let margin = best.saturating_sub(runner);
-    let reason = if let Some(lm) = lm {
-        if !winner.composed_long() {
-            return;
-        }
-        // A fitted margin cell alone must not bypass the text check.
-        composition_reason(q, &winner.display, margin, surface_lead, |h, t| {
-            lm.score_with_match(h, t)
-        })
-    } else if margin >= V1Policy::LEGACY_COMPOSED_MARGIN {
-        Reason::HeuristicFirst
-    } else {
-        return;
-    };
-    for a in actions {
-        if a.score == best
-            && a.rest(q.raw) == Some("")
-            && a.composed_long()
+    let Some(first) = best(&[]) else { return };
+    let Some(second) = best(&[first]) else { return };
+    let third = best(&[first, second]);
+    let eligible = |a: &Action| {
+        a.composed_long()
+            && !a.quality.reason.rejected()
             && (lm.is_some() || a.evidence.iter().all(|e| e.source == SourceId(2)))
+    };
+    let check = |candidate: &Action, next: &Action, later: bool| {
+        if !actions
+            .iter()
+            .any(|a| a.effect == candidate.effect && a.score == candidate.score && eligible(a))
         {
-            a.quality.reason = reason;
+            return None;
+        }
+        let margin = candidate.score.saturating_sub(next.score);
+        let reason = if let Some(lm) = lm {
+            composition_reason(
+                q,
+                &candidate.display,
+                margin,
+                if later { 0 } else { surface_lead },
+                |h, t| lm.score_with_match(h, t),
+            )
+        } else if margin >= V1Policy::LEGACY_COMPOSED_MARGIN {
+            Reason::HeuristicFirst
+        } else {
+            return None;
+        };
+        let reason = if later && reason == Reason::HeuristicFirst {
+            Reason::Heuristic
+        } else {
+            reason
+        };
+        Some((candidate.effect.clone(), candidate.score, reason))
+    };
+    let decisions = [
+        check(first, second, false),
+        third
+            .filter(|_| first.score > second.score)
+            .and_then(|next| check(second, next, true)),
+    ];
+    for (effect, score, reason) in decisions.into_iter().flatten() {
+        for a in actions.iter_mut() {
+            if a.score == score && a.effect == effect && eligible(a) {
+                a.quality.reason = reason;
+            }
         }
     }
 }
@@ -484,6 +532,31 @@ pub(super) fn admit_compositions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fragment_history_needs_authorized_evidence_for_bos_or_context() {
+        let assets = stage3::assets();
+        let mut q = stage3::query("abc", &assets);
+        let brain = StatBrain {
+            lm: None,
+            calibration: Default::default(),
+        };
+        let bos = u64::from(lueying_dict::v1::BOS);
+        let word = (bos << 16) | u64::from(token('笑'));
+        for (allowed, left, expected, gain) in [
+            (true, "", 0, None),
+            (false, "", 0, None),
+            (false, "笑", 0, None),
+            (true, "笑。", bos, None),
+            (true, "笑", word, Some(word)),
+        ] {
+            q.grant.context = allowed;
+            q.context.left = left;
+            let p = brain.prepare(&q, &mut EncodeCache(vec![]));
+            assert_eq!(initial(&p).0, expected);
+            assert_eq!(contextual_history(&q), gain);
+        }
+    }
 
     // The third scalar gets most of its support from the first two.
     fn coherent(h: u64, _: u16) -> (i32, usize) {

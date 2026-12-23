@@ -2,9 +2,12 @@
 use super::quality::{BucketFeatures, bucket_id};
 use crate::v1::{BucketId, Query};
 
-/// Policy values are part of the V1 ranking contract. Scores use 1/256 nat.
+/// Policy values are part of the V1 ranking contract. LM scores enter the graph unchanged.
 pub struct V1Policy;
 impl V1Policy {
+    pub const LM_UNITS_PER_NAT: i32 = lueying_dict::v1::UNITS_PER_NAT as i32;
+    /// Frozen relative weight: one personal point contributes half an LM nat.
+    pub const PERSONAL_UNITS_PER_POINT: i32 = Self::LM_UNITS_PER_NAT / 2;
     pub const PAGE_LIMIT: usize = 128;
     pub const INITIAL_READINGS: usize = 16;
     // PYD4 prior codes. 10 steps approximately double historical frequency.

@@ -2,7 +2,7 @@ use super::*;
 pub use lueying_ranking::LearnPolicy;
 use std::{cmp::Reverse, sync::Arc};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Estimate {
     good_bp: u16,
     junk_bp: u16,
@@ -25,7 +25,7 @@ impl Estimate {
         self.junk_bp
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Route {
     Short,
     Pass,
@@ -34,7 +34,7 @@ pub enum Route {
     Explicit,
     Outside,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Reason {
     Short,
     Dictionary,
@@ -52,11 +52,15 @@ pub enum Reason {
     DictionaryReserve,
 }
 impl Reason {
+    pub(super) fn rejected(self) -> bool {
+        matches!(self, Self::OutOfDomain | Self::LowGood | Self::HighJunk)
+    }
+
     fn deferred_dictionary(self) -> bool {
         matches!(self, Self::DictionaryLater | Self::DictionaryReserve)
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Quality {
     pub estimate: Option<Estimate>,
     pub route: Route,
@@ -97,7 +101,7 @@ pub enum Effect {
 }
 pub type EvidenceList = Vec<Evidence>;
 pub type SegmentPolicies = Vec<LearnPolicy>;
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Flags {
     pub exact: bool,
     pub pin: Option<u32>,
@@ -318,20 +322,38 @@ impl Action {
             return false;
         } else if n <= 2 {
             (Route::Short, Reason::Short)
-        } else if self.quality.reason == Reason::OutOfDomain {
-            (Route::Abstain, Reason::OutOfDomain)
+        } else if self.quality.reason.rejected() {
+            (Route::Abstain, self.quality.reason)
+        } else if let Some(rejection) = self
+            .quality
+            .estimate
+            .map(|est| quality::admit(est, limits))
+            .filter(|(route, _)| *route == Route::Abstain)
+        {
+            // A negative or foreign estimate vetoes even a lexical or LM proof.
+            rejection
         } else if self.trusted_lexical_long() {
-            // Initials are too ambiguous to admit a partial dictionary hit.
-            // Enforce this even when no complete dictionary word was found.
-            if s.goal == Goal::Compose && !self.flags.exact && self.rest(&s.raw) != Some("") {
-                (Route::Abstain, Reason::OutOfDomain)
+            if s.goal == Goal::Compose && self.rest(&s.raw) != Some("") {
+                // A lexical proof covers only the consumed keys. It cannot
+                // authorize space for a different, longer composition.
+                if self.flags.exact && self.flags.continuable {
+                    (Route::PassLater, Reason::DictionaryLater)
+                } else {
+                    (Route::Abstain, Reason::OutOfDomain)
+                }
             } else if self.quality.reason.deferred_dictionary() {
                 (Route::PassLater, self.quality.reason)
             } else {
                 (Route::Pass, Reason::Dictionary)
             }
-        } else if matches!(self.quality.reason, Reason::HeuristicFirst | Reason::Heuristic)
-            && self.rest(&s.raw) == Some("")
+        } else if s.goal == Goal::Compose
+            && (self.rest(&s.raw) != Some("") || self.evidence.len() > 1 && !self.composed_long())
+        {
+            (Route::Abstain, Reason::OutOfDomain)
+        } else if matches!(
+            self.quality.reason,
+            Reason::HeuristicFirst | Reason::Heuristic
+        ) && self.rest(&s.raw) == Some("")
             && self.composed_long()
         {
             if self.quality.reason == Reason::HeuristicFirst {
@@ -339,8 +361,14 @@ impl Action {
             } else {
                 (Route::PassLater, Reason::Heuristic)
             }
-        } else if let Some(est) = self.quality.estimate {
-            quality::admit(est, limits)
+        } else if self.quality.estimate.is_some() {
+            // A calibration bucket establishes display quality, not the
+            // independent lead required for a composed space action.
+            if s.goal == Goal::Compose {
+                (Route::PassLater, Reason::Calibrated)
+            } else {
+                (Route::Pass, Reason::Calibrated)
+            }
         } else {
             (Route::Abstain, Reason::Missing)
         };
@@ -385,7 +413,10 @@ pub(super) fn project_inner(
         })
         .collect();
     let rank = |a: &Action| {
+        let lexical = a.trusted_lexical_long();
         (
+            // Rejected lexical paths participate only in attribution.
+            gate && lexical && a.quality.route == Route::Abstain,
             a.alias(),
             a.flags.pin.is_none(),
             a.flags.pin,
@@ -393,33 +424,55 @@ pub(super) fn project_inner(
             // When independent traversals produce the same effect, preserve
             // the lexical dictionary explanation.  It carries an admission
             // guarantee that a competing composed explanation does not.
-            !a.trusted_lexical_long(),
+            !lexical,
             !a.flags.exact,
             Reverse(a.cut()),
         )
     };
-    ranked.sort_by(|a, b| {
+    let compare = |a: &Action, b: &Action| {
         rank(a)
             .cmp(&rank(b))
             .then_with(|| a.canonical.cmp(&b.canonical))
             .then_with(|| a.evidence[0].source.cmp(&b.evidence[0].source))
-    });
+            .then_with(|| a.display.cmp(&b.display))
+            // On an otherwise identical rank prefer an admitted path and
+            // resolve conflicting space permissions conservatively.
+            .then_with(|| {
+                let tie = |a: &Action| {
+                    (
+                        a.quality.route == Route::Abstain,
+                        a.quality.route == Route::Pass,
+                        a.quality,
+                    )
+                };
+                tie(a).cmp(&tie(b))
+            })
+            .then_with(|| a.evidence.cmp(&b.evidence))
+            .then_with(|| a.flags.cmp(&b.flags))
+            .then_with(|| {
+                a.learn
+                    .iter()
+                    .map(|p| *p as u8)
+                    .cmp(b.learn.iter().map(|p| *p as u8))
+            })
+    };
+    ranked.sort_by(compare);
+    let mut rerank = false;
     let mut pool: Vec<Action> = vec![];
     let mut seen = std::collections::HashMap::<Effect, usize>::new();
     for mut a in ranked {
-        if let Some(i) = seen.get_mut(&a.effect) {
+        if let Some(i) = seen.get(&a.effect) {
             let old = &mut pool[*i];
-            if a.trusted_lexical_long() && !old.trusted_lexical_long() {
-                // Complete effects compete at their best score. A rejected
-                // prefix cannot lend its rank to a dictionary word: leave it
-                // for the gate to discard and index the word at its own rank.
-                if gate && old.quality.route == Route::Abstain && a.rest(&stamp.raw) != Some("") {
-                    *i = pool.len();
-                    pool.push(a);
-                    continue;
-                } else {
-                    std::mem::swap(old, &mut a);
-                }
+            // A lexical explanation is an independent proof. Neither a
+            // rejected word nor a rejected composition can lend its rank
+            // to the other. Within a single class keep the best path's
+            // verdict; a weaker calibration cannot rescue it.
+            if old.quality.route == Route::Abstain
+                && a.quality.route != Route::Abstain
+                && a.trusted_lexical_long()
+            {
+                std::mem::swap(old, &mut a);
+                rerank = true;
             }
             if (old.evidence != a.evidence || old.canonical != a.canonical || old.learn != a.learn)
                 && (!old.trusted_lexical_long() || stamp.grant.learn && a.flags.exact && !a.alias())
@@ -445,19 +498,35 @@ pub(super) fn project_inner(
     if gate {
         pool.retain(|a| a.quality.route != Route::Abstain);
     }
+    if rerank {
+        pool.sort_by(compare);
+    }
     // Build the ordinary window first. A composition may replace one
     // unreserved short slot, never a dictionary word, pin or fallback.
     let is_phrase = |a: &Action| {
-        matches!(a.quality.reason, Reason::HeuristicFirst | Reason::Heuristic)
+        matches!(a.quality.route, Route::Pass | Route::PassLater)
+            && (stamp.goal == Goal::Compose || a.evidence.len() > 1)
+            && !a.alias()
+            && !a.trusted_lexical_long()
     };
-    // A duplicate can lend a deferred word its rank. Remove the whole
-    // block after deduplication so fallback and relative order are stable.
+    let deferred_word =
+        |a: &Action| a.quality.route == Route::PassLater && a.trusted_lexical_long();
+    // Set deferred words aside before selecting the space fallback.
     // No second ordinary pool is needed, including on full spelling pages.
-    let deferred: Vec<_> = pool
-        .extract_if(.., |a| a.quality.reason.deferred_dictionary())
-        .collect();
+    let mut deferred: Vec<_> = pool.extract_if(.., |a| deferred_word(a)).collect();
+    // A prefix cannot consume the only secondary dictionary slot ahead
+    // of a complete word. Keep score order within each class.
+    deferred.sort_by_key(|a| a.rest(&stamp.raw) != Some(""));
     let fallback = pool.iter().position(|a| !a.alias() && !is_phrase(a));
-    if let Some(j) = fallback && !deferred.is_empty() {
+    // A first-qualified composition may anchor a sparse page when
+    // there is no ordinary fallback. A later-only one may never do so.
+    let anchor = fallback.or_else(|| {
+        pool.iter()
+            .position(|a| is_phrase(a) && a.quality.route == Route::Pass)
+    });
+    if let Some(j) = anchor
+        && !deferred.is_empty()
+    {
         use super::solver::policy::V1Policy;
         // Compare shorts at the same cut. Their suffix costs make a
         // direct score comparison with a complete word misleading.
@@ -491,6 +560,9 @@ pub(super) fn project_inner(
         pool.splice(end + 1..end + 1, deferred);
     } else if !gate {
         pool.extend(deferred);
+    }
+    if gate && anchor.is_none() {
+        pool.retain(|a| a.quality.route != Route::PassLater);
     }
     let mut chosen = vec![false; pool.len()];
     let mut slots = 5;
@@ -531,10 +603,10 @@ pub(super) fn project_inner(
     let mut replaceable = None;
     let mut deferred_taken = false;
     for (i, a) in pool.iter().enumerate() {
-        if a.quality.reason.deferred_dictionary() {
+        if deferred_word(a) {
             // One deferred word may be a useful secondary choice, while all
             // additional deferred words remain outside the initial window.
-            if deferred_taken || fallback.is_none() {
+            if deferred_taken || anchor.is_none() {
                 continue;
             }
             deferred_taken = true;
@@ -547,8 +619,9 @@ pub(super) fn project_inner(
             }
         }
     }
-    if let Some(i) = pool.iter().position(is_phrase)
-        && (pool[i].quality.route == Route::Pass || fallback.is_some())
+    if let Some(i) = pool
+        .iter()
+        .position(|a| is_phrase(a) && (a.quality.route == Route::Pass || fallback.is_some()))
     {
         if slots > 0 {
             slots -= 1;
@@ -585,7 +658,8 @@ pub(super) fn project_inner(
     let first_len = 5 - slots;
     if first_len >= 2
         && is_phrase(&items[0])
-        && (items[0].quality.route == Route::PassLater || items[1].trusted_lexical_long())
+        && (items[0].quality.route == Route::PassLater
+            || items[1].quality.route == Route::Pass && items[1].trusted_lexical_long())
     {
         items.swap(0, 1);
     }

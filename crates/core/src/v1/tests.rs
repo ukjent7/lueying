@@ -51,6 +51,43 @@ fn action(raw: &str, cut: usize, text: &str, score: i64) -> Action {
 }
 
 #[test]
+fn cut_hints_follow_the_selected_effect() {
+    for (raw, word, cuts) in [
+        ("nimenzhexie", "你们", [5, 3]),
+        ("zheme", "这么", [5, 4]),
+        ("haha", "哈哈", [4, 3]),
+        ("he", "和", [2, 1]),
+    ] {
+        let mut s = Session::new(stamp(raw)).unwrap();
+        let page = project(
+            stamp(raw),
+            [
+                action(raw, cuts[0], word, 30),
+                action(raw, cuts[1], word, 20),
+                action(raw, cuts[1], word, 10),
+                action(raw, 1, "甲", 1),
+            ],
+            &[],
+        );
+        s.install(page).unwrap();
+        let rows: Vec<_> = s.visible_with_cut_hints().collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].1, None);
+        for (slot, cut) in cuts.into_iter().enumerate() {
+            let (a, hint) = rows[slot];
+            assert_eq!(&*a.display, word);
+            assert_eq!(hint, Some(&raw[cut..]));
+            let mut ev = event(Intent::Select(s.ticket(slot).unwrap()));
+            ev.request = s.next_request().unwrap();
+            let Effects::Write(batch) = reduce(&s, ev, s.stamp().grant).unwrap().effects else {
+                panic!("expected write");
+            };
+            assert_eq!(&*batch.outputs()[0], word);
+        }
+    }
+}
+
+#[test]
 fn direct_dictionary_long_candidate_survives_without_calibration() {
     let mut a = action("jisuanji", 8, "计算机", 10);
     a.evidence[0].source = SourceId(2);
@@ -263,11 +300,309 @@ fn several_deferred_dictionary_words_cannot_fill_the_first_window() {
     assert!(page.items().iter().any(|a| a.display.as_ref() == "庚辛壬"));
 }
 
+fn lexical(raw: &str, cut: usize, text: &str, score: i64) -> Action {
+    let mut a = action(raw, cut, text, score);
+    a.flags.lexical_dictionary = true;
+    a.evidence[0].source = SourceId(2);
+    a
+}
+
 #[test]
-fn rejected_prefix_cannot_promote_a_dictionary_word() {
-    // A complete write competes with other complete effects at its best
-    // score. For a prefix the lexical explanation must stand on its own.
-    for (raw, first) in [("abcx", "甲乙"), ("abc", "甲乙丙")] {
+fn admission_partial_word_never_displaces_a_complete_first_phrase() {
+    for (raw, partial, full, short) in [
+        ("putongfapiao", "普通法", "普通发票", "普通"),
+        ("nideyidalipao", "你的益达", "你的意大利炮", "你的"),
+    ] {
+        let mut phrase = composed_action(raw, 5000);
+        phrase.display = full.into();
+        phrase.canonical = Some(full.into());
+        phrase.effect = Effect::Write {
+            cut: RawPos::new(raw, raw.len()).unwrap(),
+            out: full.into(),
+        };
+        phrase.quality.reason = Reason::HeuristicFirst;
+        let cut = raw
+            .find(if partial == "普通法" { "fa" } else { "yi" })
+            .unwrap();
+        phrase.evidence[0].raw = RawRange::new(raw, 0, cut).unwrap();
+        phrase.evidence[1].raw = RawRange::new(raw, cut, raw.len()).unwrap();
+        for score in [4900, 5100] {
+            let prefix = lexical(raw, 8, partial, score);
+            let page = project(
+                stamp(raw),
+                [prefix, phrase.clone(), action(raw, cut, short, 100)],
+                &[],
+            );
+            assert_eq!(&*page.first_window()[0].display, full);
+            assert_eq!(page.rest(0), Some(""));
+            let later = page
+                .items()
+                .iter()
+                .find(|a| &*a.display == partial)
+                .unwrap();
+            assert_eq!(later.quality.route, Route::PassLater);
+            assert_eq!(later.rest(raw), Some(&raw[8..]));
+        }
+        for (exact, continuable) in [(false, true), (true, false)] {
+            let mut prefix = lexical(raw, 8, partial, 6000);
+            prefix.flags.exact = exact;
+            prefix.flags.continuable = continuable;
+            let page = project(stamp(raw), [prefix, action(raw, cut, short, 100)], &[]);
+            assert_eq!(page.items().len(), 1);
+            assert_eq!(&*page.items()[0].display, short);
+        }
+    }
+}
+
+#[test]
+fn admission_ood_lexical_duplicate_cannot_delete_or_promote_a_phrase() {
+    let raw = "abc";
+    for (word_score, phrase_score, expected) in
+        [(30, 10, "甲乙"), (10, 30, "甲乙丙"), (30, 30, "甲乙丙")]
+    {
+        let mut word = lexical(raw, 3, "甲乙丙", word_score);
+        word.quality.reason = Reason::OutOfDomain;
+        let mut phrase = composed_action(raw, phrase_score);
+        phrase.quality.reason = Reason::HeuristicFirst;
+        let short = action(raw, 2, "甲乙", 20);
+        for pair in [[word.clone(), phrase.clone()], [phrase, word]] {
+            let page = project(stamp(raw), pair.into_iter().chain([short.clone()]), &[]);
+            assert_eq!(page.items().len(), 2);
+            assert_eq!(&*page.items()[0].display, expected);
+            let a = page
+                .items()
+                .iter()
+                .find(|a| &*a.display == "甲乙丙")
+                .unwrap();
+            assert_eq!(a.score, phrase_score);
+            assert_eq!(a.quality.reason, Reason::HeuristicFirst);
+            assert!(!a.flags.lexical_dictionary);
+        }
+    }
+}
+
+const LIMITS: [Threshold; 1] = [Threshold {
+    bucket: BucketId(320),
+    calibration: [7; 32],
+    min_good: 9600,
+    max_junk: 80,
+}];
+
+#[test]
+fn admission_bad_calibration_vetoes_lexical_and_heuristic_proofs() {
+    let raw = "abc";
+    for reason in [
+        Reason::Dictionary,
+        Reason::DictionaryLater,
+        Reason::DictionaryReserve,
+        Reason::HeuristicFirst,
+        Reason::Heuristic,
+    ] {
+        let mut a = if matches!(reason, Reason::HeuristicFirst | Reason::Heuristic) {
+            composed_action(raw, 100)
+        } else {
+            lexical(raw, 3, "甲乙丙", 100)
+        };
+        a.quality.reason = reason;
+        for (good, junk, bucket, digest, pass) in [
+            (9600, 80, 320, 7, true),
+            (9599, 80, 320, 7, false),
+            (9600, 81, 320, 7, false),
+            (9900, 0, 321, 7, false),
+            (9900, 0, 320, 8, false),
+        ] {
+            a.quality.estimate = Estimate::new(good, junk, BucketId(bucket), [digest; 32]);
+            let page = project(stamp(raw), [a.clone(), action(raw, 1, "甲", 0)], &LIMITS);
+            assert_eq!(page.items().len(), 1 + usize::from(pass), "{reason:?}");
+        }
+    }
+}
+
+#[test]
+fn admission_calibrated_compositions_share_one_unreserved_short_slot() {
+    let raw = "abc";
+    let mut a = composed_action(raw, 500);
+    a.quality.estimate = Estimate::new(9600, 80, BucketId(320), [7; 32]);
+    let mut b = a.clone();
+    b.display = "甲乙丁".into();
+    b.canonical = Some(b.display.clone());
+    b.effect = Effect::Write {
+        cut: a.cut().unwrap(),
+        out: b.display.clone(),
+    };
+    b.score -= 1;
+    let mut pin = action(raw, 3, "置顶", 0);
+    pin.evidence[0].tier = Tier::Manual;
+    pin.flags.pin = Some(0);
+    let mut alias = action(raw, 1, "别", 10);
+    alias.evidence[0].tier = Tier::AuditedAlias;
+    let base = [
+        a,
+        b,
+        pin,
+        alias,
+        action(raw, 2, "甲乙", 50),
+        action(raw, 1, "甲", 40),
+    ];
+    for last in [action(raw, 1, "乙", 30), lexical(raw, 3, "戊己庚", 30)] {
+        let word = last.flags.lexical_dictionary;
+        let page = project(stamp(raw), base.clone().into_iter().chain([last]), &LIMITS);
+        let shown: Vec<_> = page.first_window().iter().map(|a| &*a.display).collect();
+        assert_eq!(
+            shown,
+            if word {
+                ["置顶", "甲乙", "甲", "戊己庚", "别"]
+            } else {
+                ["置顶", "甲乙丙", "甲乙", "甲", "别"]
+            }
+        );
+        assert_eq!(
+            page.items()
+                .iter()
+                .filter(|a| a.quality.reason == Reason::Calibrated)
+                .count(),
+            usize::from(!word)
+        );
+    }
+}
+
+#[test]
+fn admission_ties_keep_one_verdict_and_disable_conflicting_learning_in_all_orders() {
+    let raw = "abc";
+    let mut lead = composed_action(raw, 5000);
+    lead.quality.reason = Reason::HeuristicFirst;
+    lead.quality.estimate = Estimate::new(9900, 10, BucketId(320), [7; 32]);
+    let mut later = lead.clone();
+    later.quality.reason = Reason::Heuristic;
+    later.quality.estimate = Estimate::new(9600, 80, BucketId(320), [7; 32]);
+    later.evidence[1].align = AlignId(1);
+    let mut rejected = lead.clone();
+    rejected.quality.estimate = Estimate::new(9599, 80, BucketId(320), [7; 32]);
+    let mut word = lexical(raw, 3, "甲乙丙", 6000);
+    word.quality.reason = Reason::OutOfDomain;
+    for third in [word, rejected] {
+        let paths = [lead.clone(), later.clone(), third];
+        let mut reference = None;
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let page = project(
+                stamp(raw),
+                order
+                    .map(|i| paths[i].clone())
+                    .into_iter()
+                    .chain([action(raw, 1, "甲", 1)]),
+                &LIMITS,
+            );
+            assert_eq!(page.items().len(), 2);
+            let a = &page.items()[1];
+            assert_eq!(a.quality.route, Route::PassLater);
+            assert_eq!(a.quality.estimate, later.quality.estimate);
+            assert!(a.evidence.iter().all(|e| e.ambiguous));
+            assert_eq!(a.learn, [LearnPolicy::None; 2]);
+            assert!(!a.flags.automatic);
+            assert_eq!(&page, reference.get_or_insert_with(|| page.clone()));
+        }
+    }
+}
+
+#[test]
+fn admission_sparse_page_needs_a_space_eligible_action() {
+    let raw = "abcd";
+    let partial = lexical(raw, 3, "甲乙丁", 6000);
+    let mut phrase = composed_action(raw, 5000);
+    phrase.quality.estimate = Estimate::new(9900, 10, BucketId(320), [7; 32]);
+    for reason in [
+        Reason::Calibrated,
+        Reason::Heuristic,
+        Reason::HeuristicFirst,
+    ] {
+        phrase.quality.reason = reason;
+        let page = project(stamp(raw), [partial.clone(), phrase.clone()], &LIMITS);
+        if reason == Reason::HeuristicFirst {
+            assert_eq!(page.first_window().len(), 2);
+            assert_eq!(&*page.items()[0].display, "甲乙丙");
+            assert_eq!(page.items()[1].quality.route, Route::PassLater);
+        } else {
+            assert!(page.items().is_empty());
+        }
+    }
+}
+
+#[test]
+fn admission_missing_margin_is_independent_of_explicit_rejection() {
+    let assets = stage3::assets();
+    let mut q = stage3::query("abc", &assets);
+    q.context.left = "已有左文";
+    let mut calibration = brain_stat::Calibration::default();
+    calibration.digest = [7; 32];
+    calibration.validated.insert(BucketId(320), [10000, 0, 0]);
+    calibration.bounds.insert(BucketId(320), (9600, 80));
+    for (reason, estimate, pass) in [
+        (Reason::Missing, None, true),
+        (Reason::OutOfDomain, None, false),
+        (Reason::LowGood, None, false),
+        (Reason::HighJunk, None, false),
+        (
+            Reason::Calibrated,
+            Estimate::new(9599, 0, BucketId(320), [7; 32]),
+            false,
+        ),
+    ] {
+        let mut actions = [composed_action(q.raw, 5000), action(q.raw, 3, "甲", 0)];
+        actions[0].quality.reason = reason;
+        actions[0].quality.estimate = estimate;
+        brain_stat::restrict_margin(&q, &mut actions, &calibration);
+        brain_stat::admit_compositions(&q, &mut actions, None, 0);
+        let page = project(q.stamp.clone(), actions, &LIMITS);
+        assert_eq!(
+            page.first_window()[0].quality.reason,
+            if pass {
+                Reason::HeuristicFirst
+            } else {
+                Reason::Short
+            }
+        );
+    }
+}
+
+#[test]
+fn admission_runner_needs_its_own_distinct_rival_and_is_later_only() {
+    let assets = stage3::assets();
+    let raw = "abc";
+    let q = stage3::query(raw, &assets);
+    let winner = lexical(raw, 3, "甲乙丁", 9000);
+    let runner = composed_action(raw, 5000);
+    let duplicate = composed_action(raw, 0);
+    let mut tied = winner.clone();
+    tied.score = runner.score;
+    let mut actions = [tied, runner.clone(), action(raw, 3, "甲", 0)];
+    brain_stat::admit_compositions(&q, &mut actions, None, 0);
+    assert_eq!(actions[1].quality.reason, Reason::Missing);
+    for (score, pass) in [(None, false), (Some(905), false), (Some(904), true)] {
+        let mut actions = vec![winner.clone(), runner.clone(), duplicate.clone()];
+        if let Some(score) = score {
+            actions.push(action(raw, 3, "甲", score));
+        }
+        brain_stat::admit_compositions(&q, &mut actions, None, 0);
+        let page = project(stamp(raw), actions, &[]);
+        assert_eq!(&*page.first_window()[0].display, "甲乙丁");
+        let found = page.items().iter().find(|a| &*a.display == "甲乙丙");
+        assert_eq!(
+            found.map(|a| a.quality.route),
+            pass.then_some(Route::PassLater)
+        );
+    }
+}
+
+#[test]
+fn rejected_duplicate_cannot_promote_a_dictionary_word() {
+    for raw in ["abcx", "abc"] {
         let composed = composed_action("abc", 30);
         let short = action(raw, 2, "甲乙", 20);
         let mut word = action(raw, 3, "甲乙丙", 10);
@@ -275,7 +610,7 @@ fn rejected_prefix_cannot_promote_a_dictionary_word() {
         word.flags.lexical_dictionary = true;
         let page = action::project(stamp(raw), [composed, short, word], &[]);
         assert_eq!(page.items().len(), 2);
-        assert_eq!(&*page.first_window()[0].display, first);
+        assert_eq!(&*page.first_window()[0].display, "甲乙");
         assert!(page.items().iter().any(Action::trusted_lexical_long));
     }
 }
@@ -547,11 +882,12 @@ fn action_quality() {
         let mut a = action("ab", 2, "中AI", 1);
         a.quality.estimate = est(g, j);
         assert!(project(stamp("ab"), [a.clone()], &[]).items.is_empty());
-        let p = project(stamp("ab"), [a], &limits);
-        assert_eq!(!p.items.is_empty(), pass);
+        assert!(project(stamp("ab"), [a.clone()], &limits).items.is_empty());
+        let p = project(stamp("ab"), [a, action("ab", 1, "中", 0)], &limits);
+        assert_eq!(p.items.len(), 1 + usize::from(pass));
         if pass {
-            assert_eq!(p.items[0].quality.route, Route::Pass);
-            assert!(!p.items[0].flags.automatic)
+            assert_eq!(p.items[1].quality.route, Route::PassLater);
+            assert!(!p.items[1].flags.automatic)
         }
     }
 }
