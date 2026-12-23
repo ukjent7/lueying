@@ -1,0 +1,403 @@
+/// bug-inventory (Blood port of tools/bug_inventory.py): recompute the
+/// "still present" column of the defect inventory against the current tree
+/// and wire the property-test column to the property gate list.
+///
+/// Behaviour mirrors the Python original, with one addition: `--root <path>`
+/// overrides the repository root (the Python version derives it from its own
+/// file location; this port walks up from the cwd looking for
+/// `tools/bug-inventory.tsv`, then falls back to the cwd).
+namespace bug_inventory
+
+priv const INVENTORY_REL: str = "tools/bug-inventory.tsv"
+priv const GATE_REL: str = "tools/property-gate.tsv"
+
+priv const HEADER: str = "# 提交\t日期\t模块\t属性测试\t标题\t涉及文件(前3)\t文件仍在\n# 「文件仍在」写成 是(还在的文件数/涉及的文件数);整行都没了才写 否(路径已消失)。\n# 「属性测试」列来自 tools/property-gate.tsv:那条修复有没有对应的属性门禁。\n"
+
+priv fn join_root(root: str, rel: str) -> str {
+    if root.len() == 0u64 {
+        return rel.clone()
+    }
+    if root == "/" {
+        return "/${rel}"
+    }
+    let trimmed: str = root.clone()
+    while trimmed.len() > 1u64 && trimmed.byte(trimmed.len() - 1) == 47u8 {
+        trimmed = trimmed[0..trimmed.len() - 1].clone()
+    }
+    "${trimmed}/${rel}"
+}
+
+priv fn parent_dir(path: str) -> Option<str> {
+    let raw: [u8] = path
+    let mut_i: u64 = loop (i: u64 = raw.len) {
+        if i == 0u64 {
+            break 0u64
+        }
+        let at: u64 = i - 1
+        if raw[at] == 47u8 {
+            break at
+        }
+        continue(at)
+    }
+    if mut_i == 0u64 {
+        return .None
+    }
+    if mut_i == 1u64 && raw[0] == 47u8 {
+        return .Some("/")
+    }
+    .Some(path[0..mut_i].clone())
+}
+
+/// Finds the repository root by walking up from the cwd until `marker` exists
+/// under it; falls back to the cwd itself.
+priv fn find_root(marker: str) -> str needs { std.sys.Fs } {
+    loop (d: u64 = 0, pre: str = ".") {
+        if d >= 12u64 {
+            break "."
+        }
+        let probe: str = if d == 0u64 { marker } else { "${pre}/${marker}" }
+        let here: bool = try { std.sys.Fs.exists(probe)? } catch { std.sys.IoError { .. } => false }
+        if here {
+            break pre.clone()
+        }
+        let next_pre: str = if d == 0u64 { ".." } else { "${pre}/..".clone() }
+        continue(d + 1, next_pre)
+    }
+}
+
+priv fn split_files(cell: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in cell.split(",") {
+        let t: str = item.trim().clone()
+        if t.len() > 0u64 {
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn survival(cell: str, root: str) -> str needs { std.sys.Fs } {
+    let files: Vec<str> = split_files(cell)
+    if files.len() == 0u64 {
+        return "否(路径已消失)"
+    }
+    let alive: u64 = loop (i: u64 = 0, n: u64 = 0) {
+        if i >= files.len() {
+            break n
+        }
+        let p: str = join_root(root, files[i].clone())
+        let ok: bool = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+        if ok {
+            continue(i + 1, n + 1)
+        }
+        continue(i + 1, n)
+    }
+    if alive == 0u64 {
+        return "否(路径已消失)"
+    }
+    "是(${alive}/${files.len()})"
+}
+
+priv fn col(row: Vec<str>, idx: u64) -> str {
+    match row.get_cloned(idx) {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+priv fn gate_lookup(gate: [(str, str)], key: str) -> Option<str> {
+    for p in gate {
+        if p.0 == key {
+            return .Some(p.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn first8(s: str) -> str {
+    if s.len() >= 8u64 {
+        // Commit hashes are ASCII; slicing at a byte boundary is safe here
+        // because the first 8 bytes of a hash prefix are ASCII hex digits.
+        s[0..8].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn rewrite(rows: Vec<Vec<str>>, root: str, gate: [(str, str)]) -> Vec<Vec<str>> needs { std.sys.Fs } {
+    let out: Vec<Vec<str>> = []
+    for row in rows {
+        let c0: str = col(row, 0u64)
+        let c1: str = col(row, 1u64)
+        let c3: str = col(row, 3u64)
+        let c4: str = col(row, 4u64)
+        let c5: str = col(row, 5u64)
+        let prop: str = match gate_lookup(gate, first8(c0)) {
+            .Some(v) => v,
+            .None => c3.clone(),
+        }
+        let surv: str = survival(c5, root)
+        let new_row: Vec<str> = [c0, c1, col(row, 2u64), prop, c4, c5, surv]
+        out.push(new_row)
+    }
+    out
+}
+
+priv fn missing_gate_rows(rows: Vec<Vec<str>>, gate: [(str, str)]) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in gate {
+        let known: bool = loop (i: u64 = 0) {
+            if i >= rows.len() {
+                break false
+            }
+            if first8(col(rows[i].clone(), 0u64)) == g.0 {
+                break true
+            }
+            continue(i + 1)
+        }
+        if !known {
+            out.push(g.0.clone())
+        }
+    }
+    out
+}
+
+priv fn gate_properties(path: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let pairs: Vec<(str, str)> = []
+    let text: str = match try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return pairs,
+        std.Malformed { .. } => return pairs,
+    } {
+        v => v,
+    }
+    for line in text.split("\n") {
+        let t: str = strip_cr(line.clone())
+        if t.trim().len() == 0u64 {
+            continue
+        }
+        if t.byte(0u64) == 35u8 {
+            continue
+        }
+        let parts: Vec<str> = t.split("\t")
+        if parts.len() < 4u64 {
+            continue
+        }
+        pairs.push((parts[0].trim().clone(), parts[3].trim().clone()))
+    }
+    pairs
+}
+
+priv fn strip_cr(line: str) -> str {
+    if line.len() > 0u64 && line.byte(line.len() - 1) == 13u8 {
+        line[0..line.len() - 1].clone()
+    } else {
+        line.clone()
+    }
+}
+
+priv fn help_text() -> str {
+    "usage: bug-inventory [-h] [--check] [--root ROOT]\n\n重算缺陷清单里「文件仍在」那一列,并把属性测试列接上属性门清单。\n\noptions:\n  -h, --help   show this help message and exit\n  --check      只校验,不写回\n  --root ROOT  仓库根目录(默认从当前目录向上查找 tools/bug-inventory.tsv)\n"
+}
+
+priv fn usage_error(detail: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: bug-inventory [-h] [--check] [--root ROOT]")
+    std.sys.Stdio.eprintln("bug-inventory: error: ${detail}")
+    2u8
+}
+
+priv fn print_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    let ok: bool = try { std.sys.Stdio.write_out(text)?; true } catch { std.sys.IoError { .. } => false }
+    ok
+}
+
+/// CLI entry point: rewrite the inventory in place, or with --check only verify.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let args: Vec<str> = std.os.args()
+    let check_only: bool = false
+    let root_arg: str = ""
+    let i: u64 = loop (idx: u64 = 0) {
+        if idx >= args.len() {
+            break idx
+        }
+        let arg: str = args[idx].clone()
+        if arg == "--help" || arg == "-h" {
+            print_stdout(help_text())
+            return 0u8
+        }
+        if arg == "--check" {
+            check_only = true
+            continue(idx + 1)
+        }
+        if arg == "--root" {
+            if idx + 1 >= args.len() {
+                return usage_error("argument ${arg}: expected one argument")
+            }
+            root_arg = args[idx + 1].clone()
+            continue(idx + 2)
+        }
+        return usage_error("unrecognized arguments: ${arg}")
+    }
+    let _seen: u64 = i
+
+    let root: str = if root_arg.len() > 0u64 { root_arg.clone() } else { find_root(INVENTORY_REL) }
+    let inventory_path: str = join_root(root.clone(), INVENTORY_REL)
+    let gate_path: str = join_root(root.clone(), GATE_REL)
+
+    let inv_exists: bool = try { std.sys.Fs.exists(inventory_path.clone())? } catch { std.sys.IoError { .. } => false }
+    if !inv_exists {
+        std.sys.Stdio.eprintln("缺清单: ${inventory_path}")
+        return 1u8
+    }
+    let inv_text: str = match try { std.sys.Fs.read_text(inventory_path.clone())? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("缺清单: ${inventory_path}")
+            return 1u8
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("缺清单: ${inventory_path}")
+            return 1u8
+        },
+    } {
+        v => v,
+    }
+
+    let rows: Vec<Vec<str>> = []
+    for raw_line in inv_text.split("\n") {
+        let line: str = strip_cr(raw_line.clone())
+        if line.trim().len() == 0u64 {
+            continue
+        }
+        if line.byte(0u64) == 35u8 {
+            continue
+        }
+        let parts: Vec<str> = line.split("\t")
+        let owned: Vec<str> = []
+        for part in parts {
+            owned.push(part.clone())
+        }
+        rows.push(owned)
+    }
+
+    let gate: Vec<(str, str)> = gate_properties(gate_path)
+    let updated: Vec<Vec<str>> = rewrite(rows, root.clone(), gate.view_of())
+
+    let missing: Vec<str> = missing_gate_rows(updated.clone(), gate.view_of())
+    if missing.len() > 0u64 {
+        let joined: str = join_strings(missing.clone(), ", ")
+        std.sys.Stdio.eprintln("属性门引用的修复提交不在缺陷清单里: ${joined}")
+    }
+
+    let text: str = HEADER.clone()
+    for row in updated.clone() {
+        let mut_line: str = ""
+        let mut_first: bool = true
+        for cell in row.clone() {
+            if mut_first {
+                mut_line = cell.clone()
+                mut_first = false
+            } else {
+                mut_line.push("\t")
+                mut_line.push(cell.clone())
+            }
+        }
+        text.push(mut_line)
+        text.push("\n")
+    }
+
+    if check_only {
+        if inv_text != text {
+            std.sys.Stdio.eprintln("缺陷清单与当前代码不同步,跑 python3 tools/bug_inventory.py")
+            return 1u8
+        }
+        if missing.len() > 0u64 {
+            return 1u8
+        }
+        print_stdout("OK ${updated.len()} 行与当前代码同步\n")
+        return 0u8
+    }
+
+    let written: bool = match try { std.sys.write_text(inventory_path.clone(), text)?; true } catch { std.sys.IoError { .. } => false } {
+        v => v,
+    }
+    if !written {
+        std.sys.Stdio.eprintln("FAIL: cannot write inventory: ${inventory_path}")
+        return 1u8
+    }
+    let alive: u64 = loop (i2: u64 = 0, n: u64 = 0) {
+        if i2 >= updated.len() {
+            break n
+        }
+        if col(updated[i2].clone(), 6u64).starts_with("是") {
+            continue(i2 + 1, n + 1)
+        }
+        continue(i2 + 1, n)
+    }
+    let gone: u64 = updated.len() - alive
+    print_stdout("${updated.len()} 行:还在 ${alive},路径已消失 ${gone}\n")
+    0u8
+}
+
+priv fn join_strings(parts: Vec<str>, sep: str) -> str {
+    let out: str = ""
+    let mut_first: bool = true
+    for part in parts {
+        if mut_first {
+            out = part.clone()
+            mut_first = false
+        } else {
+            out.push(sep)
+            out.push(part)
+        }
+    }
+    out
+}
+
+test "survival counts present files" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.rs", "x")?
+        std.sys.write_text("b.rs", "x")?
+        assert survival("a.rs,b.rs", "") == "是(2/2)"
+    }
+}
+
+test "survival partially gone" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.rs", "x")?
+        assert survival("a.rs,b.rs", "") == "是(1/2)"
+    }
+}
+
+test "survival all gone and empty" {
+    provide { std.sys.MemFs } {
+        assert survival("a.rs,b.rs", "") == "否(路径已消失)"
+        assert survival("", "") == "否(路径已消失)"
+    }
+}
+
+test "rewrite pulls property column from gate" {
+    provide { std.sys.MemFs } {
+        let rows: Vec<Vec<str>> = [["abc123", "2026-01-01", "core", "", "标题", "a.rs", "是"]]
+        let gate: Vec<(str, str)> = [("abc123", "落定必须原样上屏")]
+        let out: Vec<Vec<str>> = rewrite(rows, "/nonexistent-root", gate.view_of())
+        assert out[0][3] == "落定必须原样上屏"
+    }
+}
+
+test "missing gate rows reported" {
+    let rows: Vec<Vec<str>> = [["abc123", "2026-01-01", "core", "", "标题", "a.rs", "是"]]
+    let missing: Vec<str> = missing_gate_rows(rows, [("def456", "x")])
+    assert missing.len() == 1u64
+    assert missing[0] == "def456"
+    let none_missing: Vec<str> = missing_gate_rows([["abc123", "2026-01-01", "core", "", "标题", "a.rs", "是"]], [("abc123", "x")])
+    assert none_missing.len() == 0u64
+}
+
+test "gate rows are parsed" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("gate.tsv", "# 注释\n997eb6c3\tlueying-core\tchannel_invariants\t属性说明\tcrates/core/src/x.rs\n")?
+        let gate: Vec<(str, str)> = gate_properties("gate.tsv")
+        assert gate.len() == 1u64
+        assert gate[0].0 == "997eb6c3"
+        assert gate[0].1 == "属性说明"
+    }
+}
