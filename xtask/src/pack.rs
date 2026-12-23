@@ -6,8 +6,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use lueying_core::v1::generation::{Manifest, public_key};
-use lueying_ext::manifest::sha256::sha256_reader;
-use lueying_ranking::features::FEATURE_SCHEMA_VERSION;
 
 pub(crate) struct PackArgs {
     bin: PathBuf,
@@ -63,53 +61,17 @@ const PACK_BINS: &[&str] = &[
     "lueying-user.exe",
 ];
 const PACK_DLL: &str = "lueying_tsf.dll";
-#[path = "../../platforms/windows/server/src/asset_catalog.rs"]
-#[allow(dead_code)]
-mod catalog;
-use catalog::{
-    AssetRequirement, ID_RANK_FAST, ID_RANK_FUSION, PRODUCTION_ASSETS, V1_RELEASE_ASSETS,
-};
 
-/// 正式资产清单文件名(与可执行文件同目录)。
-const ASSETS_MANIFEST: &str = "assets-manifest.json";
-/// 清单结构版本,与 `platforms/windows/server/src/asset_manifest.rs` 对齐。
-const ASSETS_MANIFEST_SCHEMA: u64 = 1;
-/// 模型兼容组:不同组的主词典/模型不能混装。
-const ASSETS_COMPAT_GROUP: &str = "lueying-assets-v1";
-
-/// 发布体积门禁:只带词典后发布目录约 80 MiB、安装包约 25 MB。
+const V1_RELEASE_ASSETS: [&str; 3] = ["manifest.json", "base.lyb", "language.lym"];
 /// 产品上限是安装包 200 MB;发布目录按当前压缩比约一半折算,只防失控。
 const MAX_PAYLOAD_BYTES: u64 = 400 * 1024 * 1024;
 const MAX_SETUP_BYTES: u64 = 200 * 1000 * 1000;
 
-fn copy_assets(
-    data: &Path,
-    payload: &Path,
-    allow_missing_data: bool,
-    files: &mut Vec<(String, u64)>,
-) -> Result<(), String> {
-    for &(_, name, requirement, _) in PRODUCTION_ASSETS {
-        let source = [data.join(name), data.join("rerank").join(name)]
-            .into_iter()
-            .find(|path| path.is_file());
-        match source {
-            Some(source) => copy_file(&source, payload, name, files)?,
-            None if requirement != AssetRequirement::Required || allow_missing_data => {
-                println!("警告: 缺少 {} 数据文件 {name},跳过", requirement.as_str())
-            }
-            None => return Err(format!("缺少数据文件 {name}")),
-        }
-    }
-
-    Ok(())
+struct VerifiedRelease {
+    id: u64,
+    assets: Vec<(&'static str, Vec<u8>)>,
 }
-
-fn copy_v1_release(
-    root: &Path,
-    payload: &Path,
-    key_text: Option<&str>,
-    files: &mut Vec<(String, u64)>,
-) -> Result<(), String> {
+fn verify_release(root: &Path, key_text: Option<&str>) -> Result<VerifiedRelease, String> {
     let mut candidates = Vec::new();
     for entry in std::fs::read_dir(root).map_err(|e| format!("读取 V1 发布根: {e}"))? {
         let entry = entry.map_err(|e| format!("读取 V1 发布根: {e}"))?;
@@ -137,9 +99,8 @@ fn copy_v1_release(
         }
         Ok(data)
     };
-    let &[manifest_name, base_name, language_name] = V1_RELEASE_ASSETS else {
-        return Err("V1 asset catalog".into());
-    };
+
+    let [manifest_name, base_name, language_name] = V1_RELEASE_ASSETS;
     let raw = read(manifest_name, 65536)?;
     let key = key_text.map(public_key).transpose()?;
     let sig = key.map(|_| read("manifest.sig", 64)).transpose()?;
@@ -148,15 +109,29 @@ fn copy_v1_release(
     let base = read(base_name, 536870912)?;
     let language = read(language_name, 536870912)?;
     manifest.load(&base, &language)?;
-    // Publish exactly the buffers verified above, even if the source changes.
+
+    Ok(VerifiedRelease {
+        id: generation_id,
+        assets: V1_RELEASE_ASSETS
+            .into_iter()
+            .zip([raw, base, language])
+            .chain(sig.map(|bytes| ("manifest.sig", bytes)))
+            .collect(),
+    })
+}
+fn copy_v1_release(
+    root: &Path,
+    payload: &Path,
+    key_text: Option<&str>,
+    files: &mut Vec<(String, u64)>,
+) -> Result<(), String> {
+    let VerifiedRelease {
+        id: generation_id,
+        assets,
+    } = verify_release(root, key_text)?;
     let dest = payload.join(format!("v1/{generation_id}"));
     std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
-    for (name, bytes) in V1_RELEASE_ASSETS
-        .iter()
-        .copied()
-        .zip([raw, base, language])
-        .chain(sig.map(|bytes| ("manifest.sig", bytes)))
-    {
+    for (name, bytes) in assets {
         std::fs::write(dest.join(name), &bytes).map_err(|e| e.to_string())?;
         files.push((format!("v1/{generation_id}/{name}"), bytes.len() as u64));
     }
@@ -181,15 +156,18 @@ pub(crate) fn pack(args: PackArgs) -> Result<(), String> {
     for name in PACK_BINS.iter().copied().chain([PACK_DLL]) {
         copy_file(&args.bin.join(name), &payload, name, &mut files)?;
     }
-    copy_assets(&args.data, &payload, args.allow_missing_data, &mut files)?;
-    if let Some(dir) = &args.v1_release_dir {
-        copy_v1_release(dir, &payload, args.v1_public_key.as_deref(), &mut files)?;
-    } else if args.v1_public_key.is_some() {
-        return Err("--v1-public-key 需要 --v1-release-dir".into());
-    }
 
-    // 许可与第三方署名随二进制分发。主程序 GPL 放根目录;LM 运行时与两档
-    // 重排模型是 Apache-2.0,放 licenses/,避免安装包里只有可执行文件。
+    let releases = args.v1_release_dir.unwrap_or_else(|| args.data.join("v1"));
+    if !args.allow_missing_data || releases.exists() || args.v1_public_key.is_some() {
+        copy_v1_release(
+            &releases,
+            &payload,
+            args.v1_public_key.as_deref(),
+            &mut files,
+        )?;
+    } else {
+        println!("调试包不含 V1 发布代，启动时需指定 LUEYING_V1_RELEASE");
+    }
     let root = repository_root(&args.root)?;
     let license = root.join("LICENSE");
     if license.exists() {
@@ -197,7 +175,7 @@ pub(crate) fn pack(args: PackArgs) -> Result<(), String> {
     }
     let licenses = payload.join("licenses");
     std::fs::create_dir_all(&licenses).map_err(|e| format!("创建 {}: {e}", licenses.display()))?;
-    let apache_license = root.join("crates/rerank/LICENSE");
+    let apache_license = root.join("licenses/Apache-2.0.txt");
     if apache_license.exists() {
         copy_file(
             &apache_license,
@@ -208,13 +186,6 @@ pub(crate) fn pack(args: PackArgs) -> Result<(), String> {
     }
     let cc_license = root.join("licenses/CC-BY-4.0.txt");
     copy_file(&cc_license, &payload, "licenses/CC-BY-4.0.txt", &mut files)?;
-    // 模型仓库的 NOTICE 是训练语料署名,Apache-2.0 要求随权重一起再分发。
-    let model_notice = [args.data.join("rerank/NOTICE"), args.data.join("NOTICE")]
-        .into_iter()
-        .find(|path| path.exists());
-    if let Some(path) = model_notice {
-        copy_file(&path, &payload, "licenses/NOTICE", &mut files)?;
-    }
     for name in [
         "Rune-MIT.txt",
         "Rune-THIRD-PARTY-NOTICES.md",
@@ -239,19 +210,6 @@ pub(crate) fn pack(args: PackArgs) -> Result<(), String> {
 读音来自 pinyin-data、phrase-pinyin-data(MIT)与 CC-CEDICT(CC BY-SA 4.0);\
 新词候选的词形来自万象词库(CC BY 4.0,作者 amzxyz,https://github.com/amzxyz/rime-wanxiang)\
 与白霜词库(GPL-3.0,https://github.com/gaboolic/rime-frost),词频与读音不取自这两者。
-- 掠影搭配表 (LYCL):GPL-3.0-or-later,https://github.com/ukjent7/lueying-dict;\
-与词典同词表、同语料来源构建。
-- chinese-ime-lm:Apache-2.0,https://github.com/metasequoiaime/chinese-ime-lm,\
-commit 1c90f5ee1b76ecf18d5171ef78a4dc076a0bb0d8 (release rerank-v2);全文见 Apache-2.0.txt。
-- 随包一体化零停顿重排模型(约 7.5 MB):DeepUp-9L W4E8 骨干 + SetDecisionHeadV2,Apache-2.0,\
-在 chinese-ime-lm 上游权重上蒸馏微调;冻结集验收零误剪(0/757),\
-与上游 8M/25M 两档同为 Apache-2.0 再分发。
-- pinyin-ime-keystroke-reranker-8M:Apache-2.0,\
-https://huggingface.co/msime/pinyin-ime-keystroke-reranker-8M,\
-revision ea91fcbc94ab8d801faab250ee02d78ed0de5b77。
-- pinyin-ime-keystroke-reranker-25M:Apache-2.0,\
-https://huggingface.co/msime/pinyin-ime-keystroke-reranker-25M,\
-revision 9ce963999bd40ebede9f73f7e39a200e8d50f25e。
 - PP-OCRv6 small det/rec:Apache-2.0,\
 https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx (revision \
 28fe5895c24fd108c19eb3e8479f4ab385fbfc62)、\
@@ -265,7 +223,6 @@ b8f84f0b80c529de40b4fbb3544b84fa7233a513);\
 
     std::fs::write(payload.join("version.txt"), format!("{}\n", args.version))
         .map_err(|e| format!("写 version.txt: {e}"))?;
-    write_assets_manifest(&payload, &mut files)?;
     let manifest = serde_json::json!({
         "name": "lueying",
         "version": args.version,
@@ -299,7 +256,7 @@ b8f84f0b80c529de40b4fbb3544b84fa7233a513);\
         &root,
         &version,
         args.server_signed,
-        args.v1_release_dir.is_some(),
+        payload.join("v1").is_dir(),
     )?;
     let mut installer =
         tempfile::NamedTempFile::new_in(parent).map_err(|e| format!("暂存安装包: {e}"))?;
@@ -315,78 +272,19 @@ b8f84f0b80c529de40b4fbb3544b84fa7233a513);\
     Ok(())
 }
 
-/// 生成正式资产清单 `assets-manifest.json`。
-///
-/// 摘要与长度取自已写进 payload 的字节,保证清单校验的就是要发出去的文件。
-/// 没有主词典(本地调试 `--allow-missing-data`)时不生成清单:运行时看到
-/// `missing`,完全按旧发布包的逐文件探测路径工作。
-fn write_assets_manifest(payload: &Path, files: &mut Vec<(String, u64)>) -> Result<(), String> {
-    if !payload.join("main.pyd4").is_file() {
-        println!("警告: 没有 main.pyd4,跳过 {ASSETS_MANIFEST}(运行时按旧发布包探测)");
-        return Ok(());
-    }
-    let mut assets = Vec::new();
-    let mut dict_digest = String::new();
-    for &(id, name, requirement, degrade) in PRODUCTION_ASSETS {
-        let path = payload.join(name);
-        if !path.is_file() {
-            continue;
-        }
-        let file =
-            std::fs::File::open(&path).map_err(|e| format!("读取 {}: {e}", path.display()))?;
-        let sha256 =
-            sha256_reader(file).map_err(|e| format!("计算 {} 摘要: {e}", path.display()))?;
-        let bytes = std::fs::metadata(&path)
-            .map_err(|e| format!("读取 {} 大小: {e}", path.display()))?
-            .len();
-        if name == "main.pyd4" {
-            dict_digest = sha256.clone();
-        }
-        let mut entry = serde_json::json!({
-            "id": id,
-            "path": name,
-            "requirement": requirement.as_str(),
-            "degrade": degrade.as_str(),
-            "bytes": bytes,
-            "sha256": sha256,
-        });
-        if matches!(id, ID_RANK_FAST | ID_RANK_FUSION) {
-            entry["feature_schema"] = serde_json::json!(FEATURE_SCHEMA_VERSION);
-        }
-        assets.push(entry);
-    }
-    let count = assets.len();
-    // 词表版本用主词典内容指纹:词表一变就变,不靠手填。
-    let vocab_version = format!("pyd4-{}", dict_digest.get(..16).unwrap_or(&dict_digest));
-    let manifest = serde_json::json!({
-        "schema_version": ASSETS_MANIFEST_SCHEMA,
-        // 运行时只认自己的 crate 版本(`server_version` 同源),不认发布标签;
-        // 这里写同一个版本,避免「标签 0.3.0 / 二进制 0.1.0」被误判为不兼容。
-        "min_runtime_version": env!("CARGO_PKG_VERSION"),
-        "feature_schema": FEATURE_SCHEMA_VERSION,
-        "vocab_version": vocab_version,
-        "compat_group": ASSETS_COMPAT_GROUP,
-        "assets": assets,
-    });
-    let bytes =
-        serde_json::to_vec_pretty(&manifest).map_err(|e| format!("生成 {ASSETS_MANIFEST}: {e}"))?;
-    std::fs::write(payload.join(ASSETS_MANIFEST), &bytes)
-        .map_err(|e| format!("写 {ASSETS_MANIFEST}: {e}"))?;
-    files.push((ASSETS_MANIFEST.to_string(), bytes.len() as u64));
-    println!("正式资产清单 {ASSETS_MANIFEST}: {count} 个资产");
-    Ok(())
-}
-
 pub(crate) struct VerifyAssetsArgs {
+    key: Option<String>,
     dir: PathBuf,
 }
 
 pub(crate) fn parse_verify_assets(it: &mut impl Iterator<Item = String>) -> VerifyAssetsArgs {
     let mut args = VerifyAssetsArgs {
+        key: None,
         dir: PathBuf::from("dist/lueying"),
     };
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--v1-public-key" => args.key = Some(it.next().unwrap_or_default()),
             "--dir" => {
                 if let Some(dir) = it.next() {
                     args.dir = PathBuf::from(dir);
@@ -401,195 +299,11 @@ pub(crate) fn parse_verify_assets(it: &mut impl Iterator<Item = String>) -> Veri
     args
 }
 
-/// 一条资产的校验结果(只给诊断输出用)。
-#[derive(Debug, PartialEq, Eq)]
-struct AssetVerifyStatus {
-    id: String,
-    requirement: String,
-    status: &'static str,
-}
-
-/// `verify-assets`:校验目录里清单声明的全部资产。
-///
-/// 必需资产缺失、损坏或清单结构非法返回错误;可选/推荐资产按清单里的
-/// 允许降级行为继续(退出码 0),打印降级摘要。
 pub(crate) fn verify_assets(args: VerifyAssetsArgs) -> Result<(), String> {
-    let dir = std::path::absolute(&args.dir)
-        .map_err(|e| format!("解析目录 {}: {e}", args.dir.display()))?;
-    let statuses = verify_assets_dir(&dir)?;
-    let mut verified = 0;
-    let mut degraded = 0;
-    for status in &statuses {
-        println!("{} {}: {}", status.requirement, status.id, status.status);
-        if status.status == "verified" {
-            verified += 1;
-        } else {
-            degraded += 1;
-        }
-    }
-    if degraded == 0 {
-        println!("资产清单校验通过: {verified} 个资产全部匹配");
-    } else {
-        println!("资产清单降级通过: {verified} 个匹配, {degraded} 个按允许降级行为缺失或损坏");
-    }
+    let release = verify_release(&args.dir.join("v1"), args.key.as_deref())?;
+    println!("V1 发布代 {} 校验通过", release.id);
     Ok(())
 }
-
-/// 校验清单与目录里的每个资产;结构非法或必需资产不可用时拒绝。
-fn verify_assets_dir(dir: &Path) -> Result<Vec<AssetVerifyStatus>, String> {
-    let path = dir.join(ASSETS_MANIFEST);
-    let bytes = std::fs::read(&path).map_err(|e| format!("读取 {}: {e}", path.display()))?;
-    let value: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|e| format!("解析 {ASSETS_MANIFEST}: {e}"))?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| format!("{ASSETS_MANIFEST} 不是对象"))?;
-    let schema = object
-        .get("schema_version")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| format!("{ASSETS_MANIFEST} 缺少 schema_version"))?;
-    if schema != ASSETS_MANIFEST_SCHEMA {
-        return Err(format!(
-            "资产清单结构版本 {schema} 不受支持(需要 {ASSETS_MANIFEST_SCHEMA})"
-        ));
-    }
-    let feature_schema = object
-        .get("feature_schema")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| format!("{ASSETS_MANIFEST} 缺少 feature_schema"))?;
-    if feature_schema != u64::from(FEATURE_SCHEMA_VERSION) {
-        return Err(format!(
-            "资产清单特征表版本 {feature_schema} 与运行时 {FEATURE_SCHEMA_VERSION} 不一致"
-        ));
-    }
-    let min_runtime = object
-        .get("min_runtime_version")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| format!("{ASSETS_MANIFEST} 缺少 min_runtime_version"))?;
-    if !valid_version(min_runtime) {
-        return Err(format!("资产清单 min_runtime_version 无效: {min_runtime}"));
-    }
-    if object
-        .get("compat_group")
-        .and_then(serde_json::Value::as_str)
-        .is_none_or(str::is_empty)
-    {
-        return Err(format!("{ASSETS_MANIFEST} 缺少 compat_group"));
-    }
-    let assets = object
-        .get("assets")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| format!("{ASSETS_MANIFEST} 缺少 assets"))?;
-    if assets.is_empty() {
-        return Err("资产清单没有任何资产".into());
-    }
-    let mut ids = std::collections::HashSet::new();
-    let mut paths = std::collections::HashSet::new();
-    let mut has_main_dict = false;
-    let mut statuses = Vec::with_capacity(assets.len());
-    for asset in assets {
-        let field = |key: &str| asset.get(key).and_then(serde_json::Value::as_str);
-        let id = field("id")
-            .filter(|id| !id.is_empty())
-            .ok_or("资产缺少 id")?;
-        let name = field("path").ok_or_else(|| format!("资产 {id} 缺少 path"))?;
-        let requirement =
-            field("requirement").ok_or_else(|| format!("资产 {id} 缺少 requirement"))?;
-        let degrade = field("degrade").ok_or_else(|| format!("资产 {id} 缺少 degrade"))?;
-        let sha256 = field("sha256").ok_or_else(|| format!("资产 {id} 缺少 sha256"))?;
-        if !ids.insert(id) {
-            return Err(format!("资产清单重复的逻辑 ID: {id}"));
-        }
-        if !is_safe_asset_path(name) {
-            return Err(format!("资产 {id} 的路径不安全: {name}"));
-        }
-        if !paths.insert(name) {
-            return Err(format!("资产清单重复的物理文件名: {name}"));
-        }
-        if !is_lower_sha256(sha256) {
-            return Err(format!("资产 {id} 的 SHA-256 不是 64 位小写十六进制"));
-        }
-        if !matches!(requirement, "required" | "recommended" | "optional") {
-            return Err(format!("资产 {id} 的必需级别未知: {requirement}"));
-        }
-        if !matches!(
-            degrade,
-            "refuse" | "fallback_scalar" | "fallback_deterministic"
-        ) {
-            return Err(format!("资产 {id} 的降级行为未知: {degrade}"));
-        }
-        let bytes = asset
-            .get("bytes")
-            .and_then(serde_json::Value::as_u64)
-            .filter(|bytes| *bytes > 0)
-            .ok_or_else(|| format!("资产 {id} 的字节长度无效"))?;
-        if id == "main-dict-v4" {
-            has_main_dict = true;
-        }
-        let status = check_asset(dir, name, bytes, sha256);
-        if requirement == "required" && status != "verified" {
-            return Err(format!("必需资产 {id} 不可用: {status}"));
-        }
-        statuses.push(AssetVerifyStatus {
-            id: id.to_string(),
-            requirement: requirement.to_string(),
-            status,
-        });
-    }
-    if !has_main_dict {
-        return Err("资产清单缺少必需资产: main-dict-v4".into());
-    }
-    Ok(statuses)
-}
-
-/// 单个资产的状态:存在、长度、摘要。
-fn check_asset(dir: &Path, name: &str, bytes: u64, sha256: &str) -> &'static str {
-    let path = dir.join(name);
-    let Ok(metadata) = std::fs::metadata(&path) else {
-        return "missing";
-    };
-    if !metadata.is_file() {
-        return "missing";
-    }
-    if metadata.len() != bytes {
-        return "corrupt";
-    }
-    let Ok(file) = std::fs::File::open(&path) else {
-        return "corrupt";
-    };
-    match sha256_reader(file) {
-        Ok(digest) if digest == sha256 => "verified",
-        Ok(_) | Err(_) => "corrupt",
-    }
-}
-
-/// 资产只允许与清单同目录的平坦文件名。
-fn is_safe_asset_path(path: &str) -> bool {
-    !path.is_empty()
-        && path.len() <= 128
-        && path != "."
-        && !path.contains("..")
-        && path
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
-}
-
-fn is_lower_sha256(text: &str) -> bool {
-    text.len() == 64
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-/// 点分数字版本;预发布后缀不参与比较。
-fn valid_version(text: &str) -> bool {
-    let core = text.split(['-', '+']).next().unwrap_or_default();
-    !core.is_empty()
-        && core
-            .split('.')
-            .all(|piece| !piece.is_empty() && piece.bytes().all(|b| b.is_ascii_digit()))
-}
-
 fn require_absent(path: &Path) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
 
@@ -750,7 +464,8 @@ mod tests {
         let language = b"language bytes";
         std::fs::write(dir.join("base.lyb"), base).unwrap();
         std::fs::write(dir.join("language.lym"), language).unwrap();
-        let digest = |b: &[u8]| sha256_reader(std::io::Cursor::new(b)).unwrap();
+        let digest =
+            |b: &[u8]| lueying_core::v1::generation::hex(&lueying_core::v1::calibration::sha(b));
         let manifest = serde_json::json!({
             "compatibility": "v1-clean-bmp", "generation": "11".repeat(16),
             "generation_id": id.parse::<u64>().unwrap(), "experimental": experimental,
@@ -856,243 +571,8 @@ mod tests {
         assert!(!args.server_signed);
     }
 
-    fn payload_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "lueying-pack-{tag}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     fn verify_parse(args: &[&str]) -> VerifyAssetsArgs {
         parse_verify_assets(&mut args.iter().map(|arg| arg.to_string()))
-    }
-
-    fn write_payload(dir: &Path, files: &[(&str, &[u8])]) {
-        for (name, bytes) in files {
-            std::fs::write(dir.join(name), bytes).unwrap();
-        }
-    }
-
-    #[test]
-    fn production_asset_catalog_matches_package() {
-        let dir = tempfile::tempdir().unwrap();
-        let data = tempfile::tempdir().unwrap();
-        let source = data.path();
-        let mut files = Vec::new();
-        assert!(copy_assets(source, dir.path(), false, &mut files).is_err());
-        std::fs::write(source.join("main.pyd4"), b"dict").unwrap();
-        copy_assets(source, dir.path(), false, &mut files).unwrap();
-        assert_eq!(files.len(), 1);
-
-        let rerank = source.join("rerank");
-        std::fs::create_dir(&rerank).unwrap();
-        let installer = include_str!("../../installer/lueying.iss");
-        for &(_, name, _, _) in PRODUCTION_ASSETS {
-            let prefix = format!("Source: \"{{#PayloadDir}}\\{name}\";");
-            assert!(
-                installer.lines().any(|line| line.starts_with(&prefix)),
-                "{name}"
-            );
-            let parent = if name.starts_with("rerank-") {
-                &rerank
-            } else {
-                source
-            };
-            std::fs::write(parent.join(name), name).unwrap();
-        }
-        copy_assets(source, dir.path(), false, &mut Vec::new()).unwrap();
-        write_assets_manifest(dir.path(), &mut Vec::new()).unwrap();
-        let manifest: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(dir.path().join(ASSETS_MANIFEST)).unwrap())
-                .unwrap();
-        let assets = manifest["assets"].as_array().unwrap();
-        assert_eq!(assets.len(), PRODUCTION_ASSETS.len());
-        let mut ids = std::collections::HashSet::new();
-        let mut paths = std::collections::HashSet::new();
-        for (entry, &(id, path, level, fallback)) in assets.iter().zip(PRODUCTION_ASSETS) {
-            assert!(ids.insert(id) && paths.insert(path));
-            assert_eq!(entry["id"], id);
-            assert_eq!(entry["path"], path);
-            assert_eq!(entry["requirement"], level.as_str());
-            assert_eq!(entry["degrade"], fallback.as_str());
-        }
-        for id in [
-            catalog::ID_RERANK_HEAD,
-            catalog::ID_RERANK_BIDIRECTIONAL,
-            catalog::ID_RERANK_BIDIRECTIONAL_TRANSFORMER,
-        ] {
-            assert!(
-                assets
-                    .iter()
-                    .any(|a| a["id"] == id && a["requirement"] == "optional")
-            );
-        }
-    }
-
-    /// 合法发布包:清单从 payload 字节生成,校验全绿。
-    #[test]
-    fn verify_assets_accepts_a_legal_package() {
-        let dir = payload_dir("legal");
-        write_payload(
-            &dir,
-            &[
-                ("main.pyd4", b"main-dict-bytes"),
-                ("collocation.bin", b"collocation-bytes"),
-                ("rank-fast-v1.bin", b"rank-fast-bytes"),
-            ],
-        );
-        let mut files = Vec::new();
-        write_assets_manifest(&dir, &mut files).unwrap();
-        assert!(
-            files.iter().any(|(name, _)| name == ASSETS_MANIFEST),
-            "清单要计入发布文件列表"
-        );
-
-        let statuses = verify_assets_dir(&dir).expect("合法包必须通过");
-        assert_eq!(statuses.len(), 3);
-        assert!(statuses.iter().all(|status| status.status == "verified"));
-
-        let manifest: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(dir.join(ASSETS_MANIFEST)).unwrap()).unwrap();
-        assert_eq!(manifest["schema_version"], 1);
-        assert_eq!(manifest["feature_schema"], FEATURE_SCHEMA_VERSION);
-        assert_eq!(manifest["compat_group"], ASSETS_COMPAT_GROUP);
-        assert_eq!(manifest["min_runtime_version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(manifest["assets"][0]["id"], "main-dict-v4");
-        assert_eq!(manifest["assets"][0]["path"], "main.pyd4");
-        assert_eq!(manifest["assets"][0]["requirement"], "required");
-        assert_eq!(manifest["assets"][0]["degrade"], "refuse");
-        // 训练排序模型携带特征表版本。
-        let rank = manifest["assets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|asset| asset["id"] == "rank-fast-v1")
-            .expect("rank-fast-v1 应在清单里");
-        assert_eq!(rank["feature_schema"], FEATURE_SCHEMA_VERSION);
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// 篡改字节或长度不符:必需资产被拒。
-    #[test]
-    fn verify_assets_rejects_tampered_bytes() {
-        let dir = payload_dir("tampered");
-        write_payload(
-            &dir,
-            &[
-                ("main.pyd4", b"main-dict-bytes"),
-                ("conditional.bin", b"conditional-bytes"),
-            ],
-        );
-        let mut files = Vec::new();
-        write_assets_manifest(&dir, &mut files).unwrap();
-        verify_assets_dir(&dir).expect("先确认基准包通过");
-
-        // 同长度篡改。
-        std::fs::write(dir.join("main.pyd4"), b"main-dict-bytez").unwrap();
-        let error = verify_assets_dir(&dir).expect_err("必需资产篡改必须拒绝");
-        assert!(error.contains("main-dict-v4"), "{error}");
-
-        // 截断。
-        std::fs::write(dir.join("main.pyd4"), b"main").unwrap();
-        let error = verify_assets_dir(&dir).expect_err("必需资产截断必须拒绝");
-        assert!(error.contains("main-dict-v4"), "{error}");
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// 缺少必需资产:拒绝。
-    #[test]
-    fn verify_assets_rejects_missing_required_asset() {
-        let dir = payload_dir("missing-required");
-        write_payload(&dir, &[("main.pyd4", b"main-dict-bytes")]);
-        let mut files = Vec::new();
-        write_assets_manifest(&dir, &mut files).unwrap();
-        std::fs::remove_file(dir.join("main.pyd4")).unwrap();
-        let error = verify_assets_dir(&dir).expect_err("主词典缺失必须拒绝");
-        assert!(error.contains("main-dict-v4"), "{error}");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// 缺少可选资产:按允许的降级行为继续。
-    #[test]
-    fn verify_assets_accepts_missing_optional_assets() {
-        let dir = payload_dir("missing-optional");
-        write_payload(
-            &dir,
-            &[
-                ("main.pyd4", b"main-dict-bytes"),
-                ("conditional.bin", b"conditional-bytes"),
-                ("conditional.lyci", b"conditional-index"),
-            ],
-        );
-        let mut files = Vec::new();
-        write_assets_manifest(&dir, &mut files).unwrap();
-        std::fs::remove_file(dir.join("conditional.bin")).unwrap();
-        std::fs::write(dir.join("conditional.lyci"), b"bad").unwrap();
-
-        let statuses = verify_assets_dir(&dir).expect("可选资产缺失或损坏不阻断发布");
-        let conditional = statuses
-            .iter()
-            .find(|status| status.id == "conditional-v1")
-            .expect("条件模型应在清单里");
-        assert_eq!(conditional.status, "missing");
-        let index = statuses
-            .iter()
-            .find(|status| status.id == "conditional-index-v1")
-            .expect("条件索引应在清单里");
-        assert_eq!(index.status, "corrupt");
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// 路径穿越、重复 ID 与非法摘要:清单本身就被拒绝。
-    #[test]
-    fn verify_assets_rejects_unsafe_manifests() {
-        let dir = payload_dir("unsafe");
-        write_payload(&dir, &[("main.pyd4", b"main-dict-bytes")]);
-        let mut files = Vec::new();
-        write_assets_manifest(&dir, &mut files).unwrap();
-        let original: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(dir.join(ASSETS_MANIFEST)).unwrap()).unwrap();
-
-        let mut escaped = original.clone();
-        escaped["assets"][0]["path"] = "../main.pyd4".into();
-        std::fs::write(
-            dir.join(ASSETS_MANIFEST),
-            serde_json::to_vec(&escaped).unwrap(),
-        )
-        .unwrap();
-        let error = verify_assets_dir(&dir).expect_err("路径穿越必须拒绝");
-        assert!(error.contains("不安全"), "{error}");
-
-        let mut duplicate = original.clone();
-        let first = duplicate["assets"][0].clone();
-        duplicate["assets"].as_array_mut().unwrap().push(first);
-        std::fs::write(
-            dir.join(ASSETS_MANIFEST),
-            serde_json::to_vec(&duplicate).unwrap(),
-        )
-        .unwrap();
-        let error = verify_assets_dir(&dir).expect_err("重复 ID 必须拒绝");
-        assert!(error.contains("重复"), "{error}");
-
-        let mut bad_hash = original.clone();
-        bad_hash["assets"][0]["sha256"] = "ABC".into();
-        std::fs::write(
-            dir.join(ASSETS_MANIFEST),
-            serde_json::to_vec(&bad_hash).unwrap(),
-        )
-        .unwrap();
-        let error = verify_assets_dir(&dir).expect_err("非法摘要必须拒绝");
-        assert!(error.contains("SHA-256"), "{error}");
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// 清单参数解析与默认目录。
@@ -1103,31 +583,5 @@ mod tests {
             verify_parse(&["--dir", "out/payload"]).dir,
             PathBuf::from("out/payload")
         );
-    }
-
-    /// 安全路径与版本格式的边界。
-    #[test]
-    fn asset_paths_and_versions_are_checked() {
-        for path in ["main.pyd4", "rank-fast-v1.bin", "conditional.lyci"] {
-            assert!(is_safe_asset_path(path), "{path} 应合法");
-        }
-        for path in [
-            "",
-            "..",
-            "../main.pyd4",
-            "..\\main.pyd4",
-            "/etc/passwd",
-            "C:\\main.pyd4",
-            "nested/main.pyd4",
-        ] {
-            assert!(!is_safe_asset_path(path), "{path} 应被拒绝");
-        }
-        assert!(is_lower_sha256(&"a".repeat(64)));
-        assert!(!is_lower_sha256(&"A".repeat(64)));
-        assert!(!is_lower_sha256("abc"));
-        assert!(valid_version("0.3.0"));
-        assert!(valid_version("0.3.0-beta.10"));
-        assert!(!valid_version("v0.3.0"));
-        assert!(!valid_version(""));
     }
 }

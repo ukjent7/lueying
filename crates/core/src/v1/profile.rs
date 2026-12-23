@@ -19,11 +19,42 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use lueying_memory::consolidate::is_sensitive;
-use lueying_memory::event::MemoryScope;
+use super::sensitive::is_sensitive;
+/// 输入范围的隐私状态。`Unknown` 表示探测失败或结果不可信,按私密处理。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum PrivacyState {
+    /// 未探测、读取失败或探测过程 panic;不得读取/采集宿主正文。
+    #[default]
+    Unknown,
+    /// 普通输入范围;仍需与其余约束取交集。
+    Normal,
+    /// 密码、无痕或显式私密范围;不得读取/采集/持久化任何正文。
+    Private,
+}
 
-pub use lueying_memory::access::PrivacyState;
-pub use lueying_memory::event::ScopeId;
+impl PrivacyState {
+    /// `Unknown` 与 `Private` 都禁止宿主正文与个人记忆。
+    pub const fn is_restricted(self) -> bool {
+        matches!(self, Self::Unknown | Self::Private)
+    }
+}
+/// 本地随机生成、不可读的作用域标识。
+///
+/// 它只由本地随机状态产生,绝不能由窗口标题、文件路径、URL、聊天对象或
+/// 正文摘要派生,也不进入任何可读的持久化字段。0 表示尚未分配(测试占位),
+/// 正式作用域由后续持久化层分配非零值。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, PartialOrd, Ord)]
+pub struct ScopeId(pub u64);
+
+impl ScopeId {
+    /// 尚未分配的作用域标识;不会匹配任何正式分域。
+    pub const UNASSIGNED: Self = Self(0);
+
+    /// 是否已由本地随机源分配。
+    pub const fn is_assigned(self) -> bool {
+        self.0 != 0
+    }
+}
 
 use super::{
     AppliedBatch, CommitId, Epoch, Grant, InputStamp, LearnPolicy, ProfileId, ProfileIndex,
@@ -91,21 +122,6 @@ impl ProfileScope {
         match self {
             Self::Global => Scope(0),
             Self::Domain(id) => Scope(id.0),
-        }
-    }
-
-    pub const fn from_memory_scope(scope: MemoryScope) -> Option<Self> {
-        match scope {
-            MemoryScope::Global => Some(Self::Global),
-            MemoryScope::Domain(id) if id.is_assigned() => Some(Self::Domain(id)),
-            MemoryScope::Domain(_) | MemoryScope::Session(_) => None,
-        }
-    }
-
-    pub const fn to_memory_scope(self) -> MemoryScope {
-        match self {
-            Self::Global => MemoryScope::Global,
-            Self::Domain(id) => MemoryScope::Domain(id),
         }
     }
 

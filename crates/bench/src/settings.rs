@@ -7,10 +7,10 @@
 //! 4. Tab 走到一半断了,键盘用户够不到后面的控件。
 //! 5. 控件排到卡片外面,点不到也看不见。
 
-use lueying_core::schemes::SchemeId;
 use lueying_ext::manifest::metrics::{ExtMetrics, ExtStat, ExtState};
 use lueying_ext::manifest::{Setting, SettingValue};
 use lueying_server::config::{CANDIDATE_SCALE_MIN, Channel, Region, UiLayout};
+use lueying_server::shuangpin::SchemeId;
 use lueying_settings::settings::model::{self as ui, Id};
 use lueying_settings::settings::view::{Action, PageColors, PageId, ScriptEntry, Settings, ids};
 
@@ -116,6 +116,14 @@ pub fn run(report: &mut String) -> usize {
     let before = settings.cfg.aux;
     settings.activate(&Id::new(ids::AUX, 0));
     check! {checks, "设置开关改配置", settings.cfg.aux != before, format!("辅助码 {before} → {}", settings.cfg.aux)}
+    // 未授权时只允许全拼，授权并启用双拼扩展后才显示其他方案。
+    settings.activate(&Id::new(ids::SCHEME, 2));
+    check! {checks, "双拼未授权时保持全拼", settings.cfg.scheme == SchemeId::Full, format!("方案={:?}", settings.cfg.scheme)}
+    let id = lueying_server::shuangpin::ID;
+    let mut script = ScriptEntry::new(id, "双拼");
+    script.consent = lueying_settings::settings::view::ConsentState::Approved;
+    settings.scripts.push(script);
+    settings.cfg.extensions.push(id.into());
     // 点分段格:值跟着换。
     settings.activate(&Id::new(ids::SCHEME, 2));
     check! {checks, "设置分段改配置", settings.cfg.scheme == SchemeId::Ziranma, format!("方案={:?}", settings.cfg.scheme)}

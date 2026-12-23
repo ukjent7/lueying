@@ -1,11 +1,11 @@
-//! `lueying` 命令行入口:扩展开发回路(new/pack/reload/logs/replay)与运行指标(top)。
+//! `lueying` 命令行入口:扩展开发回路(new/pack/reload/logs)与运行指标(top)。
 
 use std::process::ExitCode;
 use std::time::Duration;
 
 use lueying_cli::{
     Invocation, TopOptions, USAGE, default_metrics_path, extcmd, parse_args, read_metrics,
-    render_json, render_table, replay,
+    render_json, render_table,
 };
 
 fn main() -> ExitCode {
@@ -42,7 +42,6 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<(), String> {
             println!("已重载");
         }
         Invocation::Logs(args) => println!("{}", extcmd::logs(&args)?),
-        Invocation::Replay(args) => print!("{}", replay::run(&args)?),
         Invocation::Run(id) => println!("{}", extcmd::run(&id)?),
         Invocation::Commands => {
             let entries = extcmd::commands()?;

@@ -5,7 +5,7 @@
 //! - `sign-manifest`:用 Ed25519 种子给清单签名,输出 `.sig`(客户端内置
 //!   公钥验签)。
 //! - `upgrade-base`:挑覆盖升级测试用的上一个已发布版本(起跑线之上)。
-//! - `verify-assets`:校验正式资产清单 `assets-manifest.json` 里声明的资产。
+//! - `verify-assets`:校验包内 V1 发布代的清单、词典和语言模型。
 //!
 //! 用法:`cargo run -p xtask -- pack --bin target/release --data data --out dist/lueying`
 //! 用法:`cargo run -p xtask -- update-manifest --version 0.2.0 --name lueying-0.2.0-setup.exe --size N --sha256 <hex> --mirror <url> --out dist`

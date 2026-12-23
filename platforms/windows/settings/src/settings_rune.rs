@@ -106,7 +106,7 @@ impl TextKind {
 
     fn template(self) -> &'static str {
         match self {
-            Self::Phrases => lueying_core::features::phrases::TEMPLATE,
+            Self::Phrases => lueying_server::config::PHRASES_TEMPLATE,
             Self::Punct => config::PUNCT_TEMPLATE,
         }
     }

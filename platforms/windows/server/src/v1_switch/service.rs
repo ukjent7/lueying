@@ -64,9 +64,7 @@ impl Service {
             },
             ..Default::default()
         };
-        let nonce = crate::memory_store::random_store_id()
-            .map(|b| u64::from_le_bytes(b[..8].try_into().unwrap()) >> 2)
-            .unwrap_or(0);
+        let nonce = getrandom::u64().expect("V1 session nonce") >> 2;
         let mut c = g.current().begin(stamp.clone());
         c.active = Some(Session::with_watermark(c.stamp().unwrap().clone(), nonce).unwrap());
         c.engine = Engine::Idle;
@@ -141,7 +139,7 @@ impl Service {
                 }
                 if self
                     .bridge
-                    .restore_from_backup(&view, None, crate::commit_coordinator::now_secs())
+                    .restore_from_backup(&view, None, now_secs())
                     .is_err()
                 {
                     st.grant.personal = false;
@@ -163,8 +161,8 @@ impl Service {
             _ => false,
         }
     }
-    pub fn scheme(&mut self, scheme: lueying_core::schemes::SchemeId) {
-        use lueying_core::schemes::SchemeId::*;
+    pub fn scheme(&mut self, scheme: crate::shuangpin::SchemeId) {
+        use crate::shuangpin::SchemeId::*;
         let mut s = self.stamp();
         let layout = match scheme {
             Full => 0,
@@ -180,6 +178,11 @@ impl Service {
     }
     pub fn private(&self) -> bool {
         self.c.privacy.is_restricted() || !self.session().stamp().grant.context
+    }
+    /// The connection ticket follows the session even when a passthrough
+    /// reply does not carry a visible candidate window.
+    pub fn publication_revision(&self) -> u64 {
+        self.publication
     }
     fn publish(&mut self) {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -259,12 +262,7 @@ impl Service {
         let s = self.stamp();
         if !s.raw.is_empty() {
             self.c
-                .page(
-                    &s,
-                    &mut self.bridge,
-                    &self.left,
-                    crate::commit_coordinator::now_secs(),
-                )
+                .page(&s, &mut self.bridge, &self.left, now_secs())
                 .expect("live session");
         }
     }
@@ -317,7 +315,7 @@ impl Service {
                 K::Punct(c) => Some(c),
                 _ => None,
             };
-            if let Some(w) = c.and_then(lueying_core::punct::fullwidth) {
+            if let Some(w) = c.and_then(lueying_core::v1::punct::fullwidth) {
                 return Some(flush(w.to_string()));
             }
         }
@@ -327,7 +325,7 @@ impl Service {
             let (mut dq, mut sq) = self.quotes;
             let mut digit = self.left.ends_with(|c: char| c.is_ascii_digit());
             if self.chinese_punct
-                && let Some(text) = lueying_core::punct::map(c, &mut dq, &mut sq, &mut digit)
+                && let Some(text) = lueying_core::v1::punct::map(c, &mut dq, &mut sq, &mut digit)
             {
                 return Some(flush(text.into()));
             }
@@ -865,11 +863,7 @@ impl Service {
                 if self.ranges {
                     // The verified batch owns the selected reading and alignment.
                     // Session metadata must never supply a spelling from raw keys.
-                    let mut ctx = ConfirmContext::explicit_word(
-                        "",
-                        self.nonce,
-                        crate::commit_coordinator::now_secs(),
-                    );
+                    let mut ctx = ConfirmContext::explicit_word("", self.nonce, now_secs());
                     ctx.explicit_selection = !weak;
                     self.pending = Some((meta, ctx));
                 } else {
@@ -1175,13 +1169,8 @@ mod tests {
         let actions = h.session().visible_actions().to_vec();
         let stamp = h.stamp();
         let page =
-            h.c.page(
-                &stamp,
-                &mut h.bridge,
-                &h.left,
-                crate::commit_coordinator::now_secs(),
-            )
-            .unwrap();
+            h.c.page(&stamp, &mut h.bridge, &h.left, now_secs())
+                .unwrap();
         assert_eq!(actions, page.first_window());
         assert_eq!(ordinary.candidates, h.view().candidates);
         eprintln!("nihaoma first window: {:?}", ordinary.candidates);
@@ -1767,3 +1756,9 @@ mod tests {
 
 #[cfg(all(test, debug_assertions))]
 mod c3_tests;
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}

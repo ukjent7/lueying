@@ -92,7 +92,7 @@ fn shuangpin_store_package_installs_without_permissions() {
     let root = tempfile::tempdir().unwrap();
     let (_, installed) = crate::ext_install::install_new_files(&files, root.path()).unwrap();
     assert!(
-        lueying_server::shuangpin::load(&installed, lueying_core::schemes::SchemeId::Xiaohe)
+        lueying_server::shuangpin::load(&installed, lueying_server::shuangpin::SchemeId::Xiaohe)
             .is_some()
     );
 }

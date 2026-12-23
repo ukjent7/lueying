@@ -14,9 +14,6 @@ name = "lueying_cli"
 path = "src/lib.rs"
 
 [dependencies]
-lueying-dict.workspace = true
-lueying-core.workspace = true
 lueying-ext.workspace = true
 lueying-protocol = { path = "../protocol" }
 serde_json = "1.0.157"
-toml = "1.2.3"

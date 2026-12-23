@@ -16,7 +16,6 @@ path = "src/main.rs"
 tempfile = "3.27.0"
 lueying-server.workspace = true
 lueying-dict.workspace = true
-lueying-core.workspace = true
 # 设置页的行布局与工具条缩放共用渲染核心的常量与夹取规则。
 lueying-render.workspace = true
 # 更新检查、安装包下载与扩展安装(`ext add`)的 HTTPS;常驻 Server 不引用。

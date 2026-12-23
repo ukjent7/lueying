@@ -1,14 +1,9 @@
-//! UI Automation 读取。TSF 在 Office/自绘宿主上常读不到文本,由一条 MTA 线程
-//! 用 TextPattern 取光标前 128 字;扩展的「选中文字」也在它上面读。查询不占管道与
-//! 界面线程,UIA 自身带连接/事务超时,失败只丢本次结果。
-
+//! 通过 UI Automation 获取光标位置及扩展所需选区。
 use std::ffi::c_void;
 use std::io::Write as _;
-use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use lueying_core::CONTEXT_KEEP;
 use lueying_ext::host::Done;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::Com::{
@@ -20,45 +15,11 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
-    IUIAutomationTextPattern2, IUIAutomationTextRange, TextPatternRangeEndpoint_End,
-    TextPatternRangeEndpoint_Start, TextUnit_Character, UIA_EditControlTypeId, UIA_TextPattern2Id,
-    UIA_TextPatternId,
+    IUIAutomationTextPattern2, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
+    UIA_TextPattern2Id, UIA_TextPatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 use windows::core::{Interface, create_instance};
-
-use crate::imp::State;
-
-/// 右侧正文保留字符数;与蓝图 9.1 的 64 字窗口一致。
-const RIGHT_KEEP: usize = 64;
-
-/// TSF 没读到的侧;UIA 只补这些侧,不覆盖已经成功的读数。
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) struct MissingSides {
-    pub(super) left: bool,
-    pub(super) right: bool,
-}
-
-impl MissingSides {
-    pub(super) fn any(self) -> bool {
-        self.left || self.right
-    }
-}
-
-pub(super) struct Job {
-    pub(super) session: u64,
-    /// 发起查询时的会话实例;同线程号重连后旧结果不能落到新会话上。
-    pub(super) incarnation: u64,
-    pub(super) hwnd: u64,
-    pub(super) epoch: u64,
-    /// 发起查询时的 Context 序号;同一焦点代次里的新 Context 也会作废旧查询。
-    pub(super) seq: u64,
-    /// Server 侧锚点版本;光标/选区/局部提交变化后旧结果作废。
-    pub(super) anchor_revision: u64,
-    /// 发起查询时的引擎锚点;局部提交会在这里留下差异。
-    pub(super) engine_anchor: u64,
-    pub(super) missing: MissingSides,
-}
 
 /// 进程是 GUI 子系统,生产环境的 stdout 没人收;调试与 E2E 统一写临时
 /// 目录里的追加日志——runner 与 TSF 懒拉起的实例共享同一个 TEMP,stdout
@@ -75,9 +36,7 @@ pub(crate) fn say(message: &str) {
     }
 }
 
-/// 交给 UIA 线程的工作:TSF 读不到左邻文本时的回退、扩展要的选中文字。
 pub(super) enum Work {
-    Caret(Job),
     Selection(Done),
 }
 
@@ -136,16 +95,16 @@ fn anchor_worker(rx: &mpsc::Receiver<AnchorJob>) {
     unsafe { CoUninitialize() };
 }
 
-pub(super) fn spawn(state: Arc<State>, rx: mpsc::Receiver<Work>) {
+pub(super) fn spawn(rx: mpsc::Receiver<Work>) {
     let spawned = std::thread::Builder::new()
         .name("lueying-uia".into())
-        .spawn(move || worker(&state, &rx));
+        .spawn(move || worker(&rx));
     if spawned.is_err() {
-        say("UIA 线程启动失败,左邻文本回退与选中文字停用");
+        say("UIA 线程启动失败,选中文字停用");
     }
 }
 
-fn worker(state: &Arc<State>, rx: &mpsc::Receiver<Work>) {
+fn worker(rx: &mpsc::Receiver<Work>) {
     if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
         say("UIA 线程 COM 初始化失败");
         return;
@@ -167,24 +126,6 @@ fn worker(state: &Arc<State>, rx: &mpsc::Receiver<Work>) {
     let _ = unsafe { automation.GetFocusedElement() };
     while let Ok(work) = rx.recv() {
         match work {
-            Work::Caret(job) => {
-                say(&format!("UIA: 收到任务 hwnd={:x}", job.hwnd));
-                let sides = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    read_sides(&automation, &job)
-                }))
-                .unwrap_or_else(|error| {
-                    let message = error
-                        .downcast_ref::<String>()
-                        .cloned()
-                        .or_else(|| error.downcast_ref::<&str>().map(|s| (*s).to_string()))
-                        .unwrap_or_else(|| "非字符串 panic".into());
-                    say(&format!("UIA 读取 panic: {message}"));
-                    None
-                });
-                if let Some((left, right)) = sides {
-                    crate::imp::apply_uia_context(state, &job, left.as_deref(), right.as_deref());
-                }
-            }
             Work::Selection(done) => {
                 let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     selection(&automation)
@@ -199,109 +140,6 @@ fn worker(state: &Arc<State>, rx: &mpsc::Receiver<Work>) {
     }
     drop(automation);
     unsafe { CoUninitialize() };
-}
-
-fn read_sides(automation: &IUIAutomation, job: &Job) -> Option<(Option<String>, Option<String>)> {
-    let host_pid = (job.session >> 32) as u32;
-    let hwnd = HWND(job.hwnd as usize as *mut c_void);
-    debug(&format!("读取开始 host_pid={host_pid} hwnd={:x}", job.hwnd));
-    // 先看真正的焦点元素,自绘宿主常把 TextPattern 挂在它上面。
-    let focused = unsafe { automation.GetFocusedElement() }.ok();
-    if let Some(element) = focused.as_ref()
-        && pid(element) == Some(host_pid)
-        && password(element)
-    {
-        // 焦点本身就是密码框,不再从窗口层找文本。
-        debug("焦点是密码框,跳过");
-        return None;
-    }
-    let mut pattern = focused
-        .as_ref()
-        .and_then(|element| editable_text_pattern(element, host_pid));
-    // 焦点元素没有 TextPattern 时再按窗口句柄找一次。
-    if pattern.is_none()
-        && !hwnd.is_invalid()
-        && let Ok(element) = unsafe { automation.ElementFromHandle(hwnd) }
-    {
-        pattern = editable_text_pattern(&element, host_pid);
-    }
-    let Some(pattern) = pattern else {
-        debug("焦点不是可编辑文本控件,跳过 UIA 上下文");
-        return None;
-    };
-    let ranges = unsafe { pattern.GetSelection() }.ok()?;
-    if unsafe { ranges.Length() }.ok()? <= 0 {
-        return None;
-    }
-    let caret = unsafe { ranges.GetElement(0) }.ok()?;
-    // 两个方向独立读取:左侧为空或失败不终止右侧。
-    let left = if job.missing.left {
-        read_before(&caret)
-    } else {
-        None
-    };
-    let right = if job.missing.right {
-        read_after(&caret)
-    } else {
-        None
-    };
-    Some((left, right))
-}
-
-/// 光标/选区起点之前的文本,最多 [`CONTEXT_KEEP`] 字。
-fn read_before(caret: &IUIAutomationTextRange) -> Option<String> {
-    let before = unsafe { caret.Clone() }.ok()?;
-    unsafe {
-        before
-            .MoveEndpointByRange(
-                TextPatternRangeEndpoint_End,
-                caret,
-                TextPatternRangeEndpoint_Start,
-            )
-            .ok()?;
-    }
-    let moved = unsafe {
-        before
-            .MoveEndpointByUnit(
-                TextPatternRangeEndpoint_Start,
-                TextUnit_Character,
-                -(CONTEXT_KEEP as i32),
-            )
-            .ok()?
-    };
-    if moved == 0 {
-        return Some(String::new());
-    }
-    let text = unsafe { before.GetText((CONTEXT_KEEP * 2) as i32) }.ok()?;
-    Some(sanitize(&decode_utf16_clean(&text), CONTEXT_KEEP, false))
-}
-
-/// 光标/选区终点之后的文本,最多 64 字。右侧读取失败只影响这一侧。
-fn read_after(caret: &IUIAutomationTextRange) -> Option<String> {
-    let after = unsafe { caret.Clone() }.ok()?;
-    unsafe {
-        after
-            .MoveEndpointByRange(
-                TextPatternRangeEndpoint_Start,
-                caret,
-                TextPatternRangeEndpoint_End,
-            )
-            .ok()?;
-    }
-    let moved = unsafe {
-        after
-            .MoveEndpointByUnit(
-                TextPatternRangeEndpoint_End,
-                TextUnit_Character,
-                RIGHT_KEEP as i32,
-            )
-            .ok()?
-    };
-    if moved == 0 {
-        return Some(String::new());
-    }
-    let text = unsafe { after.GetText((RIGHT_KEEP * 2) as i32) }.ok()?;
-    Some(sanitize(&decode_utf16_clean(&text), RIGHT_KEEP, true))
 }
 
 /// 回落宿主的候选窗锚点:焦点元素的文本光标矩形。XAML 的 RichEditBox
@@ -555,86 +393,6 @@ fn text_pattern(element: &IUIAutomationElement, host_pid: u32) -> Option<IUIAuto
     let pattern: IUIAutomationTextPattern =
         unsafe { element.GetCurrentPatternAs(UIA_TextPatternId) }.ok()?;
     Some(pattern)
-}
-
-/// Context fallback is only for real text-entry controls. A browser exposes its whole page as a
-/// Document with a TextPattern; reading that document's DOM selection produced page UI and the
-/// current preedit as "left context", which then hijacked neural reranking.
-fn editable_text_pattern(
-    element: &IUIAutomationElement,
-    host_pid: u32,
-) -> Option<IUIAutomationTextPattern> {
-    let kind = unsafe { element.CurrentControlType() }.ok()?;
-    if kind != UIA_EditControlTypeId {
-        return None;
-    }
-    text_pattern(element, host_pid)
-}
-
-/// 控制字符归一化为空格,换行/制表/中文标点/英文标点保留。左侧留尾部,
-/// 右侧留开头;字符按 Unicode 标量值计数。
-fn sanitize(text: &str, keep: usize, from_start: bool) -> String {
-    let text: String = text
-        .chars()
-        .map(|c| {
-            if c.is_control() && c != '\n' && c != '\t' {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    let count = text.chars().count();
-    if count <= keep {
-        return text;
-    }
-    if from_start {
-        text.chars().take(keep).collect()
-    } else {
-        text.chars().skip(count - keep).collect()
-    }
-}
-
-/// 只解码完整的 UTF-16 标量:截断产生的孤立代理项直接剥离,避免把
-/// U+FFFD 注入语言模型。
-fn decode_utf16_clean(units: &[u16]) -> String {
-    let mut out = String::with_capacity(units.len());
-    let mut at = 0;
-    while at < units.len() {
-        let unit = units[at];
-        if (0xD800..=0xDBFF).contains(&unit) {
-            if let Some(&low) = units.get(at + 1)
-                && (0xDC00..=0xDFFF).contains(&low)
-            {
-                if let Some(ch) = char::from_u32(
-                    0x10000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(low) - 0xDC00),
-                ) {
-                    out.push(ch);
-                }
-                at += 2;
-                continue;
-            }
-            // 孤立高位代理项:丢掉受影响的远端字符。
-            at += 1;
-            continue;
-        }
-        if (0xDC00..=0xDFFF).contains(&unit) {
-            // 孤立低位代理项。
-            at += 1;
-            continue;
-        }
-        if let Some(ch) = char::from_u32(u32::from(unit)) {
-            out.push(ch);
-        }
-        at += 1;
-    }
-    out
-}
-
-fn debug(message: &str) {
-    if std::env::var_os("LUEYING_DEBUG_UIA").is_some() {
-        say(&format!("UIA: {message}"));
-    }
 }
 
 /// 选中文字的上限(字符);够用,又不至于把整篇文档塞进扩展。

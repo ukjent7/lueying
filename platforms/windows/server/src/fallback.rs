@@ -482,9 +482,7 @@ pub(crate) fn flush(state: &State) {
     let Some(handle) = state.session(SESSION) else {
         return;
     };
-    let commits = handle.with(state, |s| {
-        lueying_server::pending::take(&mut s.ui_reply).map(|reply| reply.commits)
-    });
+    let commits = handle.with(state, |s| s.ui_reply.take().map(|reply| reply.commits));
     if let Some(commits) = commits {
         inject(&commits);
     }

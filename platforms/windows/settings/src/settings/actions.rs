@@ -217,7 +217,7 @@ pub fn clear_typing_log(settings: &mut Settings) {
         settings.say(Notice::Error, "没有可写的本地数据目录");
         return;
     };
-    match lueying_core::typing_log::clear(&dir) {
+    match lueying_server::typing_store::clear(&dir) {
         Ok(()) => settings.say(Notice::Info, "已清空打字记录"),
         Err(e) => settings.say(Notice::Error, format!("清空失败: {e}")),
     }
@@ -276,7 +276,7 @@ pub fn installed_scripts() -> Vec<ScriptEntry> {
             continue;
         }
         if manifest.kind == lueying_ext::manifest::Kind::Shuangpin
-            && lueying_server::shuangpin::load(&path, lueying_core::schemes::SchemeId::Xiaohe)
+            && lueying_server::shuangpin::load(&path, lueying_server::shuangpin::SchemeId::Xiaohe)
                 .is_none()
         {
             continue;

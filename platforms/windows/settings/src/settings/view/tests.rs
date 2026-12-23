@@ -551,7 +551,7 @@ fn store_is_opt_in_and_only_opens_the_selected_extension() {
 
 #[test]
 fn shuangpin_requires_both_installation_and_enablement() {
-    use lueying_core::schemes::SchemeId;
+    use lueying_server::shuangpin::SchemeId;
     let mut settings = Settings::default();
     settings.cfg.scheme = SchemeId::Mspy;
     let choices = |s: &Settings| {

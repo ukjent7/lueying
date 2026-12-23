@@ -1,12 +1,13 @@
-//! Isolated V1 contracts and pure candidate solver. No legacy writer registration.
+//! V1 contracts and candidate solver.
 mod action;
 mod brain;
 mod types;
 mod unicode;
 pub use unicode::visible;
 mod ack;
+pub mod punct;
+mod sensitive;
 mod session;
-pub mod shadow;
 pub use ack::*;
 pub use action::*;
 pub use brain::*;
@@ -22,9 +23,9 @@ pub mod incremental;
 mod network;
 pub mod profile;
 pub mod quality;
-pub mod solver;
 #[cfg(test)]
 mod reading_tests;
+pub mod solver;
 #[cfg(test)]
 mod stage3;
 #[cfg(test)]

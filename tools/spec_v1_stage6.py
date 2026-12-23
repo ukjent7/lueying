@@ -8,7 +8,6 @@ Usage:
 """
 
 import argparse
-from collections import Counter
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -117,7 +116,7 @@ def verify_release_directory(
     pubkey: str | None = None,
     allow_experimental: bool = False,
 ):
-    """Verify either a V1 release generation dir or a legacy assets-manifest payload dir."""
+    """Verify a V1 release generation directory."""
     errors = []
     checks = {}
     if not release_dir.is_dir():
@@ -130,7 +129,6 @@ def verify_release_directory(
         }
 
     manifest_path = release_dir / "manifest.json"
-    legacy_manifest_path = release_dir / "assets-manifest.json"
 
     if manifest_path.is_file():
         # Only an explicitly supplied key enables origin authentication.
@@ -153,48 +151,11 @@ def verify_release_directory(
             errors.append(f"V1 generation verification failed: {exc}")
         return dict(result, ok=not errors)
 
-    if legacy_manifest_path.is_file():
-        # Legacy payload directory verification.
-        try:
-            manifest = json.loads(legacy_manifest_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            return {
-                "ok": False,
-                "kind": "legacy_payload",
-                "path": str(release_dir),
-                "errors": [f"invalid assets-manifest.json: {exc}"],
-                "checks": {},
-            }
-        assets = manifest.get("assets", [])
-        verified = []
-        for entry in assets:
-            rel = entry.get("path", "")
-            fpath = release_dir / rel
-            if not fpath.is_file():
-                errors.append(f"missing legacy asset {rel}")
-                continue
-            actual_bytes = fpath.stat().st_size
-            actual_sha = sha256_file(fpath)
-            if actual_bytes != entry.get("bytes") or actual_sha != entry.get("sha256"):
-                errors.append(f"legacy asset {rel} digest/length mismatch")
-            verified.append({"id": entry.get("id"), "path": rel, "bytes": actual_bytes})
-        if not (release_dir / "LICENSE").is_file() or not (release_dir / "licenses").is_dir():
-            errors.append("missing LICENSE or licenses/ directory in payload")
-        return {
-            "ok": not errors,
-            "kind": "legacy_payload",
-            "path": str(release_dir),
-            "compat_group": manifest.get("compat_group"),
-            "assets_checked": len(verified),
-            "errors": errors,
-            "checks": {"assets": verified},
-        }
-
     return {
         "ok": False,
         "kind": "unknown",
         "path": str(release_dir),
-        "errors": ["release directory contains neither V1 manifest.json+base.lyb/language.lym nor assets-manifest.json"],
+        "errors": ["release directory is missing V1 manifest.json"],
         "checks": {},
     }
 
@@ -205,35 +166,14 @@ def verify_release_directory(
 
 
 def audit_asset_catalog(root: Path = ROOT) -> dict:
-    path = root / "platforms/windows/server/src/asset_catalog.rs"
-    if not path.is_file():
-        return {"ok": False, "error": "missing asset_catalog.rs", "entries": []}
-    src = path.read_text(encoding="utf-8")
-    ids = dict(re.findall(r'pub const (ID_\w+): &str = "([^"]+)"', src))
-    entries = re.findall(
-        r'\(\s*(ID_\w+),\s*"([^"]+)",\s*AssetRequirement::(\w+),\s*DegradeBehavior::(\w+),?\s*\)',
-        src,
-    )
-    consistent = bool(ids) and Counter(k for k, _, _, _ in entries) == Counter(ids.keys())
-    items = [
-        {
-            "const": k,
-            "id": ids.get(k),
-            "file": fname,
-            "requirement": req.lower(),
-            "degrade": deg,
-            "is_v1": fname.endswith((".lyb", ".lym")),
-        }
-        for k, fname, req, deg in entries
-    ]
+    path = root / "xtask/src/pack.rs"
+    src = read_text_if_exists(path)
+    match = re.search(r"const V1_RELEASE_ASSETS:.*?=\s*\[(.*?)\];", src, re.S)
+    names = re.findall(r'"([^"]+)"', match.group(1)) if match else []
     return {
-        "ok": consistent,
+        "ok": names == ["manifest.json", "base.lyb", "language.lym"],
+        "entries": [{"file": name, "is_v1": True} for name in names],
         "path": str(path.relative_to(root)),
-        "count": len(items),
-        "v1_count": sum(1 for x in items if x["is_v1"]),
-        "legacy_count": sum(1 for x in items if not x["is_v1"]),
-        "v1_release_catalog_declared": "V1_RELEASE_ASSETS" in src and all(x in src for x in ("manifest.json", "base.lyb", "language.lym")),
-        "entries": items,
     }
 
 
@@ -248,7 +188,7 @@ def audit_xtask_pack(root: Path = ROOT) -> dict:
     compat_m = re.search(r'const ASSETS_COMPAT_GROUP: &str = "([^"]+)"', src)
     license_files = re.findall(r'"(Rune-[^"]+|Apache-2\.0\.txt|CC-BY-4\.0\.txt)"', src)
     return {
-        "ok": bool(bins and dll_m),
+        "ok": bool(bins and dll_m) and "Manifest::release" in src and "manifest.load" in src,
         "path": str(path.relative_to(root)),
         "pack_bins": bins,
         "pack_dll": dll_m.group(1) if dll_m else None,
@@ -275,16 +215,13 @@ def audit_installer_iss(root: Path = ROOT, catalog_info: dict | None = None) -> 
         if not s.endswith((".exe", ".dll", ".txt"))
         and s not in ("manifest.json", "assets-manifest.json", "LICENSE", "licenses\\*")
     ]
-    v1_files = [s for s in data_files if s.endswith((".lyb", ".lym"))]
-    legacy_files = [s for s in data_files if not s.endswith((".lyb", ".lym"))]
-    missing_from_iss = []
-    if catalog_info and catalog_info.get("entries"):
-        iss_set = set(sources)
-        missing_from_iss = [
-            e["file"] for e in catalog_info["entries"] if e["file"] not in iss_set
-        ]
+    v1_files = [s for s in data_files if s == r"v1\*"]
+    legacy_files = [s for s in data_files if s not in v1_files]
+    missing_from_iss = [] if v1_files else [
+        e["file"] for e in (catalog_info or {}).get("entries", [])
+    ]
     return {
-        "ok": "LICENSE" in sources and "licenses\\*" in sources and not missing_from_iss,
+        "ok": "LICENSE" in sources and "licenses\\*" in sources and bool(v1_files) and not legacy_files and not missing_from_iss,
         "path": str(path.relative_to(root)),
         "total_sources": len(sources),
         "v1_assets_present": v1_files,
@@ -313,7 +250,10 @@ def audit_dependencies(root: Path = ROOT) -> dict:
         git_sources = sorted(set(re.findall(r'^source = "(git\+[^"]+)"', lock_text, re.M)))
 
     return {
-        "ok": bool(members) and lock_path.is_file(),
+        "ok": bool(members) and lock_path.is_file() and all(
+            f"crates/{name}" not in members and f"lueying-{name}" not in lock_packages
+            for name in ("rerank", "ranking", "memory")
+        ),
         "workspace_members": members,
         "workspace_member_count": len(members),
         "lockfile_present": lock_path.is_file(),
@@ -329,7 +269,6 @@ def audit_dependencies(root: Path = ROOT) -> dict:
 def audit_licenses(root: Path = ROOT, pack_info: dict | None = None) -> dict:
     expected = [
         "LICENSE",
-        "crates/rerank/LICENSE",
         "dict/NOTICE",
         "licenses/Apache-2.0.txt",
         "licenses/CC-BY-4.0.txt",
@@ -432,7 +371,7 @@ def audit_r1_to_r13(root: Path = ROOT) -> list:
             ("platforms/windows/server/src/imp.rs", [r"load_dict|main\.pyd4"]),
             ("platforms/windows/settings/src/dict_import.rs", [r"from_pyd4_file"]),
         ],
-        note="Active in legacy production dictionary loading & settings importer (Tier C).",
+        note="Compatibility readers remain available to the settings importer (Tier C).",
     )
     add(
         "R3",
@@ -555,7 +494,7 @@ def audit_r1_to_r13(root: Path = ROOT) -> list:
             ("xtask/src/pack.rs", [r"ID_RANK_FAST", r"FEATURE_SCHEMA_VERSION"]),
         ],
         prod_specs=[("platforms/windows/server/src/asset_catalog.rs", [r"PRODUCTION_ASSETS"])],
-        note="Catalog/xtask/installer still declare legacy assets and lack V1 base.lyb/language.lym (Tier B).",
+        note="Detect old asset declarations in the release path (Tier B).",
     )
     add(
         "R13",
@@ -587,13 +526,14 @@ def audit_must_keep_guardrails(root: Path = ROOT) -> dict:
         "installer_script": "installer/lueying.iss",
         "xtask_pack": "xtask/src/pack.rs",
         "xtask_upgrade_base": "xtask/src/upgrade_base.rs",
-        "input_frame_seal": "crates/core/src/input_frame.rs",
-        "commit_intent": "crates/core/src/commit_intent.rs",
-        "commit_coordinator": "platforms/windows/server/src/commit_coordinator.rs",
-        "memory_service": "platforms/windows/server/src/memory_service.rs",
+        "input_session": "crates/core/src/v1/session.rs",
+        "commit_ack": "crates/core/src/v1/ack.rs",
+        "v1_service": "platforms/windows/server/src/v1_switch/service.rs",
+        "v1_profile": "platforms/windows/server/src/v1_profile.rs",
+        "v1_disk": "platforms/windows/server/src/v1_disk.rs",
         "v1_dict_readers": "crates/dict/src/v1",
         "v1_core_modules": "crates/core/src/v1",
-        "learn_policy": "crates/ranking/src/policy.rs",
+        "learn_policy": "crates/core/src/v1/action.rs",
     }
     missing = []
     present = []
@@ -632,7 +572,7 @@ def run_release_inventory(argv, root: Path = ROOT) -> int:
         "--release-dir",
         type=Path,
         default=None,
-        help="Optional release generation directory (V1 manifest.json+base.lyb+language.lym or legacy assets-manifest.json).",
+        help="Optional release generation directory (V1 manifest.json+base.lyb+language.lym).",
     )
     parser.add_argument(
         "--pubkey",
@@ -962,7 +902,7 @@ def run_rollback_drill(argv, root: Path = ROOT) -> int:
             "linux.online_rollback_n1_to_n",
             "linux.restart_recovers_latest_trusted_gen",
             "linux.profile_watermark_advanced",
-            "linux.legacy_rollback_preserves_watermark",
+            "linux.profile_reopen_preserves_watermark",
             "linux.legacy_dir_isolated_zero_crosswrite",
             "linux.deleted_slots_zero_resurrection",
         ])
@@ -974,7 +914,7 @@ def run_rollback_drill(argv, root: Path = ROOT) -> int:
                 "windows_pe.online_rollback_n1_to_n",
                 "windows_pe.restart_recovers_latest_trusted_gen",
                 "windows_pe.profile_watermark_advanced",
-                "windows_pe.legacy_rollback_preserves_watermark",
+                "windows_pe.profile_reopen_preserves_watermark",
                 "windows_pe.legacy_dir_isolated_zero_crosswrite",
                 "windows_pe.deleted_slots_zero_resurrection",
             ])
@@ -1043,14 +983,14 @@ def run_rollback_drill(argv, root: Path = ROOT) -> int:
             [
                 "cargo", "test", "--offline", "--locked", "-j2",
                 "-p", "lueying-server", "--lib",
-                "memory_store::v1_disk::tests::v1_rollback_drill_profile_to_legacy",
+                "memory_store::v1_disk::tests::v1_rollback_drill_profile",
                 "--", "--exact", "--nocapture", "--test-threads=1",
             ],
             linux_env,
             "linux-profile.log",
             [
                 "profile_watermark_advanced",
-                "legacy_rollback_preserves_watermark",
+                "profile_reopen_preserves_watermark",
                 "legacy_dir_isolated_zero_crosswrite",
                 "deleted_slots_zero_resurrection",
             ],
@@ -1095,14 +1035,14 @@ def run_rollback_drill(argv, root: Path = ROOT) -> int:
                             "windows_pe",
                             [
                                 str(pe_exe),
-                                "memory_store::v1_disk::tests::v1_rollback_drill_profile_to_legacy",
+                                "memory_store::v1_disk::tests::v1_rollback_drill_profile",
                                 "--exact", "--nocapture", "--test-threads=1",
                             ],
                             pe_env,
                             "windows-pe-profile.log",
                             [
                                 "profile_watermark_advanced",
-                                "legacy_rollback_preserves_watermark",
+                                "profile_reopen_preserves_watermark",
                                 "legacy_dir_isolated_zero_crosswrite",
                                 "deleted_slots_zero_resurrection",
                             ],

@@ -1,8 +1,8 @@
 //! Shared optimistic snapshots. Session gates never migrate between connections.
 use super::*;
-use crate::memory_store::DurabilityAckLevel as Level;
 #[cfg(any(test, windows))]
 use crate::memory_store::{MemoryStore, v1_disk::Disk};
+use crate::v1_profile::DurabilityAckLevel as Level;
 use profile::{DurableProfileBackup as Backup, ProfileStateKind as Kind};
 use std::sync::{Arc, Mutex, mpsc::SyncSender};
 // Each accepted job is a lease until the FIFO barrier. The session lock
@@ -44,23 +44,9 @@ impl Personal {
             && let Some(root) = std::env::var_os("LUEYING_V1_IMPORT")
         {
             let root = std::path::PathBuf::from(root);
-            let user = root.join("user.tsv");
-            if !user.is_file() || !root.join("memory").is_dir() {
-                return None;
-            }
-            let mut bridge = ProfileBridge::new_legacy_active(&Default::default());
-            let report = bridge
-                .migrate_from_paths(
-                    &user,
-                    &MemoryStore::new(root.join("memory")),
-                    crate::commit_coordinator::now_secs(),
-                )
-                .ok()?;
-            if report.manual_expected != report.manual_migrated || report.auxiliary_tsv_lines != 0 {
-                return None;
-            }
-            bridge.stop_legacy_writer().ok()?;
-            bridge.activate_v1_writer().ok()?;
+            let manual = std::fs::read_to_string(root.join("user.tsv")).ok()?;
+            let mut bridge = ProfileBridge::new(&Default::default());
+            bridge.import_manual(&manual).ok()?;
             let data = bridge.export_backup();
             disk.save(&data, false, || Some(())).ok()?;
             loaded = Some(data);

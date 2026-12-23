@@ -1,43 +1,6 @@
-//! 会话级动作:按键转换、模式切换、扩展宿主服务与全局 HUD。
+//! 会话级动作、模式切换、扩展宿主服务与全局 HUD。
 
 use super::*;
-
-/// 协议按键转换成引擎按键。转换放在 Server 边界,协议 crate 不依赖引擎,
-/// TSF DLL 也就不会因此链接进整个引擎。`Tab` 是候选窗的展开键,到不了引擎。
-pub(crate) fn engine_key(key: KeyMsg) -> Option<Key> {
-    Some(match key {
-        KeyMsg::Letter(c) => Key::Letter(c),
-        KeyMsg::Digit(d) => Key::Digit(d),
-        KeyMsg::Space => Key::Space,
-        KeyMsg::Enter => Key::Enter,
-        KeyMsg::Esc => Key::Esc,
-        KeyMsg::Backspace => Key::Backspace,
-        KeyMsg::Delete => Key::Delete,
-        KeyMsg::SegmentBackspace => Key::SegmentBackspace,
-        KeyMsg::SegmentDelete => Key::SegmentDelete,
-        KeyMsg::Left => Key::Left,
-        KeyMsg::Right => Key::Right,
-        KeyMsg::SegmentLeft => Key::SegmentLeft,
-        KeyMsg::SegmentRight => Key::SegmentRight,
-        KeyMsg::Up => Key::Up,
-        KeyMsg::Down => Key::Down,
-        KeyMsg::Home => Key::Home,
-        KeyMsg::End => Key::End,
-        KeyMsg::PageUp => Key::PageUp,
-        KeyMsg::PageDown => Key::PageDown,
-        KeyMsg::Punct(c) => Key::Punct(c),
-        KeyMsg::Shift => Key::Shift,
-        KeyMsg::Tab => return None,
-    })
-}
-
-pub(crate) fn current_mode(state: &State) -> Mode {
-    if state.chinese.load(Ordering::Relaxed) {
-        Mode::Chinese
-    } else {
-        Mode::English
-    }
-}
 
 /// 不带文档改动的应答:只同步全局中/英状态,别把 `Reply::default()` 的 false 当英文。
 pub(crate) fn neutral(state: &State) -> Reply {
@@ -45,60 +8,6 @@ pub(crate) fn neutral(state: &State) -> Reply {
         chinese: state.chinese.load(Ordering::Relaxed),
         fullwidth: state.fullwidth.load(Ordering::Relaxed),
         ..Reply::default()
-    }
-}
-
-/// 当前会话状态原样返回(用于被忽略的 Shift)。
-pub(crate) fn current_reply(s: &Session) -> Reply {
-    let mut reply = Reply {
-        preedit: s.view.preedit.clone(),
-        chinese: s.engine.mode() == Mode::Chinese,
-        ..Reply::default()
-    };
-    fill_view(&mut reply, &s.view);
-    reply
-}
-
-/// 把当前候选页附在应答上;TSF 的候选 UI 元素据此回答宿主和读屏软件。
-pub(crate) fn fill_view(reply: &mut Reply, view: &SessionView) {
-    reply.candidates.clone_from(&view.candidates);
-    reply.page = view.page;
-    reply.page_size = view.page_size;
-    reply.highlight = view.highlight;
-    reply.publication_revision = view.publication_revision;
-    reply.fullwidth = view.fullwidth;
-}
-
-pub(crate) fn commits_of(events: &[Event]) -> Vec<String> {
-    events
-        .iter()
-        .filter_map(|e| match e {
-            Event::Commit(t) => Some(t.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-pub(crate) fn reply_from(s: &Session, events: &[Event]) -> Reply {
-    Reply {
-        commits: commits_of(events),
-        preedit: s
-            .engine
-            .composition()
-            .map(|c| c.raw.clone())
-            .unwrap_or_default(),
-        chinese: s.engine.mode() == Mode::Chinese,
-        passthrough: events.iter().any(|e| matches!(e, Event::Passthrough(_))),
-        ..Reply::default()
-    }
-}
-
-/// 切模式并把组合里的内容落定。`process(Shift)` 本身会先原样上屏拼音再切。
-pub(crate) fn switch_mode(s: &mut Session, chinese: bool) -> Vec<Event> {
-    if (s.engine.mode() == Mode::Chinese) == chinese {
-        Vec::new()
-    } else {
-        s.engine.process(Key::Shift)
     }
 }
 
@@ -115,47 +24,11 @@ pub(crate) fn set_global_mode(
     feedback: ModeFeedback,
 ) {
     let changed = state.chinese.swap(chinese, Ordering::Relaxed) != chinese;
-    let target = if chinese {
-        Mode::Chinese
-    } else {
-        Mode::English
-    };
     let mut touched = false;
     for (_, handle) in state.all_sessions() {
         let mut s = handle.lock();
-        if s.v1.is_some() {
-            if s.view.chinese != chinese {
-                s.fence_v1();
-                s.view.chinese = chinese;
-            }
-            touched |= handle.publish(&s);
-            continue;
-        }
-        if s.engine.mode() != target {
-            // 别的窗口可能正组合着。清掉组合前先整串落定,把上屏文本放进
-            // ui_reply,由那个窗口自己的轮询写进文档;否则内联拼音会僵住。
-            let events = switch_mode(&mut s, chinese);
-            let commits = commits_of(&events);
-            if !commits.is_empty()
-                && let Some(memory) = &mut s.neural_memory
-            {
-                memory.forget_adjacent_commit();
-            }
-            refresh_view(&mut s);
-            if !commits.is_empty() {
-                let pending = s.ui_reply.get_or_insert_with(Reply::default);
-                pending.commits.extend(commits);
-                // v5 的逐片段元数据必须跟 commits 同步;真实身份由 T05 填。
-                pending.align_commit_parts();
-            }
-            let preedit = s.view.preedit.clone();
-            let fullwidth = s.view.fullwidth;
-            if let Some(pending) = s.ui_reply.as_mut() {
-                pending.preedit = preedit;
-                pending.chinese = chinese;
-                pending.fullwidth = fullwidth;
-            }
-        } else if s.view.chinese != chinese {
+        if s.view.chinese != chinese {
+            s.fence_v1();
             s.view.chinese = chinese;
         }
         touched |= handle.publish(&s);
@@ -207,7 +80,6 @@ pub(crate) fn set_global_fullwidth(state: &State, fullwidth: bool) {
     let mut touched = false;
     for (_, handle) in state.all_sessions() {
         let mut s = handle.lock();
-        s.engine.set_fullwidth(fullwidth);
         s.view.fullwidth = fullwidth;
         if let Some(reply) = s.ui_reply.as_mut() {
             reply.fullwidth = fullwidth;
@@ -219,20 +91,6 @@ pub(crate) fn set_global_fullwidth(state: &State, fullwidth: bool) {
     }
     if changed {
         show_hud(state, if fullwidth { "全" } else { "半" }, None);
-    }
-}
-
-/// 设置窗读取/重置模糊组学习后的应答。
-pub(crate) fn group_reply(user: &SharedUser) -> Reply {
-    let user = user.read().unwrap_or_else(|p| p.into_inner());
-    Reply {
-        groups: user
-            .group_stats()
-            .into_iter()
-            .map(|(name, count)| (name.to_string(), count))
-            .collect(),
-        user_entries: user.len(),
-        ..Reply::default()
     }
 }
 

@@ -3,15 +3,7 @@ name = "lueying-core"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "掠影输入内核:解码、信道、状态机、学习、双拼形码、内建功能与会话同步(平台无关)"
-
-[features]
-# 评测用模拟时钟(set_sim_now);产品构建不开。
-sim-clock = []
-# 基准诊断用的原子计数器;默认关闭。
-perf-metrics = ["lueying-dict/perf-metrics"]
-# 只给基准用的冷重算入口与旧对照接口;产品构建不开。
-bench-api = ["lueying-rerank/bench-api"]
+description = "掠影 V1 输入内核"
 
 [dependencies]
 ed25519-dalek = "3.0.0"
@@ -19,11 +11,4 @@ sha2 = "0.10.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 lueying-dict.workspace = true
-# 统一权限与隐私策略:有效权限取全部约束的交集。
-lueying-memory.workspace = true
-# 跨语言候选证据模型:候选身份、覆盖/读法/证据拆分与追踪词汇。
-lueying-ranking.workspace = true
-# 会话视图的数据结构。
 lueying-protocol.workspace = true
-# 两档神经重排模型。
-lueying-rerank.workspace = true

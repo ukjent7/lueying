@@ -8,8 +8,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use lueying_core::schemes::SchemeId;
-use lueying_core::{Config, Fuzzy, LongTermMemoryRollout, Script};
+use crate::shuangpin::SchemeId;
+use lueying_dict::Fuzzy;
 use serde::{Deserialize, Serialize};
 
 /// 一处配置问题:出错的文件层 + 人话。
@@ -335,16 +335,6 @@ impl LongTermMemoryConfig {
         }
     }
 
-    /// 转成核心引擎的分级开关。
-    pub fn rollout(self) -> LongTermMemoryRollout {
-        LongTermMemoryRollout {
-            word_level: self.word_level,
-            transitions: self.transitions,
-            constructed_phrases: self.constructed_phrases,
-            domain_auto_promotion: self.domain_auto_promotion,
-        }
-    }
-
     /// 是否仍为默认值;保存时据此决定是否写出配置表。
     pub fn is_default(self) -> bool {
         self == Self::default()
@@ -468,30 +458,6 @@ impl AppConfig {
     pub fn candidate_scale(&self) -> f32 {
         self.ui_candidate_scale
             .unwrap_or_else(|| self.ui_font.factor())
-    }
-
-    /// 目标输出字形;`traditional` 关闭时保持简体。
-    pub fn script(&self) -> Script {
-        if !self.traditional {
-            return Script::Simplified;
-        }
-        match self.region {
-            Region::General => Script::Traditional,
-            Region::Taiwan => Script::Taiwan,
-            Region::HongKong => Script::HongKong,
-        }
-    }
-
-    /// 转成引擎配置。
-    pub fn engine(&self) -> Config {
-        Config {
-            fuzzy: self.fuzzy,
-            chinese_punct: self.chinese_punct,
-            page_size: self.page_size,
-            punct: self.punct.clone(),
-            long_term_rollout: self.long_term_memory.rollout(),
-            expose_new_memory: self.long_term_memory.expose,
-        }
     }
 
     /// 取出宿主进程的覆盖项;没有就跟随全局。
@@ -832,3 +798,15 @@ pub(crate) fn valid_script_id(id: &str) -> bool {
 #[cfg(test)]
 #[path = "config_tests.rs"]
 mod tests;
+
+/// 首次启动写出的短语文件模板。示例全部注释,不改变默认候选。
+pub const PHRASES_TEMPLATE: &str = "\
+# 掠影自定义短语
+# 格式:短语<TAB>编码[<TAB>权重]
+# 编码可写全拼(ni'hao)或简拼(nh);不带隔音符时按完整编码匹配。
+# 在设置窗「自定义短语 → 编辑」里改并保存,或改完文件重启输入法即可生效。
+#
+# 示例:
+# 你好\tni'hao\t100
+# 我的邮箱\two'de'you'xiang\t50
+";

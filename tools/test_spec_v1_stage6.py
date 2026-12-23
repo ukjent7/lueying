@@ -160,7 +160,7 @@ class ReleaseInventoryTests(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_audit_only_and_gate_mode_distinction(self):
-        # Audit-only mode reports honest pre-retirement state without faking gate_ready.
+        # Audit-only mode reports remaining compatibility code without faking gate_ready.
         fake_cfg = {"seed": 42, "output": "runs"}
         orig_load = s6.load_run_config
         s6.load_run_config = lambda root=s6.ROOT: (fake_cfg, self.tmp)
@@ -182,9 +182,9 @@ class ReleaseInventoryTests(unittest.TestCase):
         self.assertFalse(audit_rep["stage6_gate_ready"])
         self.assertFalse(audit_rep["release_verified"])
         self.assertEqual(audit_rep["summary"]["r1_r13_total"], 13)
-        self.assertEqual(audit_rep["summary"]["r1_r13_unretired"], 13)
-        self.assertEqual(sorted(audit_rep["summary"]["detached_tier_a"]), ["R1", "R10"])
-        self.assertEqual(len(audit_rep["summary"]["active_production_tier_b_to_d"]), 11)
+        self.assertEqual(audit_rep["summary"]["r1_r13_unretired"], 2)
+        self.assertEqual(sorted(audit_rep["summary"]["detached_tier_a"]), [])
+        self.assertEqual(audit_rep["summary"]["active_production_tier_b_to_d"], ["R2", "R13"])
         self.assertTrue(audit_rep["asset_catalog"]["ok"])
         self.assertTrue(audit_rep["xtask_pack"]["ok"])
         self.assertTrue(audit_rep["installer_iss"]["ok"])
@@ -297,7 +297,7 @@ class ReleaseInventoryTests(unittest.TestCase):
             res_nodist = s6.verify_release_directory(nodist, root=s6.ROOT, pubkey=nodist_hex)
             self.assertTrue(res_nodist["ok"], res_nodist["errors"])
 
-    def test_legacy_payload_verification(self):
+    def test_legacy_payload_is_not_a_v1_release(self):
         with tempfile.TemporaryDirectory() as folder:
             payload = Path(folder)
             data = b"dummy-dict-bytes"
@@ -317,7 +317,7 @@ class ReleaseInventoryTests(unittest.TestCase):
                 ],
             }
             (payload / "assets-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-            self.assertTrue(s6.verify_release_directory(payload, root=s6.ROOT)["ok"])
+            self.assertFalse(s6.verify_release_directory(payload, root=s6.ROOT)["ok"])
 
             (payload / "main.pyd4").write_bytes(b"corrupted")
             self.assertFalse(s6.verify_release_directory(payload, root=s6.ROOT)["ok"])

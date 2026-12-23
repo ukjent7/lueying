@@ -22,9 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SUITES = {
     "migrate-check": [
         ("lueying-server", "v1_profile::tests::migrate_check_manual_preservation_and_diff_blocking"),
-        ("lueying-server", "v1_profile::tests::migrate_check_untranslatable_auto_quarantine"),
-        ("lueying-server", "v1_profile::tests::migrate_check_single_writer_handoff_enforced"),
-        ("lueying-server", "v1_profile::tests::migrate_check_deletion_watermark_preserved_across_engine_rollback"),
+        ("lueying-server", "memory_store::v1_disk::tests::v1_rollback_drill_profile"),
     ],
     "G4_profile": [
         ("lueying-core", "v1::profile::tests::permission_gated_projection_returns_empty_with_zero_storage_probes"),
@@ -41,8 +39,7 @@ SUITES = {
     "G5": [
         ("lueying-core", "v1::profile::tests::auto_lexeme_cap_10000_evicts_lowest_utility_and_preserves_manual"),
         ("lueying-core", "v1::profile::tests::deletion_watermark_prevents_backup_resurrection_and_permission_epoch_fences_stale"),
-        ("lueying-server", "v1_profile::tests::g5_deletion_non_resurrection_across_ab_backup_slots"),
-        ("lueying-server", "v1_profile::tests::g5_untrusted_corrupt_store_fails_closed_quarantined"),
+        ("lueying-server", "memory_store::v1_disk::tests::durable_matrix"),
         ("lueying-server", "memory_store::v1_disk::tests::g5_fault_matrix_1000_rounds"),
     ],
 }

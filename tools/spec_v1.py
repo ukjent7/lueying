@@ -40,13 +40,12 @@ def git(*args):
 
 
 def catalog():
-    # Fail closed if the shared Rust declaration changes shape.
-    src = (SERVER / "asset_catalog.rs").read_text(encoding="utf-8")
-    ids = dict(re.findall(r'pub const (ID_\w+): &str = "([^"]+)"', src))
-    entries = re.findall(r'\(\s*(ID_\w+),\s*"([^"]+)",\s*AssetRequirement::(\w+),', src)
-    if not ids or Counter(key for key, _, _ in entries) != Counter(ids.keys()):
-        raise ValueError("unrecognized production asset catalog")
-    return {name: dict(id=ids[key], requirement=level.lower()) for key, name, level in entries}
+    from spec_v1_stage6 import audit_asset_catalog
+
+    catalog_info = audit_asset_catalog(ROOT)
+    if not catalog_info["ok"]:
+        raise ValueError("unrecognized V1 release asset catalog")
+    return {entry["file"]: dict(requirement="required") for entry in catalog_info["entries"]}
 
 
 def source_settings():
@@ -58,23 +57,24 @@ def source_settings():
         body = config.split("impl Default for " + name + " {", 1)[1].split("\n}", 1)[0]
         flags = re.findall(r"^\s+(\w+): (true|false),", body, re.M)
         defaults[name] = {k: v == "true" for k, v in flags}
-    sync = (SERVER / "sync_rerank.rs").read_text(encoding="utf-8")
-    deadline = re.search(r"const SYNC_RERANK_DEADLINE: Duration = Duration::from_millis\((\d+)\)", sync)
-    if not versions or not all(defaults.values()) or not deadline:
+    if not versions or not all(defaults.values()):
         raise ValueError("missing source defaults")
-    return dict(protocol={k: int(v) for k, v in versions}, defaults=defaults,
-                sync_rerank_default_ms=int(deadline[1]))
+    return dict(protocol={k: int(v) for k, v in versions}, defaults=defaults)
 
 
 def inventory(config):
     inputs = config["inputs"]
-    data = ROOT / inputs["data"]
-    files = {p.relative_to(data).as_posix(): fingerprint(p)
-             for p in sorted(data.rglob("*")) if p.is_file()}
+    data = ROOT / inputs["data"] / "v1"
+    # Inventory the same generation and file set as xtask pack.
+    versions = [p for p in data.iterdir() if not p.is_symlink() and p.is_dir()
+                and re.fullmatch(r"[1-9][0-9]*", p.name) and int(p.name) < 2**64] if data.is_dir() else []
+    generation = max(versions, key=lambda p: int(p.name), default=None)
     assets = catalog()
+    files = {name: fingerprint(generation / name) for name in [*assets, "manifest.sig"]
+             if generation and (generation / name).is_file()}
     missing = []
     for name, entry in assets.items():
-        path = next((p for p in (name, "rerank/" + name) if p in files), None)
+        path = name if name in files else None
         entry.update(path=path, status="present" if path else "missing")
         if not path:
             missing.append(name)
@@ -88,7 +88,8 @@ def inventory(config):
                             observed=dict(loaded_handles=None, model_hits=None, threads=None,
                                           timeout_ms=None, protocol=None, switches=None))
     return dict(head=git("rev-parse", "HEAD"), status=git("status", "--short"),
-                config=config, files=files, assets=assets, missing=missing, targets=targets,
+                config=config, generation=generation.name if generation else None,
+                files=files, assets=assets, missing=missing, targets=targets,
                 source=source_settings(), environment={k: os.getenv(k) for k in inputs["switches"]})
 
 
@@ -391,7 +392,7 @@ def main():
     output = ROOT / "runs"
     try:
         config = read(ROOT / "spec-v1/run.json")
-        if (config["schema"] != 1 or set(config["baseline"]) != {"P", "L", "O"}
+        if (config["schema"] != 1 or set(config["baseline"]) != {"P"}
                 or not config["device"] or not config["authorization"]
                 or not isinstance(config["seed"], int)
                 or config["shard"] != [0, 1] or config["policy"] != "stage0_local_only"):

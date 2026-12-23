@@ -127,24 +127,12 @@ jobs:
         uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: wasm-tools
-      # ranking 的集成门禁要读 data/rank-fusion-v1.bin;其余 crate 的测试不需要资产。
-      - name: 缓存排序模型
-        id: rerank-assets
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            data/rerank
-            data/rank-fusion-v1.bin
-          key: rerank-unified-${{ hashFiles('tools/fetch_rerank.sh') }}
-      - name: 下载排序模型
-        if: steps.rerank-assets.outputs.cache-hit != 'true'
-        run: bash tools/fetch_rerank.sh --unified-only data/rerank
       - name: 单元测试
         run: |
           cargo nextest run --locked \
             -p lueying-core -p lueying-protocol -p lueying-render \
-            -p lueying-rerank -p lueying-server -p lueying-settings \
-            -p lueying-dict -p lueying-memory -p lueying-ranking -p lueying-win-keys
+            -p lueying-server -p lueying-settings \
+            -p lueying-dict -p lueying-win-keys
       # 定量属性测试默认只跑够覆盖的样本;深跑由 property-deep.yml 的定时作业负责,
       # 别让提速把覆盖一起丢掉。
       # 文档断链、裸 HTML 只有 rustdoc 会报;坏文档不会红编译,只能靠这条门禁
@@ -396,6 +384,12 @@ jobs:
             "{0} {1:N1} MiB" -f $name, ($length / 1MB)
           }
           "合计 {0:N1} MiB" -f ($bytes / 1MB)
+      - name: 准备并校验 V1 发布代
+        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+        uses: ./.github/actions/prepare-v1
+        with:
+          url: ${{ vars.LUEYING_V1_RELEASE_URL }}
+          sha256: ${{ vars.LUEYING_V1_RELEASE_SHA256 }}
       # E2E 用显式目标构建无 uiAccess 的测试 server，发布版保留在宿主构建目录。uiAccess 清单
       # 要求受信任签名,CI 的未签名产品 server 会被进程创建直接拒绝。
       # 测试逻辑继续留在 lueying-win-e2e;workflow 只构建并调用一次,避免每来
@@ -423,6 +417,7 @@ jobs:
             "target/release/lueying_tsf.dll", `
             "target/release/lueying-settings.exe", `
             "target/release/lueying-ext-host.exe" $stage -Force
+          $env:LUEYING_V1_RELEASE = (Resolve-Path data/v1).Path
           & (Join-Path $stage "lueying-win-e2e.exe")
       - name: 安装/卸载冒烟
         if: (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main')
@@ -473,14 +468,6 @@ jobs:
             # 子进程输出走文件,超时/非零退出时看最后一段。
             target/install-e2e-logs/
       # 主分支每次推送的测试安装包;artifact 名带短提交号,重跑同一提交时覆盖旧包。
-      - name: 下载词典与搭配表(测试安装包)
-        if: github.ref == 'refs/heads/main'
-        shell: bash
-        run: bash tools/fetch_dict.sh data
-      - name: 下载神经重排模型(测试安装包)
-        if: github.ref == 'refs/heads/main'
-        shell: bash
-        run: bash tools/fetch_rerank.sh --unified-only data/rerank
       - name: 打包测试安装包
         if: github.ref == 'refs/heads/main'
         shell: pwsh
@@ -496,7 +483,7 @@ jobs:
           test -f dist/lueying/licenses/CC-BY-4.0.txt
           test -f dist/lueying/lueying-user.exe
           test -f dist/lueying/lueying_tsf.dll
-          test -f dist/lueying/collocation.bin
+          target/release/xtask.exe verify-assets --dir dist/lueying
           ls dist/lueying-*-setup.exe >/dev/null
           du -sh dist/lueying
           ls -lh dist/lueying-*-setup.exe
@@ -582,12 +569,11 @@ jobs:
           ) | Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $iscc) { throw "Inno Setup 安装失败" }
           "LUEYING_ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-      - name: 下载词典与搭配表(发布包)
-        shell: bash
-        run: bash tools/fetch_dict.sh data
-      - name: 下载神经重排模型(发布包)
-        shell: bash
-        run: bash tools/fetch_rerank.sh --unified-only data/rerank
+      - name: 准备并校验 V1 发布代
+        uses: ./.github/actions/prepare-v1
+        with:
+          url: ${{ vars.LUEYING_V1_RELEASE_URL }}
+          sha256: ${{ vars.LUEYING_V1_RELEASE_SHA256 }}
       - name: 读取发布版本
         if: startsWith(github.ref, 'refs/tags/')
         shell: bash
@@ -635,7 +621,7 @@ jobs:
           test -f dist/lueying/licenses/CC-BY-4.0.txt
           test -f dist/lueying/lueying-user.exe
           test -f dist/lueying/lueying_tsf.dll
-          test -f dist/lueying/collocation.bin
+          target/release/xtask.exe verify-assets --dir dist/lueying
           ls dist/lueying-*-setup.exe >/dev/null
           if [ -n "${VERSION:-}" ]; then
             test "$(cat dist/lueying/version.txt)" = "$VERSION"

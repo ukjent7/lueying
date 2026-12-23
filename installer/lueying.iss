@@ -98,39 +98,10 @@ Source: "{#PayloadDir}\manifest.json"; DestDir: "{app}"; Flags: ignoreversion sk
 Source: "{#PayloadDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#PayloadDir}\licenses\*"; DestDir: "{app}\licenses"; \
     Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
-; 安装冒烟只验证安装/注册/卸载;发版时 xtask 会先确认主词典存在,
-; --allow-missing-data 只用于本地调试。
-Source: "{#PayloadDir}\main.pyd4"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "{#PayloadDir}\collocation.bin"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "{#PayloadDir}\rerank-unified.safetensors"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "{#PayloadDir}\rerank-head.safetensors"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-; 正式资产清单:列出逻辑 ID、字节长度、SHA-256 与允许的降级行为。
-; 旧发布包可能没有这份文件,运行时会记录 missing 并逐文件探测。
-Source: "{#PayloadDir}\assets-manifest.json"; DestDir: "{app}"; \
-    Flags: ignoreversion skipifsourcedoesntexist
-; 可选生产资产:条件模型、加速索引与两级训练排序模型。
-; 缺失时运行时按清单声明的降级行为退回标量查询或确定性融合。
-Source: "{#PayloadDir}\conditional.bin"; DestDir: "{app}"; \
-    Flags: ignoreversion skipifsourcedoesntexist
-Source: "{#PayloadDir}\conditional.lyci"; DestDir: "{app}"; \
-    Flags: ignoreversion skipifsourcedoesntexist
-Source: "{#PayloadDir}\rank-fast-v1.bin"; DestDir: "{app}"; \
-    Flags: ignoreversion skipifsourcedoesntexist
-Source: "{#PayloadDir}\rank-fusion-v1.bin"; DestDir: "{app}"; \
-    Flags: ignoreversion skipifsourcedoesntexist
-Source: "{#PayloadDir}\rerank-bidirectional-v1.bin"; DestDir: "{app}"; \
-    Flags: ignoreversion skipifsourcedoesntexist
-Source: "{#PayloadDir}\rerank-bidirectional-v1.safetensors"; DestDir: "{app}"; \
-    Flags: ignoreversion skipifsourcedoesntexist
-Source: "{#PayloadDir}\rank-intent-v1.bin"; DestDir: "{app}"; \
-    Flags: ignoreversion skipifsourcedoesntexist
-Source: "{#PayloadDir}\rank-calibration-v1.bin"; DestDir: "{app}"; \
-    Flags: ignoreversion skipifsourcedoesntexist
 #ifdef V1ReleaseEnabled
 Source: "{#PayloadDir}\v1\*"; DestDir: "{app}\v1"; \
     Flags: ignoreversion recursesubdirs createallsubdirs
 #endif
-; 一体化零停顿重排模型(约 7.5 MB)随包离线捆绑,装完即可打字即重排。
 ; PP-OCR 模型体积大且很少变动,仍由设置窗按需下载到用户数据目录
 ; (%LOCALAPPDATA%\lueying\models)。
 

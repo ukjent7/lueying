@@ -13,10 +13,6 @@ pub mod accents;
 
 pub mod active_session;
 
-pub mod asset_manifest;
-
-pub mod commit_coordinator;
-
 #[cfg(windows)]
 pub mod capsule;
 
@@ -29,17 +25,10 @@ mod config_file;
 
 pub mod host_panel;
 
-pub mod memory_metrics;
-pub mod memory_service;
+#[cfg(any(windows, test))]
 pub mod memory_store;
 
-pub mod pending;
-
-pub mod ranking_metrics;
-
 pub mod session_instance;
-
-pub mod uia_text;
 
 pub mod work_area;
 
@@ -53,5 +42,4 @@ pub mod services;
 pub mod theme;
 
 pub mod v1_profile;
-pub mod v1_shadow;
 pub mod v1_switch;

@@ -8,10 +8,8 @@ use std::path::{Path, PathBuf};
 use lueying_ext::manifest::metrics::ExtMetrics;
 
 pub mod extcmd;
-pub mod replay;
 
 pub use extcmd::{LogsArgs, NewArgs, PackArgs};
-pub use replay::ReplayArgs;
 
 /// 帮助与错误提示。
 pub const USAGE: &str = "\
@@ -26,7 +24,6 @@ pub const USAGE: &str = "\
   reload            让常驻服务重读配置与扩展
   logs              看服务日志末尾
   top               查看扩展运行指标(派发次数、峰值、失败原因)
-  replay [脚本]     无头回放:按键序列进,候选列表出(缺省读标准输入)
   run <命令 id>     触发扩展命令;PowerToys 命令面板等启动器走这里
   commands          列出可触发的扩展命令(标题表)
 
@@ -37,8 +34,7 @@ pub const USAGE: &str = "\
   new     --name <名称> --dir <目录>
   pack    --out <路径>
   logs    --file <路径> --tail <行数>
-  top     --file <路径> --json --watch
-  replay  --config <路径> --trigger <词=命令>";
+  top     --file <路径> --json --watch";
 
 /// 一次命令行调用。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,8 +49,6 @@ pub enum Invocation {
     Logs(LogsArgs),
     /// 查看指标。
     Top(TopOptions),
-    /// 无头回放。
-    Replay(ReplayArgs),
     /// 触发扩展命令。
     Run(String),
     /// 列出可触发的扩展命令。
@@ -78,19 +72,18 @@ where
     }
     let sub = args
         .next()
-        .ok_or("缺子命令;用 new/pack/reload/logs/top/replay/run/commands")?;
+        .ok_or("缺子命令;用 new/pack/reload/logs/top/run/commands")?;
     match sub.as_str() {
         "new" => parse_new(args),
         "pack" => parse_pack(args),
         "reload" => parse_reload(args),
         "logs" => parse_logs(args),
         "top" => parse_top(args),
-        "replay" => parse_replay(args),
         "run" => parse_run(args),
         "commands" => parse_commands(args),
         "-h" | "--help" => Ok(Invocation::Help),
         other => Err(format!(
-            "未知子命令 {other:?};用 new/pack/reload/logs/top/replay/run/commands"
+            "未知子命令 {other:?};用 new/pack/reload/logs/top/run/commands"
         )),
     }
 }
@@ -243,43 +236,6 @@ where
         }
     }
     Ok(Invocation::Top(options))
-}
-
-fn parse_replay<I>(mut args: I) -> Result<Invocation, String>
-where
-    I: Iterator<Item = String>,
-{
-    let mut script: Option<PathBuf> = None;
-    let mut script_used = false;
-    let mut config: Option<PathBuf> = None;
-    let mut triggers = Vec::new();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--config" => {
-                config = Some(PathBuf::from(args.next().ok_or("--config 后面缺路径")?));
-            }
-            "--trigger" => {
-                let pair = args.next().ok_or("--trigger 后面缺 词=命令")?;
-                let (trigger, command) = pair
-                    .split_once('=')
-                    .ok_or("--trigger 要 词=命令 形式,如 --trigger ocr=demo.run")?;
-                let trigger = trigger.trim().to_ascii_lowercase();
-                let command = command.trim().to_string();
-                if trigger.is_empty() || command.is_empty() {
-                    return Err("--trigger 的词与命令都不能为空".into());
-                }
-                triggers.push((trigger, command));
-            }
-            "-h" | "--help" => return Ok(Invocation::Help),
-            other if other.starts_with('-') => return Err(format!("未知参数 {other:?}")),
-            other => take_positional(&mut script_used, &mut script, other, "脚本文件")?,
-        }
-    }
-    Ok(Invocation::Replay(ReplayArgs {
-        script,
-        config,
-        triggers,
-    }))
 }
 
 /// `top` 的选项。

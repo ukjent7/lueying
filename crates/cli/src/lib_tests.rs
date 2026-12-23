@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use super::{Invocation, LogsArgs, NewArgs, PackArgs, ReplayArgs, TopOptions, parse_args};
+use super::{Invocation, LogsArgs, NewArgs, PackArgs, TopOptions, parse_args};
 
 fn args(list: &[&str]) -> Vec<String> {
     list.iter().map(|item| item.to_string()).collect()
@@ -115,40 +115,4 @@ fn parses_run_and_commands() {
         Ok(Invocation::Commands)
     );
     assert!(parse_args(args(&["ext", "commands", "x"])).is_err());
-}
-
-#[test]
-fn parses_replay() {
-    assert_eq!(
-        parse_args(args(&[
-            "ext",
-            "replay",
-            "script.txt",
-            "--trigger",
-            "ocr=demo.run",
-            "--config",
-            "c.toml"
-        ])),
-        Ok(Invocation::Replay(ReplayArgs {
-            script: Some(PathBuf::from("script.txt")),
-            config: Some(PathBuf::from("c.toml")),
-            triggers: vec![("ocr".into(), "demo.run".into())],
-        }))
-    );
-    assert_eq!(
-        parse_args(args(&["ext", "replay"])),
-        Ok(Invocation::Replay(ReplayArgs {
-            script: None,
-            config: None,
-            triggers: Vec::new(),
-        }))
-    );
-    assert!(
-        parse_args(args(&["ext", "replay", "--trigger", "ocr"])).is_err(),
-        "触发词缺 = 要报错"
-    );
-    assert!(
-        parse_args(args(&["ext", "replay", "--trigger", "=run"])).is_err(),
-        "空触发词要报错"
-    );
 }

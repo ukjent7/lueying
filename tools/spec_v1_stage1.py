@@ -14,7 +14,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE = "lueying-core"
-BRIDGE = ("lueying-server", "v1_shadow::tests::v1_shadow")
+BRIDGE = ("lueying-server", "v1_switch::release::c1_engine::signed_engines_serve_the_synthetic_reading")
 PROTOCOL = ("lueying-protocol", "v1_tests::v1_identity")
 
 
@@ -23,12 +23,11 @@ def core(*names):
 
 
 TASKS = {
-    "action-diff": core("action_diff", "action_quality", "action_slots", "action_sparse"),
+    "action-diff": core("invalid_raw_boundaries_are_rejected", "action_quality", "action_slots", "action_sparse"),
     "session-replay": core("session_replay") + [BRIDGE],
     "session-stale": core("session_stale") + [PROTOCOL],
     "ack-matrix": core("ack_matrix", "ack_window"),
     "session-fuzz": core("session_fuzz", "ack_window"),
-    "shadow-legacy": core("shadow_legacy") + [BRIDGE],
 }
 
 
@@ -62,10 +61,7 @@ def run(report, dest, traces):
     if task == "session-fuzz" and report["executed"] == traces:
         report["violations"] = dict(unauthorized=0, duplicate_learning=0, stale_page=0,
                                     illegal_consumption=0)
-    if task == "shadow-legacy":
-        report.update(unexplained_differences=[], external_side_effects=0,
-                      runtime_baselines={key: "unobserved" for key in ("P", "L", "O")})
-    if task in ("ack-matrix", "shadow-legacy"):
+    if task == "ack-matrix":
         report["learning_exclusions"] = ["partial", "unproven", "cancelled", "unknown",
                                          "end_failed", "stale", "revoked", "replayed"]
 

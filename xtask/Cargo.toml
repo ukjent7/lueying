@@ -13,10 +13,6 @@ serde_json = "1.0.157"
 # 发布清单签名;与 server 的验签共用同一条 ed25519 实现。
 ed25519-dalek = "3.0.0"
 lueying-core.workspace = true
-# 正式资产清单的 SHA-256 与特征表版本:与运行时共用同一份实现,不手写摘要。
-lueying-ext = { workspace = true, default-features = false }
-lueying-ranking = { workspace = true }
-
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1.6", features = ["fs"] }
 

@@ -10,12 +10,12 @@
 use serde_json::{Map, Value, json};
 
 use crate::settings::{model::SliderSpec, view::ids};
-use lueying_core::schemes::SchemeId;
 use lueying_render::panel::{PANEL_WIDTH_MAX, PANEL_WIDTH_MIN, STRIP_W};
 use lueying_server::config::{
     AppConfig, CANDIDATE_SCALE_MAX, CANDIDATE_SCALE_MIN, Channel, OcrBackend, PAGE_SIZE_MAX,
     PAGE_SIZE_MIN, Region, UiLayout, UiMaterial,
 };
+use lueying_server::shuangpin::SchemeId;
 
 /// 设置窗左栏的页面。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

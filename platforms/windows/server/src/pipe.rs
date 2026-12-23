@@ -585,6 +585,7 @@ pub(crate) mod policy {
     }
 
     /// 完整身份校验是否通过(不看线上版本)。受限宿主也不算 Verified。
+    #[cfg(test)]
     pub(crate) fn peer_verified(
         peer: Option<&PeerFacts>,
         connection: u64,
@@ -695,6 +696,7 @@ pub(crate) mod policy {
     }
 
     /// 本地明文记录的三道实时闸门;配置总开关由调用方另乘。
+    #[cfg(test)]
     pub(crate) fn recording_authorized(
         can_write_personal: bool,
         focused: bool,
@@ -1873,7 +1875,8 @@ impl OutcomeCache {
         self.entries.clear();
     }
 
-    /// 当前缓存条数;测试与匿名诊断读取。
+    /// 测试读取当前缓存条数。
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -1932,39 +1935,6 @@ impl OutcomeCache {
         self.entries
             .retain(|entry| now.saturating_duration_since(entry.at) <= Self::TTL);
     }
-}
-
-/// 哪些请求代表「用户又给了一个新意图」,必须先撤在途增强。
-///
-/// 只看会重算候选/改变组合的请求;轮询、翻页与状态查询不在此列,避免把
-/// 用户正在看的页撤掉。
-fn supersedes_enhancement(request: &Request) -> bool {
-    matches!(
-        request,
-        Request::Key { .. }
-            | Request::Pick { .. }
-            | Request::PickIndex { .. }
-            | Request::PickAt { .. }
-            | Request::PickIndexAt { .. }
-            | Request::SetMode { .. }
-            | Request::ToggleMode { .. }
-            | Request::CompositionTerminated { .. }
-    )
-}
-
-/// 新意图在等会话锁之前先撤在途增强。
-///
-/// 只撤增强事务(协作取消源 + 事务槽):基础键照常进入会话,已经写回的
-/// 批次证明在协调器里,与事务槽无关,不会被吞。
-fn preempt_inflight_enhancement(state: &State, owner: &OwnerRecord, request: &Request) {
-    if !supersedes_enhancement(request) || state.session(owner.session).is_none() {
-        return;
-    }
-    crate::sync_rerank::cancel_transaction(
-        owner.session,
-        owner.instance,
-        lueying_ranking::admission::CancelReason::NewKey,
-    );
 }
 
 /// 一次 v6 请求是否要立刻清空 QueryOutcome 的短时缓存。
@@ -2115,7 +2085,7 @@ fn serve(file: File, state: Arc<State>, wire: Wire) {
             break;
         }
     }
-    // 宿主崩溃/被结束不会发 Goodbye;连接断开即清理会话,词典与重排缓存不常驻。
+    // 宿主崩溃/被结束不会发 Goodbye;连接断开即清理会话并释放 V1 代际租约。
     // 只清理仍归这条连接所有的会话;已被新连接接管的旧连接不会误删新会话。
     if let Some((owner, handle)) = state.release_connection(conn) {
         cleanup_session(&state, owner, handle, "连接断开");
@@ -2124,7 +2094,7 @@ fn serve(file: File, state: Arc<State>, wire: Wire) {
 
 /// 旧连接/旧实例的条件清理。只有句柄里的活代仍等于 owner 时才动状态。
 fn cleanup_session(
-    state: &State,
+    _state: &State,
     owner: OwnerRecord,
     handle: Arc<crate::imp::SessionHandle>,
     why: &str,
@@ -2132,18 +2102,8 @@ fn cleanup_session(
     if handle.lock().incarnation != owner.instance {
         return;
     }
-    crate::sync_rerank::cancel_transaction(
-        owner.session,
-        owner.instance,
-        lueying_ranking::admission::CancelReason::CompositionEnded,
-    );
-    handle
-        .lock()
-        .clear_pending_batches(lueying_memory::event::DiscardReason::Cancelled);
-    if state.sync_tx.as_ref().is_some_and(|tx| tx.memory_enabled()) {
-        handle.close_memory();
-    }
-    crate::sync_rerank::forget_transactions(owner.session);
+
+    handle.lock().fence_v1();
     println!("会话 {} {why},清理", owner.session);
 }
 
@@ -2211,7 +2171,7 @@ fn handle_legacy(
                     caps.bits()
                 );
                 let mut hello = crate::imp::neutral(state);
-                if state.v1.is_some() && wire.version() == PROTOCOL_VERSION {
+                if wire.version() == PROTOCOL_VERSION {
                     hello.publication_revision = lueying_protocol::v1::PAIRED_KEYS;
                 }
                 hello
@@ -2253,9 +2213,6 @@ fn handle_legacy(
             println!("拒绝请求({reason}):pid={pid}");
             return denied_reply(state, is_key);
         }
-        // 新意图在等会话锁之前先撤在途增强:慢评分不会占着槽把新键排在
-        // 后面,基础键与已经写回的批次都不受影响。
-        preempt_inflight_enhancement(state, &current, &request);
         let Some(pinned) = state.pin_owned(current.session, conn, current.instance) else {
             println!("拒绝请求(会话活代已失效):pid={pid}");
             return denied_reply(state, is_key);
@@ -2359,10 +2316,8 @@ fn handle_v6(
                 Some(record),
             ) {
                 Ok(mut hello) => {
-                    if state.v1.is_some() {
-                        hello.publication_revision = lueying_protocol::v1::PAIRED_KEYS;
-                        reply.reply = Some(hello);
-                    }
+                    hello.publication_revision = lueying_protocol::v1::PAIRED_KEYS;
+                    reply.reply = Some(hello);
                     *owner = Some(record);
                     // 新会话/重连:旧会话的原回包一条都不留。
                     outcomes.bind(session);
@@ -2406,26 +2361,23 @@ fn handle_v6(
             let V6Request::Dispatch { body, .. } = check else {
                 unreachable!()
             };
-            // 新意图先撤在途增强,再排队等会话锁;只撤增强,不吞基础键。
-            preempt_inflight_enhancement(state, &current, &body);
             // 隐私切换/失焦/下线在求值前就把短时原回包清掉,旧文档的写回
             // 之后再也核实不了。
-            if state.v1.is_some()
-                && matches!(
-                    body,
-                    Request::Context { .. }
-                        | Request::Focus { .. }
-                        | Request::CompositionTerminated { .. }
-                        | Request::Goodbye { .. }
-                        | Request::V1 {
-                            op: lueying_protocol::v1::Operation::Snapshot { .. }
-                                | lueying_protocol::v1::Operation::Undo(_)
-                                | lueying_protocol::v1::Operation::DeleteAuto
-                                | lueying_protocol::v1::Operation::CancelWrite,
-                            ..
-                        }
-                )
-            {
+
+            if matches!(
+                body,
+                Request::Context { .. }
+                    | Request::Focus { .. }
+                    | Request::CompositionTerminated { .. }
+                    | Request::Goodbye { .. }
+                    | Request::V1 {
+                        op: lueying_protocol::v1::Operation::Snapshot { .. }
+                            | lueying_protocol::v1::Operation::Undo(_)
+                            | lueying_protocol::v1::Operation::DeleteAuto
+                            | lueying_protocol::v1::Operation::CancelWrite,
+                        ..
+                    }
+            ) {
                 outcomes.clear();
                 server.forget_v1_pages();
             }
@@ -2497,9 +2449,7 @@ fn handle_v6(
                     watermark: watermark.unwrap_or(0),
                 });
             }
-            if state.v1.is_some() {
-                server.retain_current_v1_page();
-            }
+            server.retain_current_v1_page();
             let status = out.effective_status();
             let close = status == V6Status::Unresolved;
             if status == V6Status::Accepted {
@@ -2612,10 +2562,8 @@ fn handle_v6(
             };
             let document = {
                 let s = pinned.lock();
-                if s.v1.is_some()
-                    && (s.private
-                        || state.shared_memory.read_stamp().visible_gen != s.memory_visible_gen)
-                {
+
+                if s.private {
                     return (V6Reply::rejected(seq, V6Status::Unresolved), false);
                 }
                 s.context_epoch
@@ -3281,17 +3229,77 @@ mod tests {
 // PKG11_SERVER_TESTS_END
 
 // PKG11_SERVER_WIRE_E2E_BEGIN
-/// R15X 的 v6 生产入口端到端:真实 wire 编解码 → `handle_v6` → 会话/协调器/
-/// 封口/ACK,并验证 QueryOutcome 的短时原回包缓存。
+#[cfg(all(test, debug_assertions))]
+#[path = "../../../../xtask/tests/support/release.rs"]
+#[allow(dead_code)]
+mod wire_cases;
+
 #[cfg(test)]
-mod wire_e2e_tests {
+mod wire_tests {
     use super::*;
-    use lueying_protocol::{CapabilitySet, KeyMsg};
+    use lueying_protocol::CapabilitySet;
+    pub(super) const SESSION: u64 = 51;
+
+    pub(super) fn wire_request(request: V6Request) -> V6Request {
+        let frame = lueying_protocol::encode(&request).expect("v6 编码");
+        let mut reader = std::io::Cursor::new(frame);
+        let body = lueying_protocol::read_frame(&mut reader).expect("v6 读帧");
+        lueying_protocol::decode::<V6Request>(&body).expect("v6 解码")
+    }
+
+    pub(super) fn normal(session: u64, epoch: u64) -> Request {
+        Request::Context {
+            session,
+            payload: lueying_protocol::ContextPayload {
+                privacy: lueying_protocol::WirePrivacyState::Normal,
+                epoch,
+                sequence: epoch,
+                anchor_revision: epoch,
+                ..lueying_protocol::ContextPayload::default()
+            },
+        }
+    }
+
+    /// wire 往返不得改变原请求:意图、能力位、会话号与帧体逐项一致。
+    #[test]
+    fn wire_dispatch_roundtrip_keeps_the_original_request() {
+        let body = normal(SESSION, 1);
+        let ticket =
+            lueying_protocol::V6Ticket::issue(1, SESSION, 1, CapabilitySet::SERVER_INTERNAL);
+        let request = V6Request::dispatch(ticket, 1, lueying_protocol::V6Intent::Context, body);
+        let V6Request::Dispatch {
+            previous,
+            next_seq,
+            intent,
+            body,
+        } = wire_request(request)
+        else {
+            panic!("解码必须仍是一条 Dispatch");
+        };
+        assert_eq!(previous, ticket);
+        assert_eq!(next_seq, 1);
+        assert_eq!(intent, lueying_protocol::V6Intent::Context);
+        assert_eq!(body.kind(), "Context");
+        assert_eq!(body.session_id(), Some(SESSION));
+        assert_eq!(
+            body.required_capabilities(),
+            CapabilitySet::BASIC_INPUT,
+            "Context 只需要基础输入位"
+        );
+    }
+}
+
+/// 调试测试进程注入 V1 临时发布代，走真实的 V6 分发和回包缓存。
+#[cfg(all(test, debug_assertions))]
+mod wire_e2e_tests {
+    use super::wire_tests::{SESSION, normal, wire_request};
+    use super::*;
+    use lueying_protocol::CapabilitySet;
+    use lueying_protocol::KeyMsg;
     use policy::MEDIUM_INTEGRITY_RID;
 
     const CONN: u64 = 7;
     const PID: u32 = 4242;
-    const SESSION: u64 = 51;
 
     fn sid(authority: [u8; 6], subs: &[u32]) -> Vec<u8> {
         let mut bytes = vec![1, subs.len() as u8];
@@ -3327,13 +3335,6 @@ mod wire_e2e_tests {
             process_creation: Some(0x0102_0304_0506_0708),
             final_identity_ok: true,
         }
-    }
-
-    fn wire_request(request: V6Request) -> V6Request {
-        let frame = lueying_protocol::encode(&request).expect("v6 编码");
-        let mut reader = std::io::Cursor::new(frame);
-        let body = lueying_protocol::read_frame(&mut reader).expect("v6 读帧");
-        lueying_protocol::decode::<V6Request>(&body).expect("v6 解码")
     }
 
     fn wire_reply(reply: &V6Reply) -> V6Reply {
@@ -3445,6 +3446,61 @@ mod wire_e2e_tests {
     }
 
     #[test]
+    fn v6_query_outcome_only_replays_the_original_reply_of_the_same_document() {
+        use lueying_core::v1::generation::hex;
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, mut fixture) = wire_cases::profiles().next().unwrap();
+        fixture.manifest["experimental"] = true.into();
+        fixture.manifest["release_allowed"] = false.into();
+        let key = wire_cases::write(tmp.path(), 7, fixture);
+        let dir = tmp.path().join("7");
+        std::fs::write(dir.join("test.pub"), hex(&key)).unwrap();
+
+        let mut harness = Harness::open();
+        Arc::get_mut(&mut harness.state).unwrap().v1 =
+            Some(lueying_server::v1_switch::Releases::test_fixture(&dir).unwrap());
+        harness.hello();
+        let context = harness.dispatch(normal(SESSION, 1));
+        assert_eq!(context.status, V6Status::Accepted, "{context:?}");
+        let key = harness.dispatch(Request::Key {
+            session: SESSION,
+            key: KeyMsg::Letter('a'),
+        });
+        assert_eq!(key.status, V6Status::Accepted, "{key:?}");
+        let key_seq = harness.seq;
+
+        // 同一连接、同一实例、同一文档:必须原样回放原回包。
+        let replayed = harness.query(key_seq);
+        assert_eq!(replayed.status, V6Status::Accepted, "{replayed:?}");
+        let original = key.reply.expect("原回包");
+        assert_eq!(original.preedit, "a");
+        assert!(original.candidates.iter().any(|s| s == "啊"));
+        let replayed_reply = replayed.reply.expect("回放回包");
+        assert_eq!(replayed_reply.preedit, original.preedit);
+        assert_eq!(replayed_reply.candidates, original.candidates);
+        assert_eq!(replayed_reply.commits, original.commits);
+        assert_eq!(replayed.seq, key_seq);
+
+        // 隐私切换:缓存立刻清空,同一序号再也核实不了。
+        let mut payload = lueying_protocol::ContextPayload::default();
+        payload.privacy = lueying_protocol::WirePrivacyState::Private;
+        payload.epoch = 2;
+        let private = harness.dispatch(Request::Context {
+            session: SESSION,
+            payload,
+        });
+        assert_eq!(private.status, V6Status::Accepted, "{private:?}");
+        assert_eq!(harness.outcomes.len(), 0, "隐私切换必须清空原回包");
+        let lost = harness.query(key_seq);
+        assert_eq!(
+            lost.effective_status(),
+            V6Status::Unresolved,
+            "没有原回包只能 Unresolved:{lost:?}"
+        );
+        assert!(lost.reply.is_none());
+    }
+
+    #[test]
     #[ignore = "signed local fixture"]
     fn stage5_wire() {
         use lueying_protocol::v1::{Operation, RangePart};
@@ -3516,16 +3572,7 @@ mod wire_e2e_tests {
             parts: vec![part.clone()],
         }));
         assert_eq!(ack.status, V6Status::Accepted);
-        let facts = |h: &Harness| {
-            h.state
-                .session(session)
-                .unwrap()
-                .lock()
-                .v1
-                .as_ref()
-                .unwrap()
-                .facts()
-        };
+        let facts = |h: &Harness| h.state.session(session).unwrap().lock().v1.facts();
         // Multiple segmentations of 你好 carry no unique learning policy.
         assert_eq!(facts(&h), 0);
         for c in "ni".chars() {
@@ -3672,217 +3719,12 @@ mod wire_e2e_tests {
         cleanup_session(&h.state, record, handle, "test");
         assert!(h.state.session(session).is_none());
     }
-
-    fn normal(session: u64, epoch: u64) -> Request {
-        Request::Context {
-            session,
-            payload: lueying_protocol::ContextPayload {
-                privacy: lueying_protocol::WirePrivacyState::Normal,
-                epoch,
-                sequence: epoch,
-                anchor_revision: epoch,
-                ..lueying_protocol::ContextPayload::default()
-            },
-        }
-    }
-
-    /// wire 往返不得改变原请求:意图、能力位、会话号与帧体逐项一致。
-    #[test]
-    fn wire_dispatch_roundtrip_keeps_the_original_request() {
-        let body = normal(SESSION, 1);
-        let ticket =
-            lueying_protocol::V6Ticket::issue(1, SESSION, 1, CapabilitySet::SERVER_INTERNAL);
-        let request = V6Request::dispatch(ticket, 1, lueying_protocol::V6Intent::Context, body);
-        let V6Request::Dispatch {
-            previous,
-            next_seq,
-            intent,
-            body,
-        } = wire_request(request)
-        else {
-            panic!("解码必须仍是一条 Dispatch");
-        };
-        assert_eq!(previous, ticket);
-        assert_eq!(next_seq, 1);
-        assert_eq!(intent, lueying_protocol::V6Intent::Context);
-        assert_eq!(body.kind(), "Context");
-        assert_eq!(body.session_id(), Some(SESSION));
-        assert_eq!(
-            body.required_capabilities(),
-            CapabilitySet::BASIC_INPUT,
-            "Context 只需要基础输入位"
-        );
-    }
-
-    #[test]
-    fn v6_query_outcome_only_replays_the_original_reply_of_the_same_document() {
-        let mut harness = Harness::open();
-        harness.hello();
-        let context = harness.dispatch(normal(SESSION, 1));
-        assert_eq!(context.status, V6Status::Accepted, "{context:?}");
-        let key = harness.dispatch(Request::Key {
-            session: SESSION,
-            key: KeyMsg::Letter('n'),
-        });
-        assert_eq!(key.status, V6Status::Accepted, "{key:?}");
-        let key_seq = harness.seq;
-
-        // 同一连接、同一实例、同一文档:必须原样回放原回包。
-        let replayed = harness.query(key_seq);
-        assert_eq!(replayed.status, V6Status::Accepted, "{replayed:?}");
-        let original = key.reply.expect("原回包");
-        let replayed_reply = replayed.reply.expect("回放回包");
-        assert_eq!(replayed_reply.preedit, original.preedit);
-        assert_eq!(replayed_reply.candidates, original.candidates);
-        assert_eq!(replayed_reply.commits, original.commits);
-        assert_eq!(replayed.seq, key_seq);
-
-        // 隐私切换:缓存立刻清空,同一序号再也核实不了。
-        let mut payload = lueying_protocol::ContextPayload::default();
-        payload.privacy = lueying_protocol::WirePrivacyState::Private;
-        payload.epoch = 2;
-        let private = harness.dispatch(Request::Context {
-            session: SESSION,
-            payload,
-        });
-        assert_eq!(private.status, V6Status::Accepted, "{private:?}");
-        assert_eq!(harness.outcomes.len(), 0, "隐私切换必须清空原回包");
-        let lost = harness.query(key_seq);
-        assert_eq!(
-            lost.effective_status(),
-            V6Status::Unresolved,
-            "没有原回包只能 Unresolved:{lost:?}"
-        );
-        assert!(lost.reply.is_none());
-    }
-
-    /// HostAck 走真实协调器:确认一次后,迟到的同批 ACK 不再学习。
-    #[test]
-    fn v6_host_ack_confirms_exactly_once_through_the_real_coordinator() {
-        let mut harness = Harness::open();
-        harness.hello();
-        // 真实 TSF 顺序:先报焦点,再报上下文;v6 的 focus_epoch 与提交
-        // 批次的 focus_epoch 必须同源,否则批次证明会被状态机拒绝。
-        let focus = harness.dispatch(Request::Focus {
-            session: SESSION,
-            focused: true,
-        });
-        assert_eq!(focus.status, V6Status::Accepted, "{focus:?}");
-        let context = harness.dispatch(normal(SESSION, 1));
-        assert_eq!(context.status, V6Status::Accepted, "{context:?}");
-        let mut page: Option<V6Reply> = None;
-        for key in ['n', 'i'] {
-            let reply = harness.dispatch(Request::Key {
-                session: SESSION,
-                key: KeyMsg::Letter(key),
-            });
-            assert_eq!(reply.status, V6Status::Accepted, "{reply:?}");
-            page = Some(reply);
-        }
-        // 动作表由这一条应答构造,序号必须取自同一份候选名单。
-        let index = page
-            .expect("最后一条按键应答")
-            .reply
-            .expect("按键回包")
-            .candidates
-            .iter()
-            .position(|text| text == "你")
-            .expect("候选“你”");
-        let picked = harness.dispatch(Request::PickIndex {
-            session: SESSION,
-            index,
-        });
-        assert_eq!(picked.status, V6Status::Accepted, "{picked:?}");
-        let issued = picked.ticket.expect("签发批次的票");
-        let reply = picked.reply.expect("点选回包");
-        let batch = lueying_protocol::V6HostAckBatch {
-            batch_id: reply.commit_batch.expect("提交批次").batch_id,
-            proofs: reply
-                .commit_parts
-                .iter()
-                .filter(|part| part.commit_id.is_assigned())
-                .map(|part| lueying_protocol::V6CommitProof {
-                    commit_id: part.commit_id,
-                    ordinal: part.ordinal,
-                    utf16_len: part.utf16_len,
-                    proof: lueying_protocol::WireWriteProof::Applied,
-                })
-                .collect(),
-        };
-        assert!(!batch.proofs.is_empty(), "真实提交必须带写回身份");
-        // 生产模式只推进确认账与长期记忆,绝不把输入衍生增量写进共享明文
-        // 词库:写回证明生效的证据是事件流与确认账,不是 user.tsv。
-        let learned = harness
-            .state
-            .user
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .revision();
-        let events = harness
-            .state
-            .memory_service
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .event_count();
-        let previous = harness.ticket.expect("票");
-        harness.seq += 1;
-        let ack_seq = harness.seq;
-        let ack = harness.send(V6Request::host_ack(
-            previous,
-            ack_seq,
-            issued,
-            batch.clone(),
-        ));
-        assert_eq!(ack.status, V6Status::Accepted, "{ack:?}");
-        harness.state.shared_memory.step_and_wait(64);
-        assert_eq!(
-            harness
-                .state
-                .memory_service
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .event_count(),
-            events + 1,
-            "写回证明必须恰好确认一次"
-        );
-        assert_eq!(
-            harness
-                .state
-                .user
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .revision(),
-            learned,
-            "生产模式不得把自动学习写进共享明文词库"
-        );
-        // 同一批次第二次确认:状态机直接按重复批次拒绝,不再二次学习。
-        let previous = harness.ticket.expect("票");
-        harness.seq += 1;
-        let again = harness.send(V6Request::host_ack(previous, harness.seq, issued, batch));
-        assert_eq!(
-            again.status,
-            V6Status::Duplicate,
-            "同一批次只能确认一次:{again:?}"
-        );
-        harness.state.shared_memory.step_and_wait(64);
-        assert_eq!(
-            harness
-                .state
-                .memory_service
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .event_count(),
-            events + 1,
-            "重复确认不得二次进入长期记忆"
-        );
-    }
 }
 
 /// QueryOutcome 缓存的硬上限:每会话 32 条、2 秒,换文档/换实例都不命中。
 #[cfg(test)]
 mod outcome_cache_tests {
     use super::*;
-    use lueying_protocol::KeyMsg;
 
     fn reply(marker: u64) -> V6Reply {
         V6Reply {
@@ -3929,46 +3771,8 @@ mod outcome_cache_tests {
     }
 
     #[test]
-    fn only_new_intents_preempt_and_only_privacy_or_blur_clears() {
+    fn privacy_or_blur_clears_outcomes() {
         use lueying_protocol::WirePrivacyState;
-        for request in [
-            Request::Key {
-                session: 1,
-                key: KeyMsg::Letter('n'),
-            },
-            Request::Pick {
-                session: 1,
-                slot: 0,
-            },
-            Request::PickIndex {
-                session: 1,
-                index: 0,
-            },
-            Request::SetMode {
-                session: 1,
-                chinese: true,
-            },
-            Request::CompositionTerminated { session: 1 },
-        ] {
-            assert!(supersedes_enhancement(&request), "{request:?}");
-            assert!(!clears_outcome_cache(&request), "{request:?}");
-        }
-        for request in [
-            Request::Sync { session: 1 },
-            Request::Page {
-                session: 1,
-                delta: 1,
-            },
-            Request::Caret {
-                session: 1,
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            },
-        ] {
-            assert!(!supersedes_enhancement(&request), "{request:?}");
-        }
         let context = |privacy| Request::Context {
             session: 1,
             payload: lueying_protocol::ContextPayload {

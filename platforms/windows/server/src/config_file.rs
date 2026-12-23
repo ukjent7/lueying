@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use lueying_core::schemes::SchemeId;
+use crate::shuangpin::SchemeId;
 use lueying_render::panel::{PANEL_WIDTH_MAX, PANEL_WIDTH_MIN};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

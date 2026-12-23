@@ -1,26 +1,8 @@
 //! E2E 公共件:检查记录与报告表格、临时目录与渲染夹具。
 
-use std::path::PathBuf;
-use std::sync::Arc;
-
-use lueying_core::{Config, Engine, Event};
-use lueying_dict::Dictionary;
 use lueying_render::panel::{Item, Layout, Palette, PanelSpec};
-
-/// 内置迷你词库 + 生产内置模块的引擎:E2E 套件共用的起点。
-pub fn mini() -> Engine {
-    Engine::new(Arc::new(Dictionary::builtin()), Config::default()).with_modules(crate::builtins())
-}
-
-/// 第一个候选文本。
-pub fn first(engine: &Engine) -> String {
-    engine.candidates().first().cloned().unwrap_or_default()
-}
-
-/// 候选里有没有这个词。
-pub fn has(engine: &Engine, word: &str) -> bool {
-    engine.candidates().iter().any(|text| text.as_str() == word)
-}
+#[cfg(feature = "product-e2e")]
+use std::path::PathBuf;
 
 /// 一条区域检查表:`(检查名, 是否通过, 说明)`。
 pub type Checks = Vec<(&'static str, bool, String)>;
@@ -38,28 +20,6 @@ macro_rules! check {
 /// 旧式函数入口:给未迁到 [`check!`] 的调用方保留同一条记录路径。
 pub fn push(checks: &mut Checks, name: &'static str, ok: bool, note: String) {
     checks.push((name, ok, note));
-}
-
-/// 只取事件流里的上屏文本(按上屏顺序)。
-pub fn commits<'a>(events: impl IntoIterator<Item = &'a Event>) -> Vec<String> {
-    events
-        .into_iter()
-        .filter_map(|event| match event {
-            Event::Commit(text) => Some(text.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-/// 上屏文本拼成一串,用于断言上下文或整串上屏。
-pub fn commit_text<'a>(events: impl IntoIterator<Item = &'a Event>) -> String {
-    events
-        .into_iter()
-        .filter_map(|event| match event {
-            Event::Commit(text) => Some(text.as_str()),
-            _ => None,
-        })
-        .collect()
 }
 
 /// 把一张检查表写成 Markdown 表格;`|` 与换行转义后进报告,返回失败数。
@@ -82,10 +42,12 @@ pub fn write(report: &mut String, title: &str, checks: Checks) -> usize {
 }
 
 /// 临时目录;测试结束整棵删掉。
+#[cfg(feature = "product-e2e")]
 pub struct Temp {
     pub root: PathBuf,
 }
 
+#[cfg(feature = "product-e2e")]
 impl Temp {
     pub fn new(tag: &str) -> Self {
         let nanos = std::time::SystemTime::now()
@@ -106,6 +68,7 @@ impl Temp {
     }
 }
 
+#[cfg(feature = "product-e2e")]
 impl Drop for Temp {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
@@ -115,7 +78,7 @@ impl Drop for Temp {
 /// E2E 样例面板规格;渲染族三个检查文件共用同一份期望值。
 pub fn spec() -> PanelSpec {
     PanelSpec {
-        width: 360.0,
+        width: lueying_render::panel::STRIP_W,
         max_text_width: 300.0,
         expand: false,
         items: vec![

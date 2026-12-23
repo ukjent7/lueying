@@ -4,12 +4,10 @@
     "data": "../lueying/data",
     "eval": "dicts",
     "bin": "target/release",
-    "switches": ["LUEYING_NEURAL_CACHE", "LUEYING_SYNC_RERANK_DEADLINE_MS", "LUEYING_MODEL_DIR", "LUEYING_CONFIG", "RAYON_NUM_THREADS"]
+    "switches": ["LUEYING_V1_RELEASE", "LUEYING_V1_PROFILE", "LUEYING_CONFIG"]
   },
   "baseline": {
-    "P": {"role": "full_release", "assets": "catalog", "binary": "lueying-server.exe"},
-    "L": {"role": "legacy_light", "assets": ["main.pyd4", "collocation.bin", "rerank-unified.safetensors", "rerank-head.safetensors"], "binary": "lueying-server.exe"},
-    "O": {"role": "optimized_proxy", "assets": null, "threads": 1, "binary": "lueying-bench.exe"}
+    "P": {"role": "v1_release", "assets": "catalog", "binary": "lueying-server.exe"}
   },
   "shard": [0, 1],
   "device": "local",

@@ -347,12 +347,6 @@ fn long_term_memory_defaults_on_when_keys_are_absent() {
     assert!(cfg.long_term_memory.transitions);
     assert!(cfg.long_term_memory.constructed_phrases);
     assert!(!cfg.long_term_memory.domain_auto_promotion);
-    let engine = cfg.engine();
-    assert!(engine.expose_new_memory);
-    assert_eq!(
-        engine.long_term_rollout,
-        lueying_core::LongTermMemoryRollout::full_local()
-    );
     // 默认值不写出新键，老文件在保存其它设置后保持原样。
     let table = crate::config_file::table(&AppConfig::default()).expect("序列化默认配置");
     assert!(!table.contains_key("long_term_memory"));
@@ -368,9 +362,6 @@ fn long_term_memory_expose_false_is_a_single_switch_and_round_trips() {
     assert!(cfg.long_term_memory.constructed_phrases);
     assert!(!cfg.long_term_memory.domain_auto_promotion);
     assert!(!cfg.long_term_memory.is_default());
-    let engine = cfg.engine();
-    assert!(!engine.expose_new_memory);
-    assert!(engine.long_term_rollout.is_enabled());
 
     let table = crate::config_file::table(&cfg).expect("序列化配置");
     let saved = table["long_term_memory"]
@@ -400,10 +391,6 @@ fn long_term_memory_partial_override_keeps_other_stages_on() {
     assert!(cfg.long_term_memory.transitions);
     assert!(!cfg.long_term_memory.constructed_phrases);
     assert!(!cfg.long_term_memory.domain_auto_promotion);
-    assert_eq!(
-        cfg.engine().long_term_rollout,
-        lueying_core::LongTermMemoryRollout::word_and_transitions()
-    );
 }
 
 /// 显式全关的便捷值不启用任何读取或分级收益。
@@ -411,7 +398,6 @@ fn long_term_memory_partial_override_keeps_other_stages_on() {
 fn long_term_memory_disabled_turns_everything_off() {
     let disabled = LongTermMemoryConfig::disabled();
     assert!(!disabled.expose);
-    assert!(!disabled.rollout().is_enabled());
 }
 
 /// TOML 基本字符串转义,测试里嵌任意值用。

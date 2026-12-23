@@ -1,5 +1,5 @@
-//! Process-wide opt-in. Only range-capable hosts can confirm learning.
-//! Never retry a failed selection against a legacy page.
+//! V1 sessions. Only range-capable hosts can confirm learning.
+//! A failed selection requires a new host snapshot.
 mod release;
 pub use release::{Generation, Releases};
 mod personal;
@@ -13,29 +13,25 @@ enum Engine<'a> {
     Neural(CandidateEngine<'a, NeuralBrain<'a>>),
 }
 use crate::v1_profile::ProfileBridge;
+use lueying_core::v1::calibration::sha;
 use lueying_core::v1::{
     brain_stat::StatBrain,
-    calibration::sha,
     profile::{PrivacyState, ProfileScope},
     solver::CandidateEngine,
     *,
 };
 
 #[cfg(any(test, debug_assertions))]
-#[derive(Default, Copy, Clone)]
-pub enum Config {
-    #[default]
-    Legacy,
-    /// Expected hashes come from the trusted host, never the files themselves.
-    TestV1 {
-        base: Digest,
-        language: Digest,
-        readings: Digest,
-    },
+#[derive(Copy, Clone)]
+struct TestConfig {
+    // Expected hashes come from the trusted host.
+    base: Digest,
+    language: Digest,
+    readings: Digest,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum Stop {
-    Legacy,
+    InvalidAssets,
     Resnapshot,
 }
 pub struct Composition<'a> {
@@ -48,7 +44,7 @@ pub struct Composition<'a> {
     privacy: PrivacyState,
 }
 #[cfg(any(test, debug_assertions))]
-impl Config {
+impl TestConfig {
     pub fn begin<'a>(
         self,
         base: &'a [u8],
@@ -57,25 +53,22 @@ impl Config {
         privacy: PrivacyState,
         watermark: u64,
     ) -> Result<Composition<'a>, Stop> {
-        let Self::TestV1 {
+        let Self {
             base: b,
             language: l,
             readings,
-        } = self
-        else {
-            return Err(Stop::Legacy);
-        };
+        } = self;
         if sha(base) != b || sha(language) != l || !stamp.grant.select {
-            return Err(Stop::Legacy);
+            return Err(Stop::InvalidAssets);
         }
         let (lex, brain) =
-            brain_stat::paired(base, language, readings).map_err(|_| Stop::Legacy)?;
+            brain_stat::paired(base, language, readings).map_err(|_| Stop::InvalidAssets)?;
         if brain
             .lm
             .as_ref()
             .is_none_or(|lm| lm.components().iter().any(|b| !b.is_empty()))
         {
-            return Err(Stop::Legacy);
+            return Err(Stop::InvalidAssets);
         }
         stamp.assets = b;
         stamp.brain = l;
@@ -92,7 +85,9 @@ impl Config {
         };
         Ok(Composition {
             lease: None,
-            active: Some(Session::with_watermark(stamp, watermark).map_err(|_| Stop::Legacy)?),
+            active: Some(
+                Session::with_watermark(stamp, watermark).map_err(|_| Stop::InvalidAssets)?,
+            ),
             engine: Engine::Stat(CandidateEngine::new(lex, brain, Default::default())),
             dispatch: Default::default(),
             assets,
@@ -117,12 +112,11 @@ impl Composition<'_> {
             Engine::Neural(e) => e.clear(),
             Engine::Phrase(e) => e.clear(),
         }
-        bridge.rollback_candidate_engine(false);
+        bridge.disable_exposure();
         Stop::Resnapshot
     }
     fn guard(&mut self, live: &InputStamp, bridge: &mut ProfileBridge) -> Result<(), Stop> {
         if self.stamp() != Some(live)
-            || bridge.engine_mode() != crate::v1_profile::EngineMode::V1Candidate
             || live.grant.epoch < bridge.writer().permission_epoch()
             || live.scope != bridge.writer().bound_scope().to_v1_scope()
             || live.profile_revision != bridge.revision()
@@ -208,25 +202,26 @@ impl Composition<'_> {
 #[cfg(any(test, debug_assertions))]
 pub fn test_host(args: &[String]) -> Result<(), Stop> {
     let [dir, base_hash, language_hash, readings_hash] = args else {
-        return Err(Stop::Legacy);
+        return Err(Stop::InvalidAssets);
     };
     fn digest(s: &str) -> Result<Digest, Stop> {
         if s.len() != 64 || !s.is_ascii() {
-            return Err(Stop::Legacy);
+            return Err(Stop::InvalidAssets);
         }
         let mut d = [0; 32];
         for (i, x) in d.iter_mut().enumerate() {
-            *x = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(|_| Stop::Legacy)?
+            *x = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(|_| Stop::InvalidAssets)?
         }
         Ok(d)
     }
-    let config = Config::TestV1 {
+    let config = TestConfig {
         base: digest(base_hash)?,
         language: digest(language_hash)?,
         readings: digest(readings_hash)?,
     };
-    let read =
-        |name: &str| std::fs::read(std::path::Path::new(dir).join(name)).map_err(|_| Stop::Legacy);
+    let read = |name: &str| {
+        std::fs::read(std::path::Path::new(dir).join(name)).map_err(|_| Stop::InvalidAssets)
+    };
     let base = read("base.lyb")?;
     let lm = read("language.lym")?;
     let stamp = InputStamp {
@@ -236,7 +231,7 @@ pub fn test_host(args: &[String]) -> Result<(), Stop> {
         },
         ..Default::default()
     };
-    let mut bridge = ProfileBridge::new_legacy_active(&stamp);
+    let mut bridge = ProfileBridge::new(&stamp);
     let mut c = config.begin(&base, &lm, stamp, PrivacyState::Unknown, 0)?;
     use std::io::Read;
     let mut raw = String::new();
@@ -279,7 +274,7 @@ pub fn test_host(args: &[String]) -> Result<(), Stop> {
 mod tests {
     use super::*;
     #[test]
-    fn v1_default_and_corrupt() {
+    fn corrupt_assets_are_rejected() {
         let stamp = InputStamp {
             grant: Grant {
                 select: true,
@@ -288,17 +283,13 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            Config::default().begin(&[], &[], stamp.clone(), PrivacyState::Normal, 0),
-            Err(Stop::Legacy)
-        ));
-        assert!(matches!(
-            (Config::TestV1 {
+            (TestConfig {
                 base: [0; 32],
                 language: [0; 32],
                 readings: [0; 32]
             })
             .begin(&[], &[], stamp, PrivacyState::Normal, 0),
-            Err(Stop::Legacy)
+            Err(Stop::InvalidAssets)
         ));
     }
     #[test]
@@ -307,7 +298,7 @@ mod tests {
         let d = std::path::PathBuf::from(std::env::var_os("V1_ASSETS").unwrap());
         let b = std::fs::read(d.join("base.lyb")).unwrap();
         let l = std::fs::read(d.join("language.lym")).unwrap();
-        let opt = Config::TestV1 {
+        let opt = TestConfig {
             base: sha(&b),
             language: sha(&l),
             readings: [0; 32],
@@ -332,17 +323,13 @@ mod tests {
                     after: None,
                 }
             }
-            let mut bridge = ProfileBridge::new_legacy_active(&stamp);
+            let mut bridge = ProfileBridge::new(&stamp);
             if matches!(case, 0 | 3) {
-                let dir = tempfile::tempdir().unwrap();
-                let store = crate::memory_store::MemoryStore::new_unprotected_for_test(dir.path());
                 let manual = format!(
                     "{}\np\tni'hao\t你的置顶\n",
                     crate::v1_profile::EXPLICIT_TSV_HEADER
                 );
-                bridge
-                    .migrate_from_trusted(&manual, &store.load(), 0)
-                    .unwrap();
+                bridge.import_manual(&manual).unwrap();
                 stamp.profile_revision = bridge.revision();
                 stamp.deletion = bridge.durable_deletion_watermark();
             }

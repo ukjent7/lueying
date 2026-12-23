@@ -58,3 +58,23 @@ fn rejects_invalid_release_before_publishing_any_file() {
         assert!(files.is_empty() && !payload.exists(), "{case}");
     });
 }
+
+#[test]
+fn verifies_installed_payload_and_rejects_missing_or_tampered_assets() {
+    let dir = tempfile::tempdir().unwrap();
+    let verify = || {
+        super::verify_assets(super::VerifyAssetsArgs {
+            key: None,
+            dir: dir.path().to_owned(),
+        })
+    };
+    assert!(verify().is_err());
+    let root = dir.path().join("v1");
+    fs::create_dir(&root).unwrap();
+    assert!(verify().is_err());
+    let (_, f) = cases::profiles().next().unwrap();
+    cases::write_unsigned(&root, f);
+    verify().unwrap();
+    fs::write(root.join("7/language.lym"), b"corrupt").unwrap();
+    assert!(verify().is_err());
+}

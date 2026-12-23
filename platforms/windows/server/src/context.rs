@@ -42,7 +42,6 @@ impl Provider for ContextProvider {
 }
 
 fn reject(work: Work, message: &str) {
-    if let Work::Selection(done) = work {
-        done.complete(Err(message.to_string()));
-    }
+    let Work::Selection(done) = work;
+    done.complete(Err(message.to_string()));
 }

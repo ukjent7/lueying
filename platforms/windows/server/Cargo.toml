@@ -10,20 +10,15 @@ name = "lueying-server"
 path = "src/main.rs"
 
 [dependencies]
+getrandom = "0.4.4"
 postcard = { version = "1.2.0", features = ["use-std"] }
-ed25519-dalek = "3.0.0"
 tempfile = "3.27.0"
 lueying-dict.workspace = true
 lueying-core.workspace = true
-# 模型准入与动态预算(5B.3):候选/Trie 上限与剩余时间档位。
-lueying-ranking.workspace = true
-# 统一权限与隐私策略:应用禁学与输入范围取交集,不能被后续回报覆盖。
-lueying-memory.workspace = true
-lueying-rerank.workspace = true
 # 渲染核心:候选窗/徽标/选择面板的布局与命中;设置窗 UI 已由 Slint 承担。
 lueying-render.workspace = true
-# 会话内核:候选视图同步与重排快照。
-lueying-protocol = { path = "../../../crates/protocol" }
+# 管道协议、会话票据与候选视图同步。
+lueying-protocol.workspace = true
 # 扩展清单与场景协议:设置页与指标快照共用,不带宿主运行时。
 lueying-ext = { workspace = true, default-features = false }
 # 配置 schema:typed TOML,未知键在读取时拒绝。
@@ -33,6 +28,7 @@ toml = "1.2.3"
 memmap2 = "0.9.12"
 
 [dev-dependencies]
+ed25519-dalek = "3.0.0"
 sha2 = "0.10.9"
 
 [build-dependencies]
@@ -40,7 +36,6 @@ sha2 = "0.10.9"
 winresource = "0.1.34"
 
 [target."cfg(windows)".dependencies]
-rayon.workspace = true
 rune.workspace = true
 rune-motion = { git = "https://github.com/anomalyco/rune", rev = "e13b774cb0c982ae2c70de437b066e3d99d4028e" }
 # 液态玻璃 GPU 光学:lens 折射/色散/frost 全在上游着色器,与 rune 同 rev。

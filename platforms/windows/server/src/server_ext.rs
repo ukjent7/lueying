@@ -1,50 +1,5 @@
-//! 扩展宿主的方法族:动作候选注入与命令执行。
-//!
-//! 从 `server_request` 挪出:`Ext` 请求与动作候选共用这一层,管道分发
-//! 只留编排。方法都拿 `&State` 操作,隐私门禁在各入口自行把关。
-
+//! 扩展命令查询与执行。
 use super::*;
-
-use lueying_core::Action;
-
-/// 当前组合的整串输入命中用户触发表时,把动作交给引擎注入候选。
-/// 标题表由宿主上报:命令不存在(扩展没启用或已卸载)就不出动作候选。
-pub(crate) fn sync_action(state: &State, s: &mut Session) {
-    // 隐私字段下扩展层整个停用:不注入动作候选,也不给执行入口。
-    if s.private {
-        s.engine.set_action(None);
-        return;
-    }
-    let action = s.engine.composition().and_then(|comp| {
-        let raw = comp.raw.replace('\'', "");
-        let command = state
-            .config
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .triggers
-            .iter()
-            .find(|(trigger, _)| trigger == &raw)
-            .map(|(_, command)| command.clone())?;
-        let title = state
-            .ext
-            .titles()
-            .into_iter()
-            .find(|(id, _)| id == &command)
-            .map(|(_, title)| title)?;
-        Some(Action {
-            trigger: raw,
-            id: command,
-            title,
-        })
-    });
-    s.engine.set_action(action);
-}
-
-/// 把动作候选选中的命令交给扩展宿主执行;宿主不在线时消息留在队列里。
-pub(crate) fn invoke_extension(state: &State, id: &str) {
-    state.ext.invoke(id, "动作候选");
-}
-
 /// `Ext` 的 `commands.list`:标题表就是已加载命令的权威清单,供外部
 /// 启动器枚举(PowerToys 命令面板书签、脚本、CLI `lueying ext commands`)。
 pub(crate) fn commands_list(state: &State) -> Result<serde_json::Value, String> {

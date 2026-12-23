@@ -131,7 +131,6 @@ priv fn v1_known_prefixes() -> Vec<str> {
 
 priv fn ui_files() -> Vec<str> {
     [
-        "crates/bench/examples/ui-order-eval.rs",
         "dicts/eval-shared-v1.tsv",
         "tools/bench_ui_baseline.json",
         "tools/fetch_dict.sh",
@@ -186,7 +185,7 @@ priv fn is_known(path: str) -> bool {
     }
     if path.starts_with("crates/") {
         return in_list(
-            ["bench", "cli", "core", "dict", "ext", "memory", "protocol", "ranking", "render", "rerank", "win-keys"],
+            ["bench", "cli", "core", "dict", "ext", "protocol", "render", "win-keys"],
             segment(path, 1).clone(),
         )
     }
@@ -230,7 +229,7 @@ pub fn classify(paths: Vec<str>, baseline_missing: bool, reason: str) -> Flags {
     for path in normalized.view_of() {
         if starts_with_any(
             path,
-            ["crates/bench/", "crates/core/", "crates/dict/", "crates/memory/", "crates/protocol/", "crates/ranking/", "crates/rerank/", "dicts/", "dict/v1/"],
+            ["crates/bench/", "crates/core/", "crates/dict/", "crates/protocol/", "dicts/", "dict/v1/"],
         ) || in_list(core_tools(), path) || starts_with_any(path, blood_core_prefixes()) {
             core = true
         }

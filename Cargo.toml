@@ -1,16 +1,11 @@
 [workspace]
 resolver = "3"
 members = [
-    # 核心:平台无关的词典、输入内核(解码、学习、功能、会话)、重排模型与协议
+    # 核心:平台无关的词典、V1 输入内核与协议
     "crates/dict",
     "crates/core",
-    # 记忆层:统一权限、隐私与作用域;Phase 5 先只放 access,保持零运行时依赖。
-    "crates/memory",
-    # 跨语言候选证据与统一排序模型:只依赖标准库,core/rerank/bench 单向依赖它。
-    "crates/ranking",
     "crates/cli",
     "crates/ext",
-    "crates/rerank",
     "crates/protocol",
     # Windows 虚拟键映射:TSF 键汇与常驻服务的回落通道共用
     "crates/win-keys",
@@ -46,19 +41,14 @@ lueying-dict = { path = "crates/dict" }
 lueying-core = { path = "crates/core" }
 lueying-ext = { path = "crates/ext" }
 lueying-ext-host = { path = "platforms/windows/ext-host" }
-lueying-memory = { path = "crates/memory" }
 lueying-protocol = { path = "crates/protocol" }
-lueying-ranking = { path = "crates/ranking" }
 lueying-render = { path = "crates/render" }
-lueying-rerank = { path = "crates/rerank" }
 lueying-win-keys = { path = "crates/win-keys" }
 lueying-server = { path = "platforms/windows/server" }
 lueying-settings = { path = "platforms/windows/settings" }
-rayon = "1.12.0"
 # TSF 的 #[implement] 与 Windows 接口必须用同一代 windows-core。
 windows = "0.101.0"
 windows-core = "0.101.0"
-flate2 = "1.1.11"
 # 设置窗和扩展宿主使用系统证书库，并显式配置 ring 作为 TLS 后端。
 ureq = { version = "3.6.0", default-features = false, features = [
     "rustls-no-provider",

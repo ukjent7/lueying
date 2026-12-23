@@ -51,7 +51,7 @@ fn install(files: &Files, root: &Path, replace: bool) -> Result<(Manifest, PathB
         return Err(format!("包里缺少 {payload}"));
     }
     if manifest.kind == lueying_ext::manifest::Kind::Shuangpin {
-        use lueying_core::schemes::{SchemeId, Shuangpin};
+        use lueying_server::shuangpin::{SchemeId, Shuangpin};
         if !files.iter().any(|(name, bytes)| {
             name == &payload
                 && bytes.len() <= lueying_server::shuangpin::MAX_LAYOUT_BYTES

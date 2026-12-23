@@ -10,7 +10,7 @@ fn main() {
         let args = std::env::args().skip(2).collect::<Vec<_>>();
         std::process::exit(match test_host(&args) {
             Ok(()) => 0,
-            Err(Stop::Legacy) => 2,
+            Err(Stop::InvalidAssets) => 2,
             Err(Stop::Resnapshot) => 3,
         });
     }
@@ -178,18 +178,11 @@ fn main() {
     println!("lueying-server 仅支持 Windows");
 }
 
-// 液体玻璃的背板光学:纯函数,非门控宿主也能跑单测。
-
-// 候选窗选中胶囊的物理运动:纯模型,Windows 与单测共用。
-#[cfg(any(windows, test))]
 #[cfg(windows)]
 mod context;
 
 #[cfg(windows)]
 mod imp;
-
-#[cfg(windows)]
-mod modules;
 
 #[cfg(windows)]
 mod pipe;
@@ -198,14 +191,7 @@ mod pipe;
 mod residency;
 
 #[cfg(windows)]
-#[cfg(windows)]
-mod sync_rerank;
-
-#[cfg(windows)]
 mod uia;
 
 #[cfg(windows)]
 mod ui;
-
-#[cfg(windows)]
-mod user_store;

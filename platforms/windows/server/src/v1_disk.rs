@@ -408,7 +408,7 @@ mod tests {
         dispatcher: &mut lueying_core::v1::Dispatcher,
         raw: &str,
         text: &str,
-        policy: lueying_ranking::LearnPolicy,
+        policy: lueying_core::v1::LearnPolicy,
     ) -> lueying_core::v1::AppliedBatch {
         use lueying_core::v1::*;
         let mut s = session.stamp().clone();
@@ -454,9 +454,23 @@ mod tests {
             min_good: 9500,
             max_junk: 100,
         }];
-        let page = project(s, [act], &limits);
+        // A later-only calibrated word needs an ordinary space candidate.
+        let mut anchor = act.clone();
+        anchor.display = "字".into();
+        anchor.canonical = Some(anchor.display.clone());
+        anchor.effect = Effect::Write {
+            cut: RawPos::new(raw, raw.len()).unwrap(),
+            out: anchor.display.clone(),
+        };
+        anchor.learn = vec![LearnPolicy::None];
+        let page = project(s, [anchor, act], &limits);
+        let index = page
+            .first_window()
+            .iter()
+            .position(|item| item.display.as_ref() == text)
+            .unwrap();
         session.install(page).unwrap();
-        let ticket = session.ticket(0).unwrap();
+        let ticket = session.ticket(index).unwrap();
         dispatcher
             .enqueue(
                 session,
@@ -500,17 +514,15 @@ mod tests {
 
     fn run_g5_fault_matrix(rounds: usize, seed: u64, use_native_windows_dpapi: bool) {
         use crate::v1_profile::{BridgeError, ProfileBridge};
+        use lueying_core::v1::LearnPolicy;
         use lueying_core::v1::profile::{
             PrivacyState, ProfileError, ProfileScope, ProfileView, ScopeId,
         };
         use lueying_core::v1::{Dispatcher, Session};
-        use lueying_ranking::LearnPolicy;
         use std::collections::{BTreeMap, BTreeSet};
 
         let tmp = tempfile::tempdir().unwrap();
         let db_path = tmp.path().join("v1_db");
-        let empty_legacy_dir = tempfile::tempdir().unwrap();
-        let empty_load = MemoryStore::new_unprotected_for_test(empty_legacy_dir.path()).load();
 
         let make_store = || -> MemoryStore {
             #[cfg(windows)]
@@ -530,11 +542,7 @@ mod tests {
         ];
 
         let mut epoch = 1u64;
-        let mut bridge =
-            ProfileBridge::new_legacy_active(&g5_stamp("ni", ProfileScope::Global, epoch, 0));
-        bridge.migrate_from_trusted("", &empty_load, 1000).unwrap();
-        bridge.stop_legacy_writer().unwrap();
-        bridge.activate_v1_writer().unwrap();
+        let mut bridge = ProfileBridge::new(&g5_stamp("ni", ProfileScope::Global, epoch, 0));
 
         let (mut disk, init) = Disk::open(make_store()).unwrap();
         assert!(init.is_none());
@@ -1140,16 +1148,12 @@ mod tests {
     }
 
     #[test]
-    fn v1_rollback_drill_profile_to_legacy() {
-        use crate::v1_profile::{EXPLICIT_TSV_HEADER, EngineMode, ProfileBridge, WriterOwner};
-        use lueying_core::v1::profile::{
-            PrivacyState, ProfileError, ProfileScope, ProfileView, ScopeId,
+    fn v1_rollback_drill_profile() {
+        use crate::v1_profile::{EXPLICIT_TSV_HEADER, ProfileBridge};
+        use lueying_core::v1::{
+            Dispatcher, Epoch, LearnPolicy, Session,
+            profile::{ProfileError, ProfileScope, ScopeId},
         };
-        use lueying_core::v1::{Dispatcher, Epoch, Session};
-        use lueying_memory::consolidate::{Consolidator, MemoryFact, StableEvent};
-        use lueying_memory::event::{CommitId as MemCommitId, MemoryScope};
-        use lueying_ranking::LearnPolicy;
-
         let root = tempfile::tempdir().unwrap();
         let legacy_dir = root.path().join("legacy");
         let v1_dir = root.path().join("profile-v1");
@@ -1163,30 +1167,13 @@ mod tests {
         )
         .unwrap();
         let legacy_mem_dir = legacy_dir.join("memory");
-        #[cfg(windows)]
-        let mut legacy_store = MemoryStore::new(&legacy_mem_dir);
-        #[cfg(not(windows))]
-        let mut legacy_store =
-            MemoryStore::with_protector(&legacy_mem_dir, Box::new(test_support::envelope(19)));
-        let mut consolidator = Consolidator::new();
-        consolidator.enqueue_stable(StableEvent::new(
-            MemCommitId {
-                instance: 1,
-                counter: 1,
-            },
-            1,
-            MemoryScope::Global,
-            1000,
-            vec![MemoryFact::Word {
-                key: "jiu'ci".into(),
-                word: "旧词".into(),
-            }],
-        ));
-        consolidator.step(16);
-        legacy_store
-            .save_at(&consolidator.export_state(), 1)
-            .unwrap();
 
+        std::fs::create_dir(&legacy_mem_dir).unwrap();
+        std::fs::write(
+            legacy_mem_dir.join("snapshot.A"),
+            b"untrusted automatic records",
+        )
+        .unwrap();
         let hash_tree = |base: &Path| -> Vec<(String, [u8; 32])> {
             let mut out = Vec::new();
             let mut stack = vec![base.to_path_buf()];
@@ -1208,15 +1195,13 @@ mod tests {
 
         // 2. Migrate into V1 ProfileBridge and persist to isolated profile-v1 Disk.
         let epoch = 1u64;
-        let mut bridge =
-            ProfileBridge::new_legacy_active(&g5_stamp("ni", ProfileScope::Global, epoch, 0));
-        let mig = bridge
-            .migrate_from_paths(&legacy_tsv, &legacy_store, 2000)
-            .unwrap();
-        assert_eq!(mig.manual_migrated, 1);
-        bridge.stop_legacy_writer().unwrap();
-        bridge.activate_v1_writer().unwrap();
+        let mut bridge = ProfileBridge::new(&g5_stamp("ni", ProfileScope::Global, epoch, 0));
 
+        bridge
+            .import_manual(&std::fs::read_to_string(&legacy_tsv).unwrap())
+            .unwrap();
+        assert_eq!(bridge.writer().export_manual_only().len(), 1);
+        assert_eq!(bridge.writer().auto_fact_count(), 0);
         let open_v1 = || {
             #[cfg(windows)]
             let store = MemoryStore::new(&v1_dir);
@@ -1265,7 +1250,7 @@ mod tests {
         let del2 = bridge.delete_all_auto().unwrap();
         assert!(del2.deletion_watermark > del1.deletion_watermark);
         let watermark = del2.deletion_watermark;
-        assert!(watermark.0 >= 3);
+        assert!(watermark.0 >= 2);
         let post_del_backup = bridge.export_backup();
         assert!(
             disk.save(&post_del_backup, true, || Some(()))
@@ -1280,21 +1265,14 @@ mod tests {
             watermark.0
         );
 
-        // 4. Roll back candidate engine to Legacy mode (legacy does NOT honor V1 deletion watermark).
-        let rb = bridge.rollback_candidate_engine(false);
-        assert_eq!(rb.engine_mode, EngineMode::LegacyCandidateFallback);
-        assert_eq!(rb.writer_owner, WriterOwner::V1Active);
-        assert_eq!(rb.preserved_deletion_watermark, watermark);
-        assert!(!rb.personal_exposure_allowed);
-        let probes_before = bridge.storage_probes();
-        let snap = bridge.project(dom, g5_grant(epoch), PrivacyState::Normal);
-        assert!(snap.is_empty());
-        assert_eq!(bridge.storage_probes(), probes_before);
+        let (_, reopened) = open_v1().unwrap();
+        let reopened = reopened.unwrap();
+        assert_eq!(reopened.deletion_watermark, watermark);
+        assert!(reopened.auto_facts.is_empty());
         println!(
-            "DRILL_ASSERT legacy_rollback_preserves_watermark pass watermark={}",
-            rb.preserved_deletion_watermark.0
+            "DRILL_ASSERT profile_reopen_preserves_watermark pass watermark={}",
+            watermark.0
         );
-
         // 5. Verify legacy directory is 100% untouched (zero cross-write).
         let legacy_after = hash_tree(&legacy_dir);
         assert_eq!(legacy_before, legacy_after);

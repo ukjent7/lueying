@@ -1,6 +1,26 @@
 use super::*;
-pub use lueying_ranking::LearnPolicy;
 use std::{cmp::Reverse, sync::Arc};
+
+/// 候选上屏后写入哪个学习空间。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum LearnPolicy {
+    /// 中文词与整句:按读音键学习。
+    #[default]
+    Chinese,
+    /// 英文词:只按用户明确确认学习。
+    EnglishExplicit,
+    /// 中英文混合路径:只按用户明确确认学习。
+    MixedExplicit,
+    /// 不学习(表情、动作、形码、原样上屏等)。
+    None,
+}
+
+impl LearnPolicy {
+    /// 是否写用户词库。
+    pub fn learns(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Estimate {

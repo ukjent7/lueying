@@ -15,7 +15,14 @@ pub fn call(request: &Request) -> io::Result<Reply> {
         .enable_io()
         .enable_time()
         .build()?;
-    runtime.block_on(round_trip(&pipe_name(), request))
+    let reply = runtime.block_on(round_trip(&pipe_name(), request))?;
+    // Never overwrite a user's export or report an import if the server rejected it.
+    if matches!(request, Request::ExportUser | Request::ImportUser { .. })
+        && let Some(error) = reply.ext.as_ref().filter(|ext| !ext.ok)
+    {
+        return Err(io::Error::new(ErrorKind::Unsupported, error.error.clone()));
+    }
+    Ok(reply)
 }
 
 async fn round_trip(name: &str, request: &Request) -> io::Result<Reply> {

@@ -132,6 +132,9 @@ impl Releases {
     pub fn model(&self) -> &'static str {
         self.current().model()
     }
+    pub fn flush_profile(&self) {
+        self.personal.barrier();
+    }
     pub fn watermark(&self) -> u64 {
         self.personal
             .snapshot()
@@ -142,7 +145,7 @@ impl Releases {
         &self,
     ) -> (
         profile::ProfileStateKind,
-        crate::memory_store::DurabilityAckLevel,
+        crate::v1_profile::DurabilityAckLevel,
     ) {
         self.personal.status()
     }
@@ -208,9 +211,29 @@ impl Releases {
         }
         *previous = rejection;
     }
-    pub fn configured() -> Result<Option<Arc<Self>>, String> {
-        let Some(root) = std::env::var_os("LUEYING_V1_RELEASE") else {
-            return Ok(None);
+    fn initial(
+        root: &Path,
+        key: Option<Digest>,
+        rejection: &mut Option<String>,
+    ) -> Result<(u64, Arc<Generation<'static>>), String> {
+        if let Some(selected) = Self::select(root, key, false, 0, rejection) {
+            return Ok(selected);
+        }
+        // An explicit override can point directly at a generation directory.
+        let g = Self::try_load(root, key, false).map_err(|e| match rejection.as_ref() {
+            Some(reason) => format!("{reason}; release root: {e}"),
+            None => format!("release root: {e}"),
+        })?;
+        Ok((0, g))
+    }
+
+    pub fn configured() -> Result<Arc<Self>, String> {
+        let root = match std::env::var_os("LUEYING_V1_RELEASE") {
+            Some(root) => root,
+            None => std::env::current_exe()
+                .map_err(|e| e.to_string())?
+                .with_file_name("v1")
+                .into_os_string(),
         };
         if root.is_empty() {
             return Err("empty LUEYING_V1_RELEASE".into());
@@ -221,16 +244,8 @@ impl Releases {
             .transpose()
             .map_err(|e| format!("LUEYING_V1_PUBLIC_KEY: {e}"))?;
         let mut rejection = None;
-        let (n, g) = match Self::select(&root, key, false, 0, &mut rejection) {
-            Some(selected) => selected,
-            None => {
-                let g = Self::try_load(&root, key, false).map_err(|e| match &rejection {
-                    Some(reason) => format!("{reason}; release root: {e}"),
-                    None => format!("release root: {e}"),
-                })?;
-                (0, g)
-            }
-        };
+        let (n, g) = Self::initial(&root, key, &mut rejection)
+            .map_err(|e| format!("{}: {e}", root.display()))?;
         if let Some(reason) = &rejection {
             println!("V1 准入警告: {reason}，已验证代 {n}");
         }
@@ -248,7 +263,7 @@ impl Releases {
                 }
             })
             .map_err(|e| format!("v1-releases watcher: {e}"))?;
-        Ok(Some(manager))
+        Ok(manager)
     }
     #[cfg(any(debug_assertions, test))]
     pub fn test_fixture(dir: &Path) -> Option<Arc<Self>> {

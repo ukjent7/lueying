@@ -1,14 +1,11 @@
-# 真实词典与引擎链路的门禁:Linux 场景 E2E、候选基准与学习模拟并行跑。
-# Windows 全链路 E2E 与安装冒烟在 ci.yml 的 windows job 直跑,不再重复一套 Windows 构建。
-# 核心路径改动在 push 到 main 时由 ci.yml 通过 workflow_call 调用;也可手动 workflow_dispatch,勾 full 跑全量候选基准。
-# 同一提交成功跑过就跳过。
+# Linux 界面、扩展和 V1 个人库检查。准确率门禁单独由 bench-accuracy 负责。
 name: quality
 
 on:
   workflow_dispatch:
     inputs:
       full:
-        description: 跑全量候选基准(约 30 分钟)
+        description: 加跑 V1 全部内核和服务库测试
         type: boolean
         default: false
   workflow_call:
@@ -29,7 +26,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # 同一提交成功跑过就不重复跑全量基准;上次失败则同一提交会重跑。
+  # 同一提交成功跑过就不重复跑质量检查;上次失败则同一提交会重跑。
   preflight:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -54,7 +51,7 @@ jobs:
             echo "run=true" >> "$GITHUB_OUTPUT"
           fi
 
-  # 场景 E2E 与候选准确率基准;OCR 真模型单测也在这里(与 ci.yml 共用 Linux 缓存)。
+  # 场景 E2E;OCR 真模型单测也在这里(与 ci.yml 共用 Linux 缓存)。
   linux-e2e:
     needs: preflight
     if: needs.preflight.outputs.run == 'true'
@@ -74,32 +71,6 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           # 与 ci.yml 的 Linux job 共用一份缓存:同一把锁、同一批依赖。
           shared-key: linux
-      # 词典、重排模型和 OCR 分成三份可写集合;linux-learn 不再可能先写入
-      # 一份缺 OCR 的 data/ 缓存,让 linux-e2e 误命中。
-      - name: 缓存词典与搭配表
-        id: dict-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            data/main.pyd4
-            data/collocation.bin
-          key: dict-${{ hashFiles('tools/fetch_dict.sh') }}
-      - name: 下载词典与搭配表
-        if: steps.dict-cache.outputs.cache-hit != 'true'
-        run: bash tools/fetch_dict.sh data
-      - name: 缓存神经重排模型
-        id: rerank-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            data/rerank
-            data/rank-fusion-v1.bin
-            data/rank-calibration-v1.bin
-            data/rank-fast-v1.bin
-          key: rerank-${{ hashFiles('tools/fetch_rerank.sh') }}
-      - name: 下载神经重排模型
-        if: steps.rerank-cache.outputs.cache-hit != 'true'
-        run: bash tools/fetch_rerank.sh data/rerank
       - name: 缓存 PP-OCRv6 模型
         id: ocr-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -127,28 +98,18 @@ jobs:
           "$GITHUB_WORKSPACE/target/blood-tools/build-wasm" fixture-a fixture-b
           echo "LUEYING_FIXTURE_WASM=$PWD/target/fixture-a.wasm" >> "$GITHUB_ENV"
           echo "LUEYING_FIXTURE_B_WASM=$PWD/target/fixture-b.wasm" >> "$GITHUB_ENV"
-      - name: 主词典 E2E + 候选准确率基准
-        run: cargo run -p lueying-bench --release --locked -- --dict data/main.pyd4 --gram data/collocation.bin --rerank-dir data/rerank ${{ inputs.full && '--bench' || '--bench-fast' }}
+      - name: 界面、设置和扩展 E2E
+        run: cargo run -p lueying-bench --release --locked -- --out target/e2e-report.md
       - name: 报告摘要
-        if: always()
-        shell: bash
-        run: |
-          for f in target/e2e-report.md target/bench-report.md; do
-            if [ -f "$f" ]; then cat "$f" >> "$GITHUB_STEP_SUMMARY"; fi
-          done
-      - name: 上传 E2E/基准报告
+        if: always() && hashFiles('target/e2e-report.md') != ''
+        run: cat target/e2e-report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: 上传 E2E 报告
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: quality-linux-report
-          path: |
-            target/e2e-report.md
-            target/bench-report.md
-            target/e2e-failures.txt
+          path: target/e2e-report.md
 
-  # 学习模拟与场景 E2E 并行:只吃引擎与词典,不需要 wasm 客人;
-  # 单独一个 runner 拉平整条流水线。快速版每次都跑;完整版(含对验收集
-  # 的副作用)只在手动勾选 full 时跑。用户语料只出汇总数字。
   linux-learn:
     needs: preflight
     if: needs.preflight.outputs.run == 'true'
@@ -164,40 +125,11 @@ jobs:
           cache-targets: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: linux
-      - name: 缓存词典与搭配表
-        id: dict-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            data/main.pyd4
-            data/collocation.bin
-          key: dict-${{ hashFiles('tools/fetch_dict.sh') }}
-      - name: 下载词典与搭配表
-        if: steps.dict-cache.outputs.cache-hit != 'true'
-        run: bash tools/fetch_dict.sh data
-      - name: 缓存神经重排模型
-        id: rerank-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            data/rerank
-            data/rank-fusion-v1.bin
-            data/rank-calibration-v1.bin
-            data/rank-fast-v1.bin
-          key: rerank-${{ hashFiles('tools/fetch_rerank.sh') }}
-      - name: 下载神经重排模型
-        if: steps.rerank-cache.outputs.cache-hit != 'true'
-        run: bash tools/fetch_rerank.sh data/rerank
-      - name: 学习模拟
-        run: cargo run -p lueying-bench --release --locked -- learn-sim --dict data/main.pyd4 --gram data/collocation.bin --rerank-dir data/rerank ${{ inputs.full && '--full' || '' }}
-      - name: 报告摘要
-        if: always()
-        shell: bash
+      - name: V1 学习、删除水位和持久化故障测试
         run: |
-          if [ -f target/learn-sim.md ]; then cat target/learn-sim.md >> "$GITHUB_STEP_SUMMARY"; fi
-      - name: 上传学习模拟报告
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: quality-learn-report
-          path: target/learn-sim.md
+          cargo test --locked --release -p lueying-core --lib v1::profile
+          cargo test --locked --release -p lueying-server --lib v1_profile
+          cargo test --locked --release -p lueying-server --lib memory_store::v1_disk
+      - name: V1 内核和服务库全量测试
+        if: inputs.full
+        run: cargo test --locked --release -p lueying-core -p lueying-server --lib

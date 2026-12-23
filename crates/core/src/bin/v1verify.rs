@@ -1,4 +1,4 @@
-//! Offline Core loader. Use MODE [KEY] DIRECTORY. The four frames are
+//! Offline Core loader. Use `MODE [KEY] DIRECTORY`. The four frames are
 //! manifest, signature (empty without KEY), base and language.
 use lueying_core::v1::generation::{Manifest, public_key};
 use std::io::{self, Read};

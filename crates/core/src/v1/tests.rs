@@ -133,8 +133,14 @@ fn composed_long_candidate_still_requires_calibration() {
 fn composed_action(raw: &str, score: i64) -> Action {
     let mut a = action(raw, raw.len(), "甲乙丙", score);
     a.evidence = vec![
-        Evidence { raw: RawRange::new(raw, 0, 1).unwrap(), ..a.evidence[0].clone() },
-        Evidence { raw: RawRange::new(raw, 1, raw.len()).unwrap(), ..a.evidence[0].clone() },
+        Evidence {
+            raw: RawRange::new(raw, 0, 1).unwrap(),
+            ..a.evidence[0].clone()
+        },
+        Evidence {
+            raw: RawRange::new(raw, 1, raw.len()).unwrap(),
+            ..a.evidence[0].clone()
+        },
     ];
     a.learn = vec![LearnPolicy::Chinese; 2];
     a.evidence[0].source = SourceId(2);
@@ -150,7 +156,11 @@ fn later_dictionary_word_cannot_inherit_space_from_a_duplicate() {
     word.flags.lexical_dictionary = true;
     word.evidence[0].source = SourceId(2);
     word.quality.reason = Reason::DictionaryLater;
-    assert!(action::project(stamp(raw), [word.clone()], &[]).items().is_empty());
+    assert!(
+        action::project(stamp(raw), [word.clone()], &[])
+            .items()
+            .is_empty()
+    );
 
     let short = action(raw, 2, "甲乙", 30);
     let duplicate = composed_action(raw, 40);
@@ -189,9 +199,10 @@ fn reserve_word_keeps_short_order_even_with_a_higher_scoring_duplicate() {
     for count in 0..=4 {
         let shorts = ["甲乙", "丙丁", "戊己", "甲"];
         let input = [composed_action(raw, 50), word.clone()].into_iter().chain(
-            shorts[..count].iter().enumerate().map(|(i, text)| {
-                action(raw, text.chars().count(), text, 10 - i as i64)
-            }),
+            shorts[..count]
+                .iter()
+                .enumerate()
+                .map(|(i, text)| action(raw, text.chars().count(), text, 10 - i as i64)),
         );
         let page = action::project(stamp(raw), input, &[]);
         let mut expected = shorts[..count].to_vec();
@@ -213,16 +224,25 @@ fn dictionary_competes_before_short_slots_are_allocated() {
     let shorts = ["甲乙", "丙丁", "戊己", "庚辛", "甲"];
     for (reason, costs, position) in [
         (Reason::DictionaryReserve, [0, 100, 200, 300, 400], Some(1)),
-        (Reason::DictionaryReserve, [0, 400, 800, 1500, 3000], Some(3)),
-        (Reason::DictionaryReserve, [0, 400, 1200, 1500, 3000], Some(2)),
+        (
+            Reason::DictionaryReserve,
+            [0, 400, 800, 1500, 3000],
+            Some(3),
+        ),
+        (
+            Reason::DictionaryReserve,
+            [0, 400, 1200, 1500, 3000],
+            Some(2),
+        ),
         (Reason::DictionaryLater, [0, 400, 800, 1500, 3000], Some(1)),
         (Reason::DictionaryReserve, [0, 100, 200, 300, 1000], None),
     ] {
         word.quality.reason = reason;
         let input = std::iter::once(word.clone()).chain(
-            shorts.iter().zip(costs).map(|(text, cost)| {
-                action(raw, text.chars().count(), text, -cost)
-            }),
+            shorts
+                .iter()
+                .zip(costs)
+                .map(|(text, cost)| action(raw, text.chars().count(), text, -cost)),
         );
         let input = input.chain([action(raw, 2, "壬癸", -costs[4] - 100)]);
         let page = action::project(stamp(raw), input, &[]);
@@ -261,17 +281,18 @@ fn several_deferred_dictionary_words_cannot_fill_the_first_window() {
         page.first_window()[0].quality.reason,
         Reason::DictionaryLater | Reason::DictionaryReserve
     ));
-    assert!(page
-        .first_window()
-        .iter()
-        .filter(|a| {
-            matches!(
-                a.quality.reason,
-                Reason::DictionaryLater | Reason::DictionaryReserve
-            )
-        })
-        .count()
-        <= 1);
+    assert!(
+        page.first_window()
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a.quality.reason,
+                    Reason::DictionaryLater | Reason::DictionaryReserve
+                )
+            })
+            .count()
+            <= 1
+    );
     assert_eq!(
         page.first_window()
             .iter()
@@ -783,7 +804,11 @@ fn later_phrase_needs_a_fallback_and_preserves_the_ordinary_window() {
     let mut phrase = composed_action(raw, 5000);
     phrase.evidence[0].source = SourceId(1);
     phrase.quality.reason = Reason::Heuristic;
-    assert!(action::project(stamp(raw), [phrase.clone()], &[]).items().is_empty());
+    assert!(
+        action::project(stamp(raw), [phrase.clone()], &[])
+            .items()
+            .is_empty()
+    );
 
     let mut word = action(raw, 3, "甲乙丁", 1);
     word.flags.lexical_dictionary = true;
@@ -795,7 +820,11 @@ fn later_phrase_needs_a_fallback_and_preserves_the_ordinary_window() {
         action(raw, 1, "丙", 70),
         word.clone(),
     ];
-    let page = action::project(stamp(raw), ordinary.into_iter().chain([phrase.clone()]), &[]);
+    let page = action::project(
+        stamp(raw),
+        ordinary.into_iter().chain([phrase.clone()]),
+        &[],
+    );
     let texts: Vec<_> = page.first_window().iter().map(|a| &*a.display).collect();
     assert_eq!(texts, ["甲乙", "甲乙丙", "甲", "乙", "甲乙丁"]);
     assert_eq!(page.first_window()[1].quality.route, Route::PassLater);
@@ -811,7 +840,11 @@ fn later_phrase_needs_a_fallback_and_preserves_the_ordinary_window() {
 fn a_full_window_of_reserved_slots_leaves_no_room_for_a_phrase() {
     let mut phrase = composed_action("abc", 5000);
     phrase.quality.reason = Reason::HeuristicFirst;
-    let mut input = vec![phrase, action("abc", 1, "甲", 90), action("abc", 2, "甲乙", 80)];
+    let mut input = vec![
+        phrase,
+        action("abc", 1, "甲", 90),
+        action("abc", 2, "甲乙", 80),
+    ];
     for text in ["乙丙丁", "戊己庚", "庚辛壬"] {
         let mut word = action("abc", 3, text, 50);
         word.flags.lexical_dictionary = true;
@@ -821,14 +854,24 @@ fn a_full_window_of_reserved_slots_leaves_no_room_for_a_phrase() {
     let page = action::project(stamp("abc"), input, &[]);
     assert_eq!(page.first_window().len(), 5);
     assert_eq!(page.items().len(), 5);
-    assert_eq!(page.items().iter().filter(|a| a.trusted_lexical_long()).count(), 3);
+    assert_eq!(
+        page.items()
+            .iter()
+            .filter(|a| a.trusted_lexical_long())
+            .count(),
+        3
+    );
 }
 
 #[test]
 fn phrase_requires_complete_exact_unambiguous_chinese_evidence() {
     let mut a = composed_action("abc", 5000);
     a.quality.reason = Reason::HeuristicFirst;
-    assert!(action::project(stamp("abcd"), [a.clone()], &[]).items().is_empty());
+    assert!(
+        action::project(stamp("abcd"), [a.clone()], &[])
+            .items()
+            .is_empty()
+    );
     for change in 0..5 {
         let mut rejected = a.clone();
         match change {
@@ -838,156 +881,16 @@ fn phrase_requires_complete_exact_unambiguous_chinese_evidence() {
             3 => rejected.evidence[0].may_auto_commit = false,
             _ => rejected.evidence[0].tier = Tier::AuditedAlias,
         }
-        assert!(action::project(stamp("abc"), [rejected], &[]).items().is_empty());
+        assert!(
+            action::project(stamp("abc"), [rejected], &[])
+                .items()
+                .is_empty()
+        );
     }
 }
 
-fn legacy(raw: &str) -> crate::Engine {
-    let (d, bad) = lueying_dict::Dictionary::from_text(
-        "你\t9000\tni\n好\t8000\thao\n你好\t10000\tni'hao\n西\t9000\txi\n安\t7000\tan\n门\t5000\tmen\n西安\t8000\txi'an\n我\t9000\two\n在\t9000\tzai\n用\t9000\tyong\n",
-    );
-    assert_eq!(bad, 0);
-    let mut e = crate::Engine::new(Arc::new(d), Default::default());
-    if raw.contains("chatgpt") {
-        e = e.with_modules(Arc::new(crate::features::builtins(
-            crate::Script::Simplified,
-        )));
-        e.set_page_size(30);
-    }
-    e.set_learning(false);
-    for c in raw.chars() {
-        e.process(if c == '\'' {
-            crate::Key::Punct(c)
-        } else {
-            crate::Key::Letter(c)
-        });
-    }
-    e
-}
-fn diff() -> usize {
-    let mut count = 0;
-    for keys in [
-        "",
-        "nihao",
-        "xi'an",
-        "xi'anmen",
-        "wozaiyongchatgpt",
-        &"z".repeat(79),
-        &"z".repeat(80),
-        &"z".repeat(81),
-    ] {
-        let e = legacy(keys);
-        let raw = e.composition().map_or("", |c| &*c.raw);
-        if keys.len() <= 80 {
-            assert_eq!(raw, keys)
-        } else {
-            assert_eq!(raw, "z")
-        }
-        let before = (
-            e.export_user(),
-            e.revision(),
-            e.candidates(),
-            e.context().to_owned(),
-        );
-        let p = shadow::capture(&e, stamp(raw)).unwrap_or_else(|err| panic!("{keys}: {err:?}"));
-        assert_eq!(
-            before,
-            (
-                e.export_user(),
-                e.revision(),
-                e.candidates(),
-                e.context().to_owned()
-            )
-        );
-        assert_eq!(p.items.len(), e.candidates_detailed().len());
-        if keys == "xi'anmen" {
-            assert!(
-                p.items
-                    .iter()
-                    .any(|a| &*a.display == "西" && a.rest(raw) == Some("anmen"))
-            )
-        }
-        if keys.contains("chatgpt") {
-            assert!(
-                p.items.iter().any(|a| &*a.display == "我在用ChatGPT"),
-                "{:?}",
-                e.candidates()
-            )
-        }
-        if keys == "nihao" {
-            assert!(p.items.iter().any(|a| &*a.display == "你好"))
-        }
-        for (i, a) in p.items.iter().enumerate() {
-            let c = &e.candidates_detailed()[i];
-            assert_eq!(&*a.display, c.text);
-            assert_eq!(a.canonical.as_deref(), Some(c.learning_text()));
-            assert_eq!(a.quality.estimate, None);
-            assert_eq!(a.learn, [LearnPolicy::None]);
-            let mut session = Session::new(p.stamp.clone()).unwrap();
-            session.install(p.clone()).unwrap();
-            let mut dispatcher = Dispatcher::default();
-            if i >= p.first_len {
-                let ticket = session.ticket(0).unwrap();
-                queue(&mut dispatcher, &mut session, Intent::Scroll(ticket, i)).unwrap();
-            }
-            let ticket = session.ticket(i).unwrap();
-            let Effects::Write(b) =
-                queue(&mut dispatcher, &mut session, Intent::Select(ticket)).unwrap()
-            else {
-                panic!()
-            };
-            assert_eq!(b.outputs(), std::slice::from_ref(&a.display));
-            let mut reference = legacy(keys);
-            assert_eq!(
-                reference.pick(i),
-                [crate::Event::Commit(a.display.to_string())]
-            );
-            let rest = reference.composition().map_or("", |c| &*c.raw);
-            assert_eq!(p.rest(i), Some(rest));
-            assert_eq!(&*session.stamp.raw, rest);
-            let grant = session.stamp.grant;
-            let checked = verify(
-                &mut session,
-                HostResult::Applied(b.expected().clone()),
-                grant,
-            )
-            .unwrap();
-            assert!(
-                confirm(&mut ProfileWriter::new(&session.stamp), checked)
-                    .unwrap()
-                    .is_empty()
-            );
-            assert_eq!(a.cut().unwrap().byte(), raw.len() - rest.len());
-            count += 1
-        }
-    }
-    count
-}
 #[test]
-fn shadow_legacy() {
-    let n = diff();
-    println!("METRIC actions {n}");
-    assert!(n > 0)
-}
-#[test]
-fn action_diff() {
-    shadow_legacy();
-    let mut e = legacy("nihao");
-    e.set_learning(true);
-    let p = shadow::capture(&e, stamp("nihao")).unwrap();
-    assert_eq!(p.items[0].learn, [LearnPolicy::Chinese]);
-    let mut c = e.cands[0].clone();
-    for spans in [
-        vec![],
-        vec![(0, 0)],
-        vec![(1, 3)],
-        vec![(0, 99)],
-        vec![(0, 1)],
-    ] {
-        c.consume = 1;
-        c.spans = spans;
-        assert!(shadow::adapt(&stamp("你"), &c, 0, true).is_none())
-    }
+fn invalid_raw_boundaries_are_rejected() {
     assert!(RawPos::new("你", 2).is_none());
     assert!(RawRange::new("你", 3, 0).is_none());
 }

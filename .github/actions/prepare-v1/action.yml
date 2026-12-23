@@ -1,0 +1,28 @@
+name: Prepare V1 release
+description: Verify the pinned archive and validate its V1 generation with the release loader
+inputs:
+  url:
+    description: HTTPS archive containing a decimal generation directory at the ZIP root
+    required: true
+  sha256:
+    description: Expected SHA-256 of the archive
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: pwsh
+      env:
+        V1_URL: ${{ inputs.url }}
+        V1_SHA256: ${{ inputs.sha256 }}
+      run: |
+        $PSNativeCommandUseErrorActionPreference = $true
+        if ($env:V1_URL -notmatch '^https://' -or $env:V1_SHA256 -notmatch '^[0-9a-f]{64}$') {
+          throw "请配置 LUEYING_V1_RELEASE_URL 和 LUEYING_V1_RELEASE_SHA256"
+        }
+        $archive = Join-Path $env:RUNNER_TEMP 'v1-release.zip'
+        Invoke-WebRequest -Uri $env:V1_URL -OutFile $archive -MaximumRetryCount 3
+        if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $env:V1_SHA256) {
+          throw "V1 发布包 SHA-256 不匹配"
+        }
+        Expand-Archive -LiteralPath $archive -DestinationPath data/v1
+        & target/release/xtask.exe verify-assets --dir data

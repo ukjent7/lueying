@@ -735,14 +735,23 @@ fn check_installed_typing(
     target: &Path,
     trace: &Path,
 ) -> Result<(), String> {
-    for name in [
-        "main.pyd4",
-        "collocation.bin",
-        "rerank-unified.safetensors",
-        "rerank-head.safetensors",
-    ] {
-        if !target.join(name).is_file() {
-            return Err(format!("发布安装包缺少 {name}"));
+    let root = target.join("v1");
+    let generation = std::fs::read_dir(&root)
+        .map_err(|e| format!("无法读取 V1 发布目录: {e}"))?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let n = name.to_str()?.parse::<u64>().ok()?;
+            (n > 0
+                && name == std::ffi::OsStr::new(&n.to_string())
+                && entry.file_type().ok()?.is_dir())
+            .then_some(n)
+        })
+        .max()
+        .ok_or("安装包缺少 V1 发布代")?;
+    for name in ["manifest.json", "base.lyb", "language.lym"] {
+        if !root.join(generation.to_string()).join(name).is_file() {
+            return Err(format!("V1 发布代 {generation} 缺少 {name}"));
         }
     }
     // 正常使用时 TSF 在第一次按键时懒拉起服务；这里先走安装器的同一路径，
