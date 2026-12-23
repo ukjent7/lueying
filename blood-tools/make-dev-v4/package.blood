@@ -1,0 +1,5 @@
+Package {
+    name: "make_dev_v4"
+    version: "0.1.0"
+    entry: "make_dev_v4.main"
+}

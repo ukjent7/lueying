@@ -1,0 +1,564 @@
+/// make-dev-v4 (Blood port of tools/make_dev_v4.py): derive the v4 tuning dev
+/// set from the V2 dev set and the V3 chunk corpus.
+///
+/// Selection is by fixed CRC32 hash ranking only (no randomness): word-level
+/// rows at most 300 per (category, domain) cell after dedup on
+/// (expected, pinyin), clause regression rows for the 150 hash-first target
+/// sentences per domain in full/mixed styles only, and every chunk-* row from
+/// V3. Output, header, counts and exit codes mirror the Python original. The
+/// Python version derives the root from its own file location; this port
+/// walks up from the cwd looking for `dicts/eval-v2-dev.tsv` and accepts
+/// `--root`. Malformed input lines report `FAIL:` instead of a traceback.
+namespace make_dev_v4
+
+priv const WORD_PER_CELL: u64 = 300
+priv const CLAUSE_SENTENCES_PER_DOMAIN: u64 = 150
+
+/// One corpus row (five tab-separated columns).
+pub struct Row {
+    pub category: str
+    pub source: str
+    pub pinyin: str
+    pub expected: str
+    pub context: str
+}
+
+/// CRC32 (IEEE, as in zlib.crc32) of `data`.
+pub fn crc32_of(data: [u8]) -> u32 {
+    let table: Vec<u32> = Vec.with_capacity(256)
+    for n in 0u64..256u64 {
+        let c: u32 = n.to_u32()
+        let _step: u64 = loop (k: u64 = 0) {
+            if k >= 8u64 {
+                break k
+            }
+            if (c & 1u32) != 0u32 {
+                c = 0xedb88320u32 ^ (c >> 1)
+            } else {
+                c = c >> 1
+            }
+            continue(k + 1)
+        }
+        let _done: u64 = _step
+        table.push(c)
+    }
+    let crc: u32 = loop (i: u64 = 0, acc: u32 = 4294967295u32) {
+        if i >= data.len() {
+            break acc ^ 4294967295u32
+        }
+        let b: u32 = data[i].to_u32()
+        continue(i + 1, table[((acc ^ b) & 255u32).to_u64()] ^ (acc >> 8))
+    }
+    crc
+}
+
+/// Hash rank of parts joined with `|`, as the Python `rank`.
+pub fn rank_of(parts: Vec<str>) -> u32 {
+    let joined: str = std.text.join(parts, "|")
+    crc32_of(std.bytes.of_str(joined).view_of())
+}
+
+priv fn join_root(root: str, rel: str) -> str {
+    if root.len() == 0u64 {
+        return rel.clone()
+    }
+    if root == "/" {
+        return "/${rel}"
+    }
+    let trimmed: str = root.clone()
+    while trimmed.len() > 1u64 && trimmed.byte(trimmed.len() - 1) == 47u8 {
+        trimmed = trimmed[0..trimmed.len() - 1].clone()
+    }
+    "${trimmed}/${rel}"
+}
+
+/// Finds the repository root by walking up from the cwd with relative
+/// prefixes until `marker` exists; falls back to `.`.
+priv fn find_root(marker: str) -> str needs { std.sys.Fs } {
+    loop (d: u64 = 0, pre: str = ".") {
+        if d >= 12u64 {
+            break "."
+        }
+        let probe: str = if d == 0u64 { marker } else { "${pre}/${marker}" }
+        let here: bool = try { std.sys.Fs.exists(probe)? } catch { std.sys.IoError { .. } => false }
+        if here {
+            break pre.clone()
+        }
+        let next_pre: str = if d == 0u64 { ".." } else { "${pre}/.." }
+        continue(d + 1, next_pre)
+    }
+}
+
+priv fn print_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    let ok: bool = try { std.sys.Stdio.write_out(text)?; true } catch { std.sys.IoError { .. } => false }
+    ok
+}
+
+/// Reads one TSV corpus; Err carries the failure detail (without `FAIL: `).
+priv fn read_rows(path: str) -> Result<Vec<Row>, str> needs { std.sys.Fs } {
+    let text: str = match try { std.sys.Fs.read_text(path.clone())? } catch {
+        std.sys.IoError { .. } => return .Err("cannot read ${path}"),
+        std.Malformed { .. } => return .Err("cannot read ${path} (invalid UTF-8)"),
+    } {
+        v => v,
+    }
+    let rows: Vec<Row> = []
+    for raw_line in text.split("\n") {
+        let line: str = if raw_line.ends_with("\r") {
+            raw_line[0..raw_line.len() - 1].clone()
+        } else {
+            raw_line.clone()
+        }
+        if line.len() == 0u64 || line.starts_with("#") {
+            continue
+        }
+        let fields: Vec<str> = line.split("\t")
+        if fields.len() < 4u64 {
+            return .Err("cannot parse line in ${path}: ${line}")
+        }
+        let context: str = if fields.len() > 4u64 { fields[4].clone() } else { "" }
+        rows.push(Row {
+            category: fields[0].clone(),
+            source: fields[1].clone(),
+            pinyin: fields[2].clone(),
+            expected: fields[3].clone(),
+            context: context,
+        })
+    }
+    .Ok(rows)
+}
+
+/// Splits at the last `-` into (before, after); (whole, "") when absent.
+priv fn rpartition_dash(text: str) -> (str, str) {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let at: i64 = loop (i: u64 = 0, found: i64 = -1i64) {
+        if i >= bytes.len() {
+            break found
+        }
+        if bytes[i] == 45u8 {
+            continue(i + 1, i.to_i64())
+        }
+        continue(i + 1, found)
+    }
+    if at < 0i64 {
+        return (text.clone(), "")
+    }
+    let cut: u64 = at.to_u64()
+    (text[0..cut].clone(), text[cut + 1..].clone())
+}
+
+priv fn in_list(list: Vec<str>, value: str) -> bool {
+    for item in list {
+        if item == value {
+            return true
+        }
+    }
+    false
+}
+
+priv fn emit_line(row: Row) -> str {
+    "${row.category}\t${row.source}\t${row.pinyin}\t${row.expected}\t${row.context}"
+}
+
+/// Row with its hash rank and original position (stable tie-break).
+pub struct RankedRow {
+    pub rank: u32
+    pub pos: u64
+    pub row: Row
+}
+
+/// Builds the sorted output lines from the V2 and V3 rows (pure).
+pub fn build_lines(v2: Vec<Row>, v3: Vec<Row>) -> Vec<str> {
+    let kept: Vec<str> = []
+
+    // Word level: per (category, domain) cell, hash order, dedup, cap 300.
+    let word_rows: Vec<Row> = []
+    let word_keys: Vec<str> = []
+    for row in v2.clone() {
+        let parts: (str, str) = rpartition_dash(row.category.clone())
+        let level_style: str = parts.0.clone()
+        let domain: str = parts.1.clone()
+        let is_word: bool = level_style == "word-full" || level_style == "word-initials" || level_style == "word-mixed"
+        let is_domain: bool = domain == "writing" || domain == "dialog"
+        if is_word && is_domain {
+            word_rows.push(row.clone())
+            word_keys.push("${level_style}\t${domain}")
+        }
+    }
+    let cell_keys: Vec<str> = []
+    for key in word_keys.clone() {
+        if !in_list(cell_keys.clone(), key.clone()) {
+            cell_keys.push(key.clone())
+        }
+    }
+    cell_keys.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a.clone(), b.clone()) })
+    for cell_key in cell_keys.clone() {
+        let ranked: Vec<RankedRow> = []
+        let ridx: u64 = loop (i: u64 = 0) {
+            if i >= word_rows.len() {
+                break i
+            }
+            if word_keys[i] == cell_key {
+                let r: Row = word_rows[i].clone()
+                ranked.push(RankedRow {
+                    rank: rank_of([r.category.clone(), r.expected.clone(), r.pinyin.clone()]),
+                    pos: ranked.len(),
+                    row: r.clone(),
+                })
+            }
+            continue(i + 1)
+        }
+        let _ranked_done: u64 = ridx
+        ranked.sort_by(|a: RankedRow, b: RankedRow| -> std.Ordering {
+            let by_rank: std.Ordering = a.rank.cmp(b.rank)
+            if by_rank is std.Ordering.Equal {
+                a.pos.cmp(b.pos)
+            } else {
+                by_rank
+            }
+        })
+        let seen: Vec<str> = []
+        let taken: u64 = loop (i: u64 = 0) {
+            if i >= ranked.len() {
+                break i
+            }
+            if seen.len() >= WORD_PER_CELL {
+                break i
+            }
+            let r: Row = ranked[i].row.clone()
+            let key: str = "${r.expected}\t${r.pinyin}"
+            if !in_list(seen.clone(), key.clone()) {
+                seen.push(key.clone())
+                kept.push(emit_line(r.clone()))
+            }
+            continue(i + 1)
+        }
+        let _taken_done: u64 = taken
+    }
+
+    // Clause regression: hash-first 150 target sentences per domain.
+    let sent_domains: Vec<str> = []
+    let sent_texts: Vec<str> = []
+    for row in v2.clone() {
+        if !row.category.starts_with("clause-") {
+            continue
+        }
+        let parts: Vec<str> = row.category.split("-")
+        if parts.len() < 3u64 {
+            continue
+        }
+        let style: str = parts[1].clone()
+        let domain: str = parts[2].clone()
+        if (style == "full" || style == "mixed") && (domain == "writing" || domain == "dialog") {
+            let exists: bool = loop (i: u64 = 0, found: bool = false) {
+                if i >= sent_texts.len() {
+                    break found
+                }
+                if sent_domains[i] == domain && sent_texts[i] == row.expected {
+                    continue(i + 1, true)
+                }
+                continue(i + 1, found)
+            }
+            if !exists {
+                sent_domains.push(domain.clone())
+                sent_texts.push(row.expected.clone())
+            }
+        }
+    }
+    let domain_list: Vec<str> = []
+    for d in sent_domains.clone() {
+        if !in_list(domain_list.clone(), d.clone()) {
+            domain_list.push(d.clone())
+        }
+    }
+    let chosen_domains: Vec<str> = []
+    let chosen_texts: Vec<Vec<str>> = []
+    for domain in domain_list.clone() {
+        let ranked_texts: Vec<str> = []
+        for i in 0u64..sent_texts.len() {
+            if sent_domains[i] == domain {
+                ranked_texts.push(sent_texts[i].clone())
+            }
+        }
+        ranked_texts.sort_by(|a: str, b: str| -> std.Ordering {
+            let ra: u32 = rank_of(["clause", domain.clone(), a.clone()])
+            let rb: u32 = rank_of(["clause", domain.clone(), b.clone()])
+            let by_rank: std.Ordering = ra.cmp(rb)
+            if by_rank is std.Ordering.Equal {
+                std.text.cmp(a.clone(), b.clone())
+            } else {
+                by_rank
+            }
+        })
+        let picked: Vec<str> = []
+        for i in 0u64..ranked_texts.len() {
+            if i >= CLAUSE_SENTENCES_PER_DOMAIN {
+                break
+            }
+            picked.push(ranked_texts[i].clone())
+        }
+        chosen_domains.push(domain.clone())
+        chosen_texts.push(picked.clone())
+    }
+    for row in v2.clone() {
+        if !row.category.starts_with("clause-") {
+            continue
+        }
+        let parts: Vec<str> = row.category.split("-")
+        if parts.len() < 3u64 {
+            continue
+        }
+        let style: str = parts[1].clone()
+        let domain: str = parts[2].clone()
+        if (style == "full" || style == "mixed") && in_list(chosen_for(chosen_domains.clone(), chosen_texts.clone(), domain), row.expected.clone()) {
+            kept.push(emit_line(row.clone()))
+        }
+    }
+
+    // Chunks from V3 are kept wholesale.
+    for row in v3.clone() {
+        if row.category.starts_with("chunk-full-") || row.category.starts_with("chunk-fuzzy-") || row.category.starts_with("chunk-typo-") {
+            kept.push(emit_line(row.clone()))
+        }
+    }
+
+    kept.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a.clone(), b.clone()) })
+    kept
+}
+
+/// Chosen sentences for `domain`, or empty when the domain never appears.
+priv fn chosen_for(domains: Vec<str>, texts: Vec<Vec<str>>, domain: str) -> Vec<str> {
+    for di in 0u64..domains.len() {
+        if domains[di] == domain {
+            return texts[di].clone()
+        }
+    }
+    []
+}
+priv const HEADER: str = "# 调参开发集 v4:由 V2 开发集(词级、整句回归)与 V3 分段语料派生(make_dev_v4.py,固定哈希选取)。\n# 列: category<TAB>source<TAB>pinyin<TAB>expected<TAB>context\n# 去掉整句声母与整句手误/模糊音(与整句回归重复)。测试集仍为 eval-v2-test / eval-v3-test,不用于调参。\n"
+
+/// Number of Unicode code points in `s` (non-continuation UTF-8 bytes).
+priv fn rune_count(s: str) -> u64 {
+    let bytes: Vec<u8> = std.bytes.of_str(s)
+    let n: u64 = loop (i: u64 = 0, count: u64 = 0) {
+        if i >= bytes.len() {
+            break count
+        }
+        if (bytes[i] & 192u8) != 128u8 {
+            continue(i + 1, count + 1)
+        }
+        continue(i + 1, count)
+    }
+    n
+}
+
+priv fn pad_right_runes(s: str, width: u64) -> str {
+    let out: str = s.clone()
+    let n: u64 = rune_count(s.clone())
+    let idx: u64 = loop (i: u64 = n) {
+        if i >= width {
+            break i
+        }
+        out.push(" ")
+        continue(i + 1)
+    }
+    let _done: u64 = idx
+    out
+}
+
+priv fn pad_left_str(s: str, width: u64) -> str {
+    let out: str = ""
+    let n: u64 = s.len()
+    let idx: u64 = loop (i: u64 = n) {
+        if i >= width {
+            break i
+        }
+        out.push(" ")
+        continue(i + 1)
+    }
+    let _done: u64 = idx
+    out.push(s.clone())
+    out
+}
+
+priv fn help_text() -> str {
+    "usage: make-dev-v4 [-h] [--root ROOT]\n\n由 V2 开发集与 V3 分段语料派生调参用的开发集 v4。\n\n原则:调参只看与真实打法相关、且有区分力的样本;整句只留少量做回归。\n\n    word-full / word-initials / word-mixed  词级,每类每领域最多 300 条(词级便宜,但要防重复)\n    chunk-full / chunk-fuzzy / chunk-typo   分段 1–3 字,带真实上文,来自 eval-v3-dev.tsv(每类 200 条)\n    clause-full / clause-mixed              整句回归,每领域 150 个目标句,只留全拼与混打两种输入\n    去掉 clause-initials(整句声母不是核心)与 fuzzy-clause/typo-clause(与整句回归重复)\n\n选取全部由哈希稳定决定,不用随机数;只读 eval-v2-dev 与 eval-v3-dev,不触碰测试集。\n\noptions:\n  -h, --help            show this help message and exit\n  --root ROOT           repository root (default: walk up from cwd to dicts/eval-v2-dev.tsv)\n"
+}
+
+priv fn usage_error(detail: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: make-dev-v4 [-h] [--root ROOT]")
+    std.sys.Stdio.eprintln("make-dev-v4: error: ${detail}")
+    2u8
+}
+
+/// CLI entry point: derive dicts/eval-dev-v4.tsv and print counts.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let args: Vec<str> = std.os.args()
+    let root_arg: str = ""
+    let i: u64 = loop (idx: u64 = 0) {
+        if idx >= args.len() {
+            break idx
+        }
+        let arg: str = args[idx].clone()
+        if arg == "--help" || arg == "-h" {
+            print_stdout(help_text())
+            return 0u8
+        }
+        if arg == "--root" {
+            if idx + 1 >= args.len() {
+                return usage_error("argument ${arg}: expected one argument")
+            }
+            root_arg = args[idx + 1].clone()
+            continue(idx + 2)
+        }
+        return usage_error("unrecognized arguments: ${arg}")
+    }
+    let _seen_args: u64 = i
+
+    let root: str = if root_arg.len() > 0u64 { root_arg.clone() } else { find_root("dicts/eval-v2-dev.tsv") }
+    let v2: Vec<Row> = match read_rows(join_root(root.clone(), "dicts/eval-v2-dev.tsv")) {
+        .Ok(rows) => rows,
+        .Err(msg) => {
+            print_stdout("FAIL: ${msg}\n")
+            return 1u8
+        },
+    }
+    let v3: Vec<Row> = match read_rows(join_root(root.clone(), "dicts/eval-v3-dev.tsv")) {
+        .Ok(rows) => rows,
+        .Err(msg) => {
+            print_stdout("FAIL: ${msg}\n")
+            return 1u8
+        },
+    }
+    let kept: Vec<str> = build_lines(v2, v3)
+
+    let out_text: str = HEADER.clone()
+    for line in kept.clone() {
+        out_text.push(line.clone())
+        out_text.push("\n")
+    }
+    if kept.len() == 0u64 {
+        out_text.push("\n")
+    }
+    let out_path: str = join_root(root.clone(), "dicts/eval-dev-v4.tsv")
+    let written: bool = match try { std.sys.write_text(out_path.clone(), out_text)?; true } catch { std.sys.IoError { .. } => false } {
+        v => v,
+    }
+    if !written {
+        print_stdout("FAIL: cannot write ${out_path}\n")
+        return 1u8
+    }
+
+    let names: Vec<str> = []
+    let counts: Vec<u64> = []
+    for line in kept.clone() {
+        let fields: Vec<str> = line.split("\t")
+        let name: str = if fields.len() > 0u64 { fields[0].clone() } else { "" }
+        let idx: i64 = loop (j: u64 = 0, found: i64 = -1i64) {
+            if j >= names.len() {
+                break found
+            }
+            if names[j] == name {
+                continue(j + 1, j.to_i64())
+            }
+            continue(j + 1, found)
+        }
+        if idx >= 0i64 {
+            let cur: u64 = counts[idx.to_u64()]
+            let _old_count: u64 = match try { counts.replace(idx.to_u64(), cur + 1)? } catch { std.NotFound { .. } => return 1u8 } {
+                v => v,
+            }
+            let _ = _old_count
+        } else {
+            names.push(name.clone())
+            counts.push(1)
+        }
+    }
+    let order_names: Vec<str> = names.clone()
+    order_names.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a.clone(), b.clone()) })
+    let report: str = "写出 dicts/eval-dev-v4.tsv: ${kept.len()} 条\n"
+    for name in order_names.clone() {
+        let cidx: i64 = loop (j: u64 = 0, found: i64 = -1i64) {
+            if j >= names.len() {
+                break found
+            }
+            if names[j] == name {
+                continue(j + 1, j.to_i64())
+            }
+            continue(j + 1, found)
+        }
+        let count: u64 = if cidx >= 0i64 { counts[cidx.to_u64()] } else { 0 }
+        let count_text: str = "${count}"
+        report.push("  ${pad_right_runes(name.clone(), 24)}${pad_left_str(count_text, 6)}
+")
+    }
+    print_stdout(report)
+    0u8
+}
+
+test "crc32 matches zlib check values" {
+    assert crc32_of(std.bytes.of_str("").view_of()) == 0u32
+    assert crc32_of(std.bytes.of_str("123456789").view_of()) == 3421780262u32
+    assert crc32_of(std.bytes.of_str("hello").view_of()) == 907060870u32
+    assert rank_of(["a", "b"]) == crc32_of(std.bytes.of_str("a|b").view_of())
+}
+
+test "word cell dedup and clause sentence sharing" {
+    let v2: Vec<Row> = [
+        Row { category: "word-full-writing", source: "s1", pinyin: "ni", expected: "你", context: "" },
+        Row { category: "word-full-writing", source: "s2", pinyin: "ni", expected: "你", context: "" },
+        Row { category: "word-full-writing", source: "s1", pinyin: "hao", expected: "好", context: "" },
+        Row { category: "clause-full-writing", source: "s1", pinyin: "nihao", expected: "你好世界", context: "" },
+        Row { category: "clause-mixed-writing", source: "s1", pinyin: "nh", expected: "你好世界", context: "" },
+        Row { category: "clause-initials-writing", source: "s1", pinyin: "nhsj", expected: "你好世界", context: "" },
+        Row { category: "word-full-other", source: "s1", pinyin: "x", expected: "异", context: "" },
+    ]
+    let v3: Vec<Row> = [
+        Row { category: "chunk-full-writing", source: "s1", pinyin: "ni", expected: "你", context: "上文" },
+        Row { category: "fuzzy-clause-writing", source: "s1", pinyin: "z", expected: "你", context: "" },
+    ]
+    let lines: Vec<str> = build_lines(v2, v3)
+    // word dedup: 2 unique of 3; clause full+mixed share the sentence: 2; chunk: 1
+    assert lines.len() == 5u64
+    // final order is sorted by line
+    let sorted_copy: Vec<str> = lines.clone()
+    sorted_copy.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a.clone(), b.clone()) })
+    assert lines[0] == sorted_copy[0]
+    assert lines[lines.len() - 1] == sorted_copy[sorted_copy.len() - 1]
+}
+
+test "read rows parses fixture on MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("eval.tsv", "# header\nword-full-writing\tsrc\tni\t你\tctx\nword-mixed-dialog\tsrc\thao\t好\n\n")?
+        let rows: Vec<Row> = match read_rows("eval.tsv") {
+            .Ok(r) => r,
+            .Err(_msg) => fail TestFail.MissingForTest,
+        }
+        assert rows.len() == 2u64
+        assert rows[0].expected == "你"
+        assert rows[0].context == "ctx"
+        assert rows[1].context == ""
+    }
+}
+
+priv enum TestFail {
+    MissingForTest,
+}
+
+test "rpartition and padding helpers" {
+    let parts: (str, str) = rpartition_dash("word-full-writing")
+    assert parts.0 == "word-full"
+    assert parts.1 == "writing"
+    let plain: (str, str) = rpartition_dash("word")
+    assert plain.0 == "word"
+    assert plain.1 == ""
+    assert pad_right_runes("ab", 4) == "ab  "
+    assert pad_left_str("42", 6) == "    42"
+    assert rune_count("你好") == 2u64
+}
+
+test "help text lists flags" {
+    let h: str = help_text()
+    assert h.contains("--root ROOT")
+    assert h.contains("每类每领域最多 300 条")
+}
