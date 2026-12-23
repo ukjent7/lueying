@@ -156,11 +156,12 @@ mod tests {
 
     #[test]
     fn prior_floor_is_length_sensitive() {
-        assert_eq!(placement(3, 119, Some(4000)), Reason::OutOfDomain);
-        assert_eq!(placement(3, 120, Some(4000)), Reason::Dictionary);
-        assert_eq!(placement(4, 104, Some(4000)), Reason::OutOfDomain);
-        assert_eq!(placement(4, 105, Some(0)), Reason::DictionaryLater);
-        assert_eq!(placement(5, 90, None), Reason::DictionaryLater);
+        assert_eq!(placement(3, 139, Some(4000)), Reason::OutOfDomain);
+        assert_eq!(placement(3, 140, Some(4000)), Reason::Dictionary);
+        assert_eq!(placement(4, 119, Some(4000)), Reason::OutOfDomain);
+        assert_eq!(placement(4, 120, Some(0)), Reason::DictionaryLater);
+        assert_eq!(placement(5, 81, None), Reason::OutOfDomain);
+        assert_eq!(placement(5, 82, None), Reason::DictionaryLater);
     }
 
     #[test]

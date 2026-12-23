@@ -8,10 +8,12 @@ impl V1Policy {
     pub const PAGE_LIMIT: usize = 128;
     pub const INITIAL_READINGS: usize = 16;
     pub const INITIAL_DICTIONARY_CANDIDATES: usize = 4;
-    // PYD4 log-frequency codes. Three initials have much denser collisions.
-    pub const INITIAL_PRIOR_THREE: u16 = 120;
-    pub const INITIAL_PRIOR_LONGER: u16 = 105;
-    pub const INITIAL_PRIOR_FIVE_PLUS: u16 = 90;
+    // PYD4 log-frequency codes. Three initials have much denser collisions,
+    // four initials improve at the 120 bin, and five initials retain the
+    // high-hit modal 82 bin instead of discarding it.
+    pub const INITIAL_PRIOR_THREE: u16 = 140;
+    pub const INITIAL_PRIOR_LONGER: u16 = 120;
+    pub const INITIAL_PRIOR_FIVE_PLUS: u16 = 82;
     // Margins against a distinct complete effect, in graph score units.
     // Protect short alternatives within this distance of the best short.
     pub const INITIAL_SHORT_GAP: i64 = 512;

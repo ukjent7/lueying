@@ -216,6 +216,30 @@ fn several_deferred_dictionary_words_cannot_fill_the_first_window() {
         })
         .count()
         <= 1);
+    assert_eq!(
+        page.first_window()
+            .iter()
+            .find(|a| {
+                matches!(
+                    a.quality.reason,
+                    Reason::DictionaryLater | Reason::DictionaryReserve
+                )
+            })
+            .map(|a| a.display.as_ref()),
+        Some("甲乙丙")
+    );
+    let deferred: Vec<_> = page
+        .items()
+        .iter()
+        .filter(|a| {
+            matches!(
+                a.quality.reason,
+                Reason::DictionaryLater | Reason::DictionaryReserve
+            )
+        })
+        .map(|a| a.display.as_ref())
+        .collect();
+    assert_eq!(deferred, ["甲乙丙", "丁戊己", "庚辛壬"]);
     assert!(page.items().iter().any(|a| a.display.as_ref() == "丁戊己"));
     assert!(page.items().iter().any(|a| a.display.as_ref() == "庚辛壬"));
 }

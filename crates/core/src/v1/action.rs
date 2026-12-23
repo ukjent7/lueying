@@ -378,29 +378,32 @@ pub(super) fn project_inner(
     // A later-only dictionary effect can inherit the rank of a stronger
     // duplicate. Enforce its placement after deduplication and before slot
     // reservations so the ordinary leader is protected even on a full page.
-    // Every deferred dictionary effect is moved behind the protected
-    // ordinary group before slots are allocated.  The old implementation
-    // moved only the first deferred item, so later items could become the
-    // implicit first choice after the ordinary fill loop.
-    loop {
-        let Some(i) = pool
-            .iter()
-            .position(|a| a.quality.reason.deferred_dictionary())
-        else {
-            break;
-        };
-        let leader = pool
-            .iter()
-            .position(|a| !a.alias() && !is_phrase(a) && a.quality.route != Route::PassLater);
-        let Some(j) = leader else {
-            break;
-        };
+    // Every deferred dictionary effect is moved as one stable block behind
+    // the protected ordinary group before slots are allocated. The old
+    // per-item rotation reversed a run of deferred words, causing the
+    // weakest one to win the sole deferred slot.
+    let mut deferred = Vec::new();
+    let mut ordinary = Vec::with_capacity(pool.len());
+    for a in pool {
+        if a.quality.reason.deferred_dictionary() {
+            deferred.push(a);
+        } else {
+            ordinary.push(a);
+        }
+    }
+    let leader = ordinary
+        .iter()
+        .position(|a| !a.alias() && !is_phrase(a) && a.quality.route != Route::PassLater);
+    if let Some(j) = leader {
         use super::solver::policy::V1Policy;
         // Prefix scores include the price of the remaining input. Compare
         // shorts with each other, never directly with a complete write.
         // Move one dictionary word at a time, preserving the relative order
         // of all deferred words when several share the same input.
-        let gap = if pool[i].quality.reason == Reason::DictionaryReserve {
+        let gap = if deferred
+            .first()
+            .is_some_and(|a| a.quality.reason == Reason::DictionaryReserve)
+        {
             V1Policy::INITIAL_RESERVE_GAP
         } else {
             V1Policy::INITIAL_SHORT_GAP
@@ -409,7 +412,7 @@ pub(super) fn project_inner(
         // Protect a distinct leading group, not a flat list of ties.
         // Compare adjacent alternatives consuming the same input: a
         // reserved single-character fallback can be far below all pairs.
-        let mut shorts = pool.iter().enumerate().filter(|(_, a)| short(a));
+        let mut shorts = ordinary.iter().enumerate().filter(|(_, a)| short(a));
         let mut end = j;
         if let Some((k, best)) = shorts.next() {
             let mut previous = (k, best);
@@ -424,11 +427,14 @@ pub(super) fn project_inner(
                 previous = (index, next);
             }
         }
-        if i < end {
-            pool[i..=end].rotate_left(1);
-        } else {
-            break;
-        }
+        let insert = end.saturating_add(1).min(ordinary.len());
+        ordinary.splice(insert..insert, deferred);
+        pool = ordinary;
+    } else {
+        // There is no ordinary leader to protect. Keep the original classes
+        // available for the later projection rules, with deferred words last.
+        ordinary.extend(deferred);
+        pool = ordinary;
     }
     let mut chosen = vec![false; pool.len()];
     let mut slots = 5;
