@@ -80,11 +80,37 @@ class ClassifyTests(unittest.TestCase):
             "extensions/shot-ocr/src/lib.rs",
             "tools/build_wasm.py",
             "tools/cargo_artifact.py",
+            "blood-tools/build-wasm/main.blood",
+            "blood-tools/cargo-artifact/main.blood",
+            "blood-tools/ci-windows-bundle/main.blood",
         ):
             with self.subTest(path=path):
                 flags = self.flags(path)
                 self.assertTrue(flags["windows"])
                 self.assertFalse(flags["full"])
+
+    def test_blood_tools_categories(self):
+        for path in (
+            "blood-tools/bench-accuracy/main.blood",
+            "blood-tools/bench-shared/main.blood",
+            "blood-tools/check-bench-data/main.blood",
+            "blood-tools/freeze-accuracy-base/main.blood",
+            "blood-tools/make-dev-v4/main.blood",
+            "blood-tools/make-eval-v3/main.blood",
+            "blood-tools/memory-retention/main.blood",
+            "blood-tools/property-gate/main.blood",
+        ):
+            with self.subTest(path=path):
+                flags = self.flags(path)
+                self.assertTrue(flags["core"])
+                self.assertFalse(flags["full"])
+        flags = self.flags("blood-tools/bench-ui-cost/main.blood")
+        self.assertTrue(flags["ui_cost"])
+        self.assertFalse(flags["full"])
+        flags = self.flags("blood-tools/ci-scope/main.blood")
+        self.assertTrue(flags["full"])
+        flags = self.flags("blood-tools/workspace.blood")
+        self.assertTrue(flags["full"])
 
     def test_global_and_toolchain_files_force_full(self):
         for path in (

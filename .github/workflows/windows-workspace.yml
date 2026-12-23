@@ -26,6 +26,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+        with:
+          tools: ci-scope
       - uses: ./.github/actions/ci-scope
         id: scope
         with:

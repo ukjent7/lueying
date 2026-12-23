@@ -45,7 +45,7 @@ runs:
       run: |
         set -euo pipefail
         if [ "$FORCE_FULL" = "true" ] || [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ] || [[ "$GITHUB_REF" = refs/tags/* ]]; then
-          python "${{ github.action_path }}/../../../tools/ci_scope.py" --full
+          "$GITHUB_WORKSPACE/target/blood-tools/ci-scope" --full --github-actions
           exit 0
         fi
         head="${HEAD_SHA:-$(git rev-parse HEAD)}"
@@ -76,7 +76,7 @@ runs:
           fi
         fi
         if [ -n "$base" ]; then
-          python "${{ github.action_path }}/../../../tools/ci_scope.py" --base "$base" --head "$head"
+          "$GITHUB_WORKSPACE/target/blood-tools/ci-scope" --base "$base" --head "$head" --github-actions
         else
-          python "${{ github.action_path }}/../../../tools/ci_scope.py" --full
+          "$GITHUB_WORKSPACE/target/blood-tools/ci-scope" --full --github-actions
         fi

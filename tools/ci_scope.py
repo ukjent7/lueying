@@ -15,7 +15,24 @@ import sys
 from pathlib import Path
 
 DOCS = ("README.md", "ARCHITECTURE.md")
-GLOBAL_FILES = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml")
+GLOBAL_FILES = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "blood-tools/workspace.blood")
+BLOOD_CORE_PREFIXES = (
+    "blood-tools/bench-accuracy/",
+    "blood-tools/bench-shared/",
+    "blood-tools/check-bench-data/",
+    "blood-tools/freeze-accuracy-base/",
+    "blood-tools/make-dev-v4/",
+    "blood-tools/make-eval-v3/",
+    "blood-tools/memory-retention/",
+    "blood-tools/property-gate/",
+)
+BLOOD_UI_PREFIXES = ("blood-tools/bench-ui-cost/",)
+BLOOD_WINDOWS_PREFIXES = (
+    "blood-tools/build-wasm/",
+    "blood-tools/cargo-artifact/",
+    "blood-tools/ci-windows-bundle/",
+)
+BLOOD_KNOWN_PREFIXES = BLOOD_CORE_PREFIXES + BLOOD_UI_PREFIXES + BLOOD_WINDOWS_PREFIXES
 CORE_PREFIXES = (
     "crates/bench/",
     "crates/core/",
@@ -25,7 +42,7 @@ CORE_PREFIXES = (
     "crates/ranking/",
     "crates/rerank/",
     "dicts/",
-)
+) + BLOOD_CORE_PREFIXES
 CORE_TOOLS = frozenset(
     {
         "tools/bench_accuracy.py",
@@ -51,7 +68,7 @@ UI_PREFIXES = (
     "crates/render/",
     "crates/bench/src/render/",
     "platforms/windows/server/src/ui/",
-)
+) + BLOOD_UI_PREFIXES
 UI_FILES = frozenset(
     {
         "crates/bench/examples/ui-order-eval.rs",
@@ -74,7 +91,7 @@ WINDOWS_PREFIXES = (
     "crates/win-keys/",
     "extensions/",
     "platforms/windows/",
-)
+) + BLOOD_WINDOWS_PREFIXES
 WINDOWS_TOOLS = frozenset(
     {
         "tools/build_wasm.py",
@@ -127,6 +144,8 @@ def is_known(path: str) -> bool:
     if is_docs(path) or is_global(path):
         return True
     if path in CORE_TOOLS or path in UI_FILES or path in WINDOWS_TOOLS:
+        return True
+    if path.startswith(BLOOD_KNOWN_PREFIXES):
         return True
     if path.startswith("crates/"):
         return path.split("/", 2)[1] in KNOWN_CRATES

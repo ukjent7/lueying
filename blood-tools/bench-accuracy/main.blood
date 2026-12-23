@@ -2245,3 +2245,60 @@ test "product metrics and baseline guards" {
         .Err(_) => assert false,
     }
 }
+
+
+test "numerical intervals keep uncertainty" {
+    let ci: (f64, f64) = paired_interval(600u64, 0u64, 0u64, 0.025)
+    let dlo: f64 = ci.0 + 0.00842295
+    let alo: f64 = if dlo < 0.0 { -dlo } else { dlo }
+    let dhi: f64 = ci.1 - 0.00842295
+    let ahi: f64 = if dhi < 0.0 { -dhi } else { dhi }
+    assert alo < 1e-7
+    assert ahi < 1e-7
+    assert close_enough(binomial_upper(3u64, 2u64, 0.05), 0.98304757249)
+}
+
+priv fn gate_case(i: u64) -> Case {
+    let ref: str = "fixture/"; ref.push_u64(i)
+    Case { corpus: "fixture", row: i, category: "word-full-writing", source: "gov", keys: "a", gold: "阿", context: "", ref: ref, gold_norm: "阿", ctx_tail: "" }
+}
+
+priv fn gate_row(pages: i64) -> ArmRow {
+    ArmRow { rank: 0, rank_8m: 0, rank_settled: 0, strict_rank: 0, strict_rank_8m: 0, strict_rank_settled: 0, picks: 1, pages: pages, error_pos: -1 }
+}
+
+test "compare gates p1 and kyss regression" {
+    let cases: Vec<CaseSel> = Vec.new()
+    let base: Map<str, ArmRow> = Map.new()
+    let regressed: Map<str, ArmRow> = Map.new()
+    for i in 0u64..100u64 {
+        let c: Case = gate_case(i)
+        cases.push(CaseSel { case: c.clone(), settle: true })
+        base.insert(c.ref.clone(), gate_row(0i64))
+        regressed.insert(c.ref.clone(), gate_row(1i64))
+    }
+    let (_, failures) = compare("nightly", cases, base, regressed)
+    let has_kyss: bool = false
+    for f in failures.clone() { if f.contains("all KySS") { has_kyss = true } }
+    assert has_kyss
+    let (nightly_lines, nightly_failures) = compare("nightly", cases, base, base)
+    assert nightly_failures.len() == 0u64
+    let has_inconclusive: bool = false
+    for l in nightly_lines { if l.contains("settled/all P@1: inconclusive at -2 pp") { has_inconclusive = true } }
+    assert has_inconclusive
+    let (_, release_failures) = compare("release", cases, base, base)
+    assert release_failures.len() == 2u64
+}
+
+test "kyss uses corpus ratio not case mean" {
+    let c0: Case = gate_case(0u64)
+    let c1: Case = gate_case(1u64)
+    let cases: Vec<Case> = [c0.clone(), c1.clone()]
+    let base: Map<str, ArmRow> = Map.new()
+    base.insert(c0.ref.clone(), gate_row(0i64))
+    base.insert(c1.ref.clone(), gate_row(9i64))
+    let rows: Vec<str> = selection_report(cases, base, base)
+    let found: bool = false
+    for r in rows { if r.contains("| all | 2 | 0.182 | 0.182 |") { found = true } }
+    assert found
+}

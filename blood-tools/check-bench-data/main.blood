@@ -160,7 +160,7 @@ priv fn check(data: Manifest, root: str) -> Vec<str> needs { std.sys.Fs } {
             errors.push("${entry.path}: bytes ${actual.bytes} != manifest ${entry.bytes}")
         }
         if actual.sha256 != entry.sha256 {
-            errors.push("${entry.path}: sha256 ${repr_str(actual.sha256.clone())} != manifest ${repr_str(entry.sha256.clone())}")
+            errors.push("${entry.path}: sha256 ${repr_str(actual.sha256)} != manifest ${repr_str(entry.sha256)}")
         }
         if actual.rows != entry.rows {
             errors.push("${entry.path}: rows ${actual.rows} != manifest ${entry.rows}")
@@ -179,7 +179,7 @@ priv fn check(data: Manifest, root: str) -> Vec<str> needs { std.sys.Fs } {
                 errors.push("${priv_entry.path}: bytes ${actual2.bytes} != manifest ${priv_entry.bytes}")
             }
             if actual2.sha256 != priv_entry.sha256 {
-                errors.push("${priv_entry.path}: sha256 ${repr_str(actual2.sha256.clone())} != manifest ${repr_str(priv_entry.sha256.clone())}")
+                errors.push("${priv_entry.path}: sha256 ${repr_str(actual2.sha256)} != manifest ${repr_str(priv_entry.sha256)}")
             }
         },
         .None => (),
@@ -289,9 +289,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     let _seen: u64 = i
 
     let root: str = if root_arg.len() > 0u64 { root_arg.clone() } else { find_root(MANIFEST_REL) }
-    let manifest_path: str = if manifest_arg.len() > 0u64 { manifest_arg.clone() } else { join_root(root.clone(), MANIFEST_REL) }
+    let manifest_path: str = if manifest_arg.len() > 0u64 { manifest_arg.clone() } else { join_root(root, MANIFEST_REL) }
 
-    let text: str = match try { std.sys.Fs.read_text(manifest_path.clone())? } catch {
+    let text: str = match try { std.sys.Fs.read_text(manifest_path)? } catch {
         std.sys.IoError { .. } => {
             print_stdout("FAIL: cannot read manifest: ${manifest_path}\n")
             return 1u8
@@ -313,7 +313,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     }
 
     if update {
-        let refreshed: Manifest = match with_updated(data, root.clone()) {
+        let refreshed: Manifest = match with_updated(data, root) {
             .Some(m) => m,
             .None => {
                 print_stdout("FAIL: ${root}\n")
@@ -321,10 +321,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
             },
         }
         let compact: str = std.json.encode(refreshed)
-        let pretty: str = match try { std.json.format_pretty(compact.clone())? } catch { std.json.Bad { .. } => compact.clone() } {
+        let pretty: str = match try { std.json.format_pretty(compact)? } catch { std.json.Bad { .. } => compact.clone() } {
             v => v,
         }
-        let written: bool = match try { std.sys.write_text(manifest_path.clone(), "${pretty}\n")?; true } catch { std.sys.IoError { .. } => false } {
+        let written: bool = match try { std.sys.write_text(manifest_path, "${pretty}\n")?; true } catch { std.sys.IoError { .. } => false } {
             v => v,
         }
         if !written {
@@ -335,7 +335,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
         return 0u8
     }
 
-    let errors: Vec<str> = check(data, root.clone())
+    let errors: Vec<str> = check(data, root)
     if errors.len() > 0u64 {
         let out: str = "FAIL:\n"
         for e in errors {
@@ -361,11 +361,11 @@ test "check detects changed rows and update repairs" {
             .Some(m) => m,
             .None => fail TestFail.MissingForTest,
         }
-        assert check(repaired.clone(), ".").len() == 0u64
+        assert check(repaired, ".").len() == 0u64
         std.sys.write_text("eval.tsv", "ni\t你\n")?
-        let errors: Vec<str> = check(repaired.clone(), ".")
-        assert errors_contain(errors.clone(), "sha256")
-        assert errors_contain(errors.clone(), "bytes")
+        let errors: Vec<str> = check(repaired, ".")
+        assert errors_contain(errors, "sha256")
+        assert errors_contain(errors, "bytes")
         assert errors_contain(errors, "rows")
         let repaired2: Manifest = match with_updated(repaired, ".") {
             .Some(m) => m,

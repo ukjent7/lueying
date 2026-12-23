@@ -64,6 +64,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+        with:
+          tools: build-wasm
       - uses: ./.github/actions/setup-cargo
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -117,11 +120,11 @@ jobs:
         with:
           tool: wasm-tools
       - name: 构建官方 guest
-        run: python tools/build_wasm.py official
+        run: '"$GITHUB_WORKSPACE/target/blood-tools/build-wasm" official'
       # 组件测试客人:场景 E2E 的扩展行为检查由它驱动。
       - name: 组件测试客人构建
         run: |
-          python tools/build_wasm.py fixture-a fixture-b
+          "$GITHUB_WORKSPACE/target/blood-tools/build-wasm" fixture-a fixture-b
           echo "LUEYING_FIXTURE_WASM=$PWD/target/fixture-a.wasm" >> "$GITHUB_ENV"
           echo "LUEYING_FIXTURE_B_WASM=$PWD/target/fixture-b.wasm" >> "$GITHUB_ENV"
       - name: 主词典 E2E + 候选准确率基准

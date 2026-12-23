@@ -171,7 +171,7 @@ priv fn gate_properties(path: str) -> Vec<(str, str)> needs { std.sys.Fs } {
         v => v,
     }
     for line in text.split("\n") {
-        let t: str = strip_cr(line.clone())
+        let t: str = strip_cr(line)
         if t.trim().len() == 0u64 {
             continue
         }
@@ -240,15 +240,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     let _seen: u64 = i
 
     let root: str = if root_arg.len() > 0u64 { root_arg.clone() } else { find_root(INVENTORY_REL) }
-    let inventory_path: str = join_root(root.clone(), INVENTORY_REL)
-    let gate_path: str = join_root(root.clone(), GATE_REL)
+    let inventory_path: str = join_root(root, INVENTORY_REL)
+    let gate_path: str = join_root(root, GATE_REL)
 
-    let inv_exists: bool = try { std.sys.Fs.exists(inventory_path.clone())? } catch { std.sys.IoError { .. } => false }
+    let inv_exists: bool = try { std.sys.Fs.exists(inventory_path)? } catch { std.sys.IoError { .. } => false }
     if !inv_exists {
         std.sys.Stdio.eprintln("缺清单: ${inventory_path}")
         return 1u8
     }
-    let inv_text: str = match try { std.sys.Fs.read_text(inventory_path.clone())? } catch {
+    let inv_text: str = match try { std.sys.Fs.read_text(inventory_path)? } catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("缺清单: ${inventory_path}")
             return 1u8
@@ -263,7 +263,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
 
     let rows: Vec<Vec<str>> = []
     for raw_line in inv_text.split("\n") {
-        let line: str = strip_cr(raw_line.clone())
+        let line: str = strip_cr(raw_line)
         if line.trim().len() == 0u64 {
             continue
         }
@@ -279,11 +279,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     }
 
     let gate: Vec<(str, str)> = gate_properties(gate_path)
-    let updated: Vec<Vec<str>> = rewrite(rows, root.clone(), gate.view_of())
+    let updated: Vec<Vec<str>> = rewrite(rows, root, gate.view_of())
 
-    let missing: Vec<str> = missing_gate_rows(updated.clone(), gate.view_of())
+    let missing: Vec<str> = missing_gate_rows(updated, gate.view_of())
     if missing.len() > 0u64 {
-        let joined: str = join_strings(missing.clone(), ", ")
+        let joined: str = join_strings(missing, ", ")
         std.sys.Stdio.eprintln("属性门引用的修复提交不在缺陷清单里: ${joined}")
     }
 
@@ -297,7 +297,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
                 mut_first = false
             } else {
                 mut_line.push("\t")
-                mut_line.push(cell.clone())
+                mut_line.push(cell)
             }
         }
         text.push(mut_line)
@@ -306,7 +306,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
 
     if check_only {
         if inv_text != text {
-            std.sys.Stdio.eprintln("缺陷清单与当前代码不同步,跑 python3 tools/bug_inventory.py")
+            std.sys.Stdio.eprintln("缺陷清单与当前代码不同步,跑 blood-tools/bug-inventory（cd blood-tools/bug-inventory && blood run）")
             return 1u8
         }
         if missing.len() > 0u64 {
@@ -316,7 +316,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
         return 0u8
     }
 
-    let written: bool = match try { std.sys.write_text(inventory_path.clone(), text)?; true } catch { std.sys.IoError { .. } => false } {
+    let written: bool = match try { std.sys.write_text(inventory_path, text)?; true } catch { std.sys.IoError { .. } => false } {
         v => v,
     }
     if !written {

@@ -1,0 +1,42 @@
+name: Set up Blood
+description: Install Clang/lld and Blood, and optionally build blood-tools packages into target/blood-tools
+
+inputs:
+  tools:
+    description: Space-separated blood-tools package directory names to build
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Install Clang
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get update
+        sudo apt-get install -y clang lld
+
+    - name: Install Blood
+      shell: bash
+      run: |
+        set -euo pipefail
+        curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+        sh install.sh
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        export PATH="$HOME/.blood/bin:$PATH"
+        blood --version
+
+    - name: Build Blood tools
+      if: inputs.tools != ''
+      shell: bash
+      env:
+        BLOOD_TOOLS: ${{ inputs.tools }}
+      run: |
+        set -euo pipefail
+        export PATH="$HOME/.blood/bin:$PATH"
+        mkdir -p "$GITHUB_WORKSPACE/target/blood-tools"
+        for tool in $BLOOD_TOOLS; do
+          echo "== blood-tools/$tool"
+          (cd "$GITHUB_WORKSPACE/blood-tools/$tool" && blood build -o "$GITHUB_WORKSPACE/target/blood-tools/$tool")
+        done

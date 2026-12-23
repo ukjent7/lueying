@@ -70,6 +70,9 @@ jobs:
           # main 以最近一次成功且是祖先的 CI 提交为基准,需要完整历史。
           fetch-depth: 0
           persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+        with:
+          tools: ci-scope
       - uses: ./.github/actions/ci-scope
         id: scope
 
@@ -95,6 +98,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+        with:
+          tools: bug-inventory build-wasm
       - uses: ./.github/actions/setup-cargo
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -114,8 +120,8 @@ jobs:
       # 缺陷清单里的路径会随重构漂移;清单与代码对不上时这里红。
       - name: 缺陷清单自检
         run: |
-          python3 -m unittest discover -s tools -p "test_bug_inventory.py"
-          python3 tools/bug_inventory.py --check
+          (cd blood-tools/bug-inventory && blood test)
+          "$GITHUB_WORKSPACE/target/blood-tools/bug-inventory" --check
       # 组件缝验证桩:lueying-ext 宿主的测试要在运行时把 guest 包成组件。
       - name: 安装 wasm-tools
         uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
@@ -152,11 +158,11 @@ jobs:
       # 运行期 Wasm 官方 guest 用 wasm32 工具链编一遍:SDK 或扩展编不过在这里红。
       # 产物包成组件放进扩展目录,扩展层单测与 Linux E2E 都用仓库路径读取。
       - name: Wasm guest 构建
-        run: python tools/build_wasm.py official
+        run: '"$GITHUB_WORKSPACE/target/blood-tools/build-wasm" official'
       # 组件测试客人:扩展宿主行为测试的真实组件(SDK 编出 + wasm-tools 打包)。
       - name: 组件测试客人构建
         run: |
-          python tools/build_wasm.py fixture-a fixture-b
+          "$GITHUB_WORKSPACE/target/blood-tools/build-wasm" fixture-a fixture-b
           echo "LUEYING_FIXTURE_WASM=$PWD/target/fixture-a.wasm" >> "$GITHUB_ENV"
           echo "LUEYING_FIXTURE_B_WASM=$PWD/target/fixture-b.wasm" >> "$GITHUB_ENV"
       # JS 组件客人:非 Rust 工具链(componentize-qjs)的端到端验证。

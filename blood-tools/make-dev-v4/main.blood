@@ -96,7 +96,7 @@ priv fn print_stdout(text: str) -> bool needs { std.sys.Stdio } {
 
 /// Reads one TSV corpus; Err carries the failure detail (without `FAIL: `).
 priv fn read_rows(path: str) -> Result<Vec<Row>, str> needs { std.sys.Fs } {
-    let text: str = match try { std.sys.Fs.read_text(path.clone())? } catch {
+    let text: str = match try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { .. } => return .Err("cannot read ${path}"),
         std.Malformed { .. } => return .Err("cannot read ${path} (invalid UTF-8)"),
     } {
@@ -175,7 +175,7 @@ pub fn build_lines(v2: Vec<Row>, v3: Vec<Row>) -> Vec<str> {
     let word_rows: Vec<Row> = []
     let word_keys: Vec<str> = []
     for row in v2.clone() {
-        let parts: (str, str) = rpartition_dash(row.category.clone())
+        let parts: (str, str) = rpartition_dash(row.category)
         let level_style: str = parts.0.clone()
         let domain: str = parts.1.clone()
         let is_word: bool = level_style == "word-full" || level_style == "word-initials" || level_style == "word-mixed"
@@ -187,11 +187,11 @@ pub fn build_lines(v2: Vec<Row>, v3: Vec<Row>) -> Vec<str> {
     }
     let cell_keys: Vec<str> = []
     for key in word_keys.clone() {
-        if !in_list(cell_keys.clone(), key.clone()) {
+        if !in_list(cell_keys, key) {
             cell_keys.push(key.clone())
         }
     }
-    cell_keys.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a.clone(), b.clone()) })
+    cell_keys.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
     for cell_key in cell_keys.clone() {
         let ranked: Vec<RankedRow> = []
         let ridx: u64 = loop (i: u64 = 0) {
@@ -227,9 +227,9 @@ pub fn build_lines(v2: Vec<Row>, v3: Vec<Row>) -> Vec<str> {
             }
             let r: Row = ranked[i].row.clone()
             let key: str = "${r.expected}\t${r.pinyin}"
-            if !in_list(seen.clone(), key.clone()) {
+            if !in_list(seen, key) {
                 seen.push(key.clone())
-                kept.push(emit_line(r.clone()))
+                kept.push(emit_line(r))
             }
             continue(i + 1)
         }
@@ -267,7 +267,7 @@ pub fn build_lines(v2: Vec<Row>, v3: Vec<Row>) -> Vec<str> {
     }
     let domain_list: Vec<str> = []
     for d in sent_domains.clone() {
-        if !in_list(domain_list.clone(), d.clone()) {
+        if !in_list(domain_list, d) {
             domain_list.push(d.clone())
         }
     }
@@ -285,7 +285,7 @@ pub fn build_lines(v2: Vec<Row>, v3: Vec<Row>) -> Vec<str> {
             let rb: u32 = rank_of(["clause", domain.clone(), b.clone()])
             let by_rank: std.Ordering = ra.cmp(rb)
             if by_rank is std.Ordering.Equal {
-                std.text.cmp(a.clone(), b.clone())
+                std.text.cmp(a, b)
             } else {
                 by_rank
             }
@@ -310,19 +310,19 @@ pub fn build_lines(v2: Vec<Row>, v3: Vec<Row>) -> Vec<str> {
         }
         let style: str = parts[1].clone()
         let domain: str = parts[2].clone()
-        if (style == "full" || style == "mixed") && in_list(chosen_for(chosen_domains.clone(), chosen_texts.clone(), domain), row.expected.clone()) {
-            kept.push(emit_line(row.clone()))
+        if (style == "full" || style == "mixed") && in_list(chosen_for(chosen_domains, chosen_texts, domain), row.expected) {
+            kept.push(emit_line(row))
         }
     }
 
     // Chunks from V3 are kept wholesale.
     for row in v3.clone() {
         if row.category.starts_with("chunk-full-") || row.category.starts_with("chunk-fuzzy-") || row.category.starts_with("chunk-typo-") {
-            kept.push(emit_line(row.clone()))
+            kept.push(emit_line(row))
         }
     }
 
-    kept.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a.clone(), b.clone()) })
+    kept.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
     kept
 }
 
@@ -354,7 +354,7 @@ priv fn rune_count(s: str) -> u64 {
 
 priv fn pad_right_runes(s: str, width: u64) -> str {
     let out: str = s.clone()
-    let n: u64 = rune_count(s.clone())
+    let n: u64 = rune_count(s)
     let idx: u64 = loop (i: u64 = n) {
         if i >= width {
             break i
@@ -377,7 +377,7 @@ priv fn pad_left_str(s: str, width: u64) -> str {
         continue(i + 1)
     }
     let _done: u64 = idx
-    out.push(s.clone())
+    out.push(s)
     out
 }
 
@@ -416,14 +416,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     let _seen_args: u64 = i
 
     let root: str = if root_arg.len() > 0u64 { root_arg.clone() } else { find_root("dicts/eval-v2-dev.tsv") }
-    let v2: Vec<Row> = match read_rows(join_root(root.clone(), "dicts/eval-v2-dev.tsv")) {
+    let v2: Vec<Row> = match read_rows(join_root(root, "dicts/eval-v2-dev.tsv")) {
         .Ok(rows) => rows,
         .Err(msg) => {
             print_stdout("FAIL: ${msg}\n")
             return 1u8
         },
     }
-    let v3: Vec<Row> = match read_rows(join_root(root.clone(), "dicts/eval-v3-dev.tsv")) {
+    let v3: Vec<Row> = match read_rows(join_root(root, "dicts/eval-v3-dev.tsv")) {
         .Ok(rows) => rows,
         .Err(msg) => {
             print_stdout("FAIL: ${msg}\n")
@@ -434,14 +434,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
 
     let out_text: str = HEADER.clone()
     for line in kept.clone() {
-        out_text.push(line.clone())
+        out_text.push(line)
         out_text.push("\n")
     }
     if kept.len() == 0u64 {
         out_text.push("\n")
     }
-    let out_path: str = join_root(root.clone(), "dicts/eval-dev-v4.tsv")
-    let written: bool = match try { std.sys.write_text(out_path.clone(), out_text)?; true } catch { std.sys.IoError { .. } => false } {
+    let out_path: str = join_root(root, "dicts/eval-dev-v4.tsv")
+    let written: bool = match try { std.sys.write_text(out_path, out_text)?; true } catch { std.sys.IoError { .. } => false } {
         v => v,
     }
     if !written {
@@ -475,7 +475,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
         }
     }
     let order_names: Vec<str> = names.clone()
-    order_names.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a.clone(), b.clone()) })
+    order_names.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
     let report: str = "写出 dicts/eval-dev-v4.tsv: ${kept.len()} 条\n"
     for name in order_names.clone() {
         let cidx: i64 = loop (j: u64 = 0, found: i64 = -1i64) {
@@ -489,7 +489,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
         }
         let count: u64 = if cidx >= 0i64 { counts[cidx.to_u64()] } else { 0 }
         let count_text: str = "${count}"
-        report.push("  ${pad_right_runes(name.clone(), 24)}${pad_left_str(count_text, 6)}
+        report.push("  ${pad_right_runes(name, 24)}${pad_left_str(count_text, 6)}
 ")
     }
     print_stdout(report)
@@ -522,7 +522,7 @@ test "word cell dedup and clause sentence sharing" {
     assert lines.len() == 5u64
     // final order is sorted by line
     let sorted_copy: Vec<str> = lines.clone()
-    sorted_copy.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a.clone(), b.clone()) })
+    sorted_copy.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
     assert lines[0] == sorted_copy[0]
     assert lines[lines.len() - 1] == sorted_copy[sorted_copy.len() - 1]
 }

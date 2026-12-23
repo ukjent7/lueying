@@ -88,6 +88,7 @@ priv fn is_global(path: str) -> bool {
         return true
     }
     path == ".cargo" || path.starts_with(".cargo/") || path == ".github" || path.starts_with(".github/")
+        || path == "blood-tools/workspace.blood"
 }
 
 priv fn core_tools() -> Vec<str> {
@@ -125,11 +126,46 @@ priv fn windows_tools() -> Vec<str> {
     ["tools/build_wasm.py", "tools/cargo_artifact.py", "tools/ci_windows_bundle.py"]
 }
 
+priv fn blood_core_prefixes() -> Vec<str> {
+    [
+        "blood-tools/bench-accuracy/",
+        "blood-tools/bench-shared/",
+        "blood-tools/check-bench-data/",
+        "blood-tools/freeze-accuracy-base/",
+        "blood-tools/make-dev-v4/",
+        "blood-tools/make-eval-v3/",
+        "blood-tools/memory-retention/",
+        "blood-tools/property-gate/",
+    ]
+}
+
+priv fn blood_ui_prefixes() -> Vec<str> {
+    ["blood-tools/bench-ui-cost/"]
+}
+
+priv fn blood_windows_prefixes() -> Vec<str> {
+    ["blood-tools/build-wasm/", "blood-tools/cargo-artifact/", "blood-tools/ci-windows-bundle/"]
+}
+
+priv fn blood_known_prefixes() -> Vec<str> {
+    let all: Vec<str> = blood_core_prefixes()
+    for p in blood_ui_prefixes() {
+        all.push(p.clone())
+    }
+    for p in blood_windows_prefixes() {
+        all.push(p.clone())
+    }
+    all
+}
+
 priv fn is_known(path: str) -> bool {
     if is_docs(path) || is_global(path) {
         return true
     }
     if in_list(core_tools(), path) || in_list(ui_files(), path) || in_list(windows_tools(), path) {
+        return true
+    }
+    if starts_with_any(path, blood_known_prefixes()) {
         return true
     }
     if path.starts_with("crates/") {
@@ -179,13 +215,13 @@ pub fn classify(paths: Vec<str>, baseline_missing: bool, reason: str) -> Flags {
         if starts_with_any(
             path,
             ["crates/bench/", "crates/core/", "crates/dict/", "crates/memory/", "crates/protocol/", "crates/ranking/", "crates/rerank/", "dicts/"],
-        ) || in_list(core_tools(), path) {
+        ) || in_list(core_tools(), path) || starts_with_any(path, blood_core_prefixes()) {
             core = true
         }
         if starts_with_any(
             path,
             ["crates/core/", "crates/dict/", "crates/render/", "crates/bench/src/render/", "platforms/windows/server/src/ui/"],
-        ) || in_list(ui_files(), path) || path.starts_with("platforms/windows/server/src/candidate_panel") {
+        ) || in_list(ui_files(), path) || starts_with_any(path, blood_ui_prefixes()) || path.starts_with("platforms/windows/server/src/candidate_panel") {
             ui_cost = true
         }
         if starts_with_any(path, ["installer/", "licenses/", "platforms/windows/installer/", "xtask/"]) {
@@ -194,7 +230,7 @@ pub fn classify(paths: Vec<str>, baseline_missing: bool, reason: str) -> Flags {
         if path.starts_with("platforms/windows/win-e2e/") {
             win_e2e = true
         }
-        if starts_with_any(path, ["crates/cli/", "crates/ext/", "crates/win-keys/", "extensions/", "platforms/windows/"]) || in_list(windows_tools(), path) {
+        if starts_with_any(path, ["crates/cli/", "crates/ext/", "crates/win-keys/", "extensions/", "platforms/windows/"]) || in_list(windows_tools(), path) || starts_with_any(path, blood_windows_prefixes()) {
             windows = true
         }
     }
@@ -269,7 +305,7 @@ priv fn flag_value(flags: Flags, name: str) -> bool {
 pub fn render_flags(flags: Flags) -> str {
     let out: str = ""
     for name in outputs() {
-        out.push("${name}=${bool_text(flag_value(flags, name.clone()))}\n")
+        out.push("${name}=${bool_text(flag_value(flags, name))}\n")
     }
     out
 }
@@ -304,13 +340,13 @@ priv fn eprint_line(text: str) -> bool needs { std.sys.Stdio } {
 
 
 priv fn read_existing(path: str) -> Option<str> needs { std.sys.Fs } {
-    let here: bool = match try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => return .None } {
+    let here: bool = match try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => return .None } {
         v => v,
     }
     if !here {
         return .Some("")
     }
-    match try { std.sys.Fs.read_text(path.clone())? } catch {
+    match try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { .. } => return .None,
         std.Malformed { .. } => return .None,
     } {
@@ -321,21 +357,21 @@ priv fn read_existing(path: str) -> Option<str> needs { std.sys.Fs } {
 /// Writes flags to `stream_path` (or stdout when empty), the notice to stdout,
 /// and the summary to stderr, as the Python `write_outputs` does.
 priv fn write_outputs(flags: Flags, stream_path: str) -> bool needs { std.sys.Stdio, std.sys.Fs } {
-    let rendered: str = render_flags(flags.clone())
+    let rendered: str = render_flags(flags)
     if stream_path.len() > 0u64 {
-        let existing: str = match read_existing(stream_path.clone()) {
+        let existing: str = match read_existing(stream_path) {
             .Some(t) => t,
             .None => return false,
         }
         let combined: str = "${existing}${rendered}"
-        let written: bool = match try { std.sys.write_text(stream_path.clone(), combined)?; true } catch { std.sys.IoError { .. } => false } {
+        let written: bool = match try { std.sys.write_text(stream_path, combined)?; true } catch { std.sys.IoError { .. } => false } {
             v => v,
         }
         if !written {
             return false
         }
     } else {
-        print_stdout(rendered.clone())
+        print_stdout(rendered)
     }
     if flags.reason.len() > 0u64 {
         print_stdout("::notice::CI scope: ${flags.reason}\n")
@@ -363,13 +399,13 @@ pub struct DiffResult {
 pub fn changed_files(root: str, base: str, head: str) -> DiffResult needs { std.sys.Process } {
     let cmd: std.sys.Command = std.sys.command("git")
     std.sys.arg(mut cmd, "-C")
-    std.sys.arg(mut cmd, root.clone())
+    std.sys.arg(mut cmd, root)
     std.sys.arg(mut cmd, "diff")
     std.sys.arg(mut cmd, "--no-renames")
     std.sys.arg(mut cmd, "--name-only")
     std.sys.arg(mut cmd, "-z")
-    std.sys.arg(mut cmd, base.clone())
-    std.sys.arg(mut cmd, head.clone())
+    std.sys.arg(mut cmd, base)
+    std.sys.arg(mut cmd, head)
     let out: std.sys.Output = match try { std.sys.Process.run_status(cmd)? } catch {
         std.sys.IoError { kind, .. } => {
             let detail: str = match kind {
@@ -386,7 +422,7 @@ pub fn changed_files(root: str, base: str, head: str) -> DiffResult needs { std.
         let text: str = "Command '['git', '-C', '${root}', 'diff', '--no-renames', '--name-only', '-z', '${base}', '${head}']' returned non-zero exit status ${code}."
         return DiffResult { ok: false, files: [], error: text }
     }
-    DiffResult { ok: true, files: parse_diff_z(out.stdout.clone()), error: "" }
+    DiffResult { ok: true, files: parse_diff_z(out.stdout), error: "" }
 }
 
 priv fn help_text() -> str {
@@ -454,9 +490,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
     } else if base.len() == 0u64 {
         forced("no baseline commit; running the full suite")
     } else {
-        let result: DiffResult = changed_files(root.clone(), base.clone(), head.clone())
+        let result: DiffResult = changed_files(root, base, head)
         if result.ok {
-            classify(result.files.clone(), false, "${result.files.len()} changed file(s)")
+            classify(result.files, false, "${result.files.len()} changed file(s)")
         } else {
             forced("git diff failed (${result.error}); running the full suite")
         }
@@ -535,15 +571,39 @@ test "win e2e" {
 }
 
 test "windows products and extensions" {
-    for path in ["platforms/windows/server/src/main.rs", "platforms/windows/settings/src/main.rs", "platforms/windows/tsf/src/lib.rs", "crates/win-keys/src/lib.rs", "crates/ext/src/lib.rs", "extensions/shot-ocr/src/lib.rs", "tools/build_wasm.py", "tools/cargo_artifact.py"] {
+    for path in ["platforms/windows/server/src/main.rs", "platforms/windows/settings/src/main.rs", "platforms/windows/tsf/src/lib.rs", "crates/win-keys/src/lib.rs", "crates/ext/src/lib.rs", "extensions/shot-ocr/src/lib.rs", "tools/build_wasm.py", "tools/cargo_artifact.py", "blood-tools/build-wasm/main.blood", "blood-tools/cargo-artifact/main.blood", "blood-tools/ci-windows-bundle/main.blood"] {
         let flags: Flags = classify([path.clone()], false, "")
         assert flags.windows
         assert !flags.full
     }
 }
 
+test "blood tools categories" {
+    for path in [
+        "blood-tools/bench-accuracy/main.blood",
+        "blood-tools/bench-shared/main.blood",
+        "blood-tools/check-bench-data/main.blood",
+        "blood-tools/freeze-accuracy-base/main.blood",
+        "blood-tools/make-dev-v4/main.blood",
+        "blood-tools/make-eval-v3/main.blood",
+        "blood-tools/memory-retention/main.blood",
+        "blood-tools/property-gate/main.blood",
+    ] {
+        let flags: Flags = classify([path.clone()], false, "")
+        assert flags.core
+        assert !flags.full
+    }
+    let ui: Flags = classify(["blood-tools/bench-ui-cost/main.blood"], false, "")
+    assert ui.ui_cost
+    assert !ui.full
+    let unknown: Flags = classify(["blood-tools/ci-scope/main.blood"], false, "")
+    assert unknown.full
+    let workspace: Flags = classify(["blood-tools/workspace.blood"], false, "")
+    assert workspace.full
+}
+
 test "global and toolchain files force full" {
-    for path in ["Cargo.toml", "crates/foo/Cargo.toml", "Cargo.lock", ".cargo/config.toml", "rust-toolchain.toml", ".github/workflows/ci.yml"] {
+    for path in ["Cargo.toml", "crates/foo/Cargo.toml", "Cargo.lock", ".cargo/config.toml", "rust-toolchain.toml", ".github/workflows/ci.yml", "blood-tools/workspace.blood"] {
         let flags: Flags = classify([path.clone()], false, "")
         assert flags.full
         assert !flags.docs_only
