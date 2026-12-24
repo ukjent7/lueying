@@ -132,13 +132,8 @@ priv fn ui_files() -> Vec<str> {
     ]
 }
 
-// The .py entries stay while tools/*.py still exist; drop them together with
-// those files after the first green Windows CI run on the Blood tools.
 priv fn windows_tools() -> Vec<str> {
     [
-        "tools/build_wasm.py",
-        "tools/cargo_artifact.py",
-        "tools/ci_windows_bundle.py",
         "blood-tools/build-wasm/main.blood",
         "blood-tools/cargo-artifact/main.blood",
         "blood-tools/ci-windows-bundle/main.blood",
@@ -588,7 +583,7 @@ test "win e2e" {
 }
 
 test "windows products and extensions" {
-    for path in ["platforms/windows/server/src/main.rs", "platforms/windows/settings/src/main.rs", "platforms/windows/tsf/src/lib.rs", "crates/win-keys/src/lib.rs", "crates/ext/src/lib.rs", "extensions/shot-ocr/src/lib.rs", "tools/build_wasm.py", "tools/cargo_artifact.py", "tools/ci_windows_bundle.py", "blood-tools/build-wasm/main.blood", "blood-tools/cargo-artifact/main.blood", "blood-tools/ci-windows-bundle/main.blood"] {
+    for path in ["platforms/windows/server/src/main.rs", "platforms/windows/settings/src/main.rs", "platforms/windows/tsf/src/lib.rs", "crates/win-keys/src/lib.rs", "crates/ext/src/lib.rs", "extensions/shot-ocr/src/lib.rs", "blood-tools/build-wasm/main.blood", "blood-tools/cargo-artifact/main.blood", "blood-tools/ci-windows-bundle/main.blood"] {
         let flags: Flags = classify([path.clone()], false, "")
         assert flags.windows
         assert !flags.full
