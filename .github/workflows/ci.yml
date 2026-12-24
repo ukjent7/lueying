@@ -109,6 +109,11 @@ jobs:
       - uses: ./.github/actions/setup-blood
         with:
           tools: bug-inventory build-wasm
+      # 缺陷清单里的路径会随重构漂移;清单与代码对不上时这里红。
+      - name: 缺陷清单自检
+        run: |
+          (cd blood-tools/bug-inventory && blood test)
+          "$GITHUB_WORKSPACE/target/blood-tools/bug-inventory" --check
       # 工具链固定,警告即失败;偶发的新 lint 先修再合。
       - name: Clippy
         run: cargo clippy --workspace --exclude ppocr --all-targets --locked -- -D warnings
@@ -117,11 +122,6 @@ jobs:
         uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: cargo-nextest
-      # 缺陷清单里的路径会随重构漂移;清单与代码对不上时这里红。
-      - name: 缺陷清单自检
-        run: |
-          (cd blood-tools/bug-inventory && blood test)
-          "$GITHUB_WORKSPACE/target/blood-tools/bug-inventory" --check
       # 组件缝验证桩:lueying-ext 宿主的测试要在运行时把 guest 包成组件。
       - name: 安装 wasm-tools
         uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
