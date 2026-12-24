@@ -410,16 +410,68 @@ fn read_only_prefix_is_bounded_and_a_disabled_writer_does_not_disable_normal_con
     let left = "旧文0123456789abcdef";
     h.handle(&prefix(1, 1, ContextOnly, Some(left)), access());
     assert_eq!(h.left, "0123456789abcdef");
+    h.handle(
+        &prefix(1, 2, ContextOnly, Some("旧😀123456789012345")),
+        access(),
+    );
+    assert_eq!(h.left, "123456789012345");
     assert!(h.private());
     let no_learning = Grant {
         learn: false,
         ..access()
     };
-    h.handle(&prefix(1, 2, Normal, Some(left)), no_learning);
-    h.handle(&snapshot(2), no_learning);
+    h.handle(&prefix(1, 3, Normal, Some(left)), no_learning);
+    h.handle(&snapshot(3), no_learning);
     assert_eq!(h.left, left);
     assert!(h.stamp().grant.context && !h.stamp().grant.learn);
     h.handle(&key(true), no_learning);
-    h.handle(&prefix(1, 3, Normal, None), no_learning);
+    h.handle(&prefix(1, 4, Normal, None), no_learning);
     assert!(h.draft.is_none() && h.left.is_empty() && !h.stamp().grant.context);
+}
+
+#[test]
+fn unknown_fences_old_observations_and_commits_chinese_without_privileges() {
+    let root = tempfile::tempdir().unwrap();
+    let g = Releases::synthetic(root.path());
+    let mut h = Service::new(&g, 1, 2, 3);
+    let full = Grant {
+        extensions: true,
+        ..access()
+    };
+    h.handle(&prefix(1, 1, Normal, Some("旧窗口")), full);
+    h.handle(&snapshot(1), full);
+    h.handle(&key(true), full);
+    assert!(h.draft.is_some() && h.stamp().grant.learn && h.ranges);
+    h.handle(&prefix(2, 1, Unknown, None), full);
+    assert!(h.draft.is_none() && h.pending.is_none() && h.last.is_none());
+    assert!(h.deferred.is_empty());
+    h.handle(&prefix(1, 99, Normal, Some("迟到")), full);
+    h.handle(&snapshot(1), full);
+
+    let isolated = |h: &Service| {
+        let s = h.stamp();
+        assert!(h.private() && h.left.is_empty() && !h.ranges);
+        assert_eq!(s.context, [0; 32]);
+        assert_eq!((s.document.0, s.anchor.0, s.revision.0), (0, 0, 0));
+        let g = s.grant;
+        assert!(g.select && !g.context && !g.personal && !g.learn && !g.extensions);
+    };
+    isolated(&h);
+    let mut n = 1;
+    let page = press(&mut h, &mut n, K::Letter('a'));
+    assert!(!page.passthrough && !page.candidates.is_empty());
+    assert_raw(&h, "a", 1);
+    isolated(&h);
+    let reply = press(&mut h, &mut n, K::Digit(1));
+    assert_eq!(reply.commits, ["啊"]);
+    isolated(&h);
+    assert!(h.pending.is_none() && h.bridge.export_backup().auto_facts.is_empty());
+
+    h.handle(&prefix(3, 1, Private, None), full);
+    for test in [true, false] {
+        let reply = h.handle(&key_at(4, test, K::Letter('a')), full);
+        assert!(reply.passthrough && reply.commits.is_empty() && reply.preedit.is_empty());
+        assert!(h.draft.is_none() && h.pending.is_none());
+        isolated(&h);
+    }
 }

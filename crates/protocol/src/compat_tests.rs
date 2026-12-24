@@ -1474,3 +1474,34 @@ fn v6_context_data_requires_an_independent_ticket_and_preserves_read_only_scope(
     assert!(!ConnectionTicket::issued_for_wire(5, 7, 1, read).allows(CapabilitySet::CONTEXT_READ));
     assert!(ConnectionTicket::issued_for_wire(6, 7, 1, read).allows(CapabilitySet::CONTEXT_READ));
 }
+
+#[test]
+fn unknown_composes_with_only_basic_input_and_no_host_data() {
+    use WirePrivacyState::*;
+    for privacy in [Unknown, Private] {
+        assert_eq!(privacy.allows_composition(), privacy == Unknown);
+        assert_eq!(privacy.left_limit(), None);
+        let payload = ContextPayload {
+            privacy,
+            epoch: 2,
+            sequence: 1,
+            ..Default::default()
+        };
+        assert!(!payload.carries_host_data());
+        let req = Request::Context {
+            session: 7,
+            payload,
+        };
+        let mut server = V6Server::default();
+        let ticket = server
+            .accept(V6_PROTOCOL_VERSION, 7, "host", CapabilitySet::BASIC_INPUT)
+            .ticket
+            .unwrap();
+        assert_eq!(
+            server
+                .dispatch(&ticket, 1, V6Intent::Context, &req, Reply::default())
+                .effective_status(),
+            V6Status::Accepted
+        );
+    }
+}

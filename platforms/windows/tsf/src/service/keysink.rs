@@ -63,7 +63,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                     let Ok(context) = pic.ok() else {
                         return Ok(FALSE);
                     };
-                    if crate::context::keyboard_disabled(context) {
+                    if !state.shortcut_allowed(context, false) {
                         return Ok(FALSE);
                     }
                     let Some(reply) = state.request(Request::ToggleFullwidth {
@@ -303,12 +303,15 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         })
     }
 
-    fn OnPreservedKey(&self, _pic: Ref<ITfContext>, rguid: *const GUID) -> Result<BOOL> {
+    fn OnPreservedKey(&self, pic: Ref<ITfContext>, rguid: *const GUID) -> Result<BOOL> {
         self.state.call(|state| {
             if rguid.is_null() || unsafe { *rguid } != GUID_PRESERVED_PUNCT {
                 return Ok(FALSE);
             }
             let handled = catch_unwind(AssertUnwindSafe(|| {
+                if !pic.ok().is_ok_and(|ctx| state.shortcut_allowed(ctx, true)) {
+                    return false;
+                }
                 // 开关写回配置并让 Server 立即生效;组件组合不受影响。
                 log("保留键 Ctrl+.");
                 state.request(Request::TogglePunct).is_some()

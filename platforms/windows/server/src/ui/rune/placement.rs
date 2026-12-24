@@ -335,7 +335,9 @@ pub(super) fn place(s: &mut Candidate, tx: &mut Tx, instant_motion: bool) {
         .lock()
         .unwrap_or_else(|p| p.into_inner()) = Some(placement.panel);
     layout(s, placement.window);
-    submit_scene(s, view);
+    if !s.private {
+        submit_scene(s, view);
+    }
     publish_state(s, Some(view));
     // 先落内容再出帧;淡出期间用的就是这份冻结内容,与发布队列共享一份。
     s.geom = Some(geom);
@@ -752,18 +754,20 @@ pub(super) fn apply_backdrop(
 }
 
 /// 把候选窗的当前状态发布给订阅的原生扩展;内容没变就不发。
-/// 私密字段的文字在这里就留空,扩展拿不到。
+/// 受限输入不向扩展发布任何候选状态。
 pub(super) fn publish_state(s: &mut Candidate, view: Option<&SessionView>) {
     let (x, y, w, h) = s.fx.placement.panel;
-    let private = s.private;
+    if s.private {
+        s.sent = None;
+        return;
+    }
     let mut state = lueying_ext::proto::candidate::CandidateState {
         visible: s.visible,
         composing: view.is_some(),
         rect: [x, y, w, h],
-        private,
         ..Default::default()
     };
-    if let Some(view) = view.filter(|_| !private) {
+    if let Some(view) = view {
         state.raw.clone_from(&view.raw);
         state.page = view.page;
         state.page_size = view.page_size;

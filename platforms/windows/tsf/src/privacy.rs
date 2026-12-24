@@ -29,6 +29,7 @@ impl Scope {
     pub fn privacy(self, field: Field) -> ProbePrivacy {
         match (self, field) {
             (Self::Private, _) | (_, Field::Password) => ProbePrivacy::Private,
+            (_, Field::Unverified) => ProbePrivacy::Unknown,
             (Self::Normal, _) => ProbePrivacy::Normal,
             (Self::Missing, Field::PlainEdit) => ProbePrivacy::ContextOnly,
             _ => ProbePrivacy::Unknown,
@@ -38,9 +39,49 @@ impl Scope {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Field {
+    Unverified,
     Other,
     PlainEdit,
     Password,
+}
+
+impl Field {
+    pub fn edit(password_style: bool, masked: bool, style_known: bool, exact: bool) -> Self {
+        if password_style || masked {
+            Self::Password
+        } else if !style_known {
+            Self::Unverified
+        } else if exact {
+            Self::PlainEdit
+        } else {
+            Self::Other
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Keyboard {
+    Enabled,
+    Unknown,
+    Disabled,
+}
+
+impl Keyboard {
+    pub fn flags(disabled: Option<bool>, empty: Option<bool>) -> Self {
+        match (disabled, empty) {
+            (Some(true), _) | (_, Some(true)) => Self::Disabled,
+            (Some(false), Some(false)) => Self::Enabled,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn restrict(self, privacy: ProbePrivacy) -> ProbePrivacy {
+        match self {
+            Self::Disabled => ProbePrivacy::Private,
+            Self::Unknown if !privacy.is_private() => ProbePrivacy::Unknown,
+            _ => privacy,
+        }
+    }
 }
 
 pub(crate) fn left_limit(privacy: ProbePrivacy, caps: Caps) -> Option<usize> {
@@ -91,6 +132,7 @@ mod tests {
         for tag in [31, 61, 63, 64, 65, 66] {
             let privacy = Scope::classify([0, 999, tag, 57]).privacy(Field::PlainEdit);
             assert_eq!(privacy, ProbePrivacy::Private);
+            assert!(!privacy.allows_composition());
             assert_eq!(left_limit(privacy, Caps::SERVER_INTERNAL), None);
             assert!(!permits_proof(privacy, Caps::SERVER_INTERNAL));
         }
@@ -116,6 +158,55 @@ mod tests {
         ] {
             let privacy = invalid.privacy(Field::PlainEdit);
             assert_eq!(privacy, ProbePrivacy::Unknown);
+            assert_eq!(left_limit(privacy, Caps::SERVER_INTERNAL), None);
+            assert!(!permits_proof(privacy, Caps::SERVER_INTERNAL));
+        }
+    }
+
+    #[test]
+    fn native_password_and_disabled_flags_override_uncertainty() {
+        for scope in [
+            Scope::Normal,
+            Scope::Invalid,
+            Scope::Missing,
+            Scope::Private,
+        ] {
+            for field in [
+                Field::edit(true, false, true, true),
+                Field::edit(false, true, false, true),
+            ] {
+                let privacy = Keyboard::Unknown.restrict(scope.privacy(field));
+                assert!(!privacy.allows_composition());
+                assert_eq!(left_limit(privacy, Caps::SERVER_INTERNAL), None);
+                assert!(!permits_proof(privacy, Caps::SERVER_INTERNAL));
+            }
+            for flags in [(None, Some(true)), (Some(true), None)] {
+                assert!(
+                    !Keyboard::flags(flags.0, flags.1)
+                        .restrict(scope.privacy(Field::Other))
+                        .allows_composition()
+                );
+            }
+        }
+        assert_eq!(
+            Keyboard::Unknown.restrict(Scope::Private.privacy(Field::Unverified)),
+            ProbePrivacy::Private
+        );
+    }
+
+    #[test]
+    fn unverified_fields_can_compose_but_never_collect() {
+        let edit = Field::edit(false, false, true, true);
+        assert_eq!(Scope::classify([]).privacy(edit).left_limit(), Some(16));
+        for privacy in [
+            Scope::Missing.privacy(Field::Other),
+            Scope::classify([]).privacy(Field::edit(false, false, true, false)),
+            Scope::Invalid.privacy(edit),
+            Scope::Normal.privacy(Field::edit(false, false, false, true)),
+            Keyboard::flags(None, Some(false)).restrict(ProbePrivacy::Normal),
+        ] {
+            assert_eq!(privacy, ProbePrivacy::Unknown);
+            assert!(privacy.allows_composition());
             assert_eq!(left_limit(privacy, Caps::SERVER_INTERNAL), None);
             assert!(!permits_proof(privacy, Caps::SERVER_INTERNAL));
         }

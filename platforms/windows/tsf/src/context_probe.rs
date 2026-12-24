@@ -111,12 +111,11 @@ impl ITfEditSession_Impl for ContextProbe_Impl {
 impl ContextProbeState {
     fn observe(&self, ec: u32) -> Option<Sample> {
         let context = &self.context;
-        if identity(context, &self.shared)? != self.id || crate::context::keyboard_disabled(context)
-        {
+        if identity(context, &self.shared)? != self.id {
             return None;
         }
-        let range = selection(context, ec)?;
-        let privacy = field_privacy(context, ec, &range);
+        let range = selection(context, ec);
+        let privacy = field_privacy(context, ec, range.as_ref());
         let mut sample = Sample {
             privacy,
             ..Default::default()
@@ -126,6 +125,7 @@ impl ContextProbeState {
         }
         let grant = caps(&self.client);
         if let Some(limit) = left_limit(privacy, grant) {
+            let range = range?;
             let left = unsafe { range.Clone().ok()? };
             let mut shifted = 0;
             unsafe {
@@ -134,8 +134,7 @@ impl ContextProbeState {
                     .ok()?;
             }
             // COM 可重入。扩展范围后再次核验，禁止旧文档/连接读取 GetText。
-            if crate::context::keyboard_disabled(context)
-                || field_privacy(context, ec, &left) != privacy
+            if field_privacy(context, ec, Some(&left)) != privacy
                 || identity(context, &self.shared)? != self.id
                 || caps(&self.client) != grant
             {
@@ -191,6 +190,24 @@ fn sample_sync(
     id.finish(identity(context, shared), success, sample.take())
 }
 
+/// 模式快捷键也要核对密码范围，但不需要读取任何正文。
+pub(crate) fn shortcut_privacy(
+    context: &ITfContext,
+    shared: &Rc<Shared>,
+    client: &SharedClient,
+) -> Option<ProbePrivacy> {
+    let id = identity(context, shared)?;
+    let privacy = sample_sync(context, shared, client, id, false)?.privacy;
+    if shared
+        .input_focus
+        .get()
+        .is_some_and(|previous| previous != id.focus || shared.privacy.get() != privacy)
+    {
+        return None;
+    }
+    Some(privacy)
+}
+
 /// 失败时没有异步补读，也不会复用上一个光标的左文。
 pub(crate) fn before_key(
     context: &ITfContext,
@@ -232,7 +249,7 @@ pub(crate) fn before_key(
     }
     let continuing = shared.input_in_progress();
     let observed = sample_sync(context, shared, client, id, !continuing).ok_or(denied)?;
-    if observed.privacy.left_limit().is_none() {
+    if !observed.privacy.allows_composition() {
         return Err(observed.privacy);
     }
     if caps(client) != grant
@@ -306,6 +323,11 @@ pub(crate) fn before_key(
             position,
         }));
     }
+    drop(guard);
+    if identity(context, shared) != Some(id) || caps(client) != grant || Instant::now() >= deadline
+    {
+        return Err(denied);
+    }
     shared.privacy.set(observed.privacy);
     Ok(())
 }
@@ -323,29 +345,33 @@ fn selection(context: &ITfContext, ec: u32) -> Option<ITfRange> {
 }
 
 pub(crate) fn current_privacy(context: &ITfContext, ec: u32) -> ProbePrivacy {
-    if crate::context::keyboard_disabled(context) {
+    field_privacy(context, ec, selection(context, ec).as_ref())
+}
+
+fn field_privacy(context: &ITfContext, ec: u32, range: Option<&ITfRange>) -> ProbePrivacy {
+    let keyboard = crate::context::keyboard(context);
+    if keyboard == crate::privacy::Keyboard::Disabled {
         return ProbePrivacy::Private;
     }
-    selection(context, ec).map_or(ProbePrivacy::Unknown, |range| {
-        field_privacy(context, ec, &range)
-    })
-}
-
-fn field_privacy(context: &ITfContext, ec: u32, range: &ITfRange) -> ProbePrivacy {
-    let scope = input_scope(context, ec, range).unwrap_or(Scope::Invalid);
-    let hwnd = unsafe { GetFocus() };
-    let Some(view) = (unsafe { context.GetActiveView().and_then(|view| view.GetWnd()) }).ok()
-    else {
+    let scope = range
+        .and_then(|r| input_scope(context, ec, r))
+        .unwrap_or(Scope::Invalid);
+    if scope == Scope::Private {
+        return ProbePrivacy::Private;
+    }
+    let view = unsafe { context.GetActiveView().and_then(|view| view.GetWnd()) }.ok();
+    let field = native_field(unsafe { GetFocus() }, view);
+    if view.is_none() && field != Field::Password {
         return ProbePrivacy::Unknown;
-    };
-    scope.privacy(native_field(hwnd, view))
+    }
+    keyboard.restrict(scope.privacy(field))
 }
 
-fn native_field(hwnd: HWND, view: HWND) -> Field {
+fn native_field(hwnd: HWND, view: Option<HWND>) -> Field {
     let mut name = [0; 64];
     let len = unsafe { GetClassNameW(hwnd, &mut name) };
     if len <= 0 {
-        return Field::Password;
+        return Field::Unverified;
     }
     let class = String::from_utf16_lossy(&name[..len as usize]);
     let edit = class.eq_ignore_ascii_case("Edit");
@@ -353,18 +379,13 @@ fn native_field(hwnd: HWND, view: HWND) -> Field {
         return Field::Other;
     }
     let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) };
-    if style == 0
-        || style & ES_PASSWORD != 0
-        || unsafe { SendMessageW(hwnd, EM_GETPASSWORDCHAR, None, None) }.0 != 0
-    {
-        return Field::Password;
-    }
-    // 只为精确匹配焦点的标准 Edit 补证，不能以父窗口、进程名或自绘控件推断。
-    if edit && hwnd == view {
-        Field::PlainEdit
-    } else {
-        Field::Other
-    }
+    // 掩码独立于样式查询。只有精确匹配焦点的标准 Edit 能补证。
+    Field::edit(
+        style & ES_PASSWORD != 0,
+        unsafe { SendMessageW(hwnd, EM_GETPASSWORDCHAR, None, None) }.0 != 0,
+        style != 0,
+        edit && view == Some(hwnd),
+    )
 }
 
 fn input_scope(context: &ITfContext, ec: u32, range: &ITfRange) -> Option<Scope> {
@@ -462,16 +483,19 @@ pub(crate) fn write_allowed(
     epoch: u64,
 ) -> bool {
     let privacy = shared.privacy.get();
-    if epoch != shared.context_epoch.get()
-        || !matches!(privacy, ProbePrivacy::Normal | ProbePrivacy::ContextOnly)
-    {
+    if epoch != shared.context_epoch.get() || !privacy.allows_composition() {
         return false;
     }
     let Some(focus) = shared.input_focus.get() else {
         return false;
     };
-    focused(context, shared) == Some(focus)
+    let Some(id) = identity(context, shared) else {
+        return false;
+    };
+    id.focus == focus
+        && id.epoch == epoch
         && current_privacy(context, ec) == privacy
-        && epoch == shared.context_epoch.get()
+        && identity(context, shared) == Some(id)
+        && shared.privacy.get() == privacy
         && caps(client).contains(CapabilitySet::BASIC_INPUT)
 }

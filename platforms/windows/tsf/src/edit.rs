@@ -562,6 +562,7 @@ fn live_edit_facts(
         revision: shared.revision.get(),
         composition,
         composition_context,
+        without_read: !read_composition,
         composition_text_ok,
         selection_empty,
         document_is_current: is_write_context(shared, context),

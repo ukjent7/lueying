@@ -257,7 +257,7 @@ impl ContextText {
 
 /// 输入范围隐私。v6 的只读状态只能在协商 CONTEXT_READ 后使用。
 ///
-/// Unknown 是本端确实无法判断,按禁采处理;它不会被当成 Normal。
+/// Unknown 只允许无上文的基础输入，禁止采集、个人投影、学习、扩展和回包缓存。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum WirePrivacyState {
     /// 当前输入范围无法判断是否私密。
@@ -325,7 +325,12 @@ impl<'de> Deserialize<'de> for WirePrivacyState {
 }
 
 impl WirePrivacyState {
-    /// 单次左文上限。TSF 在读取前和 Server 在接收时分别执行。
+    /// 范围判定独立于 BASIC_INPUT、焦点与编辑会话校验。
+    pub const fn allows_composition(self) -> bool {
+        !self.is_private()
+    }
+
+    /// 单次左文上限（UTF-16 单元）。TSF 在读取前和 Server 在接收时分别执行。
     pub const fn left_limit(self) -> Option<usize> {
         match self {
             Self::Normal => Some(128),

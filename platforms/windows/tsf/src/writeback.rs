@@ -1496,16 +1496,8 @@ pub(crate) fn verify_reply(
     if local.document.is_some() && !local.document_alive {
         return ReplyVerdict::Reject(RejectScope::all("原文档已失效"));
     }
-    match local.privacy {
-        lueying_protocol::WirePrivacyState::Normal
-        | lueying_protocol::WirePrivacyState::ContextOnly => {}
-        lueying_protocol::WirePrivacyState::Private => {
-            return ReplyVerdict::Reject(RejectScope::all("私密范围"));
-        }
-        lueying_protocol::WirePrivacyState::Unknown => {
-            // 未知范围只限制「读宿主正文」:ContextProbe 只发状态、不读左右文。
-            // 输入法自己组句/上屏的正文仍可写,但密码/私密范围已在上游拦截。
-        }
+    if !local.privacy.allows_composition() {
+        return ReplyVerdict::Reject(RejectScope::all("私密范围"));
     }
     match action {
         ActionTableVerdict::Complete => {}
@@ -1647,6 +1639,8 @@ pub(crate) struct EditLive {
     pub(crate) revision: u64,
     pub(crate) composition: Option<usize>,
     pub(crate) composition_context: Option<usize>,
+    /// 禁读时只按原文档、原组句与同一修订核验，禁止把读取失败当成禁读。
+    pub(crate) without_read: bool,
     /// 组句范围文本是否仍等于捕获时的 preedit。`None` = 无法核实。
     pub(crate) composition_text_ok: Option<bool>,
     /// 插入路径下选区是否仍为空。`None` = 无法核实。
@@ -1710,6 +1704,15 @@ pub(crate) fn verify_edit(
     if capture.context_epoch != live.context_epoch {
         return EditVerdict::stale("焦点代已切换");
     }
+    if live.without_read
+        && (capture.revision != live.revision
+            || capture.composition != live.composition
+            || capture.composition_context != live.composition_context
+            || !live.document_is_current
+            || live.document == 0)
+    {
+        return EditVerdict::stale("禁读范围的写回身份已变");
+    }
     if !capture.allow_stale && (!live.document_is_current || live.document == 0) {
         return EditVerdict::stale("目标文档已失效");
     }
@@ -1768,7 +1771,11 @@ pub(crate) fn verify_edit(
         // 修订未变时的非空选区是用户选定的替换目标,按 TSF 语义正常落点。
         return EditVerdict::stale("选区已随新输入改变");
     }
-    if !capture.allow_stale && capture.composition.is_some() && live.composition_text_ok.is_none() {
+    if !live.without_read
+        && !capture.allow_stale
+        && capture.composition.is_some()
+        && live.composition_text_ok.is_none()
+    {
         // 无法重读组句正文:只落已经按范围校验过的 commit。
         return EditVerdict::commit_only("组句正文不可核实");
     }
@@ -3371,9 +3378,53 @@ mod tests {
             revision: 7,
             composition: Some(50),
             composition_context: Some(100),
+            without_read: false,
             composition_text_ok: Some(true),
             selection_empty: None,
             document_is_current: true,
+        }
+    }
+
+    #[test]
+    fn no_read_allows_inline_updates_and_commit_only_on_the_same_live_composition() {
+        let parts = [part(1, 1, "你", 0), part(1, 2, "好", 1)];
+        let current = EditLive {
+            without_read: true,
+            composition_text_ok: None,
+            ..live()
+        };
+        let verify = |v| verify_edit(&capture(), &v, &parts, Some("你好"));
+        assert_eq!(verify(current), EditVerdict::ready());
+        assert!(
+            !verify(EditLive {
+                without_read: false,
+                ..current
+            })
+            .write_preedit
+        );
+        for stale in [
+            EditLive {
+                revision: 8,
+                ..current
+            },
+            EditLive {
+                composition: None,
+                ..current
+            },
+            EditLive {
+                composition_context: Some(101),
+                ..current
+            },
+            EditLive {
+                document_is_current: false,
+                ..current
+            },
+            EditLive {
+                context_epoch: 4,
+                ..current
+            },
+        ] {
+            assert!(verify(stale).rejected());
         }
     }
 

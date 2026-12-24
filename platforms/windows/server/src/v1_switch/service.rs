@@ -586,14 +586,17 @@ impl Service {
                     && access.context
                     && let Some((limit, left)) = prefix
                 {
-                    self.left = left
-                        .chars()
-                        .rev()
-                        .take(limit)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                        .collect();
+                    // TSF bounds by UTF-16 units. Never split a surrogate pair.
+                    let mut remaining = limit;
+                    let mut start = left.len();
+                    for (index, ch) in left.char_indices().rev() {
+                        let Some(rest) = remaining.checked_sub(ch.len_utf16()) else {
+                            break;
+                        };
+                        remaining = rest;
+                        start = index;
+                    }
+                    self.left.push_str(&left[start..]);
                     let mut st = self.stamp();
                     st.grant.context = true;
                     st.context = sha(self.left.as_bytes());

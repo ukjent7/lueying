@@ -1024,7 +1024,25 @@ impl TextServiceState {
         }
     }
 
-    /// 禁读、同步失败或文档切换时，只送失效状态，不送该键或任何窗口信息。
+    /// 无上文输入仍可切中英文，写配置的快捷键只在明确普通范围生效。
+    fn shortcut_allowed(&self, context: &ITfContext, persistent: bool) -> bool {
+        if self.secure.get() {
+            return false;
+        }
+        let epoch = self.shared.context_epoch.get();
+        let observed = crate::context_probe::shortcut_privacy(context, &self.shared, &self.client);
+        if let Some(privacy) = observed
+            && privacy.allows_composition()
+        {
+            return !persistent || privacy == ProbePrivacy::Normal;
+        }
+        if epoch == self.shared.context_epoch.get() {
+            self.discard_input(observed.unwrap_or(ProbePrivacy::Unknown));
+        }
+        false
+    }
+
+    /// 明确私密、同步失败或文档切换时，只送失效状态，不送该键或任何窗口信息。
     fn discard_input(&self, privacy: ProbePrivacy) {
         self.pending.borrow_mut().take();
         invalidate_input(&self.shared, &self.client, privacy);
@@ -1032,7 +1050,9 @@ impl TextServiceState {
 }
 
 pub(crate) fn invalidate_input(shared: &Rc<Shared>, client: &SharedClient, privacy: ProbePrivacy) {
-    let notify = shared.input_focus.get().is_some() || shared.privacy.get() != privacy;
+    let notify = shared.input_focus.get().is_some()
+        || !shared.receipts.borrow().is_empty()
+        || shared.privacy.get() != privacy;
     shared.bump_context_epoch();
     shared.touch();
     shared.last_context.borrow_mut().take();
@@ -1524,6 +1544,9 @@ impl TextServiceState {
                 let Some(plan) = crate::caps::plan(state, self.shared.chinese.get(), caps) else {
                     return Ok(FALSE);
                 };
+                if !pic.ok().is_ok_and(|ctx| self.shortcut_allowed(ctx, false)) {
+                    return Ok(FALSE);
+                }
                 self.shared.touch();
                 if let Some(reply) = self.request(Request::SetMode {
                     session: self.shared.session,
@@ -1564,7 +1587,7 @@ impl TextServiceState {
             if self.tap.take_shift_tap(vk)
                 && !keys::caps_on()
                 && let Ok(context) = pic.ok()
-                && !crate::context::keyboard_disabled(context)
+                && self.shortcut_allowed(context, false)
                 && let Some(reply) = self.request(Request::Key {
                     session: self.shared.session,
                     key: lueying_protocol::KeyMsg::Shift,
@@ -1697,6 +1720,8 @@ impl ITfTextEditSink_Impl for TextService_Impl {
                 && crate::context_probe::current_privacy(ctx, ec) != ProbePrivacy::Normal
                 && shared.anchor.get() == Some(a)
             {
+                // Unknown 允许基础写回，不能让旧授权的在途写回继承新范围。
+                shared.input_focus.set(None);
                 shared.privacy.set(ProbePrivacy::Unknown);
                 shared.cancel_range();
                 return Ok(());
