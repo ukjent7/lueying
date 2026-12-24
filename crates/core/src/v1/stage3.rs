@@ -1222,7 +1222,7 @@ fn cold_check_matches_installed_dictionary() {
     let lex = Lexicon::load(&bytes).unwrap();
     let engine = CandidateEngine::new(lex, StatBrain::load(&lm).unwrap(), Default::default());
     let assets = assets();
-    for raw in ["btey", "jjwh", "wczh", "zgsh"] {
+    for raw in ["btey", "jjwh", "wczh", "zgsh", "der", "shenghuo"] {
         let q = query(raw, &assets);
         assert_eq!(
             engine.offline(&q, false, true),

@@ -679,7 +679,10 @@ pub(super) fn project_inner(
             {
                 continue;
             }
-            if let Some(j) = (i + 1..pool.len()).find(|&j| {
+            // A reserved prefix can rank below the entire bounded terminal
+            // queue. Backfill from the best unshown short, so a longer queue
+            // cannot promote a weak terminal past better choices above i.
+            if let Some(j) = (0..pool.len()).find(|&j| {
                 !chosen[j]
                     && !pool[j].alias()
                     && pool[j].quality.route == Route::Short

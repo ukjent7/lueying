@@ -72,6 +72,39 @@ fn alternate_short_cut_keeps_its_effect_outside_a_full_window() {
 }
 
 #[test]
+fn reserved_duplicate_uses_the_best_remaining_short_regardless_of_tail() {
+    // The reserved one-key prefix duplicates the best complete write. A
+    // terminal queue can end before the prefix even enters the ranking.
+    for (raw, words, tail) in [
+        ("fe", ["肥", "分", "封", "非", "风"], "番鄂"),
+        ("do", ["东", "都", "动", "斗", "读"], "毒区"),
+    ] {
+        let mut actions: Vec<_> = words
+            .iter()
+            .enumerate()
+            .map(|(i, text)| action(raw, 2, text, 100 - i as i64))
+            .collect();
+        actions.push(action(raw, 1, words[0], 10));
+        let bounded = project(stamp(raw), actions.clone(), &[]);
+        actions.push(action(raw, 2, tail, 9));
+        let full = project(stamp(raw), actions, &[]);
+        assert_eq!(bounded.first_window(), full.first_window(), "{raw}");
+        assert_eq!(
+            full.first_window()
+                .iter()
+                .map(|a| &*a.display)
+                .collect::<Vec<_>>(),
+            words
+        );
+        assert!(
+            full.items()[5..]
+                .iter()
+                .any(|a| &*a.display == words[0] && a.rest(raw) == Some(&raw[1..]))
+        );
+    }
+}
+
+#[test]
 fn cut_hints_follow_the_selected_effect() {
     for (raw, word, cuts) in [
         ("nimenzhexie", "你们", [5, 3]),
