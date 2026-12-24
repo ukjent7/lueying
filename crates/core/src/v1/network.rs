@@ -314,12 +314,14 @@ fn sigmoid(x: f32) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+// ln2 hi/lo split below uses full-precision literals on purpose.
+#[allow(clippy::excessive_precision)]
 unsafe fn exp_neg_ps_avx2(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
     use std::arch::x86_64::*;
     // Accurate to ~1.5e-7 for x <= 0 (used by gelu's exp(-0.5*v^2)).
     let min_x = _mm256_set1_ps(-87.33654f32);
     let xc = _mm256_max_ps(x, min_x);
-    let log2e = _mm256_set1_ps(1.4426950408889634f32);
+    let log2e = _mm256_set1_ps(std::f32::consts::LOG2_E);
     let ln2_hi = _mm256_set1_ps(0.693359375f32);
     let ln2_lo = _mm256_set1_ps(-2.12194440e-4f32);
     let kf = _mm256_round_ps(
@@ -437,7 +439,9 @@ fn dequant_matrix(q: &[u8], s: &[f32]) -> Option<Vec<f32>> {
     Some(out)
 }
 
-fn repack_conv128_from_q(q: &[u8], s: &[f32]) -> Option<(Box<[f32]>, Box<[f32]>, Box<[f32]>)> {
+type Conv128Triple = (Box<[f32]>, Box<[f32]>, Box<[f32]>);
+
+fn repack_conv128_from_q(q: &[u8], s: &[f32]) -> Option<Conv128Triple> {
     if q.len() != 128 * 128 * 3 || s.len() != 128 {
         return None;
     }
@@ -487,7 +491,7 @@ impl<'a> Network<'a> {
             return None;
         }
         let mut ids = vec![3u16; 27654].into_boxed_slice();
-        for (i, t) in vocab.chunks_exact(2).enumerate() {
+        for (i, t) in vocab.as_chunks::<2>().0.iter().enumerate() {
             let t = h(t, 0) as usize;
             if i < 6 && t != i {
                 return None;
@@ -505,7 +509,7 @@ impl<'a> Network<'a> {
         let mut f_raw: HashMap<&str, Vec<f32>> = HashMap::new();
         let mut golden: HashMap<&str, &[u8]> = HashMap::new();
         let mut cursor = 128 + n * 72;
-        for (line, d) in lines.zip(b[128..].chunks_exact(72)) {
+        for (line, d) in lines.zip(b[128..].as_chunks::<72>().0.iter()) {
             let mut fields = line.split_whitespace();
             let name = fields.next()?;
             let ty = fields.next()?.parse::<u32>().ok()?;
@@ -536,7 +540,12 @@ impl<'a> Network<'a> {
                 q_raw.insert(name, r);
                 continue;
             }
-            let data: Vec<f32> = r.chunks_exact(4).map(|v| f32::from_bits(u(v, 0))).collect();
+            let data: Vec<f32> = r
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|v| f32::from_bits(u(v, 0)))
+                .collect();
             if data.iter().any(|x| !x.is_finite() || x.abs() > 128.) {
                 return None;
             }
@@ -651,7 +660,7 @@ impl<'a> Network<'a> {
         let span_w = take_dequant(&mut q_raw, &mut f_raw, "span_to_cand.w", "span_to_cand.w.s")?;
         let mut span_w_k = Vec::with_capacity(96 * 128);
         let mut span_w_c = Vec::with_capacity(96 * 96);
-        for row in span_w.chunks_exact(224) {
+        for row in span_w.as_chunks::<224>().0.iter() {
             span_w_k.extend_from_slice(&row[..128]);
             span_w_c.extend_from_slice(&row[128..224]);
         }
@@ -660,7 +669,7 @@ impl<'a> Network<'a> {
         let edge1_w = take_dequant(&mut q_raw, &mut f_raw, "edge_res_fc1.w", "edge_res_fc1.w.s")?;
         let mut edge_fc1_w_q = Vec::with_capacity(64 * 96);
         let mut edge_fc1_w_f = [[0f32; 4]; 64];
-        for (i, row) in edge1_w.chunks_exact(100).enumerate() {
+        for (i, row) in edge1_w.as_chunks::<100>().0.iter().enumerate() {
             edge_fc1_w_q.extend_from_slice(&row[..96]);
             edge_fc1_w_f[i].copy_from_slice(&row[96..100]);
         }
@@ -755,7 +764,9 @@ impl<'a> Network<'a> {
             let cand = p.cand_ids.get(..p.cand_len)?;
             let pos = *p.span_ends.get(j)?;
             let ctx: Vec<_> = ctx
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .take(p.ctx_len)
                 .map(|v| h(v, 0) as usize)
                 .collect();
@@ -884,7 +895,7 @@ impl<'a> Network<'a> {
         state.conv1.resize(need1, [0f32; 128]);
         let byte_at =
             |idx: usize| -> usize { raw.get(idx).copied().unwrap_or(0).min(127) as usize };
-        for i in keep1..need1 {
+        for (i, slot) in state.conv1.iter_mut().enumerate().skip(keep1) {
             let b0 = byte_at(i);
             let mut y = [0f32; 128];
             y.copy_from_slice(&self.conv1_lut[b0 * 128..(b0 + 1) * 128]);
@@ -903,7 +914,7 @@ impl<'a> Network<'a> {
                 }
             }
             norm_gelu_128(self.avx2, &mut y, &self.conv1_norm_w, &self.conv1_norm_b);
-            state.conv1[i] = y;
+            *slot = y;
         }
 
         state.conv2.resize(need2, [0f32; 128]);
@@ -978,8 +989,8 @@ impl<'a> Network<'a> {
                 out[i][o] = acc;
             }
         }
-        for i in start..end {
-            norm_gelu_128(self.avx2, &mut out[i], norm_w, norm_b);
+        for slot in &mut out[start..end] {
+            norm_gelu_128(self.avx2, slot, norm_w, norm_b);
         }
     }
 

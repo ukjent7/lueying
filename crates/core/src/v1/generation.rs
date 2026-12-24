@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 pub enum LoadedBrain<'a> {
-    Stat(StatBrain<'a>),
+    Stat(Box<StatBrain<'a>>),
     Neural(Box<NeuralBrain<'a>>),
     Phrase(Box<PhraseBrain<'a>>),
 }
@@ -59,7 +59,7 @@ fn assemble<'a>(mut brain: StatBrain<'a>) -> Result<LoadedBrain<'a>, &'static st
         if !inputs.is_empty() {
             return Err("partial neural generation");
         }
-        return Ok(LoadedBrain::Stat(brain));
+        return Ok(LoadedBrain::Stat(Box::new(brain)));
     }
     let probes: Vec<Probe> = serde_json::from_slice(inputs).map_err(|_| "invalid probe inputs")?;
     let bundle = Bundle {
@@ -263,6 +263,10 @@ impl Manifest {
     }
 
     /// A numbered deployment may additionally pin the directory sequence.
+    // `generation_id` is a JSON number; its Display form is the decimal
+    // directory name, so the owned comparison is intentional (`n != name`
+    // would compare it as a JSON string and never match numbers).
+    #[allow(clippy::cmp_owned)]
     pub fn check_directory(&self, name: &str) -> Result<(), &'static str> {
         if let Some(n) = self.0.get("generation_id")
             && n.to_string() != name
@@ -328,7 +332,7 @@ impl Manifest {
             {
                 return Err("invalid baseline fixture");
             }
-            LoadedBrain::Stat(stat)
+            LoadedBrain::Stat(Box::new(stat))
         } else {
             if components != m["components"] {
                 return Err("component digest or set");

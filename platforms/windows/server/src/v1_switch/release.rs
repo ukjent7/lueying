@@ -82,7 +82,7 @@ impl Files {
             digests: [base, language],
         } = self.manifest.load(&self.base, &self.language)?;
         let engine = match brain {
-            LoadedBrain::Stat(b) => Engine::Stat(CandidateEngine::new(lex, b, Default::default())),
+            LoadedBrain::Stat(b) => Engine::Stat(CandidateEngine::new(lex, *b, Default::default())),
             LoadedBrain::Neural(b) => {
                 Engine::Neural(CandidateEngine::new(lex, *b, Default::default()))
             }

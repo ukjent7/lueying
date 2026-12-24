@@ -194,10 +194,10 @@ impl<'a> PhraseBrain<'a> {
     pub fn load(
         base: StatBrain<'a>,
         bytes: &'a [u8],
-    ) -> Result<Self, (&'static str, StatBrain<'a>)> {
+    ) -> Result<Self, (&'static str, Box<StatBrain<'a>>)> {
         let model = match PhraseModel::parse(bytes) {
             Ok(model) => model,
-            Err(error) => return Err((error, base)),
+            Err(error) => return Err((error, Box::new(base))),
         };
         Ok(Self { base, model })
     }

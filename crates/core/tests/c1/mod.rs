@@ -160,11 +160,11 @@ fn network(vocab: &[u8]) -> Vec<u8> {
         put(&mut b, d + 64, &(size as u64).to_le_bytes());
         b.resize((start + size).next_multiple_of(8), 0);
         if name.ends_with(".s") {
-            for x in b[start..start + size].chunks_exact_mut(4) {
+            for x in b[start..start + size].as_chunks_mut::<4>().0.iter_mut() {
                 x.copy_from_slice(&1f32.to_le_bytes())
             }
         } else if name == "probe.key_bytes" {
-            for x in b[start..start + size].chunks_exact_mut(80) {
+            for x in b[start..start + size].as_chunks_mut::<80>().0.iter_mut() {
                 x[0] = b'a'
             }
         }

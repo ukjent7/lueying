@@ -167,7 +167,11 @@ fn cold_check_repeats_the_production_traversal() {
     let engine = small();
     for raw in ["a", "ab", "aba", "a'ba", "ababa", "baba"] {
         let q = query(raw, &assets);
-        assert_eq!(engine.offline(&q, false, true), engine.cold_check(&q), "{raw}");
+        assert_eq!(
+            engine.offline(&q, false, true),
+            engine.cold_check(&q),
+            "{raw}"
+        );
     }
 }
 #[test]
@@ -953,7 +957,10 @@ fn margin_needs_a_distinct_competitor_and_no_context() {
     let mut strong = pair.clone();
     strong[0].score = 4096;
     restrict_margin(&q, &mut strong, &high);
-    assert_eq!(strong[0].quality.estimate.unwrap().bucket, BucketId(832 | 8 << 13));
+    assert_eq!(
+        strong[0].quality.estimate.unwrap().bucket,
+        BucketId(832 | 8 << 13)
+    );
     restrict_margin(&q, &mut pair, &calibration);
     assert!(pair[0].quality.estimate.is_some());
     assert!(pair[1].quality.estimate.is_none());
@@ -1046,8 +1053,22 @@ pub(super) fn tiny_assets(prior: u8) -> (Vec<u8>, Vec<u8>) {
             (
                 8,
                 &[
-                    0, b'h' as u16, 1, 0, 1, b'a' as u16, 2, 1,
-                    0, b'g' as u16, 3, 0, 3, b'e' as u16, 4, 2,
+                    0,
+                    b'h' as u16,
+                    1,
+                    0,
+                    1,
+                    b'a' as u16,
+                    2,
+                    1,
+                    0,
+                    b'g' as u16,
+                    3,
+                    0,
+                    3,
+                    b'e' as u16,
+                    4,
+                    2,
                 ]
                 .map(u16::to_le_bytes)
                 .concat(),
@@ -1057,7 +1078,11 @@ pub(super) fn tiny_assets(prior: u8) -> (Vec<u8>, Vec<u8>) {
     // Only 笑 → 哈 has a conditional score. Other tokens use the floor.
     let mut shards = 1u32.to_le_bytes().repeat(65537);
     shards[..4].fill(0);
-    for slot in shards[('笑' as usize + 1) * 4..].chunks_exact_mut(4) {
+    for slot in shards[('笑' as usize + 1) * 4..]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+    {
         slot.copy_from_slice(&2u32.to_le_bytes());
     }
     let lm = asset_file(
@@ -1066,7 +1091,12 @@ pub(super) fn tiny_assets(prior: u8) -> (Vec<u8>, Vec<u8>) {
         21,
         &[
             (4, &shards),
-            (12, &[0, 0, 0, 0, 0, 0, 0, 0, 1u32].map(u32::to_le_bytes).concat()),
+            (
+                12,
+                &[0, 0, 0, 0, 0, 0, 0, 0, 1u32]
+                    .map(u32::to_le_bytes)
+                    .concat(),
+            ),
             (2, &(c as u16).to_le_bytes()),
             (1, &[1]),
             (2, &(-10240i16).to_le_bytes().repeat(65536)),
@@ -1110,7 +1140,9 @@ fn initial_frequency_floor_preserves_alternate_readings_and_full_spellings() {
             let page = engine.offline(&q, true, true);
             assert_eq!(page, engine.cold_check(&q));
             assert_eq!(
-                page.items().iter().any(|a| a.trusted_lexical_long() && &*a.display == "哈哈蛤"),
+                page.items()
+                    .iter()
+                    .any(|a| a.trusted_lexical_long() && &*a.display == "哈哈蛤"),
                 expected,
                 "{raw} at {prior}"
             );
@@ -1185,6 +1217,10 @@ fn cold_check_matches_installed_dictionary() {
     let assets = assets();
     for raw in ["btey", "jjwh", "wczh", "zgsh"] {
         let q = query(raw, &assets);
-        assert_eq!(engine.offline(&q, false, true), engine.cold_check(&q), "{raw}");
+        assert_eq!(
+            engine.offline(&q, false, true),
+            engine.cold_check(&q),
+            "{raw}"
+        );
     }
 }

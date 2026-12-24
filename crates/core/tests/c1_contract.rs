@@ -222,7 +222,9 @@ fn signed_neural_payloads_must_agree_with_probes_and_calibration() {
     let mut bad = parts;
     let model = bad.get_mut(&30).unwrap();
     let entry = model[128..]
-        .chunks_exact(72)
+        .as_chunks::<72>()
+        .0
+        .iter()
         .find(|d| d.starts_with(b"probe.edge_i32"))
         .unwrap();
     let start = u64::from_le_bytes(entry[56..64].try_into().unwrap()) as usize;

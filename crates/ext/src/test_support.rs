@@ -36,6 +36,7 @@ impl Rng {
     }
 
     /// 可见 ASCII 串,长度 `0..=max`;不含换行,单行协议测试用。
+    #[cfg(feature = "host")]
     pub(crate) fn ascii(&mut self, max: usize) -> String {
         const ALPHABET: &[u8] =
             b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-.:/\\\r";
