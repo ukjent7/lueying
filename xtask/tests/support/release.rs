@@ -46,6 +46,11 @@ pub fn invalid_cases(mut check: impl FnMut(&str, &Path, Option<[u8; 32]>)) {
         check(case, root.path(), Some(key));
         check(case, root.path(), None);
     };
+    let mut candidate = fixture(stat());
+    candidate.manifest["experimental"] = json!(true);
+    candidate.manifest["release_allowed"] = json!(false);
+    run("correctly signed experimental candidate", candidate);
+
     for (path, value) in [
         ("/compatibility", json!("v1-qrich-bmp")),
         ("/thresholds", json!("neural-lyc1")),
@@ -86,6 +91,13 @@ pub fn invalid_cases(mut check: impl FnMut(&str, &Path, Option<[u8; 32]>)) {
     let model = n.insert(30, table).unwrap();
     n.insert(29, model);
     run("swapped LYC1 and LYN1", fixture(n));
+
+    let root = tempfile::tempdir().unwrap();
+    write_unsigned(root.path(), fixture(stat()));
+    for sig in [&[][..], &[0; 63], &[0; 64], &[0; 65]] {
+        fs::write(root.path().join("7/manifest.sig"), sig).unwrap();
+        check("unexpected signature without key", root.path(), None);
+    }
 
     let root = tempfile::tempdir().unwrap();
     let key = write(root.path(), 7, fixture(stat()));

@@ -261,7 +261,7 @@ fn main() -> Result<()> {
         }
     }
     let dir = Path::new(opt("--assets")?).canonicalize()?;
-    let manifest = Manifest::release(&fs::read(dir.join("manifest.json"))?, &[], None)?;
+    let manifest = Manifest::unsigned_candidate(&dir, &fs::read(dir.join("manifest.json"))?)?;
     manifest.check_directory(
         dir.file_name()
             .and_then(|s| s.to_str())

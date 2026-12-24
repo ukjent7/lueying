@@ -306,11 +306,13 @@ fn main() -> Result<ExitCode> {
     let root = dir.parent().ok_or("missing generation root")?;
     // Configure the real server loader before process start, without mutating shared environment.
     if env::var_os("LUEYING_V1_RELEASE").as_deref() != Some(root.as_os_str())
+        || env::var("LUEYING_V1_ALLOW_CANDIDATE").as_deref() != Ok("1")
         || env::var("LUEYING_V1_PROFILE").as_deref() != Ok("volatile")
     {
         let status = Command::new(env::current_exe()?)
             .args(args)
             .env("LUEYING_V1_RELEASE", root)
+            .env("LUEYING_V1_ALLOW_CANDIDATE", "1")
             .env("LUEYING_V1_PROFILE", "volatile")
             .status()?;
         return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
@@ -339,7 +341,7 @@ fn main() -> Result<ExitCode> {
         }
     }
     let raw = fs::read(dir.join("manifest.json"))?;
-    let manifest = Manifest::release(&raw, &[], None)?;
+    let manifest = Manifest::unsigned_candidate(&dir, &raw)?;
     manifest.check_directory(dir.file_name().unwrap().to_str().ok_or("generation")?)?;
     let base = fs::read(dir.join("base.lyb"))?;
     let language = fs::read(dir.join("language.lym"))?;

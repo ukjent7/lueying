@@ -7,6 +7,8 @@
 //! - `upgrade-base`:挑覆盖升级测试用的上一个已发布版本(起跑线之上)。
 //! - `verify-assets`:校验包内 V1 发布代的清单、词典和语言模型。
 //!
+//! pack 和 verify-assets 默认要求 --v1-public-key 或 LUEYING_V1_PUBLIC_KEY。
+//! 仅无公钥测试时设置 LUEYING_V1_ALLOW_CANDIDATE=1，接受无签名实验代。
 //! 用法:`cargo run -p xtask -- pack --bin target/release --data data --out dist/lueying`
 //! 用法:`cargo run -p xtask -- update-manifest --version 0.2.0 --name lueying-0.2.0-setup.exe --size N --sha256 <hex> --mirror <url> --out dist`
 //! 用法:`cargo run -p xtask -- sign-manifest --manifest dist/lueying-manifest.json --key <种子文件>`

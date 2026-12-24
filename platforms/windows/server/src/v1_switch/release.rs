@@ -1,6 +1,9 @@
 //! Online release selection and bounded retirement. The optional verification key belongs to the server build, never the asset directory.
 use super::*;
-use generation::{LoadedBrain, Manifest, public_key};
+#[cfg(any(debug_assertions, test))]
+use generation::public_key;
+use generation::{Admission, LoadedBrain, Manifest};
+
 use std::{
     fs::File,
     path::Path,
@@ -8,6 +11,21 @@ use std::{
 };
 #[cfg(test)]
 use {generation::hex, serde_json::Value};
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Deployment(Admission),
+    #[cfg(any(debug_assertions, test))]
+    SignedFixture(Digest),
+}
+#[cfg(any(debug_assertions, test))]
+fn test_mode(key: Digest, fixture: bool) -> Mode {
+    if fixture {
+        Mode::SignedFixture(key)
+    } else {
+        Mode::Deployment(Admission::Release(key))
+    }
+}
 
 pub struct Generation<'a> {
     template: Mutex<Engine<'a>>,
@@ -34,9 +52,9 @@ fn stable_files_view(files: &Arc<Files>) -> &'static Files {
 impl Files {
     #[cfg(test)]
     fn open(dir: &Path, key: Digest, fixture: bool) -> Option<Self> {
-        Self::try_open(dir, Some(key), fixture).ok()
+        Self::try_open(dir, test_mode(key, fixture)).ok()
     }
-    fn try_open(dir: &Path, key: Option<Digest>, fixture: bool) -> Result<Self, String> {
+    fn try_open(dir: &Path, mode: Mode) -> Result<Self, String> {
         let read = |name: &str, max: u64| {
             let mut options = File::options();
             options.read(true);
@@ -57,13 +75,16 @@ impl Files {
             unsafe { memmap2::Mmap::map(&file) }.map_err(io_error)
         };
         let raw = read("manifest.json", 65536)?;
-        let signature = key.map(|_| read("manifest.sig", 64)).transpose()?;
-        let sig = signature.as_deref().unwrap_or_default();
-        let manifest = if fixture {
-            Manifest::candidate(&raw, sig, key)
-        } else {
-            Manifest::release(&raw, sig, key)
-        }?;
+        let manifest = match mode {
+            Mode::Deployment(Admission::Release(key)) => {
+                Manifest::release(&raw, &read("manifest.sig", 64)?, key)?
+            }
+            Mode::Deployment(Admission::UnsignedCandidate) => {
+                Manifest::unsigned_candidate(dir, &raw)?
+            }
+            #[cfg(any(debug_assertions, test))]
+            Mode::SignedFixture(key) => Manifest::candidate(&raw, &read("manifest.sig", 64)?, key)?,
+        };
         let name = dir
             .file_name()
             .and_then(|s| s.to_str())
@@ -109,14 +130,10 @@ pub struct Releases {
 impl Releases {
     #[cfg(any(debug_assertions, test))]
     fn load(dir: &Path, key: Digest, fixture: bool) -> Option<Arc<Generation<'static>>> {
-        Self::try_load(dir, Some(key), fixture).ok()
+        Self::try_load(dir, test_mode(key, fixture)).ok()
     }
-    fn try_load(
-        dir: &Path,
-        key: Option<Digest>,
-        fixture: bool,
-    ) -> Result<Arc<Generation<'static>>, String> {
-        let files = Arc::new(Files::try_open(dir, key, fixture)?);
+    fn try_load(dir: &Path, mode: Mode) -> Result<Arc<Generation<'static>>, String> {
+        let files = Arc::new(Files::try_open(dir, mode)?);
         let view = stable_files_view(&files);
         let mut g = view.generation()?;
         g.storage = Some(files);
@@ -156,8 +173,7 @@ impl Releases {
     // Keep only one diagnostic regardless of the number of directories.
     fn select(
         root: &Path,
-        key: Option<Digest>,
-        fixture: bool,
+        mode: Mode,
         after: u64,
         rejection: &mut Option<String>,
     ) -> Option<(u64, Arc<Generation<'static>>)> {
@@ -172,7 +188,7 @@ impl Releases {
             if n <= after {
                 break;
             }
-            match Self::try_load(&path, key, fixture) {
+            match Self::try_load(&path, mode) {
                 Ok(g) => return Some((n, g)),
                 Err(e) => {
                     rejection.get_or_insert_with(|| format!("generation {n}: {e}"));
@@ -183,23 +199,17 @@ impl Releases {
     }
     #[cfg(test)]
     fn scan(&self, root: &Path, key: Digest, fixture: bool) {
-        self.scan_with_diagnostics(root, Some(key), fixture, &mut None);
+        self.scan_with_diagnostics(root, test_mode(key, fixture), &mut None);
     }
     // Immutable decimal release directories. A pending directory stays on
     // disk, no third mapping or partially validated engine can be published.
-    fn scan_with_diagnostics(
-        &self,
-        root: &Path,
-        key: Option<Digest>,
-        fixture: bool,
-        previous: &mut Option<String>,
-    ) {
+    fn scan_with_diagnostics(&self, root: &Path, mode: Mode, previous: &mut Option<String>) {
         let mut state = self.retiring.lock().unwrap();
         if state.1.strong_count() != 0 {
             return;
         }
         let mut rejection = None;
-        if let Some((n, g)) = Self::select(root, key, fixture, state.0, &mut rejection) {
+        if let Some((n, g)) = Self::select(root, mode, state.0, &mut rejection) {
             let mut live = self.current.lock().unwrap();
             *state = (n, Arc::downgrade(&live));
             *live = g;
@@ -213,16 +223,18 @@ impl Releases {
     }
     fn initial(
         root: &Path,
-        key: Option<Digest>,
+        admission: Admission,
         rejection: &mut Option<String>,
     ) -> Result<(u64, Arc<Generation<'static>>), String> {
-        if let Some(selected) = Self::select(root, key, false, 0, rejection) {
+        if let Some(selected) = Self::select(root, Mode::Deployment(admission), 0, rejection) {
             return Ok(selected);
         }
         // An explicit override can point directly at a generation directory.
-        let g = Self::try_load(root, key, false).map_err(|e| match rejection.as_ref() {
-            Some(reason) => format!("{reason}; release root: {e}"),
-            None => format!("release root: {e}"),
+        let g = Self::try_load(root, Mode::Deployment(admission)).map_err(|e| {
+            match rejection.as_ref() {
+                Some(reason) => format!("{reason}; release root: {e}"),
+                None => format!("release root: {e}"),
+            }
         })?;
         Ok((0, g))
     }
@@ -239,12 +251,19 @@ impl Releases {
             return Err("empty LUEYING_V1_RELEASE".into());
         }
         let root = std::path::PathBuf::from(root);
-        let key = option_env!("LUEYING_V1_PUBLIC_KEY")
-            .map(public_key)
-            .transpose()
-            .map_err(|e| format!("LUEYING_V1_PUBLIC_KEY: {e}"))?;
+        let key = option_env!("LUEYING_V1_PUBLIC_KEY");
+        if let Some(runtime) = std::env::var_os("LUEYING_V1_PUBLIC_KEY")
+            && !key.is_some_and(|k| runtime.eq_ignore_ascii_case(std::ffi::OsStr::new(k)))
+        {
+            return Err("LUEYING_V1_PUBLIC_KEY must match the server build key".into());
+        }
+        let admission = Admission::configured(
+            key,
+            std::env::var("LUEYING_V1_ALLOW_CANDIDATE").as_deref() == Ok("1"),
+        )
+        .map_err(|e| format!("LUEYING_V1_PUBLIC_KEY: {e}"))?;
         let mut rejection = None;
-        let (n, g) = Self::initial(&root, key, &mut rejection)
+        let (n, g) = Self::initial(&root, admission, &mut rejection)
             .map_err(|e| format!("{}: {e}", root.display()))?;
         if let Some(reason) = &rejection {
             println!("V1 准入警告: {reason}，已验证代 {n}");
@@ -259,7 +278,7 @@ impl Releases {
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(3));
                     let Some(m) = weak.upgrade() else { break };
-                    m.scan_with_diagnostics(&root, key, false, &mut rejection);
+                    m.scan_with_diagnostics(&root, Mode::Deployment(admission), &mut rejection);
                 }
             })
             .map_err(|e| format!("v1-releases watcher: {e}"))?;
@@ -272,7 +291,7 @@ impl Releases {
     }
     #[cfg(test)]
     fn open_root_for_test(root: &Path, key: Digest, fixture: bool) -> Option<(u64, Arc<Self>)> {
-        let (n, g) = Self::select(root, Some(key), fixture, 0, &mut None)?;
+        let (n, g) = Self::select(root, test_mode(key, fixture), 0, &mut None)?;
         Some((n, Arc::new(Self::new(g, n))))
     }
     #[cfg(test)]
@@ -414,7 +433,7 @@ mod tests {
         let dir = std::path::PathBuf::from(std::env::var_os("V1_ASSETS").unwrap()).join("neural");
         let key = public_key(&std::fs::read_to_string(dir.join("test.pub")).unwrap()).unwrap();
         assert!(Files::open(&dir, [0; 32], true).is_none());
-        assert!(Files::open(&dir, key, false).is_some());
+        assert!(Files::open(&dir, key, false).is_none());
         let tmp = tempfile::tempdir().unwrap();
         for name in ["manifest.json", "manifest.sig", "base.lyb", "language.lym"] {
             std::fs::copy(dir.join(name), tmp.path().join(name)).unwrap();

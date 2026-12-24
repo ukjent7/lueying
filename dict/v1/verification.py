@@ -40,6 +40,8 @@ def public_hex(public):
 
 
 def verify(package, public, directory, *, candidate=False):
+    if public is None and "manifest.sig" in package:
+        raise ValueError("manifest.sig present without a public key")
     mode = "candidate" if candidate else "release"
     command = [verifier(), mode]
     if public is not None:
@@ -67,7 +69,11 @@ def read_verified(path, public=None, *, candidate=False):
     for name, limit in (("manifest.json", 65536), ("manifest.sig", 64),
                         ("base.lyb", 536870912), ("language.lym", 536870912)):
         if name == "manifest.sig" and public is None:
-            continue
+            try:
+                (path / name).lstat()
+            except FileNotFoundError:
+                continue
+            raise ValueError("manifest.sig present without a public key")
         with (path / name).open("rb") as f:
             data = f.read(limit + 1)
         if len(data) > limit:

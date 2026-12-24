@@ -180,22 +180,53 @@ impl<'de> serde::Deserialize<'de> for Unique {
     }
 }
 
+/// Deployment mode is chosen before opening any asset, never from its metadata.
+#[derive(Clone, Copy)]
+pub enum Admission {
+    Release(Digest),
+    UnsignedCandidate,
+}
+
+impl Admission {
+    pub fn configured(key: Option<&str>, allow_candidate: bool) -> Result<Self, &'static str> {
+        match key {
+            Some(key) => public_key(key).map(Self::Release),
+            None if allow_candidate => Ok(Self::UnsignedCandidate),
+            None => Err("V1 release requires a public key (LUEYING_V1_PUBLIC_KEY)"),
+        }
+    }
+}
+
 /// Opaque so callers cannot change any metadata between verification and use.
 pub struct Manifest(Value);
 
 impl Manifest {
-    /// A supplied key always requires a valid signature. Without a key the
-    /// manifest binds the files but does not authenticate their origin.
+    /// Formal releases always require an authenticated, explicitly releasable manifest.
     pub fn release(
         raw: &[u8],
         sig: &[u8],
         key: impl Into<Option<Digest>>,
     ) -> Result<Self, &'static str> {
-        let m = Self::parse(raw, sig, key.into())?;
+        let key = key.into().ok_or("release requires a public key")?;
+        let m = Self::parse(raw, sig, Some(key))?;
+        if m["experimental"] != false || m["release_allowed"] != true {
+            return Err("expected experimental=false and release_allowed=true");
+        }
         if m["compatibility"] != "v1-clean-bmp" || m["retraining_required"] != false {
             return Err("unsupported release compatibility");
         }
         Ok(Self(m))
+    }
+
+    /// Directory-backed development assets must have no signature entry at all.
+    pub fn unsigned_candidate(dir: &std::path::Path, raw: &[u8]) -> Result<Self, String> {
+        match dir.join("manifest.sig").symlink_metadata() {
+            Ok(_) => Err("manifest.sig present without a public key".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Self::candidate(raw, &[], None).map_err(String::from)
+            }
+            Err(e) => Err(format!("manifest.sig: {e}")),
+        }
     }
 
     /// Explicit offline/test path. Never selected by manifest contents in production.
@@ -222,6 +253,8 @@ impl Manifest {
             VerifyingKey::from_bytes(&key)
                 .and_then(|k| k.verify_strict(raw, &Signature::from_slice(sig)?))
                 .map_err(|_| "invalid signature")?;
+        } else if !sig.is_empty() {
+            return Err("signature requires a public key");
         }
         let Unique(m) = serde_json::from_slice(raw).map_err(|_| "manifest JSON")?;
         if !matches!(

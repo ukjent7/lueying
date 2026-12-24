@@ -1,12 +1,26 @@
 //! C1: generation bytes through the public generation boundary.
 mod c1;
 use c1::*;
-use lueying_core::v1::generation::{Generation, LoadedBrain, Manifest};
+use lueying_core::v1::generation::{Admission, Generation, LoadedBrain, Manifest};
 use serde_json::json;
 
 fn load(f: &Fixture) -> Result<Generation<'_>, &'static str> {
     let (raw, sig, key) = sign(&f.manifest);
     Manifest::release(&raw, &sig, key)?.load(&f.base, &f.language)
+}
+
+#[test]
+fn candidate_opt_in_never_overrides_a_key() {
+    assert!(Admission::configured(None, false).is_err());
+    assert!(matches!(
+        Admission::configured(None, true),
+        Ok(Admission::UnsignedCandidate)
+    ));
+    assert!(Admission::configured(Some(""), true).is_err());
+    assert!(matches!(
+        Admission::configured(Some(&"01".repeat(32)), true),
+        Ok(Admission::Release(_))
+    ));
 }
 
 #[test]
@@ -29,6 +43,9 @@ fn valid_profiles_load_the_declared_brain() {
 fn signature_covers_exact_bytes_and_uses_trusted_key() {
     let (mut raw, mut sig, key) = sign(&fixture(stat()).manifest);
     assert!(Manifest::release(&raw, &sig, key).is_ok());
+    assert!(Manifest::release(&raw, &[], None).is_err());
+    assert!(Manifest::release(&raw, &sig, None).is_err());
+    assert!(Manifest::candidate(&raw, &sig, key).is_err());
     let other = ed25519_dalek::SigningKey::from_bytes(&[42; 32])
         .verifying_key()
         .to_bytes();
@@ -51,11 +68,18 @@ fn unsigned_experimental_profiles_load_without_changing_brain() {
             json!({"distribution":false,"quarantine":true,"license":"unverified"});
         f.manifest["generation_id"] = json!(7);
         let raw = serde_json::to_vec(&f.manifest).unwrap();
-        let m = Manifest::release(&raw, &[], None).unwrap();
+        let m = Manifest::candidate(&raw, &[], None).unwrap();
         m.check_directory("7").unwrap();
         assert!(m.check_directory("8").is_err());
         let unsigned = m.load(&f.base, &f.language).unwrap();
-        let signed = load(&f).unwrap();
+        let (raw, sig, key) = sign(&f.manifest);
+        assert!(Manifest::release(&raw, &sig, key).is_err());
+        assert!(Manifest::candidate(&raw, &sig, None).is_err());
+        assert!(Manifest::candidate(&raw, &[], key).is_err());
+        let signed = Manifest::candidate(&raw, &sig, key)
+            .unwrap()
+            .load(&f.base, &f.language)
+            .unwrap();
         assert_eq!(
             std::mem::discriminant(&unsigned.brain),
             std::mem::discriminant(&signed.brain)
@@ -68,6 +92,10 @@ fn signed_release_rejects_incompatible_profiles_and_legacy_fields() {
     let f = fixture(neural());
     let m = &f.manifest;
     for (field, value) in [
+        ("experimental", json!(true)),
+        ("release_allowed", json!(false)),
+        ("experimental", json!(null)),
+        ("release_allowed", json!(null)),
         ("retraining_required", json!(true)),
         ("compatibility", json!("v2-unknown")),
         ("compatibility", json!("v1-qrich-bmp")),

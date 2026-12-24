@@ -220,20 +220,21 @@ class ReleaseInventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"\S"):
             clean.rel.load(path, pem.read_bytes())
 
-    def test_unsigned_experimental_release(self):
+    def test_unsigned_experimental_candidate(self):
         path = self.tmp / "7"
         make_release_dir(path, experimental=True, release_allowed=False, distribution=False)
-        result = s6.verify_release_directory(path)
+        self.assertFalse(s6.verify_release_directory(path)["ok"])
+        result = s6.verify_release_directory(path, allow_experimental=True)
         self.assertTrue(result["ok"], result["errors"])
         self.assertEqual(result["checks"]["signature"], {"skipped": True})
-        self.assertEqual(clean.rel.load(path), {
+        self.assertEqual(clean.rel.load(path, candidate=True), {
             name: (path / name).read_bytes() for name in ("base.lyb", "language.lym")
         })
         manifest = json.loads((path / "manifest.json").read_bytes())
         manifest["generation_id"] = 8
         (path / "manifest.json").write_text(json.dumps(manifest))
         with self.assertRaisesRegex(ValueError, "generation_id mismatch"):
-            clean.rel.load(path)
+            clean.rel.load(path, candidate=True)
         manifest["generation_id"] = 7
         (path / "manifest.json").write_text(json.dumps(manifest))
         language = path / "language.lym"
@@ -241,10 +242,10 @@ class ReleaseInventoryTests(unittest.TestCase):
             stream.seek(144)
             stream.write(b"TAMPERED")
         with self.assertRaisesRegex(ValueError, "sha256 mismatch"):
-            clean.rel.load(path)
+            clean.rel.load(path, candidate=True)
         language.unlink()
         with self.assertRaises(FileNotFoundError):
-            clean.rel.load(path)
+            clean.rel.load(path, candidate=True)
 
     def test_signed_stat_release_and_rejections(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -260,7 +261,7 @@ class ReleaseInventoryTests(unittest.TestCase):
             self.assertFalse(res_hex["experimental"])
             self.assertTrue(res_hex["release_allowed"])
             self.assertTrue(res_hex["checks"]["signature"]["ok"])
-            self.assertTrue(s6.verify_release_directory(good)["ok"])
+            self.assertFalse(s6.verify_release_directory(good)["ok"])
             expected = {name: (good / name).read_bytes() for name in ("base.lyb", "language.lym")}
             self.assertEqual(clean.rel.load(good, pub_pem.read_bytes()), expected)
             self.assertEqual(clean.rel.load(good, bytes.fromhex(pub_hex)), expected)
@@ -296,10 +297,11 @@ class ReleaseInventoryTests(unittest.TestCase):
             self.assertFalse(res_mixed["ok"])
             self.assertTrue(any("generation" in e for e in res_mixed["errors"]))
 
-            # Release flags are metadata, even with explicit signature verification.
+            # A valid signature cannot promote a candidate to a release.
             exp = base / "exp"
             _, exp_hex = make_signed_release_dir(exp, experimental=True, release_allowed=False, distribution=False)
-            self.assertTrue(s6.verify_release_directory(exp, pubkey=exp_hex)["ok"])
+            self.assertFalse(s6.verify_release_directory(exp, pubkey=exp_hex)["ok"])
+            self.assertFalse(s6.verify_release_directory(exp, allow_experimental=True)["ok"])
             self.assertFalse(s6.verify_release_directory(exp, pubkey=pub_hex)["ok"])
             candidate = s6.verify_release_directory(exp, pubkey=exp_hex, allow_experimental=True)
             self.assertTrue(candidate["ok"], candidate["errors"])
