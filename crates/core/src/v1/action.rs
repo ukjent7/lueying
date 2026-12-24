@@ -404,35 +404,22 @@ impl Action {
         route != Route::Abstain
     }
 }
-/// Input is trusted channel evidence. Never trust a producer's prior route.
-pub fn project(
-    stamp: InputStamp,
-    input: impl IntoIterator<Item = Action>,
+pub(super) fn classified(
+    mut a: Action,
+    stamp: &InputStamp,
     limits: &[Threshold],
-) -> FrozenPage {
-    project_inner(stamp, input, limits, true)
+) -> Option<Action> {
+    if !a.valid(stamp) || !matches!(a.effect, Effect::Write { .. } | Effect::InsertPrediction(_)) {
+        return None;
+    }
+    if !a.classify_valid(stamp, limits) {
+        a.quality.route = Route::Abstain;
+    }
+    Some(a)
 }
-pub(super) fn project_inner(
-    stamp: InputStamp,
-    input: impl IntoIterator<Item = Action>,
-    limits: &[Threshold],
-    gate: bool,
-) -> FrozenPage {
-    assert!(gate || cfg!(test));
-    let mut ranked: Vec<_> = input
-        .into_iter()
-        .filter(|a| {
-            a.valid(&stamp)
-                && matches!(a.effect, Effect::Write { .. } | Effect::InsertPrediction(_))
-        })
-        .map(|mut a| {
-            if !a.classify_valid(&stamp, limits) {
-                a.quality.route = Route::Abstain
-            }
-            a
-        })
-        .collect();
-    let rank = |a: &Action| {
+
+pub(super) fn comparator(gate: bool) -> impl Fn(&Action, &Action) -> std::cmp::Ordering + Copy {
+    let rank = move |a: &Action| {
         let lexical = a.trusted_lexical_long();
         (
             // Rejected lexical paths participate only in attribution.
@@ -448,7 +435,7 @@ pub(super) fn project_inner(
             Reverse(a.cut()),
         )
     };
-    let compare = |a: &Action, b: &Action| {
+    move |a: &Action, b: &Action| {
         rank(a)
             .cmp(&rank(b))
             .then_with(|| a.canonical.cmp(&b.canonical))
@@ -474,7 +461,28 @@ pub(super) fn project_inner(
                     .map(|p| *p as u8)
                     .cmp(b.learn.iter().map(|p| *p as u8))
             })
-    };
+    }
+}
+/// Input is trusted channel evidence. Never trust a producer's prior route.
+pub fn project(
+    stamp: InputStamp,
+    input: impl IntoIterator<Item = Action>,
+    limits: &[Threshold],
+) -> FrozenPage {
+    project_inner(stamp, input, limits, true)
+}
+pub(super) fn project_inner(
+    stamp: InputStamp,
+    input: impl IntoIterator<Item = Action>,
+    limits: &[Threshold],
+    gate: bool,
+) -> FrozenPage {
+    assert!(gate || cfg!(test));
+    let mut ranked: Vec<_> = input
+        .into_iter()
+        .filter_map(|a| classified(a, &stamp, limits))
+        .collect();
+    let compare = comparator(gate);
     ranked.sort_by(compare);
     let mut rerank = false;
     let mut pool: Vec<Action> = vec![];

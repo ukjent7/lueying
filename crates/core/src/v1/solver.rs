@@ -1,3 +1,5 @@
+#[cfg(feature = "e1-export")]
+pub mod e1;
 mod initials;
 #[path = "policy.rs"]
 pub(crate) mod policy;
@@ -2646,7 +2648,15 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             self.encode_cache.borrow_mut().0.clear();
             return self.run(&q, false, false, true);
         }
-        self.run_inner(&q, true, false, true, Some((snap, now)))
+        self.run_inner(
+            &q,
+            true,
+            false,
+            true,
+            Some((snap, now)),
+            #[cfg(feature = "e1-export")]
+            None,
+        )
     }
     /// Resolve whole, exact pairs through the selected layout, intersecting
     /// ambiguous pairs with the stored canonical readings. No tail completion,
@@ -2911,8 +2921,17 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         hits
     }
     fn run(&self, q: &Query, reuse: bool, reference: bool, gate: bool) -> Draft {
-        self.run_inner(q, reuse, reference, gate, None)
+        self.run_inner(
+            q,
+            reuse,
+            reference,
+            gate,
+            None,
+            #[cfg(feature = "e1-export")]
+            None,
+        )
     }
+    #[cfg_attr(feature = "e1-export", allow(clippy::too_many_arguments))]
     fn run_inner(
         &self,
         q: &Query,
@@ -2920,6 +2939,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         reference: bool,
         gate: bool,
         snapshot: Option<(&profile::ProfileSnapshot, u64)>,
+        #[cfg(feature = "e1-export")] trace: Option<&mut e1::Trace>,
     ) -> Draft {
         if !valid(q) {
             self.clear();
@@ -3072,7 +3092,15 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         .then_some(stat.lm.as_ref())
         .flatten()
         .map(|lm| (lm, self.lex.as_ref()));
+        #[cfg(feature = "e1-export")]
+        let before = trace
+            .as_ref()
+            .map(|_| actions.iter().map(|a| a.quality.reason).collect::<Vec<_>>());
         brain_stat::admit_compositions(q, &mut actions, phrase_stat, surface_lead);
+        #[cfg(feature = "e1-export")]
+        if let Some((trace, before)) = trace.zip(before) {
+            trace.capture(&stamp, &self.limits, &actions, before, surface_lead);
+        }
         let mut page = action::project_inner(stamp, actions.drain(..), &self.limits, gate);
         if !distinct.is_empty()
             && page.first_len == 5

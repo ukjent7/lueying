@@ -20,5 +20,6 @@ extensions/voice-asr/extension.wasm
 /crates/bench/examples/*.rs
 !/crates/bench/examples/v1-accuracy.rs
 !/crates/bench/examples/process_replay.rs
+!/crates/bench/examples/e1_export.rs
 
 /runs/

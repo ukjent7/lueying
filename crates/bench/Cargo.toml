@@ -31,6 +31,7 @@ lueying-ext-host = { workspace = true, optional = true }
 serde_json = "1.0.157"
 
 [dev-dependencies]
+lueying-core = { workspace = true, features = ["e1-export"] }
 lueying-protocol.workspace = true
 lueying-win-keys.workspace = true
 serde = { version = "1", features = ["derive"] }
@@ -38,3 +39,7 @@ serde = { version = "1", features = ["derive"] }
 [[example]]
 name = "process_replay"
 path = "examples/process_replay.rs"
+
+[[example]]
+name = "e1_export"
+path = "examples/e1_export.rs"

@@ -336,7 +336,7 @@ pub(super) fn restrict_margin(q: &Query, actions: &mut [Action], calibration: &C
 }
 
 /// Changing the starting history affects at most four scores in a 5-gram LM.
-fn score_delta(
+pub(super) fn score_delta(
     mut history: u64,
     steps: &[(u16, i32)],
     score: &impl Fn(u64, u16) -> (i32, usize),

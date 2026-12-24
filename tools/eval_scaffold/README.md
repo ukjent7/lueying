@@ -9,6 +9,35 @@ python3 tools/eval_scaffold/check_splits.py --suite ../redesign/phase1-eval/eval
 python3 tools/eval_scaffold/test_e1.py
 ```
 
+## E1 内部动作池
+
+```sh
+mkdir -p target/eval/private
+cargo run --locked -p lueying-bench --example e1_export -- \
+  --suite ../redesign/phase1-eval/eval-suite-v1.jsonl --splits tools/eval_scaffold/splits.tsv \
+  --fold fit --assets /tmp/opencode/p2-eval/after/data/1 \
+  --category clause-full --out target/eval/private/full.jsonl
+```
+
+仅支持 fit。按 splits 中的 dev 行号取套件记录，检查簇、洁净标记、重复与缺行，
+按 row_id 排序写新文件。省略 --category 取全部 fit；也可指定原始类别如 clause-full-writing。
+默认不取答案；--with-target 在求解后单独关联 expected 到 target_text，仅供私有评估。
+--left-context 只重算左文相对中性历史的前四步增益，空历史和纯 BOS 返回 null。
+冷启动求解始终使用全拼、默认设置、无个人库、无左文。输出不含左文原文。
+
+- first_window 是实际首窗。pool 下标为 P 名次：对有效动作使用原分类，排序只关闭被拒词典降权，
+  每个效果保留第一个解释。cut、segment_ends 均为键串字节位置。before_compositions /
+  after_compositions 是组合门控前后理由，route / reason 是投影分类结果。
+- p0_status 按原解释先判 rejected (Abstain)、deferred (PassLater)，再按同效动作首位判 first，
+  其余为 other。p0_window_index 记录同效动作实际位置（从 0 起），可能由另一解释获得。
+  空池保留请求，candidate_text、pool_rank 和状态为空。
+- 完整非别名 P[0] 的 margin 为其分数减去 P 中最强不同完整非别名效果的分数，
+  无可比对手时为 null。rival_rank 指向该项。两项均附 lm：首字单列，转移统计从第二字起，
+  min_join_gain 是每个内部分界重启最多四步后得到的最小连续收益，单字为 null。
+- 对接下一节时使用带 --with-target 的私有输出，先选有 P[0] 的行。
+  arm_scores_json={}、disagreement_tags=unscored 表示尚未评分，正式抽样前由评估层填入。
+  仅 public 目录中的盲卷可对外交付。
+
 ## E1 Stage A
 
 输入是上游已选出的 JSONL，每行一个对象。下例为合成数据。
