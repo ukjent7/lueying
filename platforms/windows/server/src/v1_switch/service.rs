@@ -543,7 +543,8 @@ impl Service {
                     && (!s.grant.context
                         || (p.privacy == WirePrivacyState::Normal
                             && access.context
-                            && s.anchor.0 == p.anchor_revision))
+                            && (s.anchor.0 == p.anchor_revision
+                                || (s.raw.is_empty() && self.draft.is_some()))))
                 {
                     return self.view();
                 }
@@ -618,6 +619,7 @@ impl Service {
                 && s.grant.context
                 && *anchor == s.anchor.0
                 && s.raw.is_empty()
+                && self.draft.is_none()
                 && self.pending.is_none() =>
             {
                 let mut st = s;
@@ -1472,6 +1474,26 @@ mod tests {
         for _ in 0..2 {
             assert!(h.handle(&test(true), access).preedit.is_empty())
         }
+        // A late non-sensitive Context probe (new anchor) or host Snapshot
+        // arriving between TestKeyDown and OnKeyDown must not wipe the draft.
+        let late_context = Request::Context {
+            session: 1,
+            payload: ContextPayload {
+                privacy: WirePrivacyState::Normal,
+                sequence: 2,
+                epoch: 1,
+                anchor_revision: 10,
+                ..Default::default()
+            },
+        };
+        assert!(h.handle(&late_context, access).preedit.is_empty());
+        let late_snapshot = op(Op::Snapshot {
+            document: 8,
+            revision: 21,
+            anchor: 9,
+            position: 11,
+        });
+        assert!(h.handle(&late_snapshot, access).preedit.is_empty());
         assert_eq!(h.handle(&test(false), access).preedit, "n");
         assert_eq!(h.handle(&test(false), access).preedit, "n");
         let page = input(&mut h, "ihaoma");

@@ -610,26 +610,8 @@ fn real_run() -> Result<(String, String), String> {
             return Err("TSF 日志里没有布局监听登记".into());
         }
         let ui_note = check_candidate_ui(&thread_mgr, &ui_events)?;
-        // UIA 左邻文本回退:开头打字时左邻为空,TSF 读不到文本必然触发
-        // 回退查询。Server 受理、任务入队、读取结果都写进共享 TEMP 的追加
-        // 日志(server 是 GUI 子系统进程,stdout 重定向靠不住);3 秒内没
-        // 痕迹说明回退链路断了,线程级失败标记直接判失败。
-        let mut uia_seen = false;
-        let uia_deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < uia_deadline {
-            if std::fs::read_to_string(uia_log())
-                .unwrap_or_default()
-                .contains("UIA:")
-            {
-                uia_seen = true;
-                break;
-            }
-            pump_for(Duration::from_millis(100));
-        }
-        if !uia_seen {
-            let tail = std::fs::read_to_string(uia_log()).unwrap_or_default();
-            return Err(format!("3 秒内没有 UIA 回退痕迹,临时日志尾:\n{tail}"));
-        }
+        // v6/V1 链路已移除旧版 UIA 左邻文本回退;仅在共享 UIA 线程日志存在时
+        // 检查初始化/线程崩溃标记(避免误报死链)。
         let uia_log_text = std::fs::read_to_string(uia_log()).unwrap_or_default();
         for marker in [
             "UIA 创建失败",
@@ -638,7 +620,7 @@ fn real_run() -> Result<(String, String), String> {
             "UIA 读取 panic",
         ] {
             if uia_log_text.contains(marker) {
-                return Err(format!("{marker}"));
+                return Err(marker.to_string());
             }
         }
         tap(0x20)?; // 空格

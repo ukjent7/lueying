@@ -240,17 +240,30 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                         else {
                             return Ok(FALSE);
                         };
-                        if pic
+                        let cur_mods =
+                            u16::from(keys::shift_down()) | (u16::from(keys::command_mods()) << 1);
+                        let cur_scan = ((lparam.0 >> 16) & 255) as u16;
+                        let cur_repeat = lparam.0 as u16;
+                        let mismatch = if !pic
                             .ok()
-                            .map_or(true, |c| c.as_raw() != pending.context.as_raw())
-                            || connection != state.shared.connection_epoch.get()
-                            || state.client.borrow().is_none()
-                            || *scan != ((lparam.0 >> 16) & 255) as u16
-                            || *repeat != lparam.0 as u16
-                            || *modifiers
-                                != (u16::from(keys::shift_down())
-                                    | (u16::from(keys::command_mods()) << 1))
+                            .is_ok_and(|c| c.as_raw() == pending.context.as_raw())
                         {
+                            Some("ctx")
+                        } else if connection != state.shared.connection_epoch.get() {
+                            Some("conn")
+                        } else if state.client.borrow().is_none() {
+                            Some("client")
+                        } else if *scan != cur_scan {
+                            Some("scan")
+                        } else if *repeat != cur_repeat {
+                            Some("repeat")
+                        } else if *modifiers != cur_mods {
+                            Some("mod")
+                        } else {
+                            None
+                        };
+                        if let Some(reason) = mismatch {
+                            log(&format!("应用(配对) vk={vk} 拒配 reason={reason}"));
                             return Ok(FALSE);
                         }
                         if let Some(reply) = state.request(Request::V1 {
@@ -258,8 +271,14 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                             op,
                         }) {
                             if reply.passthrough {
+                                log(&format!("应用(配对) vk={vk} 直通=true"));
                                 return Ok(FALSE);
                             }
+                            log(&format!(
+                                "应用 vk={vk} 上屏段={} 内联字={}",
+                                crate::logfmt::commit_count(&reply.commits),
+                                crate::logfmt::preedit_chars(&reply.preedit)
+                            ));
                             if reply
                                 .ext
                                 .as_ref()
@@ -272,6 +291,8 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                                 }
                             }
                             state.apply(&pending.context, &reply, Some(vk));
+                        } else {
+                            log(&format!("应用(配对) vk={vk} 无应答"));
                         }
                         return Ok(true.into());
                     }
