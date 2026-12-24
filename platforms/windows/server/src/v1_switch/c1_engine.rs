@@ -1,6 +1,6 @@
 #[path = "../../../../../xtask/tests/support/release.rs"]
 mod cases;
-use super::{Grant, Releases, Service};
+use super::{Admission, Grant, Releases, Service};
 use lueying_protocol::{KeyMsg, Request};
 
 impl Releases {
@@ -44,12 +44,17 @@ fn unsigned_experimental_profiles_keep_their_engine() {
     for (model, f) in cases::profiles() {
         let root = tempfile::tempdir().unwrap();
         cases::write_unsigned(root.path(), f);
-        let (id, generation) = Releases::initial(root.path(), None, &mut None).unwrap();
+        let (id, generation) =
+            Releases::initial(root.path(), Admission::UnsignedCandidate, &mut None).unwrap();
         assert_eq!(
-            Releases::initial(&root.path().join("7"), None, &mut None)
-                .unwrap()
-                .1
-                .model(),
+            Releases::initial(
+                &root.path().join("7"),
+                Admission::UnsignedCandidate,
+                &mut None
+            )
+            .unwrap()
+            .1
+            .model(),
             model
         );
         assert_eq!(id, 7);
@@ -58,7 +63,7 @@ fn unsigned_experimental_profiles_keep_their_engine() {
 }
 
 #[test]
-#[ignore = "set LUEYING_V1_RELEASE to an unsigned statistical generation"]
+#[ignore = "set LUEYING_V1_ALLOW_CANDIDATE=1 and LUEYING_V1_RELEASE to an unsigned statistical generation"]
 fn unsigned_stat_directory() {
     let dir = std::path::PathBuf::from(std::env::var_os("LUEYING_V1_RELEASE").unwrap());
     assert!(!dir.join("manifest.sig").exists());
@@ -69,13 +74,13 @@ fn unsigned_stat_directory() {
 #[test]
 fn startup_requires_a_verified_generation() {
     let dir = tempfile::tempdir().unwrap();
-    let err = Releases::initial(dir.path(), None, &mut None)
+    let err = Releases::initial(dir.path(), Admission::UnsignedCandidate, &mut None)
         .err()
         .unwrap();
     assert!(err.contains("manifest.json"), "{err}");
     std::fs::create_dir(dir.path().join("7")).unwrap();
     std::fs::write(dir.path().join("7/manifest.json"), b"{}").unwrap();
-    let err = Releases::initial(dir.path(), None, &mut None)
+    let err = Releases::initial(dir.path(), Admission::UnsignedCandidate, &mut None)
         .err()
         .unwrap();
     assert!(err.contains('7'), "{err}");
@@ -86,9 +91,32 @@ fn invalid_release_never_installs_an_engine() {
     cases::invalid_cases(|case, root, key| {
         let mut rejection = None;
         assert!(
-            Releases::initial(root, key, &mut rejection).is_err(),
+            Releases::initial(
+                root,
+                key.map_or(Admission::UnsignedCandidate, Admission::Release),
+                &mut rejection
+            )
+            .is_err(),
             "{case}"
         );
         assert!(rejection.is_some(), "missing diagnostic for {case}");
     });
+}
+
+#[test]
+fn signed_candidate_cannot_replace_a_live_release() {
+    let root = tempfile::tempdir().unwrap();
+    let releases = Releases::synthetic(root.path());
+    let (_, mut candidate) = cases::profiles().next().unwrap();
+    candidate.manifest["experimental"] = true.into();
+    candidate.manifest["release_allowed"] = false.into();
+    let key = cases::write(root.path(), 8, candidate);
+    let mut rejection = None;
+    releases.scan_with_diagnostics(
+        root.path(),
+        super::Mode::Deployment(Admission::Release(key)),
+        &mut rejection,
+    );
+    assert!(rejection.unwrap().contains("experimental=false"));
+    assert_eq!(releases.retiring.lock().unwrap().0, 7);
 }

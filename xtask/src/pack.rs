@@ -5,7 +5,39 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use lueying_core::v1::generation::{Manifest, public_key};
+use lueying_core::v1::generation::{Admission, Manifest};
+
+#[derive(Default)]
+struct V1Options {
+    cli_key: Option<String>,
+    env_key: Option<std::ffi::OsString>,
+    candidate: bool,
+}
+
+impl V1Options {
+    fn from_env() -> Self {
+        Self {
+            env_key: std::env::var_os("LUEYING_V1_PUBLIC_KEY"),
+            candidate: std::env::var("LUEYING_V1_ALLOW_CANDIDATE").as_deref() == Ok("1"),
+            ..Self::default()
+        }
+    }
+
+    fn admission(&self) -> Result<Admission, String> {
+        let cli = self.cli_key.as_deref();
+        let env = self
+            .env_key
+            .as_ref()
+            .map(|s| s.to_str().ok_or("invalid LUEYING_V1_PUBLIC_KEY"))
+            .transpose()?;
+        if let (Some(cli), Some(env)) = (cli, env)
+            && !cli.eq_ignore_ascii_case(env)
+        {
+            return Err("--v1-public-key conflicts with LUEYING_V1_PUBLIC_KEY".into());
+        }
+        Admission::configured(cli.or(env), self.candidate).map_err(String::from)
+    }
+}
 
 pub(crate) struct PackArgs {
     bin: PathBuf,
@@ -18,7 +50,7 @@ pub(crate) struct PackArgs {
     allow_missing_data: bool,
     server_signed: bool,
     v1_release_dir: Option<PathBuf>,
-    v1_public_key: Option<String>,
+    v1: V1Options,
 }
 
 pub(crate) fn parse_pack(it: &mut impl Iterator<Item = String>) -> PackArgs {
@@ -31,7 +63,7 @@ pub(crate) fn parse_pack(it: &mut impl Iterator<Item = String>) -> PackArgs {
         allow_missing_data: false,
         server_signed: false,
         v1_release_dir: None,
-        v1_public_key: None,
+        v1: V1Options::from_env(),
     };
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -43,7 +75,7 @@ pub(crate) fn parse_pack(it: &mut impl Iterator<Item = String>) -> PackArgs {
             "--allow-missing-data" => args.allow_missing_data = true,
             "--server-signed" => args.server_signed = true,
             "--v1-release-dir" => args.v1_release_dir = it.next().map(PathBuf::from),
-            "--v1-public-key" => args.v1_public_key = Some(it.next().unwrap_or_default()),
+            "--v1-public-key" => args.v1.cli_key = Some(it.next().unwrap_or_default()),
             other => {
                 eprintln!("未知参数: {other}");
                 std::process::exit(2);
@@ -71,7 +103,7 @@ struct VerifiedRelease {
     id: u64,
     assets: Vec<(&'static str, Vec<u8>)>,
 }
-fn verify_release(root: &Path, key_text: Option<&str>) -> Result<VerifiedRelease, String> {
+fn verify_release(root: &Path, mode: Admission) -> Result<VerifiedRelease, String> {
     let mut candidates = Vec::new();
     for entry in std::fs::read_dir(root).map_err(|e| format!("读取 V1 发布根: {e}"))? {
         let entry = entry.map_err(|e| format!("读取 V1 发布根: {e}"))?;
@@ -102,9 +134,13 @@ fn verify_release(root: &Path, key_text: Option<&str>) -> Result<VerifiedRelease
 
     let [manifest_name, base_name, language_name] = V1_RELEASE_ASSETS;
     let raw = read(manifest_name, 65536)?;
-    let key = key_text.map(public_key).transpose()?;
-    let sig = key.map(|_| read("manifest.sig", 64)).transpose()?;
-    let manifest = Manifest::release(&raw, sig.as_deref().unwrap_or_default(), key)?;
+    let (manifest, sig) = match mode {
+        Admission::Release(key) => {
+            let sig = read("manifest.sig", 64)?;
+            (Manifest::release(&raw, &sig, key)?, Some(sig))
+        }
+        Admission::UnsignedCandidate => (Manifest::unsigned_candidate(&dir, &raw)?, None),
+    };
     manifest.check_directory(&generation_id.to_string())?;
     let base = read(base_name, 536870912)?;
     let language = read(language_name, 536870912)?;
@@ -122,13 +158,13 @@ fn verify_release(root: &Path, key_text: Option<&str>) -> Result<VerifiedRelease
 fn copy_v1_release(
     root: &Path,
     payload: &Path,
-    key_text: Option<&str>,
+    mode: Admission,
     files: &mut Vec<(String, u64)>,
 ) -> Result<(), String> {
     let VerifiedRelease {
         id: generation_id,
         assets,
-    } = verify_release(root, key_text)?;
+    } = verify_release(root, mode)?;
     let dest = payload.join(format!("v1/{generation_id}"));
     std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
     for (name, bytes) in assets {
@@ -158,13 +194,12 @@ pub(crate) fn pack(args: PackArgs) -> Result<(), String> {
     }
 
     let releases = args.v1_release_dir.unwrap_or_else(|| args.data.join("v1"));
-    if !args.allow_missing_data || releases.exists() || args.v1_public_key.is_some() {
-        copy_v1_release(
-            &releases,
-            &payload,
-            args.v1_public_key.as_deref(),
-            &mut files,
-        )?;
+    if !args.allow_missing_data
+        || releases.exists()
+        || args.v1.cli_key.is_some()
+        || args.v1.env_key.is_some()
+    {
+        copy_v1_release(&releases, &payload, args.v1.admission()?, &mut files)?;
     } else {
         println!("调试包不含 V1 发布代，启动时需指定 LUEYING_V1_RELEASE");
     }
@@ -273,18 +308,18 @@ b8f84f0b80c529de40b4fbb3544b84fa7233a513);\
 }
 
 pub(crate) struct VerifyAssetsArgs {
-    key: Option<String>,
+    v1: V1Options,
     dir: PathBuf,
 }
 
 pub(crate) fn parse_verify_assets(it: &mut impl Iterator<Item = String>) -> VerifyAssetsArgs {
     let mut args = VerifyAssetsArgs {
-        key: None,
+        v1: V1Options::from_env(),
         dir: PathBuf::from("dist/lueying"),
     };
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--v1-public-key" => args.key = Some(it.next().unwrap_or_default()),
+            "--v1-public-key" => args.v1.cli_key = Some(it.next().unwrap_or_default()),
             "--dir" => {
                 if let Some(dir) = it.next() {
                     args.dir = PathBuf::from(dir);
@@ -300,8 +335,13 @@ pub(crate) fn parse_verify_assets(it: &mut impl Iterator<Item = String>) -> Veri
 }
 
 pub(crate) fn verify_assets(args: VerifyAssetsArgs) -> Result<(), String> {
-    let release = verify_release(&args.dir.join("v1"), args.key.as_deref())?;
-    println!("V1 发布代 {} 校验通过", release.id);
+    let mode = args.v1.admission()?;
+    let release = verify_release(&args.dir.join("v1"), mode)?;
+    let label = match mode {
+        Admission::Release(_) => "签名发布代",
+        Admission::UnsignedCandidate => "未签名候选代",
+    };
+    println!("V1 {label} {} 校验通过", release.id);
     Ok(())
 }
 fn require_absent(path: &Path) -> std::io::Result<()> {
@@ -492,7 +532,15 @@ mod tests {
         let (pubkey, _) = signed_v1(root.path(), "7", false, true);
         let payload = root.path().join("payload");
         let mut files = Vec::new();
-        assert!(copy_v1_release(root.path(), &payload, Some(&pubkey), &mut files).is_err());
+        assert!(
+            copy_v1_release(
+                root.path(),
+                &payload,
+                Admission::configured(Some(&pubkey), false).unwrap(),
+                &mut files
+            )
+            .is_err()
+        );
         assert!(files.is_empty());
         assert!(!payload.exists());
     }
@@ -512,7 +560,7 @@ mod tests {
                 copy_v1_release(
                     root.path(),
                     root.path().join("payload").as_path(),
-                    Some(&pubkey),
+                    Admission::configured(Some(&pubkey), false).unwrap(),
                     &mut files
                 )
                 .is_err()
@@ -525,7 +573,7 @@ mod tests {
             copy_v1_release(
                 root.path(),
                 &root.path().join("payload"),
-                Some(&pubkey),
+                Admission::configured(Some(&pubkey), false).unwrap(),
                 &mut Vec::new()
             )
             .is_err()
@@ -536,7 +584,7 @@ mod tests {
         let error = copy_v1_release(
             root.path(),
             &root.path().join("payload"),
-            Some(&pubkey),
+            Admission::configured(Some(&pubkey), false).unwrap(),
             &mut Vec::new(),
         )
         .unwrap_err();

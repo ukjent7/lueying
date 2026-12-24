@@ -210,6 +210,21 @@ jobs:
       contents: read
       actions: read
     steps:
+      # 测试包和 E2E 显式允许无签名候选。tag 必须有可信公钥，且编译与打包使用同一个值。
+      - &v1-admission
+        name: 选择 V1 准入模式
+        shell: bash
+        env:
+          V1_KEY: ${{ vars.LUEYING_V1_PUBLIC_KEY }}
+        run: |
+          if [[ "$V1_KEY" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "LUEYING_V1_PUBLIC_KEY=$V1_KEY" >> "$GITHUB_ENV"
+          elif [[ -z "$V1_KEY" && "$GITHUB_REF" != refs/tags/* ]]; then
+            echo "LUEYING_V1_ALLOW_CANDIDATE=1" >> "$GITHUB_ENV"
+          else
+            echo "::error::需要有效的 LUEYING_V1_PUBLIC_KEY"
+            exit 1
+          fi
       # 与 engine 一致按事件 SHA 检出;tag 构建检出的就是打 tag 的那个提交。
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -250,7 +265,7 @@ jobs:
           if (-not $iscc) { throw "Inno Setup 安装失败" }
           "LUEYING_ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       # tag:查本仓库 main 分支、push、success、head_sha 精确等于当前提交的 ci.yml run,
-      # 再用 run ID + artifact ID 下载 windows-release-inputs-v1-<完整 SHA>。
+      # 再用 run ID + artifact ID 下载 windows-release-inputs-v1-<完整 SHA>-<编译期公钥>。
       - name: 查找同一提交的 main 构建产物
         id: reuse
         if: startsWith(github.ref, 'refs/tags/')
@@ -261,7 +276,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          artifact="windows-release-inputs-v1-${SHA}"
+          artifact="windows-release-inputs-v1-${SHA}-${LUEYING_V1_PUBLIC_KEY}"
           hit=false
           run_id=""
           artifact_id=""
@@ -514,7 +529,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name != 'pull_request'
         with:
-          name: windows-release-inputs-v1-${{ github.sha }}
+          name: windows-release-inputs-v1-${{ github.sha }}-${{ vars.LUEYING_V1_PUBLIC_KEY || 'candidate' }}
           path: target/windows-release-inputs
           retention-days: 7
           if-no-files-found: error
@@ -531,6 +546,7 @@ jobs:
       contents: read
       actions: read
     steps:
+      - *v1-admission
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -540,7 +556,7 @@ jobs:
       - name: 下载 Windows 发版输入
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: windows-release-inputs-v1-${{ github.sha }}
+          name: windows-release-inputs-v1-${{ github.sha }}-${{ vars.LUEYING_V1_PUBLIC_KEY || 'candidate' }}
           path: target/windows-release-inputs
           digest-mismatch: error
       - name: 校验并恢复 Windows 发版输入

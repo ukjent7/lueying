@@ -1,6 +1,6 @@
 //! V1 accuracy evaluator (bench-accuracy pipeline).
 //!
-//! Loads a V1 generation through the public release API, evaluates dicts
+//! Loads a V1 generation as an unsigned candidate or a signed release (--key), evaluates dicts
 //! TSV corpora row by row with CandidateEngine/Solver, shards deterministically
 //! by SHA-256(case_ref), and writes one partial JSON per shard.
 //!
@@ -254,11 +254,11 @@ fn run() -> Result<(), String> {
             let key = public_key(key_text)?;
             let sig = std::fs::read(assets_dir.join("manifest.sig"))
                 .map_err(|e| format!("read manifest.sig (required with --key): {e}"))?;
-            Manifest::release(&manifest_raw, &sig, Some(key))
+            Manifest::release(&manifest_raw, &sig, key).map_err(String::from)
         }
-        None => Manifest::release(&manifest_raw, &[], None::<[u8; 32]>),
+        None => Manifest::unsigned_candidate(&assets_dir, &manifest_raw),
     }
-    .map_err(|e| format!("manifest release verification failed: {e}"))?;
+    .map_err(|e| format!("manifest verification failed: {e}"))?;
     manifest
         .check_directory(&gen_name)
         .map_err(|e| format!("generation directory check failed: {e}"))?;

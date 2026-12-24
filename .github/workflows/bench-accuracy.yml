@@ -112,6 +112,18 @@ jobs:
       - name: 确保二进制可执行
         shell: bash
         run: chmod +x target/v1-accuracy-bin/v1-accuracy target/v1-accuracy-bin/xtask
+      - name: 选择准确率测试资产
+        shell: bash
+        env:
+          V1_KEY: ${{ vars.LUEYING_V1_PUBLIC_KEY }}
+        run: |
+          if [[ "$V1_KEY" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "LUEYING_V1_PUBLIC_KEY=$V1_KEY" >> "$GITHUB_ENV"
+          elif [[ -z "$V1_KEY" ]]; then
+            echo "LUEYING_V1_ALLOW_CANDIDATE=1" >> "$GITHUB_ENV"
+          else
+            exit 1
+          fi
       - name: 准备并校验 V1 数据
         id: v1
         uses: ./.github/actions/prepare-v1-linux
@@ -127,6 +139,9 @@ jobs:
         run: |
           set -euo pipefail
           args=(--assets "data/v1/$GENERATION_ID" --shard "${{ matrix.shard }}/4" --out "target/accuracy-part-${{ matrix.shard }}.json")
+          if [[ -n "${LUEYING_V1_PUBLIC_KEY:-}" ]]; then
+            args+=(--key "$LUEYING_V1_PUBLIC_KEY")
+          fi
           if [ "$SUITE" = release ]; then
             args+=(--corpus dicts/eval-v2-test.tsv --corpus dicts/eval-v3-test.tsv)
           else

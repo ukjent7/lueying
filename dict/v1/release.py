@@ -82,9 +82,9 @@ def signature(data, key):
         return openssl("pkeyutl", "-sign", "-rawin", "-inkey", key, "-in", p)
 
 
-def load(path, public=None):
-    """Load a clean generation. Supplying a key requires a valid signature."""
-    package = read_verified(path, public, candidate=False)
+def load(path, public=None, *, candidate=False):
+    """Load a signed release or an explicitly requested offline candidate."""
+    package = read_verified(path, public, candidate=candidate)
     return {name: package[name] for name in (BASE, LM)}
 
 
