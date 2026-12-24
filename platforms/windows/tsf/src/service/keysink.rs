@@ -63,7 +63,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                     let Ok(context) = pic.ok() else {
                         return Ok(FALSE);
                     };
-                    if !state.shortcut_allowed(context, false) {
+                    if !state.shortcut_allowed(context) {
                         return Ok(FALSE);
                     }
                     let Some(reply) = state.request(Request::ToggleFullwidth {
@@ -309,7 +309,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                 return Ok(FALSE);
             }
             let handled = catch_unwind(AssertUnwindSafe(|| {
-                if !pic.ok().is_ok_and(|ctx| state.shortcut_allowed(ctx, true)) {
+                if !pic.ok().is_ok_and(|ctx| state.shortcut_allowed(ctx)) {
                     return false;
                 }
                 // 开关写回配置并让 Server 立即生效;组件组合不受影响。

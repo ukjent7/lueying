@@ -1024,17 +1024,23 @@ impl TextServiceState {
         }
     }
 
-    /// 无上文输入仍可切中英文，写配置的快捷键只在明确普通范围生效。
-    fn shortcut_allowed(&self, context: &ITfContext, persistent: bool) -> bool {
+    /// 全局模式快捷键(保留键 Ctrl+.、全/半角、中英切换、大写锁定)的隐私门。
+    ///
+    /// 这些快捷键不读宿主正文、不采集个人数据,只在明确私密(密码/PIN/
+    /// IS_PRIVATE/禁用键盘,分类阶段落到 Private)、安全桌面或探针失败时拒绝;
+    /// ContextOnly/Unknown(缺 InputScope、RichEdit、未核实框)与无上文
+    /// 基础组句同级放行,不再要求 Normal——后者曾让真实 RichEdit 上的
+    /// Ctrl+. 在探针已通过的情况下被静默拦掉。
+    fn shortcut_allowed(&self, context: &ITfContext) -> bool {
         if self.secure.get() {
             return false;
         }
         let epoch = self.shared.context_epoch.get();
         let observed = crate::context_probe::shortcut_privacy(context, &self.shared, &self.client);
         if let Some(privacy) = observed
-            && privacy.allows_composition()
+            && crate::privacy::allows_global_shortcut(privacy)
         {
-            return !persistent || privacy == ProbePrivacy::Normal;
+            return true;
         }
         if epoch == self.shared.context_epoch.get() {
             self.discard_input(observed.unwrap_or(ProbePrivacy::Unknown));
@@ -1544,7 +1550,7 @@ impl TextServiceState {
                 let Some(plan) = crate::caps::plan(state, self.shared.chinese.get(), caps) else {
                     return Ok(FALSE);
                 };
-                if !pic.ok().is_ok_and(|ctx| self.shortcut_allowed(ctx, false)) {
+                if !pic.ok().is_ok_and(|ctx| self.shortcut_allowed(ctx)) {
                     return Ok(FALSE);
                 }
                 self.shared.touch();
@@ -1587,7 +1593,7 @@ impl TextServiceState {
             if self.tap.take_shift_tap(vk)
                 && !keys::caps_on()
                 && let Ok(context) = pic.ok()
-                && self.shortcut_allowed(context, false)
+                && self.shortcut_allowed(context)
                 && let Some(reply) = self.request(Request::Key {
                     session: self.shared.session,
                     key: lueying_protocol::KeyMsg::Shift,

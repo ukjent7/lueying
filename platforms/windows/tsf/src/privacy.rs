@@ -98,6 +98,19 @@ pub(crate) fn permits_proof(privacy: ProbePrivacy, caps: Caps) -> bool {
         && caps.contains(Caps::PERSONAL_READ.union(Caps::PERSONAL_WRITE))
 }
 
+/// 全局模式快捷键(保留键 Ctrl+. 切标点、全/半角、中英切换、大写锁定同步)的隐私门。
+///
+/// 这些快捷键不读取宿主正文、不采集个人数据(TogglePunct 只翻转全局配置),
+/// 敏感度不高于 `Unknown`/`ContextOnly` 已放行的无上文基础组句,而这两类状态
+/// 又拿不到左文证明(`permits_proof` 为 false)。因此只挡明确私密:
+/// 密码/PIN/`IS_PRIVATE` 范围、密码样式字段、禁用键盘都先在分类阶段落到
+/// `Private`(见 `Scope::privacy` 与 `Keyboard::restrict`),此处不放松。
+/// 缺失 `InputScope`、RichEdit 等未核实框得到 `ContextOnly`/`Unknown`,放行。
+/// 安全桌面与探针失败(`None`)由调用方继续失败关闭,不进入本判定。
+pub(crate) fn allows_global_shortcut(privacy: ProbePrivacy) -> bool {
+    !privacy.is_private()
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Focus {
     pub context: usize,
@@ -225,6 +238,55 @@ mod tests {
         assert!(!permits_proof(normal, read));
         assert!(!permits_proof(normal, read.union(Caps::PERSONAL_READ)));
         assert!(permits_proof(normal, Caps::SERVER_INTERNAL));
+    }
+
+    #[test]
+    fn global_shortcuts_allow_unverified_fields_but_never_explicit_secrets() {
+        // Normal:InputScope 普通标签 + 键盘已证可用。
+        let normal = Keyboard::Enabled.restrict(Scope::classify([0, 57]).privacy(Field::Other));
+        assert_eq!(normal, ProbePrivacy::Normal);
+        assert!(allows_global_shortcut(normal));
+
+        // ContextOnly:缺 InputScope,但精确核实为非密码标准 Edit。
+        let context_only =
+            Keyboard::Enabled.restrict(Scope::classify([]).privacy(Field::PlainEdit));
+        assert_eq!(context_only, ProbePrivacy::ContextOnly);
+        assert!(allows_global_shortcut(context_only));
+        assert!(!permits_proof(context_only, Caps::SERVER_INTERNAL));
+
+        // 未知无 InputScope(RichEdit 的 Other、未核实字段、无效范围)与键盘
+        // compartment 未证可用时的降级均为 Unknown:无左文与学习资格,
+        // 但与基础组句同级放行全局模式切换键。
+        for privacy in [
+            Scope::classify([]).privacy(Field::Other),
+            Scope::classify([]).privacy(Field::Unverified),
+            Scope::Invalid.privacy(Field::PlainEdit),
+            Keyboard::Unknown.restrict(ProbePrivacy::Normal),
+            Keyboard::Unknown.restrict(ProbePrivacy::ContextOnly),
+        ] {
+            assert_eq!(privacy, ProbePrivacy::Unknown);
+            assert!(allows_global_shortcut(privacy));
+            assert!(!permits_proof(privacy, Caps::SERVER_INTERNAL));
+        }
+
+        // 密码/PIN/IS_PRIVATE 范围与密码样式字段、禁用键盘无论如何都不降级为 Unknown。
+        for tag in [31, 61, 63, 64, 65, 66] {
+            for keyboard in [Keyboard::Enabled, Keyboard::Unknown] {
+                let privacy =
+                    keyboard.restrict(Scope::classify([0, tag]).privacy(Field::PlainEdit));
+                assert_eq!(privacy, ProbePrivacy::Private, "tag={tag}");
+                assert!(!allows_global_shortcut(privacy));
+            }
+        }
+        for privacy in [
+            Scope::Normal.privacy(Field::Password),
+            Keyboard::Disabled.restrict(ProbePrivacy::Normal),
+            Keyboard::Disabled.restrict(ProbePrivacy::ContextOnly),
+            Keyboard::Disabled.restrict(ProbePrivacy::Unknown),
+        ] {
+            assert_eq!(privacy, ProbePrivacy::Private);
+            assert!(!allows_global_shortcut(privacy));
+        }
     }
 
     #[test]
