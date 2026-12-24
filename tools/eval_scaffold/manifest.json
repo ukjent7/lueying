@@ -1,0 +1,49 @@
+{
+  "subset": "eval-v2-dev + eval-v3-dev, frozen retained row IDs only",
+  "audit_consumed": true,
+  "files": {
+    "splits.tsv": "b3e672606b48b960108ed5a89826d7a24a5b6ec8550618198ac81ea88778f2b2",
+    "protocol.md": "227de5e9ae0c8ab5d0993b79466b138137aec6e47382660565949b5b989b3fca"
+  },
+  "sources": {
+    "plan.txt": "0a419d0d97df63acd98b8c46a079ba32a4e0184d3aff3aeb8a613ee4c4192c51",
+    "blind.py": "afe07ed5d78d05e867225f11c68a6011c88e9bac43ccc30cd9dc1d29e4811ccb",
+    "e1.rs": "0fcdead2d3cb93316b12463b6d4215acb7d22c305dd80fd09f2fcd6afca6efd2",
+    "model.py": "76fc5d63ad142007038108d13273b0f0ddd69b0ea7b6a6fd42891a9c8f9bcf1c",
+    "calib.py": "03c5ee87fff4cc2f2a52a67fb83506542e7faa38f90a17901cda510a09233728",
+    "frozen.json": "7581fb1634f1ee2d7f07a4d69504c72c8a8038eb48427f2ad1a4282802f3b1b9"
+  },
+  "arms": {
+    "M": [
+      "cols",
+      "w",
+      "bias",
+      "std",
+      "maps"
+    ],
+    "B": [
+      "cols",
+      "w",
+      "bias",
+      "std",
+      "maps"
+    ],
+    "C": [
+      "cols",
+      "trees",
+      "maps"
+    ],
+    "BL": [
+      "cols",
+      "w",
+      "bias",
+      "std",
+      "maps"
+    ],
+    "CL": [
+      "cols",
+      "trees",
+      "maps"
+    ]
+  }
+}

@@ -16,8 +16,9 @@ extensions/voice-asr/extension.wasm
 /docs/
 /experiments/
 
-# 阶段审计与实验脚本只在本机保留;main 只带 bench-accuracy 的 v1-accuracy。
+# 仅纳入已注册的评测入口。
 /crates/bench/examples/*.rs
 !/crates/bench/examples/v1-accuracy.rs
+!/crates/bench/examples/process_replay.rs
 
 /runs/
