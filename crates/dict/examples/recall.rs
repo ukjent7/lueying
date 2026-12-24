@@ -1,7 +1,7 @@
-//! 用真实选词与金标测召回,PYD2/PYD3 同一口径对照。
+//! 用真实选词与金标测召回,PYD2 / 文本词典同一口径。
 //!
 //! `cargo run -p lueying-dict --release --example recall -- <字典> <gold.tsv> <user.tsv>`
-//! 字典可以是 PYD2 或 PYD3:查询走 `Dictionary` 的分派,调用方不关心格式。
+//! 字典可以是 PYD2 二进制或文本:查询走 `Dictionary`,调用方不关心来源。
 //!
 //! 召回口径:用户打下的键(含缩写)能否检索到他实际选中的词。决策模型能重排候选,
 //! 但看不见检索阶段就没进来的词,所以这是决策模型时代词典唯一还硬性的指标。
@@ -63,12 +63,7 @@ fn main() -> std::io::Result<()> {
         return Ok(());
     };
     let (dict, _) = Dictionary::from_path(std::path::Path::new(dict_path))?;
-    println!(
-        "词典 {} 词,词频总和 {},{}",
-        dict.len(),
-        dict.total_weight(),
-        if dict.is_modern() { "PYD3" } else { "PYD2" }
-    );
+    println!("词典 {} 词,词频总和 {}", dict.len(), dict.total_weight());
 
     let mut gold_rows: Vec<(String, String)> = Vec::new();
     for line in std::fs::read_to_string(gold)?.lines() {

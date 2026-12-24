@@ -145,9 +145,7 @@ fn mixed_third_party_and_engine_records_both_survive() {
     assert!(report.text.contains("w\tni'hao\t你好\t"));
     assert!(report.text.contains("w\tci'ku\t词库\t"));
 
-    let (dict, bad) = Dictionary::from_text("重庆\t100\tchong'qing\n");
-    assert_eq!(bad, 0);
-    report.resolve(Some(&dict));
+    report.resolve_from(&|w| (w == "重庆").then(|| "chong'qing".to_string()));
     assert!(report.text.contains("w\tchong'qing\t重庆\t"));
     assert_eq!(report.imported, 3);
 }
@@ -184,11 +182,10 @@ fn skips_rows_whose_syllable_count_misses() {
 
 #[test]
 fn reads_hanzi_only_list_from_main_dictionary() {
-    let (dict, bad) = Dictionary::from_text("重庆\t100\tchong'qing\n北京\t200\tbei'jing\n");
-    assert_eq!(bad, 0);
+    let table = std::collections::HashMap::from([("重庆", "chong'qing"), ("北京", "bei'jing")]);
     let mut report = parse("重庆\n不认识\n");
     assert!(report.needs_dict());
-    report.resolve(Some(&dict));
+    report.resolve_from(&|w| table.get(w).map(|k| k.to_string()));
     assert_eq!(report.imported, 1);
     assert_eq!(report.skipped, 1);
     assert_eq!(report.no_pinyin, 1);
@@ -200,18 +197,64 @@ fn reads_hanzi_only_list_from_main_dictionary() {
 }
 
 #[test]
-fn reads_hanzi_only_list_from_pyd3() {
-    let bytes = lueying_dict::Dictionary3::pack(&[
-        ("重庆".to_string(), 100, "chong'qing".to_string()),
-        ("重庆市".to_string(), 100, "chong'qing'shi".to_string()),
-    ]);
-    let dict = Dictionary::from_binary(&bytes).unwrap();
+fn reads_hanzi_only_list_from_reading_table() {
+    let table =
+        std::collections::HashMap::from([("重庆", "chong'qing"), ("重庆市", "chong'qing'shi")]);
     let mut report = parse("重庆\n重庆市\n不认识\n");
-    report.resolve(Some(&dict));
+    report.resolve_from(&|w| table.get(w).map(|k| k.to_string()));
     assert_eq!(report.imported, 2);
     assert_eq!(report.no_pinyin, 1);
     assert!(report.text.contains("w\tchong'qing\t重庆\t"));
     assert!(report.text.contains("w\tchong'qing'shi\t重庆市\t"));
+}
+
+fn temp_v1_root(tag: &str) -> std::path::PathBuf {
+    let thread: String = format!("{:?}", std::thread::current().id())
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    let dir = std::env::temp_dir().join(format!(
+        "lueying-settings-v1-{tag}-{}-{thread}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn base_lyb_candidates_prefer_newest_canonical_generation() {
+    let root = temp_v1_root("candidates");
+    for name in ["2", "10"] {
+        std::fs::create_dir(root.join(name)).unwrap();
+        std::fs::write(root.join(name).join("base.lyb"), b"x").unwrap();
+    }
+    // 非规范十进制目录(前导零、零、非数字)不算代际。
+    for name in ["007", "0", "beta"] {
+        std::fs::create_dir(root.join(name)).unwrap();
+        std::fs::write(root.join(name).join("base.lyb"), b"x").unwrap();
+    }
+    assert_eq!(
+        base_lyb_candidates(&root),
+        vec![
+            root.join("10").join("base.lyb"),
+            root.join("2").join("base.lyb")
+        ]
+    );
+    std::fs::write(root.join("base.lyb"), b"x").unwrap();
+    let with_fallback = base_lyb_candidates(&root);
+    assert_eq!(with_fallback.len(), 3);
+    assert_eq!(with_fallback[2], root.join("base.lyb"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn base_lyb_candidates_fall_back_to_root_generation_dir() {
+    let root = temp_v1_root("rootonly");
+    assert!(base_lyb_candidates(&root).is_empty());
+    std::fs::write(root.join("base.lyb"), b"x").unwrap();
+    assert_eq!(base_lyb_candidates(&root), vec![root.join("base.lyb")]);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

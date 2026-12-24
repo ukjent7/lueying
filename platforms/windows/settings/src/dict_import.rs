@@ -11,11 +11,11 @@
 //!
 //! 解析与解码都在设置窗那侧做,常驻服务只收合并好的原生文本。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use lueying_dict::Dictionary;
 use lueying_dict::syllables::{canonical, is_syllable};
+use lueying_dict::v1::ReadingIndex;
 
 /// 词表里没有权重时的默认值;折算后是词频 10。
 const DEFAULT_WEIGHT: u32 = 1000;
@@ -34,7 +34,7 @@ pub struct Report {
     pub skipped: usize,
     /// 跳过里「只有汉字、没有读音」的行数。
     pub no_pinyin: usize,
-    /// 只有汉字、等着从主词典查读音的词。
+    /// 只有汉字、等着从 V1 词表查读音的词。
     pending: Vec<String>,
 }
 
@@ -53,7 +53,7 @@ pub fn decode(bytes: &[u8]) -> String {
 
 /// 解析词表:逐行认格式,转成用户词库原生格式。
 ///
-/// 纯汉字词表先攒着,交给 [`Report::resolve`] 从主词典补读音;补不上就整条跳过。
+/// 纯汉字词表先攒着,交给 [`Report::resolve`] 从 V1 词表补读音;补不上就整条跳过。
 pub fn parse(text: &str) -> Report {
     let now = now_secs();
     let mut report = Report::default();
@@ -75,7 +75,7 @@ pub fn parse(text: &str) -> Report {
             report.push(&key, &word, freq, now);
             continue;
         }
-        // 纯汉字词表:读音等主词典给。
+        // 纯汉字词表:读音等 V1 词表给。
         if cols.len() == 1 && is_hanzi_word(cols[0].trim()) {
             report.pending.push(cols[0].trim().to_string());
             continue;
@@ -135,42 +135,29 @@ fn standard_entry(cols: &[&str]) -> Option<(String, String, u32)> {
 }
 
 impl Report {
-    /// 给纯汉字词补读音:从主词典反查,查到就并入,查不到整条跳过。
-    /// 没有主词典时这些行同样跳过。
-    pub fn resolve(&mut self, dict: Option<&Dictionary>) {
+    /// 给纯汉字词补读音:从 V1 `base.lyb` 的索引反查,查到就并入,查不到整条跳过。
+    /// 没有词典索引时这些行同样跳过。
+    pub fn resolve(&mut self, index: Option<&ReadingIndex<'_>>) {
+        match index {
+            Some(index) => {
+                let names: HashMap<u16, &str> =
+                    index.syllables().map(|(name, id)| (id, name)).collect();
+                self.resolve_from(&|word| reading_key_for(index, &names, word));
+            }
+            None => self.resolve_from(&|_| None),
+        }
+    }
+
+    /// 用给定的「词面 → 读音键」查法补读音;查不到整条跳过并计入 `no_pinyin`。
+    fn resolve_from(&mut self, lookup: &dyn Fn(&str) -> Option<String>) {
         let pending = std::mem::take(&mut self.pending);
         if pending.is_empty() {
             return;
         }
-        let Some(dict) = dict else {
-            self.skipped += pending.len();
-            self.no_pinyin += pending.len();
-            return;
-        };
-        let wanted: HashSet<&str> = pending.iter().map(String::as_str).collect();
-        let found = if let Some(modern) = dict.modern() {
-            modern.reading_keys_for(&wanted)
-        } else {
-            // 同一个词的不同读音散在各处，取词频最高的那条。
-            let mut found: HashMap<&str, (&str, u64)> = HashMap::new();
-            for entry in dict.iter() {
-                if !wanted.contains(entry.word) {
-                    continue;
-                }
-                let slot = found.entry(entry.word).or_insert((entry.key, entry.freq));
-                if entry.freq > slot.1 {
-                    *slot = (entry.key, entry.freq);
-                }
-            }
-            found
-                .into_iter()
-                .map(|(word, (key, _))| (word, key.to_string()))
-                .collect()
-        };
         let now = now_secs();
         for word in pending {
-            match found.get(word.as_str()) {
-                Some(key) => self.push(key, &word, weight_to_freq(None), now),
+            match lookup(&word) {
+                Some(key) => self.push(&key, &word, weight_to_freq(None), now),
                 None => {
                     self.skipped += 1;
                     self.no_pinyin += 1;
@@ -210,13 +197,129 @@ pub fn split(text: &str, budget: usize) -> Vec<&str> {
     out
 }
 
-/// 用随包 PYD4 词典给纯汉字词表反查读音。
-pub fn open_main_dict() -> Option<Dictionary> {
-    let mut path = std::env::current_exe().ok()?;
-    path.set_file_name("main.pyd4");
-    Dictionary::from_pyd4_file(&path)
-        .ok()
-        .filter(|dict| !dict.is_empty())
+/// V1 `base.lyb` 的大小上限,与发布打包时的读取上限一致(512 MiB)。
+const MAX_BASE_LYB_BYTES: u64 = 512 * 1024 * 1024;
+
+/// 在 V1 索引里按词面找行号。词面按 (字数, 词面) 严格升序排列(解析时已校验),故可二分查找。
+fn surface_index(index: &ReadingIndex<'_>, word: &str) -> Option<usize> {
+    let want_len = word.chars().count();
+    let (mut lo, mut hi) = (0usize, index.len());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let found = index.word(mid)?;
+        match found
+            .chars()
+            .count()
+            .cmp(&want_len)
+            .then_with(|| found.cmp(word))
+        {
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Equal => return Some(mid),
+            std::cmp::Ordering::Greater => hi = mid,
+        }
+    }
+    None
+}
+
+/// 纯汉字词在 V1 词表里的读音键:取历史先验最高的那条读音,音节名规范成学习键写法。
+fn reading_key_for(
+    index: &ReadingIndex<'_>,
+    names: &HashMap<u16, &str>,
+    word: &str,
+) -> Option<String> {
+    let at = surface_index(index, word)?;
+    let mut best: Option<(u16, Vec<u16>)> = None;
+    for (ids, _mask, prior) in index.readings(at) {
+        if best
+            .as_ref()
+            .is_none_or(|(best_prior, _)| prior > *best_prior)
+        {
+            best = Some((prior, ids));
+        }
+    }
+    let (_, ids) = best?;
+    if ids.len() != word.chars().count() {
+        return None;
+    }
+    let mut key = String::new();
+    for (n, id) in ids.iter().enumerate() {
+        if n > 0 {
+            key.push('\'');
+        }
+        key.push_str(canonical(names.get(id)?));
+    }
+    Some(key)
+}
+
+/// 用随包 V1 词表(`base.lyb`)给纯汉字词表反查读音。
+///
+/// 定位规则与常驻服务一致:`LUEYING_V1_RELEASE` 优先,否则设置窗 exe 同目录的 `v1/`;
+/// 根目录下选最新的规范十进制代号目录,没有子目录时回退根目录本身的 `base.lyb`。
+/// 文件缺失、超过大小上限或解析被拒绝都安全返回 `None`,导入走无读音跳过分支。
+pub fn open_main_dict() -> Option<ReadingIndex<'static>> {
+    let root = match std::env::var_os("LUEYING_V1_RELEASE") {
+        Some(root) if !root.is_empty() => std::path::PathBuf::from(root),
+        _ => std::env::current_exe().ok()?.with_file_name("v1"),
+    };
+    open_base_lyb(&root)
+}
+
+fn open_base_lyb(root: &std::path::Path) -> Option<ReadingIndex<'static>> {
+    for path in base_lyb_candidates(root) {
+        let Some(bytes) = read_capped(&path) else {
+            continue;
+        };
+        // `ReadingIndex` 借用字节,导入是一次性操作,字节泄漏到进程生命周期。
+        let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+        if let Ok(index) = ReadingIndex::parse(leaked) {
+            return Some(index);
+        }
+    }
+    None
+}
+
+fn read_capped(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_BASE_LYB_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= MAX_BASE_LYB_BYTES).then_some(bytes)
+}
+
+/// `base.lyb` 的候选路径:规范十进制代号目录按代号降序,最后是根目录回退。
+fn base_lyb_candidates(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut generations: Vec<(u64, std::path::PathBuf)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Ok(n) = name.parse::<u64>() else {
+                continue;
+            };
+            if n == 0 || name != n.to_string() {
+                continue;
+            }
+            let candidate = entry.path().join("base.lyb");
+            if candidate.is_file() {
+                generations.push((n, candidate));
+            }
+        }
+    }
+    generations.sort_by_key(|&(n, _)| std::cmp::Reverse(n));
+    let mut out: Vec<std::path::PathBuf> = generations.into_iter().map(|(_, path)| path).collect();
+    let fallback = root.join("base.lyb");
+    if fallback.is_file() {
+        out.push(fallback);
+    }
+    out
 }
 
 /// 词表里的拼音 → 引擎学习键(`ni'hao`);读不出来就没有键。

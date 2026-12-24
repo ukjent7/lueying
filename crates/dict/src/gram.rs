@@ -5,9 +5,7 @@
 //! `left\0right` 的 FNV-1a 64 位哈希取高 32 位;分值 `q` 表示 `q / 42.5`,即 0~6
 //! 线性量化到 0~255。构建端是 `dict/scripts/collocate.py`。
 //!
-//! LYCL 只提供左右搭配。可选的同目录 LYCM 提供字符、词对与真实边界分。
 
-use crate::conditional::{self, ConditionalModel};
 use crate::presence_slot;
 use std::fs::File;
 use std::io;
@@ -60,68 +58,8 @@ pub fn at_clause_start(context: &str) -> bool {
     tail.is_empty() || tail.ends_with(['。', '！', '？', '!', '?', '\n', '\r'])
 }
 
-/// 可选条件模型 `conditional.bin` 的加载状态。
-///
-/// 缺失与损坏都安全退回 LYCL 标量查询,但诊断与状态上报必须区分:
-/// 缺失是发行包没带可选资产,损坏是资产存在但不可用。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ConditionalLoadStatus {
-    /// 同目录没有 `conditional.bin`。
-    #[default]
-    Missing,
-    /// `conditional.bin` 存在,但格式或校验失败,已退回 LYCL。
-    Corrupt,
-    /// 条件模型已加载。
-    Loaded,
-}
-
-impl ConditionalLoadStatus {
-    /// 稳定的诊断标签,不含任何用户文本。
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Missing => "missing",
-            Self::Corrupt => "corrupt",
-            Self::Loaded => "loaded",
-        }
-    }
-
-    pub fn is_loaded(self) -> bool {
-        matches!(self, Self::Loaded)
-    }
-}
-
-/// 同目录 `conditional.lyci` 的加载状态。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ConditionalIndexStatus {
-    /// 同目录没有 `conditional.lyci`,继续走 v1 标量查询。
-    #[default]
-    Missing,
-    /// `conditional.lyci` 存在,但版本、长度或校验失败,继续走 v1 标量查询。
-    Corrupt,
-    /// 索引已映射并通过校验。
-    Loaded,
-}
-
-impl ConditionalIndexStatus {
-    /// 稳定的诊断标签,不含任何用户文本。
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Missing => "missing",
-            Self::Corrupt => "corrupt",
-            Self::Loaded => "loaded",
-        }
-    }
-
-    pub fn is_loaded(self) -> bool {
-        matches!(self, Self::Loaded)
-    }
-}
-
 /// 只读打开的搭配表。
 pub struct Gram {
-    conditional: Option<ConditionalModel>,
-    conditional_status: ConditionalLoadStatus,
-    conditional_index: ConditionalIndexStatus,
     mmap: Mmap,
     count: usize,
     /// `buckets[b]` 是指纹高位不小于 `b` 的第一条记录的下标(末项为 `count`)。
@@ -132,60 +70,8 @@ pub struct Gram {
 
 impl Gram {
     /// 打开搭配表;魔数、版本或长度不符时返回错误,调用方按「无搭配表」降级。
-    /// 同目录可选的条件模型/索引缺失或损坏时仍成功返回,只是状态不同。
     pub fn open(path: &Path) -> io::Result<Self> {
-        let mut gram = Self::open_collocation(path)?;
-        let model_path = path.with_file_name("conditional.bin");
-        match ConditionalModel::open(&model_path) {
-            Ok(model) => gram.set_conditional(model),
-            Err(error) => {
-                gram.conditional_status = if error.kind() == io::ErrorKind::NotFound {
-                    ConditionalLoadStatus::Missing
-                } else {
-                    ConditionalLoadStatus::Corrupt
-                };
-            }
-        }
-        Ok(gram)
-    }
-
-    fn set_conditional(&mut self, model: ConditionalModel) {
-        self.conditional_index = match model.index_status() {
-            conditional::IndexStatus::Missing => ConditionalIndexStatus::Missing,
-            conditional::IndexStatus::Corrupt => ConditionalIndexStatus::Corrupt,
-            conditional::IndexStatus::Loaded => ConditionalIndexStatus::Loaded,
-        };
-        self.conditional_status = ConditionalLoadStatus::Loaded;
-        self.conditional = Some(model);
-    }
-
-    pub fn conditional(&self) -> Option<&ConditionalModel> {
-        self.conditional.as_ref()
-    }
-
-    /// `conditional.bin` 的加载状态;缺失与损坏都退回 LYCL。
-    pub fn conditional_status(&self) -> ConditionalLoadStatus {
-        self.conditional_status
-    }
-
-    /// `conditional.lyci` 的加载状态;没有条件模型时也报告缺失。
-    pub fn conditional_index_status(&self) -> ConditionalIndexStatus {
-        self.conditional_index
-    }
-
-    /// 条件模型已加载且索引可用。
-    pub fn has_conditional_index(&self) -> bool {
-        self.conditional.is_some() && self.conditional_index.is_loaded()
-    }
-
-    /// 已加载条件模型的内容修订;未加载时为 `None`。
-    pub fn conditional_revision(&self) -> Option<u64> {
-        self.conditional.as_ref().map(|model| model.revision)
-    }
-
-    pub fn with_conditional(mut self, model: ConditionalModel) -> Self {
-        self.set_conditional(model);
-        self
+        Self::open_collocation(path)
     }
 
     /// Explicit ablation / old bundles. Never infer a clause end from input length.
@@ -215,9 +101,6 @@ impl Gram {
             )));
         }
         let mut gram = Self {
-            conditional: None,
-            conditional_status: ConditionalLoadStatus::Missing,
-            conditional_index: ConditionalIndexStatus::Missing,
             mmap,
             count,
             buckets: Vec::new(),
@@ -759,155 +642,5 @@ mod tests {
         assert_eq!(gram.right_boundary_score("公式", "  "), 0.0);
         assert_eq!(gram.right_boundary_score("公示", "计算结果如下"), 0.0);
         let _ = std::fs::remove_file(path);
-    }
-
-    /// 每个资产夹具一个唯一临时目录,测试并行时互不覆盖。
-    fn temp_asset_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "lueying-gram-{tag}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    /// 一张最小的 LYCL:一对可查询的词对。
-    fn write_collocation(path: &Path) {
-        let pairs = [("人工", "智能", 2.5)];
-        std::fs::write(path, gram_bytes(&pairs)).unwrap();
-    }
-
-    /// 一张最小的 LYCM v1。
-    fn write_conditional(path: &Path, rows: &[(u64, [i16; 2])]) {
-        use crate::conditional::{MAGIC as LYCM_MAGIC, SLOT, checksum, slot};
-        let slots = rows.len() * 2 + 7;
-        let mut body = vec![0u8; slots * SLOT];
-        for &(key, [p, w]) in rows {
-            let mut at = slot(key, slots);
-            while body[at * SLOT..at * SLOT + 8] != [0; 8] {
-                at = (at + 1) % slots;
-            }
-            body[at * SLOT..at * SLOT + 8].copy_from_slice(&key.to_le_bytes());
-            body[at * SLOT + 8..at * SLOT + 10].copy_from_slice(&p.to_le_bytes());
-            body[at * SLOT + 10..at * SLOT + 12].copy_from_slice(&w.to_le_bytes());
-        }
-        let mut bytes = Vec::with_capacity(24 + body.len());
-        bytes.extend_from_slice(LYCM_MAGIC);
-        bytes.extend_from_slice(&(slots as u64).to_le_bytes());
-        bytes.extend_from_slice(&checksum(&body).to_le_bytes());
-        bytes.extend_from_slice(&body);
-        std::fs::write(path, &bytes).unwrap();
-    }
-
-    /// 条件模型缺失:LYCL 照常可用,状态明确是 Missing。
-    #[test]
-    fn conditional_missing_falls_back_to_lycl() {
-        let dir = temp_asset_dir("missing");
-        let path = dir.join("collocation.bin");
-        write_collocation(&path);
-
-        let gram = Gram::open(&path).expect("open collocation");
-        assert_eq!(gram.conditional_status(), ConditionalLoadStatus::Missing);
-        assert_eq!(
-            gram.conditional_index_status(),
-            ConditionalIndexStatus::Missing
-        );
-        assert!(gram.conditional().is_none());
-        assert_eq!(gram.conditional_revision(), None);
-        assert!(!gram.has_conditional_index());
-        assert!((gram.left_transition("人工", "智能") - 2.5).abs() < STEP);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// 条件模型损坏:不 panic,退回 LYCL,状态区分 Corrupt。
-    #[test]
-    fn conditional_corrupt_falls_back_to_lycl() {
-        let dir = temp_asset_dir("corrupt");
-        let path = dir.join("collocation.bin");
-        write_collocation(&path);
-        let conditional = dir.join("conditional.bin");
-        write_conditional(
-            &conditional,
-            &[(crate::conditional::char_key(&['一' as u16]), [100, 0])],
-        );
-
-        // 魔数与长度仍对,只翻转 payload,让 FNV 校验失败。
-        let mut bytes = std::fs::read(&conditional).unwrap();
-        let last = bytes.len() - 1;
-        bytes[last] ^= 0xff;
-        std::fs::write(&conditional, &bytes).unwrap();
-
-        let gram = Gram::open(&path).expect("open collocation");
-        assert_eq!(gram.conditional_status(), ConditionalLoadStatus::Corrupt);
-        assert_eq!(
-            gram.conditional_index_status(),
-            ConditionalIndexStatus::Missing
-        );
-        assert!(gram.conditional().is_none());
-        assert_eq!(gram.conditional_revision(), None);
-        assert!(!gram.has_conditional_index());
-        assert!((gram.left_transition("人工", "智能") - 2.5).abs() < STEP);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// 索引缺失/损坏都不影响 conditional.bin 的标量查询,状态如实上报。
-    #[test]
-    fn conditional_loads_with_and_without_valid_lyci() {
-        let dir = temp_asset_dir("lyci");
-        let path = dir.join("collocation.bin");
-        write_collocation(&path);
-        write_conditional(
-            &dir.join("conditional.bin"),
-            &[(crate::conditional::char_key(&['一' as u16]), [100, 0])],
-        );
-        let score = |gram: &Gram| {
-            gram.conditional()
-                .expect("conditional")
-                .score_text(crate::conditional::CharHistory::default(), "一")
-                .1
-        };
-        let want = 100.0 / crate::conditional::SCALE;
-
-        // 没有索引:v1 标量查询照常,状态 Missing。
-        let gram = Gram::open(&path).expect("open collocation");
-        assert_eq!(gram.conditional_status(), ConditionalLoadStatus::Loaded);
-        assert_eq!(
-            gram.conditional_index_status(),
-            ConditionalIndexStatus::Missing
-        );
-        assert!(!gram.has_conditional_index());
-        assert!(gram.conditional_revision().is_some());
-        assert_eq!(score(&gram).to_bits(), want.to_bits());
-
-        // 合法索引:状态 Loaded,自动机可用。
-        let index = {
-            let model = gram.conditional().expect("conditional");
-            crate::conditional::index::build(model)
-                .expect("build index")
-                .0
-        };
-        std::fs::write(dir.join("conditional.lyci"), &index).unwrap();
-        let gram = Gram::open(&path).expect("open collocation");
-        assert_eq!(gram.conditional_status(), ConditionalLoadStatus::Loaded);
-        assert_eq!(
-            gram.conditional_index_status(),
-            ConditionalIndexStatus::Loaded
-        );
-        assert!(gram.has_conditional_index());
-        assert!(gram.conditional().unwrap().has_index());
-        assert_eq!(score(&gram).to_bits(), want.to_bits());
-
-        // 损坏索引:仍加载 conditional.bin,状态 Corrupt,标量查询不变。
-        std::fs::write(dir.join("conditional.lyci"), b"LYCI\x01\x05\x00\x00").unwrap();
-        let gram = Gram::open(&path).expect("open collocation");
-        assert_eq!(gram.conditional_status(), ConditionalLoadStatus::Loaded);
-        assert_eq!(
-            gram.conditional_index_status(),
-            ConditionalIndexStatus::Corrupt
-        );
-        assert!(!gram.has_conditional_index());
-        assert_eq!(score(&gram).to_bits(), want.to_bits());
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

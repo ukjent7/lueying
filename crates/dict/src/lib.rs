@@ -8,28 +8,19 @@
 //! 该字节区间的视图;文本加载先在内存里物化成同样的布局再走同一条查询路径。
 //! 因此启动只需映射,不解析、不分配 per-entry 的 String。
 
-pub mod conditional;
 pub mod gram;
-pub mod lib3;
 pub mod readings;
 pub mod syllables;
-
-pub use lib3::{DictError, Dictionary3, Match, PackError, Unit, Word};
 
 static PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 基准探针开关:读一次环境变量后缓存,热路径上不再 getenv。
 ///
-/// `lib3::probe::enable()` 置位后同样打开;基准用它按需采集,不依赖进程环境。
+/// 基准用它按需采集,不依赖进程环境。
 pub fn probe_on() -> bool {
     static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     PROBE.load(std::sync::atomic::Ordering::Relaxed)
         || *ENV.get_or_init(|| std::env::var_os("LUEYING_PROBE").is_some())
-}
-
-/// 由 `lib3::probe::enable()` 调用,让基准里的 `keys` 也能走同一套计数器。
-pub(crate) fn enable_probe() {
-    PROBE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// 临时对照开关:回退到未优化的查词路径。`LUEYING_OLD_LOOKUP=1` 时逐字复核从头开始、
@@ -74,16 +65,52 @@ pub struct Entry<'a> {
     pub freq: u64,
 }
 
-/// 新格式的命中没有读音键;转成老的 `Entry` 时键统一给空串。
-fn matched_entries<'a>(matches: Vec<lib3::Match<'a>>) -> Vec<Entry<'a>> {
-    matches
-        .into_iter()
-        .map(|found| Entry {
-            word: found.word,
-            key: "",
-            freq: found.freq,
-        })
-        .collect()
+/// 一个词最多几个音节(与 `decoder::MAX_WORD_SYL` 一致)。
+pub const MAX_SYL: usize = 8;
+
+/// 用户输入的一个单元:一段音节,可能是简拼(只打了前几个字母)。
+#[derive(Clone, Copy, Debug)]
+pub struct Unit<'a> {
+    pub text: &'a str,
+    /// 是简拼:按前缀匹配音节,而不是要求整音节相等。
+    pub abbrev: bool,
+}
+
+impl<'a> Unit<'a> {
+    /// 全拼单元:要求音节完全相等。
+    pub fn full(text: &'a str) -> Self {
+        Self {
+            text,
+            abbrev: false,
+        }
+    }
+
+    /// 简拼单元:只要音节以它开头。
+    pub fn abbrev(text: &'a str) -> Self {
+        Self { text, abbrev: true }
+    }
+}
+
+/// 一条命中:词、词频,以及每个字实际对上的读音。
+pub struct Match<'a> {
+    pub word: &'a str,
+    pub freq: u64,
+    /// 与 `word` 逐字对应的读音;简拼单元给出展开后的完整音节。
+    ///
+    /// 定长数组而不是 `Vec`:简拼查询一个桶能命中数百条,逐条分配 `Vec` 是
+    /// 早期实现慢的主因之一。`syllable_count` 之前的前缀有效。
+    pub syllables: [&'a str; MAX_SYL],
+    /// `syllables` 里有效的前缀长度,等于词的字数。
+    pub syllable_count: usize,
+    /// 有没有简拼单元被展开。
+    pub abbreviated: bool,
+}
+
+impl Match<'_> {
+    /// 有效读音切片,可直接 `join("'")`。
+    pub fn syllables(&self) -> &[&str] {
+        &self.syllables[..self.syllable_count]
+    }
 }
 
 /// 二进制格式魔数:`PYD2` + 版本 1。
@@ -115,9 +142,6 @@ impl Deref for Backing {
 }
 
 /// 已排序的词典:记录按 (key, freq 逆序, word) 排;签名表按签名字节排。
-///
-/// 两种存储并存:老格式把读音键写进词典(PYD2),新格式不存读音、查询时逐字展开(PYD3)。
-/// 对外仍是一个类型,查询入口按实际格式分派。
 pub struct Dictionary {
     backing: Backing,
     /// 记录表区间,每个 `REC` 字节一条。
@@ -129,8 +153,6 @@ pub struct Dictionary {
     count: usize,
     /// 词频总和(首次整句解码时算一次)。
     total: OnceLock<u64>,
-    /// 新格式的查询视图;老格式为 None。
-    modern: Option<crate::Dictionary3>,
 }
 
 /// 词的每个字符都要是 CJK 汉字(符号词条直接丢弃)。
@@ -155,7 +177,7 @@ pub fn signature(key: &str) -> String {
 }
 
 /// 老格式词条的读音键是否逐音节匹配用户单元。
-fn entry_matches_key(key: &str, units: &[lib3::Unit<'_>]) -> bool {
+fn entry_matches_key(key: &str, units: &[Unit<'_>]) -> bool {
     let mut parts = key.split('\'');
     units.iter().all(|unit| {
         parts.next().is_some_and(|part| {
@@ -264,36 +286,17 @@ impl Dictionary {
         (dict, bad)
     }
 
-    /// 打开应用随附的 PYD4 主词典。
-    pub fn from_pyd4_file(path: &Path) -> std::io::Result<Self> {
-        let file = std::fs::File::open(path)?;
-        Self::map_pyd4(&file)
-    }
-
-    fn map_pyd4(file: &std::fs::File) -> std::io::Result<Self> {
-        let mapped = unsafe { Mmap::map(file)? };
-        let modern = crate::Dictionary3::from_bytes(Backing::Mapped(mapped))
-            .ok_or_else(|| std::io::Error::other("PYD4 词典损坏"))?;
-        Self::from_modern(modern).map(|(dict, _)| dict)
-    }
-
-    /// 打开词典:二进制则 mmap(零解析),否则按 UTF-8 文本解析。
-    ///
-    /// 两种二进制并存:PYD2 把读音键写进词典,PYD4 用「默认音 + 词级例外」还原。
-    /// 魔数决定走哪条。PYD3 已退役,新二进制不再读它。
+    /// 打开词典:PYD2 二进制则 mmap(零解析),否则按 UTF-8 文本解析。
     pub fn from_path(path: &Path) -> std::io::Result<(Dictionary, usize)> {
         let file = std::fs::File::open(path)?;
         // 只读魔数判断格式;别把几十 MB 的二进制词典先整份读进内存,否则
         // mmap 的启动/峰值内存优势会被抵消。
-        let mut magic = [0u8; lib3::MAGIC4.len()];
+        let mut magic = [0u8; MAGIC.len()];
         let mut probe = &file;
         let count = probe.read(&mut magic)?;
-        if count == magic.len() && &magic == lib3::MAGIC4 {
-            return Self::map_pyd4(&file).map(|dict| (dict, 0));
-        }
         // 映射失败(空文件、权限等)时走下面的整份读入。
         if count == MAGIC.len()
-            && magic[..MAGIC.len()] == *MAGIC
+            && magic == *MAGIC
             && let Ok(mapped) = unsafe { Mmap::map(&file) }
         {
             return Self::from_bytes(Backing::Mapped(mapped))
@@ -311,12 +314,8 @@ impl Dictionary {
         Ok(Self::from_text(&text))
     }
 
-    /// 从二进制字节建立词典(内存来源)。魔术字决定 PYD2/PYD4。
+    /// 从二进制字节建立词典(内存来源)。只认 PYD2 魔数。
     pub fn from_binary(bytes: &[u8]) -> Option<Dictionary> {
-        if bytes.len() >= lib3::MAGIC4.len() && &bytes[..lib3::MAGIC4.len()] == lib3::MAGIC4 {
-            let modern = crate::Dictionary3::from_bytes(Backing::Owned(bytes.to_vec()))?;
-            return Self::from_modern(modern).ok().map(|(dict, _)| dict);
-        }
         Self::from_bytes(Backing::Owned(bytes.to_vec()))
     }
 
@@ -359,42 +358,11 @@ impl Dictionary {
             sigs,
             count,
             total: OnceLock::new(),
-            modern: None,
         })
     }
 
-    /// 新格式(PYD3):不存读音,查询按字展开。词条迭代仍走词表本身。
-    fn from_modern(modern: crate::Dictionary3) -> std::io::Result<(Dictionary, usize)> {
-        Ok((
-            Dictionary {
-                backing: Backing::Owned(Vec::new()),
-                recs: 0..0,
-                data: 0..0,
-                sigs: 0..0,
-                count: modern.len(),
-                total: OnceLock::new(),
-                modern: Some(modern),
-            },
-            0,
-        ))
-    }
-
-    /// 是不是不存读音的新格式。
-    pub fn is_modern(&self) -> bool {
-        self.modern.is_some()
-    }
-
-    /// 新格式的查询视图。老格式为 None。
-    pub fn modern(&self) -> Option<&crate::Dictionary3> {
-        self.modern.as_ref()
-    }
-
-    /// 物化二进制格式(写盘用)。PYD3 原样复制字节(读音键只在桶名里,
-    /// 重新按词条打包会有损);PYD2 从词条重新打包,输出与 `pack` 同构。
+    /// 物化二进制格式(写盘用):从词条重新打包,输出与 `pack` 同构。
     pub fn to_binary(&self) -> Vec<u8> {
-        if let Some(modern) = &self.modern {
-            return modern.to_vec();
-        }
         let raw: Vec<(String, String, u64)> = self
             .iter()
             .map(|e| (e.word.to_string(), e.key.to_string(), e.freq))
@@ -417,23 +385,9 @@ impl Dictionary {
         self.count == 0
     }
 
-    /// 按记录顺序遍历全部词条(校验、导出用)。
-    ///
-    /// 新格式没有读音键,`Entry::key` 给空串;要读音请用 [`Self::modern`] 的逐字查询。
+    /// 按记录顺序遍历全部词条(校验、导出用)。`Entry::key` 是词条存的读音键。
     pub fn iter(&self) -> impl Iterator<Item = Entry<'_>> {
-        let modern = self.modern.as_ref().map(|dict| dict.iter());
-        let legacy = (modern.is_none()).then(|| (0..self.count).map(move |i| self.entry(i)));
-        let mut modern = modern;
-        let mut legacy = legacy;
-        std::iter::from_fn(move || match (&mut modern, &mut legacy) {
-            (Some(words), _) => words.next().map(|w| Entry {
-                word: w.word,
-                key: "",
-                freq: w.freq,
-            }),
-            (None, Some(entries)) => entries.next(),
-            (None, None) => None,
-        })
+        (0..self.count).map(move |i| self.entry(i))
     }
 
     fn rec(&self, i: usize) -> &[u8] {
@@ -473,10 +427,6 @@ impl Dictionary {
 
     /// 精确键查询(全拼音节键):二分找 key 的连续区段。
     pub fn lookup_exact(&self, key: &str) -> Vec<Entry<'_>> {
-        if let Some(modern) = &self.modern {
-            // 新格式没有键:按「读音 → 字」反推进单元,再做逐字查询。
-            return matched_entries(modern.lookup_key(key));
-        }
         let start = self.partition_key(key);
         let mut out = Vec::new();
         for i in start..self.count {
@@ -524,14 +474,8 @@ impl Dictionary {
         lo
     }
 
-    /// 按用户单元查词:老格式按键匹配,新格式逐字展开。
-    ///
-    /// 两种格式的返回值只差读音的来源:老格式直接用词条的读音键,新格式用逐字
-    /// 判据选出的读音。调用方不该关心词典里存了什么。
-    pub fn lookup(&self, units: &[lib3::Unit<'_>]) -> Vec<lib3::Match<'_>> {
-        if let Some(modern) = &self.modern {
-            return modern.lookup(units);
-        }
+    /// 按用户单元查词:按键匹配,命中读音就是词条存的读音键。
+    pub fn lookup(&self, units: &[Unit<'_>]) -> Vec<Match<'_>> {
         let key: String = units
             .iter()
             .map(|unit| unit.text)
@@ -546,18 +490,18 @@ impl Dictionary {
             self.lookup_exact(&key)
         };
         let abbrev = units.iter().any(|unit| unit.abbrev);
-        let mut out: Vec<lib3::Match<'_>> = entries
+        let mut out: Vec<Match<'_>> = entries
             .into_iter()
             .map(|entry| {
-                let mut syllables = [""; lib3::MAX_SYL];
+                let mut syllables = [""; MAX_SYL];
                 let mut count = 0usize;
                 for part in entry.key.split('\'') {
-                    if count < lib3::MAX_SYL {
+                    if count < MAX_SYL {
                         syllables[count] = part;
                     }
                     count += 1;
                 }
-                lib3::Match {
+                Match {
                     word: entry.word,
                     freq: entry.freq,
                     syllables,
@@ -572,10 +516,6 @@ impl Dictionary {
 
     /// 签名查询:返回该签名的连续区段(调用方再逐音节过滤),最多 `max_visits` 条。
     pub fn lookup_sig(&self, sig: &str, max_visits: usize) -> Vec<Entry<'_>> {
-        if let Some(modern) = &self.modern {
-            // 简拼签名在新格式里本身就是查询:每个音节字母是一个缩写单元。
-            return matched_entries(modern.lookup_sig(sig, max_visits));
-        }
         let mut out = Vec::new();
         for i in self.partition_sig(sig)..self.count {
             let idx = self.sig_at(i);
@@ -593,9 +533,6 @@ impl Dictionary {
 
     /// 键前缀查询(前缀以 `'` 结尾保证音节边界),最多 `max_visits` 条。
     pub fn lookup_prefix(&self, prefix: &str, max_visits: usize) -> Vec<Entry<'_>> {
-        if let Some(modern) = &self.modern {
-            return matched_entries(modern.lookup_prefix(prefix, max_visits));
-        }
         let start = self.partition_key(prefix);
         let mut out = Vec::new();
         for i in start..self.count {
@@ -609,10 +546,7 @@ impl Dictionary {
     }
 
     /// 是否存在以这串单元开头的更长词(建图剪枝用)。
-    pub fn may_extend(&self, units: &[lib3::Unit<'_>]) -> bool {
-        if let Some(modern) = &self.modern {
-            return modern.has_extension(units);
-        }
+    pub fn may_extend(&self, units: &[Unit<'_>]) -> bool {
         let key: String = units
             .iter()
             .map(|unit| unit.text)
@@ -627,18 +561,12 @@ impl Dictionary {
 
     /// 是否存在以 `prefix` 开头的键(整句建图的剪枝用,不取词条)。
     pub fn has_key_prefix(&self, prefix: &str) -> bool {
-        if let Some(modern) = &self.modern {
-            return modern.has_key_prefix(prefix);
-        }
         let i = self.partition_key(prefix);
         i < self.count && self.key_at(i).starts_with(prefix)
     }
 
     /// 是否存在以 `prefix` 开头的签名(简拼混合输入建图剪枝用)。
     pub fn has_sig_prefix(&self, prefix: &str) -> bool {
-        if let Some(modern) = &self.modern {
-            return modern.has_sig_prefix(prefix);
-        }
         let at = self.partition_sig(prefix);
         at < self.count && {
             let idx = self.sig_at(at);
@@ -651,9 +579,6 @@ impl Dictionary {
 
     /// 词频总和(每个词条至少按 1 计),用于把词频归一成对数概率。
     pub fn total_weight(&self) -> u64 {
-        if let Some(modern) = &self.modern {
-            return modern.total_weight();
-        }
         *self
             .total
             .get_or_init(|| self.iter().map(|e| e.freq.max(1)).sum())

@@ -371,7 +371,7 @@ def audit_r1_to_r13(root: Path = ROOT) -> list:
             ("platforms/windows/server/src/imp.rs", [r"load_dict|main\.pyd4"]),
             ("platforms/windows/settings/src/dict_import.rs", [r"from_pyd4_file"]),
         ],
-        note="Compatibility readers remain available to the settings importer (Tier C).",
+        note="Legacy PYD4/LYCM/LYCI readers retired; settings importer reads the V1 base.lyb.",
     )
     add(
         "R3",

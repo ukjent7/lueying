@@ -12,5 +12,3 @@ perf-metrics = []
 [dependencies]
 # 二进制词典整文件映射:启动零解析。Linux/Windows/macOS 都有实现。
 memmap2 = "0.9.12"
-# LYCI 索引的 payload 校验和。
-crc32fast = "1.5.6"

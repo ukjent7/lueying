@@ -182,9 +182,9 @@ class ReleaseInventoryTests(unittest.TestCase):
         self.assertFalse(audit_rep["stage6_gate_ready"])
         self.assertFalse(audit_rep["release_verified"])
         self.assertEqual(audit_rep["summary"]["r1_r13_total"], 13)
-        self.assertEqual(audit_rep["summary"]["r1_r13_unretired"], 2)
+        self.assertEqual(audit_rep["summary"]["r1_r13_unretired"], 1)
         self.assertEqual(sorted(audit_rep["summary"]["detached_tier_a"]), [])
-        self.assertEqual(audit_rep["summary"]["active_production_tier_b_to_d"], ["R2", "R13"])
+        self.assertEqual(audit_rep["summary"]["active_production_tier_b_to_d"], ["R13"])
         self.assertTrue(audit_rep["asset_catalog"]["ok"])
         self.assertTrue(audit_rep["xtask_pack"]["ok"])
         self.assertTrue(audit_rep["installer_iss"]["ok"])
@@ -194,7 +194,8 @@ class ReleaseInventoryTests(unittest.TestCase):
         self.assertEqual(gate_rep["mode"], "stage6_gate")
         self.assertEqual(gate_rep["exit_code"], 1)
         self.assertFalse(gate_rep["stage6_gate_ready"])
-        self.assertTrue(any(f.startswith("unretired.R2.") for f in gate_rep["failed_ids"]))
+        self.assertTrue(any(f.startswith("unretired.R13.") for f in gate_rep["failed_ids"]))
+        self.assertFalse(any(f.startswith("unretired.R2.") for f in gate_rep["failed_ids"]))
         self.assertIn("release_dir", gate_rep["unavailable_ids"])
 
     def test_release_dir_rejects_signed_header_only_files(self):
