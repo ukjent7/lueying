@@ -157,9 +157,8 @@ pub(crate) const ACK_FRESH_MS: u64 = 4_000;
 
 /// 一次普通请求最多附带几批 ACK。附带发送不加往返,但要在同一硬截止内
 /// 读完对应应答,所以有上限。
+#[cfg(test)]
 pub(crate) const MAX_PIGGYBACK_ACKS: usize = 8;
-/// 按键请求只附带一批:按键自己的 50ms 预算优先,其余留给下一轮 Sync/文脉。
-pub(crate) const MAX_KEY_PIGGYBACK_ACKS: usize = 1;
 
 #[derive(Clone, Debug)]
 struct QueuedAck {
@@ -198,6 +197,7 @@ impl AckQueue {
         self.entries.is_empty()
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -207,6 +207,7 @@ impl AckQueue {
         self.dropped
     }
 
+    #[cfg(test)]
     pub(crate) fn duplicate_total(&self) -> u64 {
         self.duplicates
     }
@@ -268,6 +269,7 @@ impl AckQueue {
     }
 
     /// 断线时清空:这些批次都没有得到确认,全部按「不学」处理。
+    #[cfg(test)]
     pub(crate) fn clear(&mut self) -> u64 {
         let dropped = self.entries.len() as u64;
         self.entries.clear();
@@ -383,6 +385,7 @@ pub(crate) struct PageIdentity {
 
 impl PageIdentity {
     /// 这一页携带的提交批次。同页重复只能核实这个已登记的原批。
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn batch(&self) -> Option<BatchKey> {
         self.batch
     }
@@ -505,6 +508,7 @@ impl PageSeal {
     }
 
     /// 已封页携带的提交批次;重复页只能核实这个原批。
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn sealed_batch(&self) -> Option<BatchKey> {
         self.sealed.as_ref().and_then(PageIdentity::batch)
     }
@@ -601,6 +605,7 @@ impl WriteExecution {
     }
 
     /// 是否已经真的把正文写进了文档(可能未学习)。
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn text_written(self) -> bool {
         matches!(
             self,
@@ -1207,20 +1212,25 @@ pub(crate) fn validate_anchor(anchor: &WriteAnchor) -> AnchorVerdict {
 // ---------------------------------------------------------------------------
 
 /// 一次按键链路的预算。Key 与它自己的失焦落定共用这 50ms 热路径预算。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const KEY_CALLBACK_BUDGET_MS: u64 = 50;
 /// 停顿轮询 `Sync` 的预算。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const SYNC_CALLBACK_BUDGET_MS: u64 = 300;
 /// 模式/焦点/候选控制回调的预算。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const CONTROL_CALLBACK_BUDGET_MS: u64 = 300;
 
 /// 回调类别。同一输入代次内的 Key → Settle 复用同一截止;
 /// Sync/Mode/Focus 各自是新的回调链。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) enum CallbackKind {
     Key,
     Sync,
     Mode,
     Focus,
+    #[allow(dead_code)]
     Settle,
     Context,
     Control,
@@ -1297,6 +1307,7 @@ impl CallbackClock {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn expired(&self, now_ms: u64) -> bool {
         now_ms >= self.deadline_ms
     }
@@ -1357,6 +1368,7 @@ pub(crate) struct ReplyView {
 }
 
 impl ReplyView {
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn from_reply(reply: &Reply, known_instance: u64) -> Self {
         let batch = reply.commit_batch.map(BatchKey::from);
         Self {
@@ -1395,11 +1407,15 @@ impl RejectScope {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ReplyVerdict {
     Accept,
-    Duplicate { original_batch: Option<BatchKey> },
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Duplicate {
+        original_batch: Option<BatchKey>,
+    },
     Reject(RejectScope),
 }
 
 impl ReplyVerdict {
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn reason(self) -> &'static str {
         match self {
             Self::Accept => "accept",
@@ -1408,6 +1424,7 @@ impl ReplyVerdict {
         }
     }
     /// 允许同步中/英与全/半等全局状态(不碰文档)。
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn allows_global(self) -> bool {
         match self {
             Self::Accept | Self::Duplicate { .. } => true,
@@ -1415,6 +1432,7 @@ impl ReplyVerdict {
         }
     }
     /// 允许写提交正文。
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn commits_allowed(self) -> bool {
         match self {
             Self::Accept | Self::Duplicate { .. } => true,
@@ -1422,6 +1440,7 @@ impl ReplyVerdict {
         }
     }
     /// 允许写内联文本。
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn preedit_allowed(self) -> bool {
         match self {
             Self::Accept | Self::Duplicate { .. } => true,
@@ -1430,6 +1449,7 @@ impl ReplyVerdict {
     }
 
     /// 页代裁决为重复时,只把结论收敛为「核实已登记原批」,不放宽也不拒收。
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn with_page(
         self,
         decision: PageDecision,
@@ -1719,17 +1739,16 @@ pub(crate) fn verify_edit(
             reason: "片段顺序不一致",
         };
     }
-    if let Some(commit) = commit {
-        if !parts_cover_text(parts, commit)
-            || u32::try_from(commit.encode_utf16().count()).ok() != Some(capture.commit_utf16)
-        {
-            return EditVerdict {
-                write_commit: false,
-                write_preedit: false,
-                execution: Some(WriteExecution::Ambiguous),
-                reason: "片段拼接不一致",
-            };
-        }
+    if let Some(commit) = commit
+        && (!parts_cover_text(parts, commit)
+            || u32::try_from(commit.encode_utf16().count()).ok() != Some(capture.commit_utf16))
+    {
+        return EditVerdict {
+            write_commit: false,
+            write_preedit: false,
+            execution: Some(WriteExecution::Ambiguous),
+            reason: "片段拼接不一致",
+        };
     }
     if !capture.allow_stale
         && capture.composition.is_some()
@@ -1783,6 +1802,7 @@ impl ReentryGate {
         self.depth = 0;
     }
 
+    #[cfg(test)]
     pub(crate) fn active(&self) -> bool {
         self.depth != 0
     }
@@ -1827,6 +1847,7 @@ pub(crate) enum UncertainState {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(not(windows), allow(dead_code))]
 struct UncertainEntry {
     seq: u64,
     instance: u64,
@@ -1956,6 +1977,7 @@ impl UncertainBook {
     }
 
     /// 补交后仍无可核实回包:计入失败分母。
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn fail(&mut self, seq: u64) {
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.seq == seq)
             && matches!(
@@ -1969,6 +1991,7 @@ impl UncertainBook {
     }
 
     /// 补交不可行/失败:把仍未决的条目计入失败分母。
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn unresolve(&mut self, seq: u64, _reason: &'static str) {
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.seq == seq)
             && matches!(
@@ -2008,6 +2031,7 @@ impl UncertainBook {
     }
 
     /// 可核实的原请求序号(用于下一轮 Sync 查询回执)。
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn open(&self) -> Vec<(u64, CallbackKind, u8, usize)> {
         self.entries
             .iter()
@@ -2049,6 +2073,7 @@ pub(crate) enum RequestFate {
 
 impl RequestFate {
     /// 只有「已消费待核实」必须吃掉键;其余都可以安全本地透传。
+    #[cfg(test)]
     pub(crate) fn blocks_passthrough(self) -> bool {
         self == Self::ConsumedUnverified
     }
@@ -2058,6 +2083,7 @@ impl RequestFate {
 ///
 /// 只有整帧都写完,服务端才可能解出这条请求;半帧会被服务端当坏帧断开,
 /// 此时尚未消费,可以安全透传。
+#[cfg(test)]
 pub(crate) fn classify_request_fate(
     written: Option<usize>,
     expected: usize,
@@ -2304,7 +2330,7 @@ mod tests {
         let mut enqueued = 0u64;
         let mut sent = Vec::new();
         for round in 0..1_000u64 {
-            if splitmix64(&mut rng) % 3 != 0 {
+            if !splitmix64(&mut rng).is_multiple_of(3) {
                 queue.enqueue(ack(round), round);
                 enqueued += 1;
             } else {
@@ -2989,7 +3015,7 @@ mod tests {
             // 模拟迟到旧页。这样接受与拒收两条路都会被覆盖。
             let input_revision = round;
             let mut publication = round;
-            if splitmix64(&mut rng) % 11 == 0 {
+            if splitmix64(&mut rng).is_multiple_of(11) {
                 publication = publication.saturating_sub(3);
             }
             let mut page_reply = reply("ni", &[], publication);
@@ -3035,7 +3061,7 @@ mod tests {
                 PageDecision::Accept | PageDecision::Duplicate => match observed.gate {
                     BatchGate::New | BatchGate::Retry => {
                         let token = observed.token.expect("可写批次有 token");
-                        if splitmix64(&mut rng) % 3 == 0 {
+                        if splitmix64(&mut rng).is_multiple_of(3) {
                             // 编辑会话失败:不得记 Applied。
                             ledger.complete(token, WriteExecution::Failed);
                             retried += 1;
@@ -3282,8 +3308,10 @@ mod tests {
         ));
         good.candidates.clear();
         assert_eq!(validate_action_table(&good), ActionTableVerdict::Complete);
-        let mut empty = Reply::default();
-        empty.passthrough = true;
+        let empty = Reply {
+            passthrough: true,
+            ..Default::default()
+        };
         assert_eq!(validate_action_table(&empty), ActionTableVerdict::Empty);
     }
 

@@ -98,9 +98,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-blood
-        with:
-          tools: bug-inventory build-wasm
       - uses: ./.github/actions/setup-cargo
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -109,6 +106,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           # engine 与 quality 的 Linux job 同 OS、同工具链、同一批下载依赖。
           shared-key: linux
+      - uses: ./.github/actions/setup-blood
+        with:
+          tools: bug-inventory build-wasm
       # 工具链固定,警告即失败;偶发的新 lint 先修再合。
       - name: Clippy
         run: cargo clippy --workspace --exclude ppocr --all-targets --locked -- -D warnings
@@ -215,15 +215,15 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-cargo
-      - uses: ./.github/actions/setup-blood
-        if: github.event_name != 'pull_request'
-        with:
-          tools: ci-windows-bundle
       # PR/tag 只恢复不保存,避免 PR 作用域另存一份 1.5GB,挤爆 10GB 免费配额。
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-targets: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/setup-blood
+        if: github.event_name != 'pull_request'
+        with:
+          tools: ci-windows-bundle
       # PR 只验证 Windows 编译面,不产出 release/安装包;链接、体积、导入表与 E2E
       # 由 main/tag 的完整流程负责。Linux engine job 已经编过 wasm guest。
       - name: PR 编译检查 (Windows)

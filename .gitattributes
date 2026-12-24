@@ -1,0 +1,25 @@
+# Hash-compared / embedded text & data files must stay LF on every platform
+# (Windows checkout would otherwise convert to CRLF and change SHA-256 of
+# readings.tsv, punctuation.txt, layouts.json, manifest.json, ...).
+*.tsv text eol=lf
+*.txt text eol=lf
+*.json text eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+*.py text eol=lf
+*.iss text eol=lf
+*.blood text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+*.sh text eol=lf
+*.schema text eol=lf
+*.wit text eol=lf
+Cargo.lock text eol=lf
+dict/v1/* text eol=lf
+# Windows-native scripts keep CRLF semantics.
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+# Vendored license blob is CRLF in the index; keep it byte-identical.
+licenses/Rune-IBM-Plex-Mono-LICENSE.txt text eol=crlf

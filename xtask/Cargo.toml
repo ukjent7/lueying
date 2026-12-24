@@ -6,7 +6,6 @@ license.workspace = true
 description = "打包与发布等仓库任务"
 
 [dependencies]
-serde = { version = "1.0.230", features = ["derive"] }
 tempfile = "3.27.0"
 semver = "1.0.28"
 serde_json = "1.0.157"

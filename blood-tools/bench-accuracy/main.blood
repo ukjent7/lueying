@@ -191,7 +191,7 @@ pub fn contract_equal(a: Contract, b: Contract) -> bool {
         && x.language_sha256 == y.language_sha256
         && x.binary_sha256 == y.binary_sha256
         && x.suite_rows == y.suite_rows
-        && corpus_equal(x.corpus.clone(), y.corpus.clone())
+        && corpus_equal(x.corpus, y.corpus)
 }
 
 /// True when a merged contract matches a baseline fingerprint. The binary
@@ -207,7 +207,7 @@ pub fn fingerprint_equal(c: Contract, b: BaseContract) -> bool {
         && x.base_sha256 == y.base_sha256
         && x.language_sha256 == y.language_sha256
         && x.suite_rows == y.suite_rows
-        && corpus_equal(x.corpus.clone(), y.corpus.clone())
+        && corpus_equal(x.corpus, y.corpus)
 }
 
 /// Validates shard partials and merges their rows. Pure (no IO) so the
@@ -227,7 +227,7 @@ pub fn validate_parts(parts: Vec<Partial>) -> Result<Merged, str> {
     if first.contract.two_step_rule != TWO_STEP_RULE {
         return .Err("partial two_step_rule mismatch: ${first.contract.two_step_rule}")
     }
-    let total: u64 = match parse_shard(first.contract.shard.clone()) {
+    let total: u64 = match parse_shard(first.contract.shard) {
         .Some(v) => v.1,
         .None => return .Err("partial shard invalid: ${first.contract.shard}"),
     }
@@ -239,10 +239,10 @@ pub fn validate_parts(parts: Vec<Partial>) -> Result<Merged, str> {
         if part.schema != PARTIAL_SCHEMA {
             return .Err("partial schema is not ${PARTIAL_SCHEMA}: ${part.schema}")
         }
-        if !contract_equal(part.contract.clone(), first.contract.clone()) {
+        if !contract_equal(part.contract, first.contract) {
             return .Err("partial contract differs (shard ${part.contract.shard})")
         }
-        let (at, n): (u64, u64) = match parse_shard(part.contract.shard.clone()) {
+        let (at, n): (u64, u64) = match parse_shard(part.contract.shard) {
             .Some(v) => v,
             .None => return .Err("partial shard invalid: ${part.contract.shard}"),
         }
@@ -565,7 +565,7 @@ pub fn baseline_from_merged(suite: str, merged: Merged) -> Baseline {
         schema: BASELINE_SCHEMA.clone(),
         suite: suite.clone(),
         eval_version: EVAL_VERSION.clone(),
-        contract: base_contract_of(m.contract.clone()),
+        contract: base_contract_of(m.contract),
         rows: rows,
     }
 }
@@ -611,14 +611,15 @@ pub fn read_baseline(path: str) -> Result<Baseline, str> needs { std.sys.Fs } {
 
 /// Writes the frozen baseline for a validated merge (gzip level 9).
 pub fn write_baseline(path: str, suite: str, merged: Merged) -> Result<(), str> needs { std.sys.Fs } {
-    let baseline: Baseline = baseline_from_merged(suite.clone(), merged)
+    let baseline: Baseline = baseline_from_merged(suite, merged)
     let text: str = std.json.encode(baseline)
     let gz: Vec<u8> = std.compress.gzip.compress_level(std.bytes.of_str(text).view_of(), 9u8)
-    let parent: str = match try { std.path.parent(path)? } catch { std.NotFound { .. } => "".clone() } { v => v }
+    let no_parent: str = ""
+    let parent: str = match try { std.path.parent(path)? } catch { std.NotFound { .. } => no_parent } { v => v }
     if parent.len() > 0u64 {
         let _made: bool = match try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false } { v => v }
     }
-    match try { std.sys.Fs.write(path.clone(), gz)?; true } catch { std.sys.IoError { .. } => return .Err("cannot write baseline: ${path}") } { _ => .Ok(()) }
+    match try { std.sys.Fs.write(path, gz)?; true } catch { std.sys.IoError { .. } => return .Err("cannot write baseline: ${path}") } { _ => .Ok(()) }
 }
 
 priv fn pct(x: f64) -> str {
@@ -647,7 +648,7 @@ priv fn rate(part: u64, total: u64) -> f64 {
 pub fn build_report(suite: str, merged: Merged, pair: Option<PairStat>, passed: bool) -> str {
     let m: Merged = merged
     let c: Contract = m.contract.clone()
-    let met: Metrics = metrics_of(m.rows.clone())
+    let met: Metrics = metrics_of(m.rows)
     let lines: Vec<str> = Vec.new()
     lines.push("# V1 accuracy report: ${suite}")
     lines.push("")
@@ -702,11 +703,11 @@ pub fn build_report(suite: str, merged: Merged, pair: Option<PairStat>, passed: 
     lines.push("")
     lines.push("| category | n | top1 % | top5 % | any % | >2-char rows | two-step finished % | long-first rows |")
     lines.push("|---|---|---|---|---|---|---|---|")
-    let cats: Vec<CatMetrics> = metrics_by_category(m.rows.clone())
+    let cats: Vec<CatMetrics> = metrics_by_category(m.rows)
     for i in 0u64..cats.len() {
         let cm: CatMetrics = cats[i].clone()
         let mm: Metrics = cm.m
-        let fin: str = if mm.long_rows > 0u64 { pct(rate(mm.two_finished, mm.long_rows)) } else { "-".clone() }
+        let fin: str = if mm.long_rows > 0u64 { pct(rate(mm.two_finished, mm.long_rows)) } else { "-" }
         lines.push("| ${cm.category} | ${mm.n} | ${pct(rate(mm.top1, mm.n))} | ${pct(rate(mm.top5, mm.n))} | ${pct(rate(mm.any, mm.n))} | ${mm.long_rows} | ${fin} | ${mm.longs_first_rows} |")
     }
     lines.push("")
@@ -800,7 +801,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
         print_err("error: --merge PARTIAL... is required")
         return 2u8
     }
-    let merged: Merged = match load_merged(merge_paths.clone()) {
+    let merged: Merged = match load_merged(merge_paths) {
         .Ok(v) => v,
         .Err(e) => {
             print_err("error: ${e}")
@@ -808,7 +809,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
         },
     }
     if save_opt.len() > 0u64 {
-        match write_baseline(save_opt.clone(), suite.clone(), merged) {
+        match write_baseline(save_opt, suite, merged) {
             .Ok(()) => {
                 print_line("saved baseline: ${save_opt}")
                 return 0u8
@@ -824,7 +825,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
         return 2u8
     }
     let baseline_path: str = if baseline_opt.len() > 0u64 { baseline_opt.clone() } else { "tools/accuracy-v1-base-${suite}.json.gz" }
-    let baseline: Baseline = match read_baseline(baseline_path.clone()) {
+    let baseline: Baseline = match read_baseline(baseline_path) {
         .Ok(v) => v,
         .Err(e) => {
             print_err("error: ${e}")
@@ -836,11 +837,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
         print_err("error: baseline suite ${baseline.suite} != ${suite}")
         return 1u8
     }
-    if !fingerprint_equal(merged.contract.clone(), baseline.contract.clone()) {
+    if !fingerprint_equal(merged.contract, baseline.contract) {
         print_err("error: baseline fingerprint mismatch (eval_version/generation/manifest/base/language/corpus); re-freeze the baseline explicitly")
         return 1u8
     }
-    let pair: PairStat = match paired_top1(baseline.rows.clone(), merged.rows.clone()) {
+    let pair: PairStat = match paired_top1(baseline.rows, merged.rows) {
         .Ok(v) => v,
         .Err(e) => {
             print_err("error: ${e}")
@@ -848,10 +849,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
         },
     }
     let passed: bool = gate_pass(merged.rows.len(), pair.up, pair.down)
-    let report: str = build_report(suite.clone(), merged, .Some(pair), passed)
+    let report: str = build_report(suite, merged, .Some(pair), passed)
     let with_nl: str = report.clone()
     with_nl.push("\n")
-    let written: bool = match try { std.sys.write_text(report_path.clone(), with_nl)?; true } catch { std.sys.IoError { .. } => false } { v => v }
+    let written: bool = match try { std.sys.write_text(report_path, with_nl)?; true } catch { std.sys.IoError { .. } => false } { v => v }
     if !written {
         print_err("error: cannot write report: ${report_path}")
         return 1u8
@@ -860,12 +861,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     if passed { 0u8 } else { 1u8 }
 }
 
+@derive(Copy)
 priv enum TestFail {
     UnexpectedError,
 }
 
 priv fn mk_corpus() -> Vec<CorpusRef> {
-    [CorpusRef { path: "dicts/eval-x.tsv".clone(), sha256: "aa".clone(), rows: 0u64 }]
+    [CorpusRef { path: "dicts/eval-x.tsv", sha256: "aa", rows: 0u64 }]
 }
 
 priv fn mk_contract(shard: str, suite_rows: u64) -> Contract {
@@ -875,12 +877,12 @@ priv fn mk_contract(shard: str, suite_rows: u64) -> Contract {
         eval_version: EVAL_VERSION.clone(),
         tool_version: EVAL_VERSION.clone(),
         two_step_rule: TWO_STEP_RULE.clone(),
-        manifest_sha256: "mm".clone(),
-        generation_id: "7".clone(),
-        base_sha256: "bb".clone(),
-        language_sha256: "ll".clone(),
+        manifest_sha256: "mm",
+        generation_id: "7",
+        base_sha256: "bb",
+        language_sha256: "ll",
         corpus: corpus,
-        binary_sha256: "bin".clone(),
+        binary_sha256: "bin",
         shard: shard.clone(),
         suite_rows: suite_rows,
     }
@@ -891,7 +893,7 @@ priv fn mk_row(n: u64, first_rank: Option<i64>) -> Row {
     r.push_u64(n)
     Row {
         case_ref: r.clone(),
-        category: "cat".clone(),
+        category: "cat",
         rank: first_rank,
         first_rank: first_rank,
         longs_first: 0u64,
@@ -929,8 +931,8 @@ test "merged shards validate and identical baseline passes gate" {
         .Err(e) => fail TestFail.UnexpectedError,
     }
     assert merged.rows.len() == 2000u64
-    let baseline: Baseline = baseline_from_merged("nightly".clone(), merged.clone())
-    let pair: PairStat = match paired_top1(baseline.rows.clone(), merged.rows.clone()) {
+    let baseline: Baseline = baseline_from_merged("nightly", merged)
+    let pair: PairStat = match paired_top1(baseline.rows, merged.rows) {
         .Ok(v) => v,
         .Err(e) => fail TestFail.UnexpectedError,
     }
@@ -941,7 +943,7 @@ test "merged shards validate and identical baseline passes gate" {
 
 test "contract mismatch fails validation" {
     let parts: Vec<Partial> = mk_parts(4u64, 2u64)
-    parts[1].contract.generation_id = "9".clone()
+    parts[1].contract.generation_id = "9"
     match validate_parts(parts) {
         .Ok(_) => assert false,
         .Err(e) => assert e.contains("contract differs"),
@@ -1009,7 +1011,7 @@ test "fingerprint mismatch is detected and baseline roundtrips" {
             .Ok(v) => v,
             .Err(e) => fail TestFail.UnexpectedError,
         }
-        match write_baseline("tools/accuracy-v1-base-nightly.json.gz", "nightly".clone(), merged.clone()) {
+        match write_baseline("tools/accuracy-v1-base-nightly.json.gz", "nightly", merged) {
             .Ok(()) => (),
             .Err(e) => fail TestFail.UnexpectedError,
         }
@@ -1019,10 +1021,10 @@ test "fingerprint mismatch is detected and baseline roundtrips" {
         }
         assert back.suite == "nightly"
         assert back.rows.len() == 20u64
-        assert fingerprint_equal(merged.contract.clone(), back.contract.clone())
+        assert fingerprint_equal(merged.contract, back.contract)
         let tampered: BaseContract = back.contract.clone()
-        tampered.manifest_sha256 = "zz".clone()
-        assert !fingerprint_equal(merged.contract.clone(), tampered)
+        tampered.manifest_sha256 = "zz"
+        assert !fingerprint_equal(merged.contract, tampered)
     }
 }
 

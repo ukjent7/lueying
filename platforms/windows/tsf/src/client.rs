@@ -176,9 +176,7 @@ mod policy {
                 continue;
             }
             if part == ".." {
-                if parts.pop().is_none() {
-                    return None;
-                }
+                parts.pop()?;
                 continue;
             }
             if part
@@ -1014,6 +1012,7 @@ mod transport {
     }
 
     impl Envelope {
+        #[allow(clippy::too_many_arguments)]
         pub(crate) fn delivered(
             seq: u64,
             kind: &'static str,
@@ -1065,6 +1064,7 @@ mod transport {
             }
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub(crate) fn uncertain(
             seq: u64,
             kind: &'static str,
@@ -1466,7 +1466,7 @@ mod transport {
             for _ in 0..10_000 {
                 let delays = (rng.next() % 5) as usize;
                 for _ in 0..delays {
-                    if held > 0 && rng.next() % 2 == 0 {
+                    if held > 0 && rng.next().is_multiple_of(2) {
                         ledger.release();
                         held -= 1;
                     }
@@ -1770,6 +1770,7 @@ pub(crate) struct Client {
 /// `request_until` 的终局。只有明确 `NotSubmitted` 才允许本地透传;
 /// `Uncertain` 表示已提交内核却拿不到完整应答,只能吃掉并封存待查。
 #[allow(dead_code)]
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub(crate) enum Outcome {
     Reply { seq: u64, reply: Reply },
@@ -1868,12 +1869,14 @@ impl TicketCell {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum JobEnd {
     Reply(Reply),
     NotSubmitted(transport::Denial),
     Uncertain,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum WaitEnd {
     Reply(Reply),
     NotSubmitted(transport::Denial),
@@ -2185,17 +2188,17 @@ impl IoOwner {
                 }
                 return WriteEnd::DefiniteIncomplete(transport::Denial::NoPendingSlot);
             };
-            if let Some(ticket) = ticket {
-                if !submitted {
-                    if !ticket.begin_submit() {
-                        // 调用方撤单先赢:槽位马上归还,零字节写出。
-                        return WriteEnd::DefiniteIncomplete(transport::Denial::DeadlineExpired);
-                    }
-                    if let Some(progress) = progress {
-                        progress.note_submitted();
-                    }
-                    submitted = true;
+            if let Some(ticket) = ticket
+                && !submitted
+            {
+                if !ticket.begin_submit() {
+                    // 调用方撤单先赢:槽位马上归还,零字节写出。
+                    return WriteEnd::DefiniteIncomplete(transport::Denial::DeadlineExpired);
                 }
+                if let Some(progress) = progress {
+                    progress.note_submitted();
+                }
+                submitted = true;
             }
             let Some(mut op) = OwnedPendingOp::write(self.pipe.clone(), slot, &data[offset..])
             else {
@@ -2273,12 +2276,8 @@ impl IoOwner {
             if Instant::now() >= deadline {
                 return None;
             }
-            let Some(slot) = SlotGuard::acquire() else {
-                return None;
-            };
-            let Some(mut op) = OwnedPendingOp::read(self.pipe.clone(), slot, READ_CHUNK) else {
-                return None;
-            };
+            let slot = SlotGuard::acquire()?;
+            let mut op = OwnedPendingOp::read(self.pipe.clone(), slot, READ_CHUNK)?;
             match op.wait(self.handle(), deadline) {
                 OpWait::Done(read) => {
                     if read == 0 {
@@ -2638,6 +2637,7 @@ impl Client {
     }
 
     /// 最近一次请求的消费分类。上层据此区分「可安全透传」与「已消费待核实」。
+    #[allow(dead_code)]
     pub(crate) fn take_request_fate(&mut self) -> crate::writeback::RequestFate {
         self.last_fate
     }
@@ -3045,16 +3045,16 @@ fn verify_server(file: &File, host: HostKind, deadline: Instant) -> PeerVerdict 
         return policy::verdict(&facts, host);
     }
     let mut token = HANDLE::default();
-    if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) }.is_ok() {
-        if let Some(token) = OwnedHandle::new(token) {
-            facts.token_opened = true;
-            facts.server_user_sid = token_user_sid(token.0);
-            facts.server_logon_session = token_logon_session(token.0);
-            facts.server_logon_sid = token_logon_sid(token.0);
-            facts.server_integrity_rid = token_integrity(token.0);
-            facts.server_app_container = token_bool(token.0, TokenIsAppContainer);
-            facts.server_restricted = token_bool(token.0, TokenIsRestricted);
-        }
+    if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) }.is_ok()
+        && let Some(token) = OwnedHandle::new(token)
+    {
+        facts.token_opened = true;
+        facts.server_user_sid = token_user_sid(token.0);
+        facts.server_logon_session = token_logon_session(token.0);
+        facts.server_logon_sid = token_logon_sid(token.0);
+        facts.server_integrity_rid = token_integrity(token.0);
+        facts.server_app_container = token_bool(token.0, TokenIsAppContainer);
+        facts.server_restricted = token_bool(token.0, TokenIsRestricted);
     }
     if Instant::now() >= deadline {
         return policy::verdict(&facts, host);
@@ -3489,6 +3489,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::type_complexity)]
     fn server_verification_matrix_never_sends_to_unverified_peer_100x() {
         let mut metrics = Metrics::default();
         // 完整校验通过:正常宿主与受限宿主都可以发送(受限宿主此处已经
