@@ -1164,15 +1164,12 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                     k.push(t);
                     let mut c = cuts.clone();
                     c.push(j as u8);
-                    let words = &self.lex.words;
-                    let packed = padded(&k);
-                    let first = words.partition_point(|r| r.0 < packed);
-                    if !words.get(first).is_some_and(|r| r.0.starts_with(&k)) {
+                    let Some(rows) = self.lex.word_matches(&k) else {
                         continue;
-                    }
+                    };
                     if j > sealed {
                         let mut budgets = [0; 2];
-                        for row in words[first..].iter().take_while(|r| r.0 == packed) {
+                        for row in rows {
                             let src = word_src(row);
                             let budget = &mut budgets[(src == 2) as usize];
                             if !exhaustive && *budget >= 64 {
@@ -1246,7 +1243,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                             start,
                             end: j,
                             text: EdgeText::from_str(surface),
-                            ids: EdgeIds::from_slice(&row.0[..len]),
+                            ids: EdgeIds::from_slice(&self.lex.reading(row)[..len]),
                             prior: (word_src(row) != 2).then_some(word_prior(row)),
                             cost,
                             kind: ChannelKind::Abbreviation,
@@ -1288,13 +1285,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                             (base.syllable(&s[..split]), base.syllable(&s[split..]))
                         {
                             let k = vec![a, z];
-                            let packed = padded(&k);
-                            let first = self.lex.words.partition_point(|r| r.0 < packed);
-                            for row in self.lex.words[first..]
-                                .iter()
-                                .take_while(|r| r.0 == packed)
-                                .take(16)
-                            {
+                            for row in self.lex.word_matches(&k).into_iter().flatten().take(16) {
                                 g[j].push(ArcEdge {
                                     start: i,
                                     end: j,
@@ -2726,16 +2717,10 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
     }
 
     fn verified_surface(&self, text: &str, ids: &[u16]) -> bool {
-        if ids.len() <= 8 {
-            let key = padded(ids);
-            let first = self.lex.words.partition_point(|w| w.0 < key);
-            if self.lex.words[first..]
-                .iter()
-                .take_while(|w| w.0 == key)
-                .any(|w| word_src(w) != 2 && self.lex.surface(word_id(w)) == text)
-            {
-                return true;
-            }
+        if self.lex.word_matches(ids).is_some_and(|mut rows| {
+            rows.any(|w| word_src(w) != 2 && self.lex.surface(word_id(w)) == text)
+        }) {
+            return true;
         }
         text.chars().count() == ids.len()
             && text
@@ -3342,11 +3327,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
     pub(super) fn restore(&mut self, aliases: Vec<Word>) {
         let lex = std::sync::Arc::get_mut(&mut self.lex).unwrap();
         lex.words.extend(aliases);
-        lex.words.sort_unstable_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then(word_prior(b).cmp(&word_prior(a)))
-                .then(word_id(a).cmp(&word_id(b)))
-        });
+        lex.sort_words();
         lex.index_initials();
         self.clear()
     }
