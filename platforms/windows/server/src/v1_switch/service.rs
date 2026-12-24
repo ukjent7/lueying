@@ -483,21 +483,17 @@ impl Service {
     }
     /// The adapter computes access from the verified connection, focus and app policy.
     pub fn handle(&mut self, req: &Request, access: Grant) -> Reply {
-        if self.stamp().raw.is_empty() && self.draft.is_none() && self.pending.is_none() {
-            let current = self.releases.current();
-            if !self
-                .c
-                .lease
-                .as_ref()
-                .is_some_and(|g| std::sync::Arc::ptr_eq(g, &current))
-            {
-                let mut next = current.begin(self.stamp());
-                let mut session = self.c.active.take().unwrap();
-                session.reset(next.stamp().unwrap().clone()).unwrap();
-                next.active = Some(session);
-                next.privacy = self.c.privacy;
-                self.c = next;
-            }
+        if self.c.lease.is_none()
+            && self.stamp().raw.is_empty()
+            && self.draft.is_none()
+            && self.pending.is_none()
+        {
+            let mut next = self.releases.current().begin(self.stamp());
+            let mut session = self.c.active.take().unwrap();
+            session.reset(next.stamp().unwrap().clone()).unwrap();
+            next.active = Some(session);
+            next.privacy = self.c.privacy;
+            self.c = next;
         }
         let r = self.process(req, access);
         if self.stamp().raw.is_empty() && self.draft.is_none() && self.pending.is_none() {
