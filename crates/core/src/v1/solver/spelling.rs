@@ -60,7 +60,7 @@ impl<'a> Walk<'a> {
             *end = span.end as u8;
         }
         for row in self.lex.initial_readings(key) {
-            let ids = &row.0[..key.len()];
+            let ids = &self.lex.reading(row)[..key.len()];
             let Some(cost) = ids.iter().zip(spans).try_fold(0, |cost, (&id, span)| {
                 let sound = span.sounds.iter().find(|s| s.syl == id)?;
                 Some(cost + sound.cost)

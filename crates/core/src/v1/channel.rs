@@ -145,10 +145,40 @@ pub(crate) struct Sound {
     pub cost: i32,
     pub kind: ChannelKind,
 }
-// IDs start at 1. Zero padding preserves lexicographic prefix order.
-// Corpus metadata fits in the spare bits of a 32-bit word. This removes the
-// tuple's four-byte alignment padding for every installed reading.
-pub(crate) type Word = ([u16; 8], u32);
+// LYB1 IDs are nonzero. Inline up to four full-width IDs; a zero first
+// slot instead denotes an index into the sparse table of longer readings.
+// The second field is always the original packed metadata.
+#[derive(Clone, Copy)]
+pub(crate) struct Word([u16; 4], u32);
+
+type Reading = [u16; 8];
+
+impl Word {
+    fn new(key: &[u16], meta: u32, long: &mut Vec<Reading>) -> Result<Self, &'static str> {
+        let mut slots = [0; 4];
+        match key.len() {
+            2..=4 => slots[..key.len()].copy_from_slice(key),
+            5..=8 => {
+                let i = u32::try_from(long.len()).map_err(|_| "long reading index")?;
+                slots = [0, 0, i as u16, (i >> 16) as u16];
+                long.push(padded(key));
+            }
+            _ => return Err("word reading length"),
+        }
+        Ok(Self(slots, meta))
+    }
+
+    #[inline]
+    fn key(&self, long: &[Reading]) -> Reading {
+        let [a, b, c, d] = self.0;
+        if a == 0 {
+            long[c as usize | ((d as usize) << 16)]
+        } else {
+            [a, b, c, d, 0, 0, 0, 0]
+        }
+    }
+}
+
 const WORD_ID_MASK: u32 = (1 << 22) - 1;
 #[inline]
 pub(crate) fn word_id(w: &Word) -> u32 {
@@ -167,7 +197,7 @@ fn pack_word(id: u32, src: u8, prior: u16) -> Option<u32> {
     (id <= WORD_ID_MASK && src < 4 && prior < 256)
         .then_some(id | (u32::from(src) << 22) | (u32::from(prior) << 24))
 }
-pub(crate) fn padded(key: &[u16]) -> [u16; 8] {
+fn padded(key: &[u16]) -> Reading {
     let mut ids = [0; 8];
     ids[..key.len()].copy_from_slice(key);
     ids
@@ -180,6 +210,7 @@ pub struct Lexicon<'a> {
     pub(super) canonical: Vec<TextId>,
     pairs: [HashMap<String, Vec<Sound>>; 4],
     pub(crate) words: Vec<Word>,
+    long: Vec<Reading>,
     // Permutation of regular whole readings, grouped by first-letter sequence.
     initials: Vec<u32>,
     letters: Vec<u8>,
@@ -194,6 +225,7 @@ impl<'a> Lexicon<'a> {
             canonical: vec!["".into()],
             pairs: Default::default(),
             words: vec![],
+            long: vec![],
             initials: vec![],
             letters: vec![],
             single: vec![],
@@ -268,34 +300,67 @@ impl<'a> Lexicon<'a> {
             l.add_pair(layout, k, t)
         }
         let mut word_count = 0usize;
+        let mut long_count = 0usize;
         for i in 0..base.len() {
             for (key, _, _) in base.readings(i) {
                 if key.len() > 1 {
                     word_count += 1;
+                    long_count += usize::from(key.len() > 4);
                 }
             }
         }
+        u32::try_from(word_count).map_err(|_| "word index")?;
         l.words.reserve_exact(word_count);
+        l.long.reserve_exact(long_count);
         for i in 0..base.len() {
             for (key, src, prior) in base.readings(i) {
                 if key.len() > 1 {
-                    l.words.push((
-                        padded(&key),
-                        pack_word(i as u32, src, prior).ok_or("word metadata")?,
-                    ))
+                    let meta = pack_word(i as u32, src, prior).ok_or("word metadata")?;
+                    l.words.push(Word::new(&key, meta, &mut l.long)?);
                 }
             }
         }
-        l.words.sort_unstable_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then(word_prior(b).cmp(&word_prior(a)))
-                .then(word_id(a).cmp(&word_id(b)))
-        });
+        l.sort_words();
         l.base = Some(base);
         Ok(l)
     }
+
+    pub(super) fn sort_words(&mut self) {
+        self.words.sort_unstable_by(|a, b| {
+            a.key(&self.long)
+                .cmp(&b.key(&self.long))
+                .then(word_prior(b).cmp(&word_prior(a)))
+                .then(word_id(a).cmp(&word_id(b)))
+        });
+    }
+
+    #[inline]
+    pub(super) fn reading(&self, row: &Word) -> Reading {
+        row.key(&self.long)
+    }
+
+    // None prunes the prefix walk. A live prefix may have no exact rows yet.
+    pub(super) fn word_matches(
+        &self,
+        ids: &[u16],
+    ) -> Option<impl Iterator<Item = &Word> + use<'_, 'a>> {
+        if ids.len() > 8 {
+            return None;
+        }
+        let key = padded(ids);
+        let first = self.words.partition_point(|r| self.reading(r) < key);
+        self.reading(self.words.get(first)?)
+            .starts_with(ids)
+            .then(|| {
+                self.words[first..]
+                    .iter()
+                    .take_while(move |r| self.reading(r) == key)
+            })
+    }
+
     fn initial_key(&self, i: u32) -> [u8; 8] {
-        self.words[i as usize].0.map(|id| self.letters[id as usize])
+        self.reading(&self.words[i as usize])
+            .map(|id| self.letters[id as usize])
     }
     pub(super) fn index_initials(&mut self) {
         let Some(base) = &self.base else { return };
@@ -306,9 +371,14 @@ impl<'a> Lexicon<'a> {
             self.letters[id as usize] = s.as_bytes()[0];
             self.single[id as usize] = s.len() == 1;
         }
-        let mut ids: Vec<_> = (0..self.words.len() as u32)
-            .filter(|&i| word_src(&self.words[i as usize]) != 2)
-            .collect();
+        self.sort_initials();
+    }
+
+    fn sort_initials(&mut self) {
+        let mut ids = Vec::with_capacity(self.words.len());
+        ids.extend(
+            (0..self.words.len() as u32).filter(|&i| word_src(&self.words[i as usize]) != 2),
+        );
         ids.sort_unstable_by_key(|&i| {
             let row = &self.words[i as usize];
             (
@@ -342,7 +412,7 @@ impl<'a> Lexicon<'a> {
             .take_while(move |&&i| self.initial_key(i) == key)
             .filter_map(move |&i| {
                 let row = &self.words[i as usize];
-                let cost = row.0[..raw.len()]
+                let cost = self.reading(row)[..raw.len()]
                     .iter()
                     .filter(|&&s| !self.single[s as usize])
                     .count() as i32
@@ -401,5 +471,90 @@ impl<'a> Lexicon<'a> {
         }
         v.sort_by_key(|a| (a.cost, a.syl));
         v
+    }
+}
+
+#[cfg(test)]
+mod word_tests {
+    use super::*;
+
+    #[test]
+    fn full_width_readings_and_metadata_at_boundaries() {
+        assert_eq!(size_of::<Word>(), 12);
+        let key = [u16::MAX, 512, 511, 1, 65534, 513, 2, 600];
+        let meta = pack_word(WORD_ID_MASK, 2, 255).unwrap();
+        let mut long = Vec::new();
+        for len in 2..=8 {
+            let row = Word::new(&key[..len], meta, &mut long).unwrap();
+            assert_eq!(row.key(&long), padded(&key[..len]));
+            assert_eq!(
+                (word_id(&row), word_src(&row), word_prior(&row)),
+                (WORD_ID_MASK, 2, 255)
+            );
+        }
+        assert_eq!(long.len(), 4);
+        // Exercise both halves of the side-table index.
+        long.resize(65536, [0; 8]);
+        let row = Word::new(&[512; 5], meta, &mut long).unwrap();
+        assert_eq!(row.key(&long), padded(&[512; 5]));
+        assert!(Word::new(&[1; 9], meta, &mut long).is_err());
+        assert!(pack_word(WORD_ID_MASK + 1, 1, 0).is_none());
+        assert!(pack_word(1, 4, 0).is_none());
+        assert!(pack_word(1, 1, 256).is_none());
+    }
+
+    #[test]
+    fn prefix_and_initial_order_across_inline_and_long_keys() {
+        let mut lex = Lexicon::small(&[]);
+        let key = [1, 512, 2, 1, 512];
+        let other = [1, 512, 2, 1, 2];
+        for (ids, id, src, prior) in [
+            (&key[..], 7, 1, 30),
+            (&key[..4], 8, 1, 30),
+            (&key, 4, 2, 40),
+            (&other, 7, 1, 30),
+            (&key, 3, 1, 30),
+            (&key, 9, 1, 35),
+        ] {
+            lex.words
+                .push(Word::new(ids, pack_word(id, src, prior).unwrap(), &mut lex.long).unwrap());
+        }
+        lex.sort_words();
+        assert_eq!(lex.word_matches(&key[..3]).unwrap().count(), 0);
+        assert!(lex.word_matches(&[1, 512, 3]).is_none());
+        assert!(lex.word_matches(&[1; 9]).is_none());
+        assert_eq!(
+            lex.word_matches(&key[..4])
+                .unwrap()
+                .map(word_id)
+                .collect::<Vec<_>>(),
+            [8]
+        );
+        assert_eq!(
+            lex.word_matches(&key)
+                .unwrap()
+                .map(word_id)
+                .collect::<Vec<_>>(),
+            [4, 9, 3, 7]
+        );
+
+        lex.letters = vec![b'b'; 513];
+        lex.letters[0] = 0;
+        lex.letters[1] = b'a';
+        lex.single = vec![false; 513];
+        lex.sort_initials();
+        let rows = lex.initial_readings(b"abbab");
+        assert_eq!(rows.len(), 4);
+        assert_eq!(
+            rows.map(|r| (word_id(r), lex.reading(r)[4]))
+                .collect::<Vec<_>>(),
+            [(9, 512), (3, 512), (7, 2), (7, 512)]
+        );
+        assert_eq!(
+            lex.abbreviated(b"abba")
+                .next()
+                .map(|(r, cost)| (word_id(r), cost)),
+            Some((8, 4 * V1Policy::ABBREVIATION_COST))
+        );
     }
 }
