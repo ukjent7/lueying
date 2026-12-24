@@ -2,6 +2,8 @@
 # tag 发版由 ci.yml 以 release 模式调用。不再使用 quick 档。
 # release: true、schedule、workflow_dispatch 与 main push 无条件全量;
 # PR 只对明确无关的文档/打包/E2E 变动短路,未知路径仍走 ci-scope 的全量。
+# V1-only:V1 资产由 prepare-v1-linux 按仓库 vars 下载并校验;基线为
+# tools/accuracy-v1-base-<suite>.json.gz(eval_version 指纹绑定),缺失即失败。
 name: bench-accuracy
 
 on:
@@ -29,7 +31,6 @@ jobs:
     timeout-minutes: 5
     outputs:
       accuracy: ${{ steps.gates.outputs.accuracy }}
-      ui_cost: ${{ steps.gates.outputs.ui_cost }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,7 +44,7 @@ jobs:
         with:
           # release gate、main push、schedule 与手动触发都跑全量。
           force-full: ${{ inputs.release || github.event_name != 'pull_request' }}
-      - name: 计算准确率与 UI 成本门禁
+      - name: 计算准确率门禁
         id: gates
         shell: bash
         env:
@@ -56,13 +57,8 @@ jobs:
           if [ "$FULL" = true ] || [ "$CORE" = true ] || [ "$UI" = true ] || [ "$WINDOWS" = true ]; then
             accuracy=true
           fi
-          ui=false
-          if [ "$FULL" = true ] || [ "$UI" = true ]; then
-            ui=true
-          fi
-          echo "准确率: $accuracy; UI 成本: $ui"
+          echo "准确率: $accuracy"
           echo "accuracy=$accuracy" >> "$GITHUB_OUTPUT"
-          echo "ui_cost=$ui" >> "$GITHUB_OUTPUT"
 
   accuracy-build:
     needs: scope
@@ -80,20 +76,20 @@ jobs:
           prefix-key: bench-accuracy
           # PR/tag 只恢复;main/schedule 才写,避免每次 PR 产生新缓存。
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: 构建当前基准
+      - name: 构建 V1 准确率评测与 xtask
         shell: bash
         run: |
-          cargo build -p lueying-bench --release --locked --no-default-features
-          cp target/release/lueying-bench target/accuracy-head
-      # base 结果冻结在 tools/accuracy-base-<suite>.json.gz；CI 不再把当前
-      # bench 源码塞进旧引擎树重新编译。
-      - name: 准备当前二进制
-        run: chmod +x target/accuracy-head
+          cargo build -p lueying-bench --release --locked --no-default-features --example v1-accuracy
+          cargo build -p xtask --release --locked
+          mkdir -p target/v1-accuracy-bin
+          cp target/release/examples/v1-accuracy target/v1-accuracy-bin/v1-accuracy
+          cp target/release/xtask target/v1-accuracy-bin/xtask
+          chmod +x target/v1-accuracy-bin/v1-accuracy target/v1-accuracy-bin/xtask
       - name: 上传二进制
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: accuracy-binaries
-          path: target/accuracy-head
+          name: v1-accuracy-binaries
+          path: target/v1-accuracy-bin
           if-no-files-found: error
 
   accuracy-shard:
@@ -108,109 +104,41 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-blood
-        with:
-          tools: bench-accuracy
-      - name: 恢复词典与模型缓存
-        id: data
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: data
-          key: bench-accuracy-data-${{ hashFiles('tools/fetch_dict.sh', 'tools/fetch_rerank.sh') }}
-      - name: 下载词典与模型
-        if: steps.data.outputs.cache-hit != 'true'
-        run: bash tools/fetch_dict.sh data && bash tools/fetch_rerank.sh data/rerank
-      - name: 保存词典与模型缓存
-        if: matrix.shard == 0 && github.ref == 'refs/heads/main' && steps.data.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: data
-          key: bench-accuracy-data-${{ hashFiles('tools/fetch_dict.sh', 'tools/fetch_rerank.sh') }}
       - name: 下载当前二进制
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: accuracy-binaries
-          path: target/accuracy-binaries
+          name: v1-accuracy-binaries
+          path: target/v1-accuracy-bin
       - name: 确保二进制可执行
         shell: bash
-        run: chmod +x target/accuracy-binaries/accuracy-head
-      - name: 恢复准确率结果缓存
-        id: rows
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        run: chmod +x target/v1-accuracy-bin/v1-accuracy target/v1-accuracy-bin/xtask
+      - name: 准备并校验 V1 数据
+        id: v1
+        uses: ./.github/actions/prepare-v1-linux
         with:
-          path: target/accuracy-cache
-          key: bench-accuracy-rows-${{ hashFiles('tools/accuracy-base-nightly.json.gz', 'tools/accuracy-base-release.json.gz', 'blood-tools/bench-accuracy/main.blood', 'blood-tools/bench-shared/main.blood', 'tools/fetch_dict.sh', 'tools/fetch_rerank.sh') }}-${{ inputs.release && 'release' || 'nightly' }}-${{ matrix.shard }}
-      - name: 完整准确率分片
+          url: ${{ vars.LUEYING_V1_RELEASE_URL }}
+          sha256: ${{ vars.LUEYING_V1_RELEASE_SHA256 }}
+          xtask-bin: target/v1-accuracy-bin/xtask
+      - name: V1 准确率分片
+        shell: bash
         env:
           SUITE: ${{ inputs.release && 'release' || 'nightly' }}
-        run: timeout 3600s "$GITHUB_WORKSPACE/target/blood-tools/bench-accuracy" "$SUITE" --bin target/accuracy-binaries/accuracy-head --shard "${{ matrix.shard }}/4" --partial-out "target/accuracy-part-${{ matrix.shard }}.json"
-      # 结果缓存按 suite/shard/契约输入建 key;PR/tag 只恢复,持久写入留在 main。
-      - name: 保存准确率结果缓存
-        if: github.ref == 'refs/heads/main' && steps.rows.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: target/accuracy-cache
-          key: bench-accuracy-rows-${{ hashFiles('tools/accuracy-base-nightly.json.gz', 'tools/accuracy-base-release.json.gz', 'blood-tools/bench-accuracy/main.blood', 'blood-tools/bench-shared/main.blood', 'tools/fetch_dict.sh', 'tools/fetch_rerank.sh') }}-${{ inputs.release && 'release' || 'nightly' }}-${{ matrix.shard }}
+          GENERATION_ID: ${{ steps.v1.outputs.generation_id }}
+        run: |
+          set -euo pipefail
+          args=(--assets "data/v1/$GENERATION_ID" --shard "${{ matrix.shard }}/4" --out "target/accuracy-part-${{ matrix.shard }}.json")
+          if [ "$SUITE" = release ]; then
+            args+=(--corpus dicts/eval-v2-test.tsv --corpus dicts/eval-v3-test.tsv)
+          else
+            args+=(--corpus dicts/eval-v2-dev.tsv --corpus dicts/eval-v3-dev.tsv --corpus dicts/eval-shared-v1.tsv)
+          fi
+          timeout 3600s target/v1-accuracy-bin/v1-accuracy "${args[@]}"
       - name: 上传分片结果
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: accuracy-part-${{ matrix.shard }}
           path: target/accuracy-part-${{ matrix.shard }}.json
           if-no-files-found: error
-
-  ui-cost:
-    # PR 只在碰到候选条/棋盘/共享语料/成本工具时跑全量；无关 PR 快速成功。
-    # main / schedule 始终跑，发布由 release gate 另行决定。
-    needs: scope
-    if: ${{ !inputs.release && needs.scope.outputs.ui_cost == 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/setup-blood
-        with:
-          tools: bench-ui-cost
-      - uses: ./.github/actions/setup-cargo
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-targets: false
-          prefix-key: ui-cost
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: 恢复词典缓存
-        id: data
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: data
-          key: bench-accuracy-data-${{ hashFiles('tools/fetch_dict.sh') }}
-      - name: 下载词典
-        if: steps.data.outputs.cache-hit != 'true'
-        run: bash tools/fetch_dict.sh data
-      - name: 保存词典缓存
-        if: github.ref == 'refs/heads/main' && steps.data.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: data
-          key: bench-accuracy-data-${{ hashFiles('tools/fetch_dict.sh') }}
-      - name: 构建 UI 成本基准
-        run: cargo build -p lueying-bench --release --locked --no-default-features --example ui-order-eval
-      - name: 跑候选条真实容量
-        run: |
-          ./target/release/examples/ui-order-eval \
-            --dict data/main.pyd4 \
-            --gram data/collocation.bin \
-            --corpus dicts/eval-shared-v1.tsv \
-            --adaptive-strip > target/ui-cost.json
-      - name: 检查 KySS/P@5/棋盘首屏
-        run: '"$GITHUB_WORKSPACE/target/blood-tools/bench-ui-cost" --actual target/ui-cost.json --baseline tools/bench_ui_baseline.json'
-      - name: 上传 UI 成本结果
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ui-cost-result
-          path: target/ui-cost.json
-          if-no-files-found: warn
 
   accuracy:
     needs: accuracy-shard
@@ -224,9 +152,7 @@ jobs:
         with:
           tools: bench-accuracy check-bench-data
       - name: Check accuracy gate logic
-        run: |
-          (cd blood-tools/bench-accuracy && blood test)
-          (cd blood-tools/freeze-accuracy-base && blood test)
+        run: (cd blood-tools/bench-accuracy && blood test)
       - name: 校验基准数据卡
         run: '"$GITHUB_WORKSPACE/target/blood-tools/check-bench-data"'
       - name: 下载分片结果
@@ -240,7 +166,7 @@ jobs:
         env:
           SUITE: ${{ inputs.release && 'release' || 'nightly' }}
         run: |
-          mapfile -d '' -t parts < <(find target/accuracy-parts -name 'accuracy-part-*.json' -print0)
+          mapfile -d '' -t parts < <(find target/accuracy-parts -name 'accuracy-part-*.json' -print0 | sort -z)
           timeout 600s "$GITHUB_WORKSPACE/target/blood-tools/bench-accuracy" "$SUITE" \
             --merge "${parts[@]}" \
             --report target/accuracy-full.md

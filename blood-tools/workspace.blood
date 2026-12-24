@@ -1,1 +1,1 @@
-Workspace { members: ["bench-accuracy", "freeze-accuracy-base"] }
+Workspace { members: ["bench-accuracy"] }

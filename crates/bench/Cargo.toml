@@ -12,6 +12,10 @@ autoexamples = false
 name = "lueying-bench"
 path = "src/main.rs"
 
+[[example]]
+name = "v1-accuracy"
+path = "examples/v1-accuracy.rs"
+
 [features]
 default = ["product-e2e"]
 product-e2e = ["dep:lueying-cli", "lueying-ext/host", "dep:lueying-ext-host"]
@@ -22,5 +26,6 @@ lueying-ext.workspace = true
 lueying-render.workspace = true
 lueying-server.workspace = true
 lueying-settings.workspace = true
+lueying-core.workspace = true
 lueying-ext-host = { workspace = true, optional = true }
 serde_json = "1.0.157"
