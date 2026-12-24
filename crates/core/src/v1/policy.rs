@@ -11,13 +11,14 @@ impl V1Policy {
     pub const PAGE_LIMIT: usize = 128;
     pub const INITIAL_READINGS: usize = 16;
     // PYD4 prior codes. 10 steps approximately double historical frequency.
-    // On short keys require that much more evidence per doubling of readings.
+    // On short keys require this much extra evidence per doubling for space.
     pub const INITIAL_PRIOR: u16 = 100;
     pub const INITIAL_PRIOR_DOUBLING: u16 = 10;
+    pub const INITIAL_FAMILIAR: u16 = Self::INITIAL_PRIOR + 3 * Self::INITIAL_PRIOR_DOUBLING;
     pub const INITIAL_PRIOR_FIVE_PLUS: u16 = 82;
     pub const INITIAL_CONTEXT_GAIN: i64 = 2048;
-    // Compare distinct complete effects in graph units. Three keys need
-    // a positive lead even for display. Four can tolerate a near miss.
+    // Compare distinct complete effects in graph units. On three keys,
+    // only a familiar near tie can use the weaker reserve route.
     pub const INITIAL_THREE_LEAD: i64 = 512;
     pub const INITIAL_FOUR_DEFICIT: i64 = 1024;
     pub const INITIAL_FIRST_MARGIN: i64 = 1024;

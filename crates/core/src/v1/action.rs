@@ -625,15 +625,20 @@ pub(super) fn project_inner(
         slots -= 1
     }
     let mut replaceable = None;
-    let mut deferred_taken = false;
+    let mut deferred_taken = 0;
+    let mut reserve_pair = false;
     for (i, a) in pool.iter().enumerate() {
         if deferred_word(a) {
-            // One deferred word may be a useful secondary choice, while all
-            // additional deferred words remain outside the initial window.
-            if deferred_taken || anchor.is_none() {
+            // Only a pair of complete, high-frequency reserve actions
+            // may share secondary slots. Pins and short cuts were secured above.
+            let reserve = a.quality.reason == Reason::DictionaryReserve && !prefix(a);
+            if anchor.is_none()
+                || deferred_taken > 0 && !(deferred_taken == 1 && reserve_pair && reserve)
+            {
                 continue;
             }
-            deferred_taken = true;
+            deferred_taken += 1;
+            reserve_pair = reserve;
         }
         if slots > 0 && !chosen[i] && !a.alias() && !is_phrase(a) {
             chosen[i] = true;
@@ -653,6 +658,37 @@ pub(super) fn project_inner(
         } else if let Some(j) = replaceable {
             chosen[j] = false;
             chosen[i] = true;
+        }
+    }
+    // Different legal cuts are distinct selectable effects. On a full
+    // Compose window spend a redundant short slot on a different surface
+    // when possible. Keep the other cut (and its own ticket) on later pages.
+    if gate && stamp.goal == Goal::Compose && slots == 0 {
+        let mut shown: Vec<_> = chosen
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &take)| take.then_some(i))
+            .collect();
+        for k in 1..shown.len() {
+            let i = shown[k];
+            if pool[i].quality.route != Route::Short
+                || pool[i].alias()
+                || !shown[..k]
+                    .iter()
+                    .any(|&j| pool[j].display == pool[i].display)
+            {
+                continue;
+            }
+            if let Some(j) = (i + 1..pool.len()).find(|&j| {
+                !chosen[j]
+                    && !pool[j].alias()
+                    && pool[j].quality.route == Route::Short
+                    && shown.iter().all(|&p| pool[p].display != pool[j].display)
+            }) {
+                chosen[i] = false;
+                chosen[j] = true;
+                shown[k] = j;
+            }
         }
     }
     let mut items = vec![];

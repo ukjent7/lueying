@@ -51,6 +51,27 @@ fn action(raw: &str, cut: usize, text: &str, score: i64) -> Action {
 }
 
 #[test]
+fn alternate_short_cut_keeps_its_effect_outside_a_full_window() {
+    let raw = "taiduojia";
+    let p = project(
+        stamp(raw),
+        [
+            action(raw, 6, "态度", 100),
+            action(raw, 5, "态度", 90),
+            action(raw, 6, "太多", 80),
+            action(raw, 3, "太", 70),
+            action(raw, 3, "台", 60),
+            action(raw, 3, "泰", 50),
+        ],
+        &[],
+    );
+    assert_eq!(p.first_window().len(), 5);
+    assert_eq!(p.rest(0), Some("jia"));
+    assert_eq!(p.items()[5].display.as_ref(), "态度");
+    assert_eq!(p.rest(5), Some("ojia"));
+}
+
+#[test]
 fn cut_hints_follow_the_selected_effect() {
     for (raw, word, cuts) in [
         ("nimenzhexie", "你们", [5, 3]),

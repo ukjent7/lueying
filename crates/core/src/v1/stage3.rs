@@ -368,15 +368,22 @@ fn installed() {
     let initials = |engine: &CandidateEngine<'_, StatBrain<'_>>| {
         let raw = "zgrm";
         let q = query(raw, &a);
-        let page = engine.offline(&q, false, false);
+        // Inspect the actual admitted word. The diagnostic open page mixes
+        // rejected competitors into the short queue and may truncate a
+        // deferred word even when it is selectable on the gated first page.
+        let page = engine.offline(&q, false, true);
         let phrase = page
             .items()
             .iter()
             .find(|x| &*x.display == "中国人民" && x.rest(raw) == Some(""))
             .unwrap();
+        assert!(phrase.trusted_lexical_long());
         assert!(!phrase.flags.exact && !phrase.flags.automatic);
         assert!(phrase.learn.iter().all(|l| *l == LearnPolicy::None));
-        page.items()[0].display.clone()
+        (
+            page.items()[0].display.clone(),
+            engine.offline(&q, false, false).items()[0].display.clone(),
+        )
     };
     let initial_top = initials(&e);
     e.restore(aliases);
