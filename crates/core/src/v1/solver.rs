@@ -1,6 +1,6 @@
+mod initials;
 #[path = "policy.rs"]
 pub(crate) mod policy;
-mod initials;
 mod surface;
 use self::policy::V1Policy;
 use super::{
@@ -42,6 +42,7 @@ impl Ends {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // flat bucket features; keep hot-path positional signature
 pub(super) fn bucket(
     q: &Query,
     width: usize,
@@ -296,6 +297,7 @@ impl Tickets {
         self.steps.clear();
     }
 }
+#[derive(Default)]
 struct LmStampCache {
     bi_stamps: Vec<u16>,
     bi_vals: Vec<i16>,
@@ -304,22 +306,10 @@ struct LmStampCache {
     hi_vals: Vec<i32>,
     hi_epoch: u16,
 }
-impl Default for LmStampCache {
-    fn default() -> Self {
-        Self {
-            bi_stamps: Vec::new(),
-            bi_vals: Vec::new(),
-            bi_epoch: 0,
-            hi_stamps: Vec::new(),
-            hi_vals: Vec::new(),
-            hi_epoch: 0,
-        }
-    }
-}
 const LM_SLOTS: usize = 6 + (0x9fff - 0x3400 + 1);
 #[inline(always)]
 fn tok_slot(t: u16) -> usize {
-    if t >= 0x3400 && t <= 0x9fff {
+    if (0x3400..=0x9fff).contains(&t) {
         6 + (t as usize - 0x3400)
     } else if t <= 5 {
         t as usize
@@ -657,10 +647,10 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
     }
     fn fast_paths(&self) -> bool {
         #[cfg(test)]
-        if self.scalar_check.get() {
-            return false;
-        }
-        true
+        let result = !self.scalar_check.get();
+        #[cfg(not(test))]
+        let result = true;
+        result
     }
     fn graph(
         &self,
@@ -1208,7 +1198,11 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                     if !letters.iter().all(u8::is_ascii_lowercase) {
                         break;
                     }
-                    let limit = if exhaustive { usize::MAX } else { V1Policy::INITIAL_READINGS };
+                    let limit = if exhaustive {
+                        usize::MAX
+                    } else {
+                        V1Policy::INITIAL_READINGS
+                    };
                     for (row, cost) in self.lex.abbreviated(letters).take(limit) {
                         let surface = self.lex.surface(word_id(row));
                         let mut ends = NO_ENDS;
@@ -1240,47 +1234,48 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             }
         }
         // Swap the two keys straddling a syllable boundary in one indivisible edge.
-        if options.edits && q.scheme.0 == 0 {
-            if let Some(base) = &self.lex.base {
-                for i in 0..n {
-                    for j in i + 2..=n.min(i + 12) {
-                        if raw[i..j].contains('\'') {
-                            break;
+        if options.edits
+            && q.scheme.0 == 0
+            && let Some(base) = &self.lex.base
+        {
+            for i in 0..n {
+                for j in i + 2..=n.min(i + 12) {
+                    if raw[i..j].contains('\'') {
+                        break;
+                    }
+                    let mut b = raw.as_bytes()[i..j].to_vec();
+                    for split in 1..b.len() {
+                        if b[split] == b[split - 1] {
+                            continue;
                         }
-                        let mut b = raw.as_bytes()[i..j].to_vec();
-                        for split in 1..b.len() {
-                            if b[split] == b[split - 1] {
-                                continue;
-                            }
-                            b.swap(split - 1, split);
-                            let s = std::str::from_utf8(&b).unwrap();
-                            if let (Some(a), Some(z)) =
-                                (base.syllable(&s[..split]), base.syllable(&s[split..]))
+                        b.swap(split - 1, split);
+                        let s = std::str::from_utf8(&b).unwrap();
+                        if let (Some(a), Some(z)) =
+                            (base.syllable(&s[..split]), base.syllable(&s[split..]))
+                        {
+                            let k = vec![a, z];
+                            let packed = padded(&k);
+                            let first = self.lex.words.partition_point(|r| r.0 < packed);
+                            for row in self.lex.words[first..]
+                                .iter()
+                                .take_while(|r| r.0 == packed)
+                                .take(16)
                             {
-                                let k = vec![a, z];
-                                let packed = padded(&k);
-                                let first = self.lex.words.partition_point(|r| r.0 < packed);
-                                for row in self.lex.words[first..]
-                                    .iter()
-                                    .take_while(|r| r.0 == packed)
-                                    .take(16)
-                                {
-                                    g[j].push(ArcEdge {
-                                        start: i,
-                                        end: j,
-                                        text: EdgeText::from_str(self.lex.surface(word_id(row))),
-                                        ids: EdgeIds::from_slice(&k),
-                                        prior: None,
-                                        cost: 1900,
-                                        kind: ChannelKind::Correction,
-                                        source: 2,
-                                        pin: None,
-                                        ends: NO_ENDS,
-                                    })
-                                }
+                                g[j].push(ArcEdge {
+                                    start: i,
+                                    end: j,
+                                    text: EdgeText::from_str(self.lex.surface(word_id(row))),
+                                    ids: EdgeIds::from_slice(&k),
+                                    prior: None,
+                                    cost: 1900,
+                                    kind: ChannelKind::Correction,
+                                    source: 2,
+                                    pin: None,
+                                    ends: NO_ENDS,
+                                })
                             }
-                            b.swap(split - 1, split);
                         }
+                        b.swap(split - 1, split);
                     }
                 }
             }
@@ -1971,11 +1966,10 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             // of a retained effect so projection still detects ambiguous learning.
             if mode.measures_margin() {
                 if let Some(base) = self.surface_index(q) {
-                    let top = surface::shortlist(ends.iter().filter_map(
-                        |((alias, Reverse(score), _), range, _, _)| {
-                            (!alias).then(|| (*score, &texts[range.clone()]))
-                        },
-                    ));
+                    let top =
+                        surface::shortlist(ends.iter().filter(|&((alias, ..), ..)| !alias).map(
+                            |((_, Reverse(score), _), range, _, _)| (*score, &texts[range.clone()]),
+                        ));
                     *guidance = Some(surface::rank(&top, |text| base.contains_surface(text)));
                 }
                 // Retain the original raw tie break (exact before text).
@@ -2044,25 +2038,24 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         // Protection is independent of the ordinary beam. Partition regular and
         // alias queues so both use O(N) select_nth instead of sorting 30k+ rows.
         let beam = limits.states as usize;
-        let shrink =
-            |slice: &mut [(bool, Reverse<i64>, bool, usize, usize, u64, usize)],
-             out: &mut Vec<(bool, Reverse<i64>, bool, usize, usize, u64, usize)>| {
-                if slice.len() > beam {
-                    slice.select_nth_unstable(beam);
-                    let mut protected = [None; 48];
-                    for &rank in &slice[beam..] {
-                        let key = (rank.2 as usize * 6 + rank.5 as usize) * 4 + rank.6;
-                        let best = &mut protected[key];
-                        if best.is_none_or(|old| rank < old) {
-                            *best = Some(rank);
-                        }
+        type RankRow = (bool, Reverse<i64>, bool, usize, usize, u64, usize);
+        let shrink = |slice: &mut [RankRow], out: &mut Vec<RankRow>| {
+            if slice.len() > beam {
+                slice.select_nth_unstable(beam);
+                let mut protected = [None; 48];
+                for &rank in &slice[beam..] {
+                    let key = (rank.2 as usize * 6 + rank.5 as usize) * 4 + rank.6;
+                    let best = &mut protected[key];
+                    if best.is_none_or(|old| rank < old) {
+                        *best = Some(rank);
                     }
-                    out.extend_from_slice(&slice[..beam]);
-                    out.extend(protected.into_iter().flatten());
-                } else {
-                    out.extend_from_slice(slice);
                 }
-            };
+                out.extend_from_slice(&slice[..beam]);
+                out.extend(protected.into_iter().flatten());
+            } else {
+                out.extend_from_slice(slice);
+            }
+        };
         if ranks.len() > beam {
             let mut mid = 0;
             for idx in 0..ranks.len() {
@@ -2224,6 +2217,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         self.search_with_profile(q, raw, aux, reuse, reference, mode, None)
     }
 
+    #[allow(clippy::too_many_arguments)] // keeps the established search entry signature
     fn search_with_profile(
         &self,
         q: &Query,
@@ -2966,7 +2960,11 @@ impl<B: Proposer> ReadingIndex for CandidateEngine<'_, B> {
             *after = None
         }
         let mut tickets = self.tickets.borrow_mut();
-        let key = (stamp, q.profile.permission_epoch, q.profile.index.map(|i| i.id));
+        let key = (
+            stamp,
+            q.profile.permission_epoch,
+            q.profile.index.map(|i| i.id),
+        );
         if tickets.key.as_ref() != Some(&key) {
             tickets.clear();
             tickets.key = Some(key)
@@ -3033,7 +3031,7 @@ impl<B: Proposer> ReadingIndex for CandidateEngine<'_, B> {
                             };
                             ids.push(t)
                         } else if q.scheme.0 <= 4 && s.len() % 2 == 0 {
-                            for k in s.as_bytes().chunks_exact(2) {
+                            for k in s.as_bytes().as_chunks::<2>().0.iter() {
                                 let Some(t) = base.pair(q.scheme.0 as u8 - 1, [k[0], k[1]]) else {
                                     return stop();
                                 };

@@ -12,14 +12,14 @@ impl<'a> NeuralBrain<'a> {
         base: StatBrain<'a>,
         bytes: &[u8],
         calibration: u32,
-    ) -> Result<Self, (&'static str, StatBrain<'a>)> {
+    ) -> Result<Self, (&'static str, Box<StatBrain<'a>>)> {
         if bytes.len() != 7
             || !base.lm.as_ref().is_some_and(|m| m.probe(1, calibration))
             || base.calibration.digest[..4] != calibration.to_le_bytes()
         {
             return Err((
                 "unsupported neural generation; use statistical baseline",
-                base,
+                Box::new(base),
             ));
         }
         let net = Self {
@@ -28,7 +28,10 @@ impl<'a> NeuralBrain<'a> {
             net: None,
         };
         if net.encode(7) != i32::from_le_bytes(bytes[3..].try_into().unwrap()) {
-            return Err(("neural probe failed; use statistical baseline", net.base));
+            return Err((
+                "neural probe failed; use statistical baseline",
+                Box::new(net.base),
+            ));
         }
         Ok(net)
     }
@@ -57,7 +60,7 @@ impl<'a> NeuralBrain<'a> {
     pub fn load_bundle(
         mut base: StatBrain<'a>,
         b: Bundle<'a, '_>,
-    ) -> Result<Self, (&'static str, StatBrain<'a>)> {
+    ) -> Result<Self, (&'static str, Box<StatBrain<'a>>)> {
         let check = || {
             if sha(b.model) != b.model_sha
                 || sha(b.section28) != b.probe_sha
@@ -70,7 +73,7 @@ impl<'a> NeuralBrain<'a> {
             Some((cal, net))
         };
         let Some((cal, net)) = check() else {
-            return Err(("invalid neural generation", base));
+            return Err(("invalid neural generation", Box::new(base)));
         };
         base.calibration = cal;
         Ok(Self {
@@ -89,8 +92,8 @@ const CACHE_MAGIC: &[u8; 4] = b"NCE1";
 #[inline(always)]
 fn read_f32_array<const N: usize>(bytes: &[u8]) -> [f32; N] {
     let mut out = [0f32; N];
-    for (dst, src) in out.iter_mut().zip(bytes.chunks_exact(4)) {
-        *dst = f32::from_le_bytes(src.try_into().unwrap());
+    for (dst, src) in out.iter_mut().zip(bytes.as_chunks::<4>().0.iter()) {
+        *dst = f32::from_le_bytes(*src);
     }
     out
 }
@@ -118,7 +121,7 @@ fn slot_f32<const N: usize>(bytes: &[u8]) -> &[f32; N] {
         // Every byte pattern is a valid `f32`, so the aligned view is valid.
         let (head, body, tail) = unsafe { bytes.align_to::<f32>() };
         assert!(head.is_empty() && tail.is_empty() && body.len() == N);
-        return body.try_into().unwrap();
+        body.try_into().unwrap()
     }
     #[cfg(target_endian = "big")]
     {
@@ -170,6 +173,7 @@ fn slot_top(p: &Prepared, end: usize) -> f32 {
 ///   (<= 0 everywhere) instead charges every character its cross-entropy
 ///   and pushed complete compositions below short prefixes in the open page
 ///   (local std-neural full open1 233 -> 184).
+///
 /// Differences between hypotheses with the same character positions are
 /// exactly log-softmax differences, which is what gpu-kit trains.
 #[inline(always)]
@@ -385,7 +389,7 @@ impl Brain for NeuralBrain<'_> {
             // Rescore only channel-provided single-token candidates.
             o.sort_by_cached_key(|e| {
                 std::cmp::Reverse(match e.label {
-                    Label::Emit(PieceId(t)) if t <= 65535 => units(n.score(&q, n.id(t as u16))),
+                    Label::Emit(PieceId(t)) if t <= 65535 => units(n.score(q, n.id(t as u16))),
                     _ => 0,
                 })
             });
@@ -400,7 +404,7 @@ impl Brain for NeuralBrain<'_> {
                 let exact = x.edge.cost == 0;
                 let edit = x.edge.kind == ChannelKind::Correction;
                 let r = slot_r(p, end, exact, edit);
-                y.delta.learned = char_term(n.score(&q, n.id(y.state.0 as u16)), slot_top(p, end));
+                y.delta.learned = char_term(n.score(q, n.id(y.state.0 as u16)), slot_top(p, end));
                 y.keep_hint = units(r[1]);
             } else {
                 let i = 8 + (p.0.len() - 8) / 5 + 4 * (end - 1);
@@ -479,7 +483,7 @@ impl Brain for NeuralBrain<'_> {
             f.set_polyphone_ratio(0.);
             f.set_key_density(len as f32 / (4. * v));
             f.set_audited_alias(flag(32));
-            let z = n.quality_fast(&kc, &ids[..id_len], &f.0);
+            let z = n.quality_fast(kc, &ids[..id_len], &f.0);
             y.terminal = y.terminal.saturating_add(units(z[3]));
             y.estimate = if t.text.chars().count() > 16 {
                 None
@@ -507,12 +511,12 @@ impl<'a> NeuralBrain<'a> {
             return false;
         };
         let q = slot_q(p, end);
-        let unk = units(n.score(&q, 3));
+        let unk = units(n.score(q, 3));
         out.clear();
         out.reserve(tokens.len());
         for &tok in tokens {
             let id = n.id(tok);
-            out.push(if id == 3 { unk } else { units(n.score(&q, id)) });
+            out.push(if id == 3 { unk } else { units(n.score(q, id)) });
         }
         true
     }
@@ -551,7 +555,7 @@ impl<'a> NeuralBrain<'a> {
             // The shipped vocabulary is below u16::MAX.  Keep larger ids
             // uncached so a future model cannot truncate an index.
             let Ok(key) = u16::try_from(id) else {
-                return n.score(&q, id);
+                return n.score(q, id);
             };
             let mut slot = (usize::from(key).wrapping_mul(17)) & CACHE_MASK;
             for _ in 0..CACHE_SLOTS {
@@ -564,7 +568,7 @@ impl<'a> NeuralBrain<'a> {
                     break;
                 }
                 if cached == u16::MAX {
-                    let score = n.score(&q, id);
+                    let score = n.score(q, id);
                     if score.is_finite() {
                         cache_ids[slot] = key;
                         cache_scores[slot] = score;
@@ -574,7 +578,7 @@ impl<'a> NeuralBrain<'a> {
                 slot = (slot + 1) & CACHE_MASK;
             }
             // Full tables and non-finite scores are intentionally uncached.
-            n.score(&q, id)
+            n.score(q, id)
         };
         out.clear();
         out.reserve(edges.len());
@@ -587,7 +591,9 @@ impl<'a> NeuralBrain<'a> {
                 let id = n.id(brain_stat::token(c));
                 // Same per-character contract as `advance_batch`: score each
                 // character at its own reading end when the channel knows it.
-                let own = ends.get(pos).map_or(end, |&v| if v == 0 { end } else { v as usize });
+                let own = ends
+                    .get(pos)
+                    .map_or(end, |&v| if v == 0 { end } else { v as usize });
                 if own == end {
                     let r = rs[exact | (edit << 1)];
                     learned += i64::from(char_term(score_id(id), lse));

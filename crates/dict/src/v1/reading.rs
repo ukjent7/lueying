@@ -133,7 +133,7 @@ impl<'a> ReadingIndex<'a> {
             n >= 2 && d[9].len() == n - 1 && u(d[2], 0) == 0 && u(d[2], 4 * n - 4) == d[1].len(),
         )?;
         require(d[7] == include_bytes!("../../../../extensions/shuangpin/layouts.json"))?;
-        for (i, v) in d[4].chunks_exact(8).enumerate() {
+        for (i, v) in d[4].as_chunks::<8>().0.iter().enumerate() {
             let name = std::str::from_utf8(v)
                 .map_err(|_| "syllable")?
                 .trim_end_matches('\0');
@@ -144,7 +144,7 @@ impl<'a> ReadingIndex<'a> {
                     && m.syllables.insert(name, i as u16 + 1).is_none(),
             )?;
         }
-        for (i, v) in d[14].chunks_exact(8).enumerate() {
+        for (i, v) in d[14].as_chunks::<8>().0.iter().enumerate() {
             let (parent, label, next, id) = (h(v, 0), h(v, 2), h(v, 4), h(v, 6));
             require(
                 next as usize == i + 1
@@ -165,12 +165,12 @@ impl<'a> ReadingIndex<'a> {
         m.init_seconds();
         let valid = |x: u16| x != 0 && x as usize <= m.syllables.len();
         let mut chars = BTreeSet::new();
-        for v in d[3].chunks_exact(8) {
+        for v in d[3].as_chunks::<8>().0.iter() {
             let c = scalar(v, 0)?;
             require(chars.insert(c) && u(v, 4) == u16::try_from(c as u32).unwrap_or(3) as usize)?;
         }
         let mut seen = BTreeSet::new();
-        for v in d[5].chunks_exact(8) {
+        for v in d[5].as_chunks::<8>().0.iter() {
             let c = scalar(v, 0)?;
             let k = h(v, 4);
             require(
@@ -180,15 +180,15 @@ impl<'a> ReadingIndex<'a> {
                     && seen.insert((c, k, h(v, 6))),
             )?;
             if h(v, 6) & 2 != 0 {
-                if let Some(slot) = m.primary.get_mut(c as usize) {
-                    if *slot == 0 {
-                        *slot = k;
-                    }
+                if let Some(slot) = m.primary.get_mut(c as usize)
+                    && *slot == 0
+                {
+                    *slot = k;
                 }
                 m.forward.entry(c).or_default().push(k);
             }
         }
-        for v in d[6].chunks_exact(8) {
+        for v in d[6].as_chunks::<8>().0.iter() {
             let c = scalar(v, 0)?;
             let k = h(v, 4);
             require(seen.remove(&(c, k, h(v, 6))))?;
@@ -198,7 +198,7 @@ impl<'a> ReadingIndex<'a> {
         }
         require(seen.is_empty())?;
         let mut pairs = BTreeSet::new();
-        for v in d[13].chunks_exact(6) {
+        for v in d[13].as_chunks::<6>().0.iter() {
             require(
                 v[0] < 4
                     && v[1] == 0
@@ -208,7 +208,7 @@ impl<'a> ReadingIndex<'a> {
                     && pairs.insert((v[0], v[4], v[5])),
             )?;
         }
-        for v in d[12].chunks_exact(16) {
+        for v in d[12].as_chunks::<16>().0.iter() {
             for off in [0, 8] {
                 require(
                     chars.contains(&scalar(v, off)?) && valid(h(v, off + 4)) && h(v, off + 6) == 0,
@@ -219,7 +219,7 @@ impl<'a> ReadingIndex<'a> {
         let mut end = 0;
         let mut exceptions = vec![];
         let mut prev = (0, "");
-        for v in d[10].chunks_exact(16) {
+        for v in d[10].as_chunks::<16>().0.iter() {
             let len = u(v, 0);
             let first = scalar(v, 4)?;
             let r = u(v, 8)..u(v, 12);
@@ -283,7 +283,7 @@ impl<'a> ReadingIndex<'a> {
                 && end == n - 1
                 && exceptions
                     .into_iter()
-                    .eq(d[11].chunks_exact(4).map(|v| u(v, 0))),
+                    .eq(d[11].as_chunks::<4>().0.iter().map(|v| u(v, 0))),
         )?;
         for block in m.seconds.by_id.iter_mut().flatten() {
             block.offsets.shrink_to_fit();
@@ -364,7 +364,9 @@ impl<'a> ReadingIndex<'a> {
     }
     pub fn pair(&self, layout: u8, keys: [u8; 2]) -> Option<u16> {
         self.s.0[13]
-            .chunks_exact(6)
+            .as_chunks::<6>()
+            .0
+            .iter()
             .find(|v| v[0] == layout && v[4..] == keys)
             .map(|v| h(v, 2))
     }
@@ -375,7 +377,9 @@ impl<'a> ReadingIndex<'a> {
         };
         let pu = pc as u32 as usize;
         self.s.0[12]
-            .chunks_exact(16)
+            .as_chunks::<16>()
+            .0
+            .iter()
             .any(|v| u(v, 0) == pu && h(v, 4) == pid)
     }
     #[inline]
@@ -386,7 +390,9 @@ impl<'a> ReadingIndex<'a> {
         let pu = pc as u32 as usize;
         let cu = c as u32 as usize;
         self.s.0[12]
-            .chunks_exact(16)
+            .as_chunks::<16>()
+            .0
+            .iter()
             .any(|v| u(v, 0) == pu && h(v, 4) == pid && u(v, 8) == cu && h(v, 12) == id)
     }
     // Keep raw asset IDs for generation checks and audits. Both spellings
@@ -417,7 +423,7 @@ impl<'a> ReadingIndex<'a> {
         }
         // A direct reading may be absent from the first character's full
         // table. No per-query sweep of the exception section.
-        for row in self.s.0[11].chunks_exact(4) {
+        for row in self.s.0[11].as_chunks::<4>().0.iter() {
             let i = u(row, 0);
             let w = self.word(i).unwrap();
             for k in self.keys(i) {
@@ -505,13 +511,13 @@ impl<'a> ReadingIndex<'a> {
         let mut lists = vec![];
         let mut seconds: [Vec<u16>; MAX_WORD + 1] = Default::default();
         for &(id, end) in edges.first().into_iter().flatten() {
-            for len in 1..=MAX_WORD {
+            for (len, seconds_len) in seconds.iter_mut().enumerate().skip(1) {
                 if masks[end] & (1 << (len - 1)) != 0 && self.postings.contains_key(&(len, id)) {
                     lists.push((len, id));
                     if len > 1 {
                         for &(second, z) in &edges[end] {
-                            if masks[z] & (1 << (len - 2)) != 0 && !seconds[len].contains(&second) {
-                                seconds[len].push(second);
+                            if masks[z] & (1 << (len - 2)) != 0 && !seconds_len.contains(&second) {
+                                seconds_len.push(second);
                             }
                         }
                     }
@@ -813,6 +819,58 @@ impl ReadingIndex<'_> {
                 .ok_or("extra")?;
         }
         Ok((old, extra))
+    }
+}
+
+impl<'a> ReadingIndex<'a> {
+    pub fn token_table(&self) -> &'a [u8] {
+        self.s.0[3]
+    }
+    pub fn syllables(&self) -> impl Iterator<Item = (&'a str, u16)> + '_ {
+        self.syllables.iter().map(|(&s, &id)| (s, id))
+    }
+    pub fn regular(&self) -> impl Iterator<Item = (char, u16)> + '_ {
+        self.s.0[5]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .filter(|r| h(*r, 6) & 1 != 0)
+            .map(|r| (scalar(r, 0).unwrap(), h(r, 4)))
+    }
+    pub fn pairs(&self) -> impl Iterator<Item = (u8, [u8; 2], u16)> + '_ {
+        self.s.0[13]
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .map(|r| (r[0], [r[4], r[5]], h(r, 2)))
+    }
+    /// Installed whole readings, source mask and historical prior.
+    pub fn readings(&self, i: usize) -> impl Iterator<Item = (Vec<u16>, u8, u16)> + '_ {
+        let prior = self.s.0[9].get(i).copied();
+        let implicit = prior.filter(|&v| v != 255).map(|v| {
+            (
+                self.word(i)
+                    .unwrap()
+                    .chars()
+                    .map(|c| self.first(c))
+                    .collect(),
+                1,
+                v as u16,
+            )
+        });
+        implicit.into_iter().chain(
+            (prior == Some(255))
+                .then(|| self.keys(i))
+                .into_iter()
+                .flatten()
+                .map(|k| {
+                    (
+                        k[2..].as_chunks::<2>().0.iter().map(|v| h(v, 0)).collect(),
+                        k[0],
+                        k[1] as u16,
+                    )
+                }),
+        )
     }
 }
 
@@ -1194,53 +1252,5 @@ mod tests {
             m.classify(0, &m.by_ids(1, 0..7, vec![1, 2]).unwrap()),
             Some((1, 4))
         );
-    }
-}
-
-impl<'a> ReadingIndex<'a> {
-    pub fn token_table(&self) -> &'a [u8] {
-        self.s.0[3]
-    }
-    pub fn syllables(&self) -> impl Iterator<Item = (&'a str, u16)> + '_ {
-        self.syllables.iter().map(|(&s, &id)| (s, id))
-    }
-    pub fn regular(&self) -> impl Iterator<Item = (char, u16)> + '_ {
-        self.s.0[5]
-            .chunks_exact(8)
-            .filter(|r| h(r, 6) & 1 != 0)
-            .map(|r| (scalar(r, 0).unwrap(), h(r, 4)))
-    }
-    pub fn pairs(&self) -> impl Iterator<Item = (u8, [u8; 2], u16)> + '_ {
-        self.s.0[13]
-            .chunks_exact(6)
-            .map(|r| (r[0], [r[4], r[5]], h(r, 2)))
-    }
-    /// Installed whole readings, source mask and historical prior.
-    pub fn readings(&self, i: usize) -> impl Iterator<Item = (Vec<u16>, u8, u16)> + '_ {
-        let prior = self.s.0[9].get(i).copied();
-        let implicit = prior.filter(|&v| v != 255).map(|v| {
-            (
-                self.word(i)
-                    .unwrap()
-                    .chars()
-                    .map(|c| self.first(c))
-                    .collect(),
-                1,
-                v as u16,
-            )
-        });
-        implicit.into_iter().chain(
-            (prior == Some(255))
-                .then(|| self.keys(i))
-                .into_iter()
-                .flatten()
-                .map(|k| {
-                    (
-                        k[2..].chunks_exact(2).map(|v| h(v, 0)).collect(),
-                        k[0],
-                        k[1] as u16,
-                    )
-                }),
-        )
     }
 }

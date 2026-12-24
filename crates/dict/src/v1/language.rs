@@ -137,7 +137,9 @@ impl<'a> Language<'a> {
             for (i, delta) in rows.into_iter().flatten() {
                 let r = self.range(i);
                 for (k, &v) in keys[2 * r.start..2 * r.end]
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .zip(&vals[r.start..r.end])
                 {
                     emit(u16::from_le_bytes([k[0], k[1]]), delta - 32 * i32::from(v));
@@ -148,8 +150,10 @@ impl<'a> Language<'a> {
             for (i, delta) in rows.into_iter().flatten() {
                 let r = self.range(i);
                 for (k, v) in keys[2 * r.start..2 * r.end]
-                    .chunks_exact(2)
-                    .zip(vals[2 * r.start..2 * r.end].chunks_exact(2))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(vals[2 * r.start..2 * r.end].as_chunks::<2>().0.iter())
                 {
                     emit(
                         u16::from_le_bytes([k[0], k[1]]),
@@ -175,7 +179,9 @@ impl<'a> Language<'a> {
         if self.s.0[27].is_empty() {
             let vals = self.s.0[24];
             for (k, &v) in keys[2 * r.start..2 * r.end]
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .zip(&vals[r.start..r.end])
             {
                 emit(u16::from_le_bytes([k[0], k[1]]), -32 * i32::from(v));
@@ -183,8 +189,10 @@ impl<'a> Language<'a> {
         } else {
             let vals = self.s.0[27];
             for (k, v) in keys[2 * r.start..2 * r.end]
-                .chunks_exact(2)
-                .zip(vals[2 * r.start..2 * r.end].chunks_exact(2))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(vals[2 * r.start..2 * r.end].as_chunks::<2>().0.iter())
             {
                 emit(
                     u16::from_le_bytes([k[0], k[1]]),
@@ -217,7 +225,9 @@ impl<'a> Language<'a> {
             for (i, delta) in rows.into_iter().flatten() {
                 let r = self.range(i);
                 for (k, &v) in keys[2 * r.start..2 * r.end]
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .zip(&vals[r.start..r.end])
                 {
                     emit(u16::from_le_bytes([k[0], k[1]]), delta - 32 * i32::from(v));
@@ -228,8 +238,10 @@ impl<'a> Language<'a> {
             for (i, delta) in rows.into_iter().flatten() {
                 let r = self.range(i);
                 for (k, v) in keys[2 * r.start..2 * r.end]
-                    .chunks_exact(2)
-                    .zip(vals[2 * r.start..2 * r.end].chunks_exact(2))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(vals[2 * r.start..2 * r.end].as_chunks::<2>().0.iter())
                 {
                     emit(
                         u16::from_le_bytes([k[0], k[1]]),
@@ -288,12 +300,12 @@ impl<'a> Language<'a> {
     pub fn prepare_rows(&self, key: u64) -> [(u32, i16); 4] {
         let mut out = [(u32::MAX, 0i16); 4];
         let b = self.s.0[22];
-        for i in 0..4 {
+        for (i, slot) in out.iter_mut().enumerate() {
             if key >> (16 * i) == 0 {
                 break;
             }
             if let Some(row) = self.row(key & (u64::MAX >> (48 - 16 * i))) {
-                out[i] = (row as u32, h(b, 12 * row + 6) as i16);
+                *slot = (row as u32, h(b, 12 * row + 6) as i16);
             }
         }
         out

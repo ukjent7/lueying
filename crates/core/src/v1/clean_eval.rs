@@ -82,7 +82,7 @@ fn replay() {
         serde_json::from_str(&std::env::var("VERIFIED_SHA").unwrap()).unwrap();
     let (lex, brain) = load_generation(&b, &l, expected).unwrap();
     match brain {
-        LoadedBrain::Stat(stat) => run(lex, stat, &mode, &data),
+        LoadedBrain::Stat(stat) => run(lex, *stat, &mode, &data),
         LoadedBrain::Neural(net) => run(lex, *net, &mode, &data),
         LoadedBrain::Phrase(brain) => run(lex, *brain, &mode, &data),
     }
@@ -91,7 +91,11 @@ fn replay() {
 fn collection_buckets() -> impl Iterator<Item = u64> {
     use solver::policy::V1Policy;
     (0..6144u64).flat_map(|i| {
-        let levels = if i & 512 != 0 { V1Policy::MARGIN_LEVELS } else { 1 };
+        let levels = if i & 512 != 0 {
+            V1Policy::MARGIN_LEVELS
+        } else {
+            1
+        };
         (0..levels).map(move |l| i | l << V1Policy::MARGIN_LEVEL_SHIFT)
     })
 }
@@ -123,7 +127,8 @@ fn run<'a, B: Proposer>(lex: channel::Lexicon<'a>, brain: B, mode: &str, data: &
                 for a in p.first_window() {
                     if a.quality.route == Route::Pass && visible(&a.display) > 2 {
                         n += 1;
-                        ok += (target.starts_with(&*a.display) && a.rest(&raw[..i]) == Some("")) as u32;
+                        ok += (target.starts_with(&*a.display) && a.rest(&raw[..i]) == Some(""))
+                            as u32;
                     }
                 }
             }
@@ -159,7 +164,10 @@ fn run<'a, B: Proposer>(lex: channel::Lexicon<'a>, brain: B, mode: &str, data: &
             let reference = std::env::var_os("KB_REF").is_some();
             let (actions, guidance) = e.search_ranked(&q, raw, "", false, reference, ends);
             let mut best: Vec<(i64, &Action)> = vec![];
-            for a in actions.iter().filter(|a| a.rest(raw) == Some("") && !a.alias()) {
+            for a in actions
+                .iter()
+                .filter(|a| a.rest(raw) == Some("") && !a.alias())
+            {
                 if let Some(v) = best.iter_mut().find(|v| v.1.display == a.display) {
                     if a.score > v.0 {
                         *v = (a.score, a);
@@ -187,9 +195,18 @@ fn run<'a, B: Proposer>(lex: channel::Lexicon<'a>, brain: B, mode: &str, data: &
                     best.iter().position(|v| &*v.1.display == target),
                     best.len(),
                     best.iter().take(32).map(|v| top - v.0).collect::<Vec<_>>(),
-                    best.iter().take(32).map(|v| &*v.1.display).collect::<Vec<_>>(),
-                    best.iter().take(32).map(|v| v.1.flags.exact).collect::<Vec<_>>(),
-                    best.iter().take(32).map(|v| v.1.evidence.len()).collect::<Vec<_>>()
+                    best.iter()
+                        .take(32)
+                        .map(|v| &*v.1.display)
+                        .collect::<Vec<_>>(),
+                    best.iter()
+                        .take(32)
+                        .map(|v| v.1.flags.exact)
+                        .collect::<Vec<_>>(),
+                    best.iter()
+                        .take(32)
+                        .map(|v| v.1.evidence.len())
+                        .collect::<Vec<_>>()
                 ])
             );
             continue;
@@ -198,7 +215,10 @@ fn run<'a, B: Proposer>(lex: channel::Lexicon<'a>, brain: B, mode: &str, data: &
             // Diagnostic only: score geometry of complete effects, no gate.
             let actions = e.search(&q, raw, "", false, false, solver::Ends::Margin);
             let mut best: Vec<(i64, &Action)> = vec![];
-            for a in actions.iter().filter(|a| a.rest(raw) == Some("") && !a.alias()) {
+            for a in actions
+                .iter()
+                .filter(|a| a.rest(raw) == Some("") && !a.alias())
+            {
                 if let Some(v) = best.iter_mut().find(|v| v.1.effect == a.effect) {
                     if a.score > v.0 {
                         *v = (a.score, a);
@@ -207,7 +227,7 @@ fn run<'a, B: Proposer>(lex: channel::Lexicon<'a>, brain: B, mode: &str, data: &
                     best.push((a.score, a));
                 }
             }
-            best.sort_by(|x, y| y.0.cmp(&x.0));
+            best.sort_by_key(|x| std::cmp::Reverse(x.0));
             let top = best.first().map(|v| v.0).unwrap_or(0);
             let ok = q.context.left.is_empty() && q.scheme.0 == 0 && q.goal == Goal::Compose;
             println!(
@@ -220,11 +240,22 @@ fn run<'a, B: Proposer>(lex: channel::Lexicon<'a>, brain: B, mode: &str, data: &
                     best.first().map(|v| v.1.flags.exact),
                     best.iter().take(6).map(|v| top - v.0).collect::<Vec<_>>(),
                     ok,
-                    best.first().map(|v| v.1.evidence.iter().map(|e| e.source.0).collect::<Vec<_>>()),
+                    best.first().map(|v| v
+                        .1
+                        .evidence
+                        .iter()
+                        .map(|e| e.source.0)
+                        .collect::<Vec<_>>()),
                     top,
                     best.get(1).map(|v| visible(&v.1.display)),
-                    best.first().map(|v| v.1.evidence.iter().filter(|e| e.ambiguous).count()),
-                    best.first().map(|v| v.1.evidence.iter().map(|e| e.tier as u8).collect::<Vec<_>>()),
+                    best.first()
+                        .map(|v| v.1.evidence.iter().filter(|e| e.ambiguous).count()),
+                    best.first().map(|v| v
+                        .1
+                        .evidence
+                        .iter()
+                        .map(|e| e.tier as u8)
+                        .collect::<Vec<_>>()),
                     best.first().map(|v| &*v.1.display),
                     best.get(1).map(|v| &*v.1.display),
                     target
@@ -236,7 +267,7 @@ fn run<'a, B: Proposer>(lex: channel::Lexicon<'a>, brain: B, mode: &str, data: &
             // Only the highest-scoring complete effect can receive a label.
             // Retain its distinct competitor and all winning explanations.
             let mut actions = e.search(&q, raw, "", false, false, solver::Ends::Margin);
-            restrict_margin(&q, &mut actions, &e.stat_calibration());
+            restrict_margin(&q, &mut actions, e.stat_calibration());
             action::project_inner(q.stamp.clone(), actions, &[], false)
         } else {
             e.offline(&q, false, false)
@@ -345,7 +376,11 @@ fn contexts(data: &str) -> Option<Vec<String>> {
             .collect()
     });
     if let Some(contexts) = &contexts {
-        assert_eq!(contexts.len(), data.lines().count(), "LONG_CONTEXT row count");
+        assert_eq!(
+            contexts.len(),
+            data.lines().count(),
+            "LONG_CONTEXT row count"
+        );
     }
     contexts
 }
@@ -364,20 +399,35 @@ fn run_long<B: Proposer>(e: &CandidateEngine<'_, B>, assets: &Assets, data: &str
         let page = e.offline(&q, false, true);
         assert_eq!(page, e.cold_check(&q), "{raw}");
         let complete = |a: &Action| a.rest(raw) == Some("");
-        let longs: Vec<_> = page.items().iter().filter(|a| visible(&a.display) > 2).collect();
-        let complete_longs: Vec<_> = page.items().iter().filter(|a| complete(a)).filter(|a| visible(&a.display) > 2).collect();
-        let target_at = |xs: &[&Action]| {
-            xs.iter()
-                .position(|a| complete(a) && &*a.display == target)
-        };
-        let dictionary = complete_longs.iter().filter(|a| a.trusted_lexical_long()).count();
+        let longs: Vec<_> = page
+            .items()
+            .iter()
+            .filter(|a| visible(&a.display) > 2)
+            .collect();
+        let complete_longs: Vec<_> = page
+            .items()
+            .iter()
+            .filter(|a| complete(a))
+            .filter(|a| visible(&a.display) > 2)
+            .collect();
+        let target_at =
+            |xs: &[&Action]| xs.iter().position(|a| complete(a) && &*a.display == target);
+        let dictionary = complete_longs
+            .iter()
+            .filter(|a| a.trusted_lexical_long())
+            .count();
         // Deduplication can mark evidence ambiguous after admission.
         let composed = complete_longs
             .iter()
-            .filter(|a| matches!(a.quality.reason, Reason::HeuristicFirst | Reason::Heuristic)
-                || a.composed_long())
+            .filter(|a| {
+                matches!(a.quality.reason, Reason::HeuristicFirst | Reason::Heuristic)
+                    || a.composed_long()
+            })
             .count();
-        let wrong = complete_longs.iter().filter(|a| &*a.display != target).count();
+        let wrong = complete_longs
+            .iter()
+            .filter(|a| &*a.display != target)
+            .count();
         println!(
             "ROW {}",
             json!({

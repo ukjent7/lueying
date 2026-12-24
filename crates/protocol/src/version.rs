@@ -8,7 +8,7 @@ use crate::CapabilitySet;
 /// 线上版本协商后的能力上限。
 ///
 /// 版本号只决定「这套报文有没有个人通道」:当前版本可拿到基础输入与
-/// 个人读写位;v3/v4 等旧版本一律降权为仅 [`CapabilitySet::BASIC_INPUT`]。
+/// 个人读写位;低于当前版本的旧版本一律降权为仅 CapabilitySet::BASIC_INPUT。
 /// [`CapabilitySet::MANAGE`] 永远不由版本协商自动授予,必须另按连接身份与
 /// 工具映像白名单单独签发。
 ///
@@ -34,15 +34,15 @@ pub const fn supports_management(wire_version: u32) -> bool {
     wire_version >= crate::PROTOCOL_VERSION
 }
 
-/// v6 显式版本白名单:只承认 v3、v4、v5 与 v6。
+/// v6 显式版本白名单:只承认现行默认 v5 与 v6。已退役的旧兼容版本不在名单内。
 ///
-/// 旧 helper 的 `v3..=v5` 语义保持不变;v6 不再用「大于等于当前版本」的
-/// 推断,因为未知的未来版本不能自动继承个人与管理通道。
-pub const WIRE_VERSION_WHITELIST: [u32; 4] = [3, 4, 5, crate::V6_PROTOCOL_VERSION];
+/// v6 不再用大于等于当前版本的推断,因为未知的未来版本不能自动
+/// 继承个人与管理通道。
+pub const WIRE_VERSION_WHITELIST: [u32; 2] = [5, crate::V6_PROTOCOL_VERSION];
 
 /// 这个线上版本是否在显式白名单里。
 pub const fn is_known_wire_version(wire_version: u32) -> bool {
-    matches!(wire_version, 3 | 4 | 5 | crate::V6_PROTOCOL_VERSION)
+    matches!(wire_version, 5 | crate::V6_PROTOCOL_VERSION)
 }
 
 /// 是否是独立 v6 线协议。
@@ -74,14 +74,14 @@ impl std::error::Error for UnknownWireVersion {}
 
 /// v6 协商入口:返回该版本允许的服务端能力上限。
 ///
-/// * v3/v4/v5:只有基础输入,旧 helper 的既有行为不变;
+/// * v5:只有基础输入(现行默认通道,尚未迁 v6);
 /// * v6:基础输入 + 个人读写 + 管理上限(实际授予仍要按连接身份与
 ///   客户端请求求交);
 /// * 其他未知版本:显式拒绝,不能按「未来版本」自动放行。
 pub const fn negotiate_v6(wire_version: u32) -> Result<CapabilitySet, UnknownWireVersion> {
     match wire_version {
         crate::V6_PROTOCOL_VERSION => Ok(CapabilitySet::SERVER_INTERNAL),
-        3..=5 => Ok(CapabilitySet::BASIC_INPUT),
+        5 => Ok(CapabilitySet::BASIC_INPUT),
         other => Err(UnknownWireVersion(other)),
     }
 }
@@ -104,7 +104,10 @@ pub const fn capability_ceiling(wire_version: u32) -> CapabilitySet {
     }
 }
 
-/// 该线上版本是否是升级过渡期的旧协议(v3/v4)。
+/// 该线上版本是否低于现行默认版本 PROTOCOL_VERSION。
+///
+/// 这只是数值分类:已退役版本仍返回 true,但不在
+/// WIRE_VERSION_WHITELIST 内,negotiate_v6 会拒绝它们。
 pub const fn is_legacy_wire(wire_version: u32) -> bool {
     wire_version < crate::PROTOCOL_VERSION
 }

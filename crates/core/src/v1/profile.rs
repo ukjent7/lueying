@@ -1408,8 +1408,10 @@ impl ProfileWriter {
         scoring: ScoringParams,
         state_kind: ProfileStateKind,
     ) -> Self {
-        let mut tombstones = DeletionTombstones::default();
-        tombstones.watermark = stamp.deletion;
+        let tombstones = DeletionTombstones {
+            watermark: stamp.deletion,
+            ..Default::default()
+        };
         let cached_data = Arc::new(SnapshotData {
             compact: Default::default(),
             scoring,

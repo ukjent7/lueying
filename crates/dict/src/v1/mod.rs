@@ -44,7 +44,7 @@ impl<'a> Sections<'a> {
                 strides[k] = Some(t.nth(1).unwrap().parse::<usize>().unwrap());
             }
         }
-        for d in b[112..112 + n * 32].chunks_exact(32) {
+        for d in b[112..112 + n * 32].as_chunks::<32>().0.iter() {
             let (k, f, a, l, count, stride) = (
                 u(d, 0),
                 u(d, 4),

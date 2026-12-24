@@ -1,5 +1,5 @@
-use super::*;
 use super::solver::policy::V1Policy;
+use super::*;
 use sha2::{Digest as _, Sha256};
 pub fn sha(bytes: &[u8]) -> Digest {
     Sha256::digest(bytes).into()
@@ -38,7 +38,7 @@ impl brain_stat::Calibration {
             params,
             ..Default::default()
         };
-        for r in b[60..].chunks_exact(20) {
+        for r in b[60..].as_chunks::<20>().0.iter() {
             let key = BucketId(u(r, 0).into());
             let (g, j) = (h(r, 4), h(r, 6));
             let counts = std::array::from_fn(|i| u(r, 8 + i * 4));

@@ -587,8 +587,10 @@ fn admission_missing_margin_is_independent_of_explicit_rejection() {
     let assets = stage3::assets();
     let mut q = stage3::query("abc", &assets);
     q.context.left = "已有左文";
-    let mut calibration = brain_stat::Calibration::default();
-    calibration.digest = [7; 32];
+    let mut calibration = brain_stat::Calibration {
+        digest: [7; 32],
+        ..Default::default()
+    };
     calibration.validated.insert(BucketId(320), [10000, 0, 0]);
     calibration.bounds.insert(BucketId(320), (9600, 80));
     for (reason, estimate, pass) in [

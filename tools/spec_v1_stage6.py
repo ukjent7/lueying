@@ -498,20 +498,15 @@ def audit_r1_to_r13(root: Path = ROOT) -> list:
     )
     add(
         "R13",
-        "protocol_compat_v3_v4_v5",
+        "protocol_compat_v5_default",
         "D",
         [
-            ("crates/protocol/src/v3.rs", [r"V3Request"]),
-            ("crates/protocol/src/v4.rs", [r"V4Request"]),
-            ("crates/protocol/src/version.rs", [r"WIRE_VERSION_WHITELIST"]),
-            ("platforms/windows/server/src/imp.rs", [r"listen_v3", r"listen_v4"]),
             ("platforms/windows/tsf/src/client.rs", [r"pipe_name\(\)"]),
         ],
         prod_specs=[
-            ("platforms/windows/server/src/imp.rs", [r"listen_v3", r"listen_v4"]),
             ("platforms/windows/tsf/src/client.rs", [r"pipe_name\(\)"]),
         ],
-        note="Requires coordinated four-way upgrade (TSF + server + lueying-user + installer) before removal (Tier D).",
+        note="v3/v4 compat retired; v5 remains active default pending v6 migration (Tier D).",
     )
     return items
 

@@ -67,6 +67,8 @@ impl V1Policy {
 
 /// Canonical bucket bit layout shared with `redesign/gpu-kit/v1_contract.py`.
 #[inline]
+// Flat bucket feature layout shared with the gpu-kit contract; keep the positional signature.
+#[allow(clippy::too_many_arguments)]
 pub fn bucket(
     q: &Query,
     width: usize,
@@ -92,6 +94,8 @@ pub fn bucket(
 }
 
 #[inline]
+// Flat bucket feature layout shared with the gpu-kit contract; keep the positional signature.
+#[allow(clippy::too_many_arguments)]
 pub fn bucket_with_context(
     context: bool,
     width: usize,
