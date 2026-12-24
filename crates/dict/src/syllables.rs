@@ -95,6 +95,66 @@ pub fn is_syllable(s: &str) -> bool {
     set().contains(&s) || matches!(s, "lue" | "nue")
 }
 
+/// 最长的合法音节(`chuang` / `shuang`)。
+const MAX_SYLLABLE_LEN: usize = 6;
+
+fn is_syllable_at(raw: &str, start: usize, end: usize) -> bool {
+    let piece = &raw[start..end];
+    is_syllable(piece)
+        || (piece.bytes().any(|b| b.is_ascii_uppercase())
+            && is_syllable(&piece.to_ascii_lowercase()))
+}
+
+/// 按音节切分 `raw` 的全部字节边界(含 0 与长度),供按音节编辑键跳转与删除使用。
+///
+/// - 连续 ASCII 字母按最长合法音节贪心切分,与词表导入的贪心规则一致;
+///   开头连一个合法音节都没有的残段(半截音节、简拼、英文词)整段算一段,不猜切分;
+/// - `'` 是强制分界的独立段,两侧都是边界(`xi'an` → 0, 2, 3, 5);
+/// - 其余字符(数字、标点、汉字等)每字一段。
+///
+/// 返回的边界恒为字符边界,不会切坏 UTF-8。
+pub fn segment_boundaries(raw: &str) -> Vec<usize> {
+    let mut bounds = vec![0];
+    let mut at = 0;
+    while at < raw.len() {
+        let ch = raw[at..].chars().next().expect("at < len");
+        let end = if ch == '\'' {
+            at + ch.len_utf8()
+        } else if ch.is_ascii_alphabetic() {
+            let run_end = raw[at..]
+                .find(|c: char| !c.is_ascii_alphabetic())
+                .map_or(raw.len(), |i| at + i);
+            (at + 1..=run_end.min(at + MAX_SYLLABLE_LEN))
+                .rev()
+                .find(|&e| is_syllable_at(raw, at, e))
+                .unwrap_or(run_end)
+        } else {
+            at + ch.len_utf8()
+        };
+        bounds.push(end);
+        at = end;
+    }
+    bounds
+}
+
+/// 光标前一段的起点:光标在段中间时落到该段起点,已在边界上时退到上一段起点,0 时原地。
+pub fn previous_segment_boundary(raw: &str, cursor: usize) -> usize {
+    let cursor = cursor.min(raw.len());
+    segment_boundaries(raw)
+        .into_iter()
+        .rfind(|&b| b < cursor)
+        .unwrap_or(0)
+}
+
+/// 光标后一段的终点:光标在段中间时落到该段终点,已在边界上时进到下一段终点,末尾时原地。
+pub fn next_segment_boundary(raw: &str, cursor: usize) -> usize {
+    let cursor = cursor.min(raw.len());
+    segment_boundaries(raw)
+        .into_iter()
+        .find(|&b| b > cursor)
+        .unwrap_or(raw.len())
+}
+
 /// 模糊音开关集合。引擎默认用 [`Self::auto`] 全开核心组;`off` 只留给
 /// `config.toml` 的排障开关与自动化测试。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

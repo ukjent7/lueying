@@ -10,6 +10,10 @@ pub enum Intent {
     Backspace,
     Move(usize),
     Delete,
+    SegmentBackspace,
+    SegmentDelete,
+    SegmentLeft,
+    SegmentRight,
     Literal,
     Flush {
         suffix: String,
@@ -378,6 +382,7 @@ pub fn reduce(s: &Session, event: Event, grant: Grant) -> Result<Plan> {
             Effects::Edit
         }
         Intent::Backspace if next.cursor == 0 => Effects::Passthrough,
+        Intent::SegmentBackspace if next.cursor == 0 => Effects::Passthrough,
         _ => {
             let mut raw = next.raw.to_string();
             match event.intent {
@@ -404,6 +409,23 @@ pub fn reduce(s: &Session, event: Event, grant: Grant) -> Result<Plan> {
                         .0;
                     raw.remove(i);
                     next.cursor = i
+                }
+                Intent::SegmentBackspace => {
+                    let start =
+                        lueying_dict::syllables::previous_segment_boundary(&raw, next.cursor);
+                    raw.replace_range(start..next.cursor, "");
+                    next.cursor = start;
+                }
+                Intent::SegmentDelete => {
+                    let end = lueying_dict::syllables::next_segment_boundary(&raw, next.cursor);
+                    raw.replace_range(next.cursor..end, "");
+                }
+                Intent::SegmentLeft => {
+                    next.cursor =
+                        lueying_dict::syllables::previous_segment_boundary(&raw, next.cursor);
+                }
+                Intent::SegmentRight => {
+                    next.cursor = lueying_dict::syllables::next_segment_boundary(&raw, next.cursor);
                 }
                 Intent::Cancel => {
                     raw.clear();

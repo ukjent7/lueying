@@ -131,3 +131,159 @@ fn privacy_epoch_and_permission_changes_invalidate_the_draft() {
         assert_eq!(h.accepted, 0);
     }
 }
+
+fn key_at(sequence: u64, test: bool, key: K) -> Request {
+    Request::V1 {
+        session: 1,
+        op: Op::Key {
+            test,
+            sequence,
+            vk: 0,
+            scan: 0,
+            modifiers: 0,
+            repeat: 0,
+            key,
+        },
+    }
+}
+
+/// One physical keypress through the paired test/accept path.
+fn press(h: &mut Service, sequence: &mut u64, key: K) -> Reply {
+    *sequence += 1;
+    h.handle(&key_at(*sequence, true, key), access());
+    h.handle(&key_at(*sequence, false, key), access())
+}
+
+fn type_raw(h: &mut Service, sequence: &mut u64, text: &str) {
+    for c in text.chars() {
+        press(
+            h,
+            sequence,
+            if c.is_ascii_alphabetic() {
+                K::Letter(c)
+            } else {
+                K::Punct(c)
+            },
+        );
+    }
+}
+
+fn assert_raw(h: &Service, raw: &str, cursor: usize) {
+    assert_eq!(&*h.stamp().raw, raw);
+    assert_eq!(h.stamp().cursor, cursor);
+}
+
+#[test]
+fn segment_backspace_deletes_the_last_syllable() {
+    // win-e2e check_segment_edit first half: nihao + Ctrl+Backspace leaves
+    // ni (Space then commits 你).
+    let root = tempfile::tempdir().unwrap();
+    let g = Releases::synthetic(root.path());
+    let mut h = Service::new(&g, 1, 2, 3);
+    let mut sequence = 0;
+    type_raw(&mut h, &mut sequence, "nihao");
+    assert_raw(&h, "nihao", 5);
+    press(&mut h, &mut sequence, K::SegmentBackspace);
+    assert_raw(&h, "ni", 2);
+}
+
+#[test]
+fn segment_left_then_backspace_deletes_the_first_syllable() {
+    // win-e2e check_segment_edit second half: Ctrl+Left lands on ni|hao,
+    // Ctrl+Backspace deletes only ni, leaving hao (Space commits 你好).
+    let root = tempfile::tempdir().unwrap();
+    let g = Releases::synthetic(root.path());
+    let mut h = Service::new(&g, 1, 2, 3);
+    let mut sequence = 0;
+    type_raw(&mut h, &mut sequence, "nihao");
+    press(&mut h, &mut sequence, K::SegmentLeft);
+    assert_raw(&h, "nihao", 2);
+    press(&mut h, &mut sequence, K::SegmentBackspace);
+    assert_raw(&h, "hao", 0);
+}
+
+#[test]
+fn segment_right_then_delete_deletes_the_following_syllable() {
+    let root = tempfile::tempdir().unwrap();
+    let g = Releases::synthetic(root.path());
+    let mut h = Service::new(&g, 1, 2, 3);
+    let mut sequence = 0;
+    type_raw(&mut h, &mut sequence, "nihao");
+    press(&mut h, &mut sequence, K::SegmentLeft);
+    press(&mut h, &mut sequence, K::SegmentLeft);
+    assert_raw(&h, "nihao", 0);
+    press(&mut h, &mut sequence, K::SegmentRight);
+    assert_raw(&h, "nihao", 2);
+    press(&mut h, &mut sequence, K::SegmentDelete);
+    assert_raw(&h, "ni", 2);
+}
+
+#[test]
+fn segment_keys_stop_at_the_ends_and_respect_explicit_separators() {
+    let root = tempfile::tempdir().unwrap();
+    let g = Releases::synthetic(root.path());
+    let mut h = Service::new(&g, 1, 2, 3);
+    let mut sequence = 0;
+    type_raw(&mut h, &mut sequence, "nihao");
+    press(&mut h, &mut sequence, K::SegmentLeft);
+    press(&mut h, &mut sequence, K::SegmentLeft);
+    assert_raw(&h, "nihao", 0);
+    let reply = press(&mut h, &mut sequence, K::SegmentBackspace);
+    assert!(reply.passthrough);
+    assert_raw(&h, "nihao", 0);
+    press(&mut h, &mut sequence, K::SegmentLeft);
+    assert_raw(&h, "nihao", 0);
+
+    press(&mut h, &mut sequence, K::SegmentRight);
+    press(&mut h, &mut sequence, K::SegmentRight);
+    assert_raw(&h, "nihao", 5);
+    press(&mut h, &mut sequence, K::SegmentDelete);
+    assert_raw(&h, "nihao", 5);
+    press(&mut h, &mut sequence, K::SegmentRight);
+    assert_raw(&h, "nihao", 5);
+
+    // A mid-syllable cursor jumps to the enclosing syllable's boundary.
+    press(&mut h, &mut sequence, K::Left);
+    assert_raw(&h, "nihao", 4);
+    press(&mut h, &mut sequence, K::SegmentLeft);
+    assert_raw(&h, "nihao", 2);
+    press(&mut h, &mut sequence, K::Right);
+    press(&mut h, &mut sequence, K::Right);
+    assert_raw(&h, "nihao", 4);
+    press(&mut h, &mut sequence, K::SegmentRight);
+    assert_raw(&h, "nihao", 5);
+
+    // An explicit apostrophe is its own segment between two syllables.
+    let mut h = Service::new(&g, 1, 2, 3);
+    let mut sequence = 0;
+    type_raw(&mut h, &mut sequence, "xi'an");
+    assert_raw(&h, "xi'an", 5);
+    press(&mut h, &mut sequence, K::SegmentLeft);
+    assert_raw(&h, "xi'an", 3);
+    press(&mut h, &mut sequence, K::SegmentLeft);
+    assert_raw(&h, "xi'an", 2);
+    press(&mut h, &mut sequence, K::SegmentLeft);
+    assert_raw(&h, "xi'an", 0);
+    press(&mut h, &mut sequence, K::End);
+    press(&mut h, &mut sequence, K::SegmentBackspace);
+    assert_raw(&h, "xi'", 3);
+    press(&mut h, &mut sequence, K::SegmentBackspace);
+    assert_raw(&h, "xi", 2);
+    press(&mut h, &mut sequence, K::SegmentBackspace);
+    assert_raw(&h, "", 0);
+
+    // Non-pinyin text cannot be typed through keys, so pin the shared
+    // boundary helper directly: per-character segments, char boundaries only.
+    use lueying_dict::syllables::{
+        next_segment_boundary, previous_segment_boundary, segment_boundaries,
+    };
+    assert_eq!(segment_boundaries("xi'an"), [0, 2, 3, 5]);
+    assert_eq!(segment_boundaries("ni好an"), [0, 2, 5, 7]);
+    assert_eq!(previous_segment_boundary("ni好an", 5), 2);
+    assert_eq!(next_segment_boundary("ni好an", 2), 5);
+    assert_eq!(previous_segment_boundary("", 0), 0);
+    assert_eq!(next_segment_boundary("nihao", 99), 5);
+    assert_eq!(previous_segment_boundary("nihao", 99), 2);
+    assert_eq!(previous_segment_boundary("好", 1), 0);
+    assert_eq!(next_segment_boundary("好", 1), 3);
+}
