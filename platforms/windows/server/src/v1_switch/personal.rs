@@ -15,6 +15,78 @@ pub(super) struct Personal {
     tx: Option<SyncSender<Option<Job>>>,
     barrier: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
+// Only the installed, non-isolated Windows service may opt in by default.
+// An explicit setting (including invalid/non-Unicode input) always wins.
+#[cfg(any(windows, test))]
+fn use_durable(setting: Option<&std::ffi::OsStr>, installed: bool, isolated: bool) -> bool {
+    match setting {
+        Some(value) => value == "durable",
+        None => installed && !isolated,
+    }
+}
+
+#[cfg(windows)]
+fn known_folder(id: &windows::core::GUID) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::{System::Com::CoTaskMemFree, UI::Shell::SHGetKnownFolderPath};
+    // The shell allocates a NUL-terminated path for the current user.
+    let raw = unsafe { SHGetKnownFolderPath(id, Default::default(), None) }.ok()?;
+    let path = std::ffi::OsString::from_wide(unsafe { raw.as_wide() });
+    unsafe { CoTaskMemFree(Some(raw.0.cast())) };
+    Some(path.into())
+}
+
+#[cfg(windows)]
+fn installed_service() -> bool {
+    use windows::Win32::UI::Shell::FOLDERID_ProgramFiles;
+    let Some(root) = known_folder(&FOLDERID_ProgramFiles) else {
+        return false;
+    };
+    let expected = root.join("lueying/lueying-server.exe");
+    std::env::current_exe().is_ok_and(|exe| {
+        expected
+            .canonicalize()
+            .is_ok_and(|path| exe.canonicalize().is_ok_and(|actual| actual == path))
+            && exe.with_file_name("lueying-user.exe").is_file()
+            && exe.with_file_name("lueying_tsf.dll").is_file()
+            && exe.with_file_name("v1").is_dir()
+    })
+}
+
+#[cfg(windows)]
+fn isolated_environment() -> bool {
+    cfg!(test)
+        || [
+            "LUEYING_PIPE_SUFFIX",
+            "LUEYING_CONFIG",
+            "LUEYING_V1_RELEASE",
+            "LUEYING_V1_IMPORT",
+            "LUEYING_INSTALL_DIR",
+            "LUEYING_ISOLATED_UI",
+            "LUEYING_SERVER_NO_UI",
+        ]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+}
+
+#[cfg(windows)]
+fn local_root(explicit: bool) -> Option<std::path::PathBuf> {
+    use std::path::{Component, PathBuf, Prefix};
+    let path = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    if !explicit {
+        // Never silently switch an isolated LOCALAPPDATA to the real user's profile.
+        let known = known_folder(&windows::Win32::UI::Shell::FOLDERID_LocalAppData)?;
+        if known.canonicalize().ok()? != path.canonicalize().ok()? {
+            return None;
+        }
+    }
+    let Component::Prefix(prefix) = path.components().next()? else {
+        return None;
+    };
+    (path.is_absolute() && matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        .then_some(path)
+}
+
 impl Personal {
     pub fn empty(kind: Kind) -> Self {
         Self {
@@ -26,13 +98,14 @@ impl Personal {
         }
     }
     pub fn configured() -> Self {
-        match std::env::var("LUEYING_V1_PROFILE").as_deref() {
-            Ok("volatile") => Self::empty(Kind::Volatile),
+        match std::env::var_os("LUEYING_V1_PROFILE").as_deref() {
+            Some(v) if v == "volatile" => Self::empty(Kind::Volatile),
             #[cfg(windows)]
-            Ok("durable") => std::env::var_os("LOCALAPPDATA")
-                .map(std::path::PathBuf::from)
-                .and_then(|p| Self::open(MemoryStore::new(p.join("lueying/profile-v1"))))
-                .unwrap_or_else(|| Self::empty(Kind::Quarantined)),
+            setting if use_durable(setting, installed_service(), isolated_environment()) => {
+                local_root(setting.is_some())
+                    .and_then(|p| Self::open(MemoryStore::new(p.join("lueying/profile-v1"))))
+                    .unwrap_or_else(|| Self::empty(Kind::Quarantined))
+            }
             _ => Self::empty(Kind::Disabled),
         }
     }
@@ -152,4 +225,15 @@ impl Personal {
         }
         self.state.lock().unwrap().0 == Kind::Ready
     }
+}
+
+#[test]
+fn only_plain_installs_default_to_durable() {
+    assert!(use_durable(None, true, false));
+    assert!(!use_durable(None, false, false));
+    assert!(!use_durable(None, true, true));
+    for v in ["disabled", "off", "volatile", "", "typo"] {
+        assert!(!use_durable(Some(v.as_ref()), true, false));
+    }
+    assert!(use_durable(Some("durable".as_ref()), false, true));
 }

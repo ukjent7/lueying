@@ -4,7 +4,6 @@
 //! 与时间戳助手经 `super::*` 取用。
 
 use super::*;
-use std::io::Write;
 
 pub fn choose_backup_file(save: bool) -> Option<PathBuf> {
     let name = if save {
@@ -37,39 +36,19 @@ pub fn backup_export(path: &std::path::Path) -> Result<(Notice, String), String>
         ("punct.txt", config::punct_path()),
         ("apps.toml", config::apps_path()),
     ] {
-        if let Some(path) = path
-            && let Ok(text) = std::fs::read_to_string(&path)
-        {
-            files.push((name.to_string(), text));
+        if let Some(path) = path {
+            match std::fs::read_to_string(&path) {
+                Ok(text) => files.push((name.to_owned(), text)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("{name} 读取失败：{e}")),
+            }
         }
     }
-    let dictionary_error = match call(&Request::ExportUser) {
-        Ok(reply) => {
-            files.push(("user.tsv".to_string(), reply.user));
-            None
-        }
-        Err(error) => Some(error),
-    };
-    if files.is_empty() {
-        return Err(
-            dictionary_error.map_or_else(|| "没有可备份的数据".into(), |error| error.to_string())
-        );
-    }
+    let reply = call(&Request::ExportUser).map_err(|e| format!("词库未备份：{e}"))?;
+    files.push(("user.tsv".to_string(), reply.user));
     let out = crate::bundle::pack(&files);
-    let dir = path.parent().ok_or("没有备份目录")?;
-    let written = (|| -> std::io::Result<()> {
-        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-        temp.write_all(out.as_bytes())?;
-        temp.as_file().sync_all()?;
-        temp.persist(path)?;
-        Ok(())
-    })();
-    written.map_err(|error| format!("导出失败：{error}"))?;
-    let message = format!("已备份到 {}", path.display());
-    Ok(match dictionary_error {
-        Some(error) => (Notice::Info, format!("{message}。词库未备份：{error}")),
-        None => (Notice::Success, message),
-    })
+    receipts::atomic_write(path, out.as_bytes()).map_err(|e| format!("导出失败：{e}"))?;
+    Ok((Notice::Success, format!("已备份到 {}", path.display())))
 }
 
 pub struct RestoredBackup {
@@ -91,10 +70,14 @@ pub fn backup_import(path: &std::path::Path) -> Result<RestoredBackup, String> {
     for (name, content) in crate::bundle::unpack(&text) {
         let target = match name.as_str() {
             "user.tsv" => {
-                let (reply, error) = import_user_chunks(&content);
+                let receipts::Import {
+                    last: reply,
+                    failure: error,
+                    count,
+                } = pipe::import(&content);
                 dictionary = reply;
                 if let Some(error) = error {
-                    errors.push(format!("词库恢复未完成：{error}"));
+                    errors.push(format!("词库恢复未完成（确认 {count} 条）：{error}"));
                 }
                 continue;
             }
@@ -114,6 +97,8 @@ pub fn backup_import(path: &std::path::Path) -> Result<RestoredBackup, String> {
                 Ok(()) => written += 1,
                 Err(error) => errors.push(format!("{name} 写入失败：{error}")),
             }
+        } else {
+            errors.push(format!("{name} 没有可写的恢复路径"));
         }
     }
     if written == 0 && dictionary.is_none() {

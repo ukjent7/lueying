@@ -404,3 +404,12 @@ fn long_term_memory_disabled_turns_everything_off() {
 fn toml_string(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
+
+#[test]
+fn explicit_reload_rejects_missing_and_malformed_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    assert!(load_for_reload(&path).is_err());
+    std::fs::write(&path, "page_size = [").unwrap();
+    assert!(load_for_reload(&path).is_err());
+}

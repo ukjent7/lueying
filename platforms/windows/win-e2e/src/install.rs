@@ -173,11 +173,7 @@ fn wait_for_install_pipe(
     let deadline = Instant::now() + limit;
     loop {
         for (pipe, use_suffix) in [(suffixed, true), (default, false)] {
-            let Ok(file) = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(pipe)
-            else {
+            let Ok(file) = lueying_protocol::client::open_pipe(pipe) else {
                 continue;
             };
             let mut pid = 0u32;
@@ -771,8 +767,8 @@ fn check_installed_typing(
 
     // uiAccess 进程可能由 AppInfo/Shell 拉起,不继承测试的 LUEYING_PIPE_SUFFIX,
     // 于是服务落在默认管道上。等两根管道里的任意一根,再让被测进程用同一根。
-    let suffixed_pipe = lueying_protocol::pipe_name_for_suffix(&install_suffix());
-    let default_pipe = lueying_protocol::pipe_name_for_suffix("");
+    let suffixed_pipe = lueying_protocol::pipe_name_v6_for_suffix(&install_suffix());
+    let default_pipe = lueying_protocol::pipe_name_v6_for_suffix("");
     let Some(use_suffix) = wait_for_install_pipe(
         &suffixed_pipe,
         &default_pipe,

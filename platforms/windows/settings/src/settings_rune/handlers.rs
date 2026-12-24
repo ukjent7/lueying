@@ -83,13 +83,23 @@ pub(super) fn dispatch(s: &mut State, action: Action) {
         Action::Diagnostics => {
             if let Some(path) = actions::choose_diag_file() {
                 let settings = &s.core.settings;
-                let (current, cfg, groups) = (
+                let (current, cfg, groups, groups_error) = (
                     settings.current.clone(),
                     settings.cfg.clone(),
                     settings.groups.clone(),
+                    settings
+                        .groups_error
+                        .clone()
+                        .or_else(|| settings.status_loading.then(|| "尚未加载".to_string())),
                 );
                 run_operation(s, "正在导出诊断", move || {
-                    notice_result(actions::export_diagnostics(&path, &current, &cfg, &groups))
+                    notice_result(actions::export_diagnostics(
+                        &path,
+                        &current,
+                        &cfg,
+                        &groups,
+                        groups_error.as_deref(),
+                    ))
                 });
             }
         }
@@ -241,8 +251,11 @@ pub(super) fn save(s: &mut State) {
 }
 
 fn apply_dictionary_reply(s: &mut State, reply: Option<lueying_protocol::Reply>) {
-    if let Some(reply) = reply {
+    if let Some(reply) = reply
+        && !reply.groups.is_empty()
+    {
         s.initial_groups_pending = false;
+        s.core.settings.groups_error = None;
         s.core.settings.groups = reply.groups;
     }
 }
@@ -492,10 +505,9 @@ pub(super) fn save_text(s: &mut State, path: std::path::PathBuf, kind: TextKind)
     let Some(handle) = ui_handle() else {
         match write_text(&path, &body) {
             Ok(()) => {
-                let _ = actions::reload();
-                s.core
-                    .settings
-                    .say(Notice::Success, format!("已保存{}", kind.title()));
+                let (notice, message) =
+                    actions::reload_notice(format!("已保存{}", kind.title()), actions::reload());
+                s.core.settings.say(notice, message);
             }
             Err(error) => s.core.settings.say(
                 Notice::Error,
@@ -599,16 +611,17 @@ pub(super) fn confirm_install(s: &mut State, version: &str) {
 pub(super) fn start_startup_load(handle: AppHandle<State>) {
     let fallback = handle.clone();
     let spawned = rune::task::spawn("settings-startup", move || {
-        let groups = actions::call(&Request::FuzzyStats)
-            .map(|reply| reply.groups)
-            .unwrap_or_default();
+        let groups = actions::call(&Request::FuzzyStats).map(|reply| reply.groups);
         let status = actions::call(&Request::Status);
         let scripts = actions::installed_scripts();
         let ppocr_ready = actions::ppocr_ready();
         let ext_metrics = actions::read_ext_metrics();
         handle.update(move |s: &mut State, _| {
             if std::mem::take(&mut s.initial_groups_pending) {
-                s.core.settings.groups = groups;
+                match groups {
+                    Ok(groups) => s.core.settings.groups = groups,
+                    Err(error) => s.core.settings.groups_error = Some(error.to_string()),
+                }
             }
             match status {
                 Ok(reply) => {
@@ -625,6 +638,7 @@ pub(super) fn start_startup_load(handle: AppHandle<State>) {
     });
     if let Err(error) = spawned {
         fallback.update(move |s: &mut State, _| {
+            s.core.settings.groups_error = Some(format!("启动统计查询失败：{error}"));
             s.core.settings.status_error = Some(format!("启动引擎状态查询失败：{error}"));
             s.initial_groups_pending = false;
             s.core.settings.status_loading = false;

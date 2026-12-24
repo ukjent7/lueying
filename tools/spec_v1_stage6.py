@@ -496,18 +496,27 @@ def audit_r1_to_r13(root: Path = ROOT) -> list:
         prod_specs=[("platforms/windows/server/src/asset_catalog.rs", [r"PRODUCTION_ASSETS"])],
         note="Detect old asset declarations in the release path (Tier B).",
     )
+    clients = [
+        "crates/cli/src/extcmd.rs",
+        "crates/protocol/src/client.rs",
+        "platforms/windows/tsf/src/client.rs",
+        "platforms/windows/settings/src/settings/actions/pipe.rs",
+        "platforms/windows/installer/src/quiesce.rs",
+        "platforms/windows/win-e2e/src/imp.rs",
+        "platforms/windows/win-e2e/src/install.rs",
+        "platforms/windows/win-e2e/src/pipe_gate.rs",
+        "platforms/windows/win-e2e/examples/memory.rs",
+        "platforms/windows/server/src/ui.rs",
+    ]
+    v5 = [r"\bpipe_name(?:_for_suffix)?\s*\(", r"\bPIPE_NAME\b", r"lueying-v5\b"]
+    legacy = [(path, v5) for path in clients]
+    legacy.append(("platforms/windows/server/src/imp.rs", [r"\bpipe::listen\s*\(", *v5]))
     add(
-        "R13",
-        "protocol_compat_v5_default",
-        "D",
-        [
-            ("platforms/windows/tsf/src/client.rs", [r"pipe_name\(\)"]),
-        ],
-        prod_specs=[
-            ("platforms/windows/tsf/src/client.rs", [r"pipe_name\(\)"]),
-        ],
-        note="v3/v4 compat retired; v5 remains active default pending v6 migration (Tier D).",
+        "R13", "protocol_compat_v5", "D", legacy, prod_specs=legacy,
+        note="Track v5 client references and the production compatibility listener separately.",
     )
+    items[-1]["v5_client_signals"] = check_patterns(legacy[:-1])[1]
+    items[-1]["v5_server_signals"] = check_patterns(legacy[-1:])[1]
     return items
 
 

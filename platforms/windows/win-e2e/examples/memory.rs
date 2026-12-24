@@ -1,17 +1,17 @@
 //! Exercise the real server (no TSF registration, global hooks or personal profile).
-//! Usage: memory.exe SERVER.exe MODEL_DIR glass|ceramic|headless [--measure-only] [--rounds N]
+//! Usage: memory.exe SERVER.exe V1_RELEASE_DIR glass|ceramic|headless [--measure-only] [--rounds N]
 
 #[cfg(windows)]
 mod probe {
-    use std::fs::{self, File, OpenOptions};
-    use std::io::Write;
+    use std::fs::{self, File};
     use std::os::windows::io::AsRawHandle;
     use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
     use std::thread::sleep;
     use std::time::{Duration, Instant};
+    use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
 
-    use lueying_protocol::{KeyMsg, Reply, Request};
+    use lueying_protocol::{CapabilitySet, KeyMsg, Reply, Request, client};
     use windows::Win32::Foundation::{HANDLE, HWND, RECT};
     use windows::Win32::System::ProcessStatus::{
         GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2,
@@ -44,10 +44,8 @@ mod probe {
         (m.WorkingSetSize, m.PeakWorkingSetSize, m.PrivateUsage)
     }
 
-    fn send(pipe: &mut File, req: Request) -> Reply {
-        pipe.write_all(&lueying_protocol::encode(&req).unwrap())
-            .unwrap();
-        lueying_protocol::decode(&lueying_protocol::read_frame(pipe).unwrap()).unwrap()
+    fn send(pipe: &mut client::Client<File>, req: Request) -> Reply {
+        pipe.dispatch(req).expect("v6 dispatch")
     }
     fn pause(ms: u64) {
         sleep(Duration::from_millis(ms));
@@ -89,12 +87,9 @@ mod probe {
         let exe = PathBuf::from(args.next().expect("server"))
             .canonicalize()
             .unwrap();
-        let models = PathBuf::from(args.next().expect("models"))
+        let release = PathBuf::from(args.next().expect("v1 release root"))
             .canonicalize()
             .unwrap();
-        for name in ["rerank-unified.safetensors", "rerank-head.safetensors"] {
-            assert!(models.join(name).is_file(), "missing model asset {name}");
-        }
         let mode = args.next().unwrap().into_string().unwrap();
         assert!(matches!(mode.as_str(), "ceramic" | "glass" | "headless"));
         let (mut measure_only, mut rounds, mut badge) = (false, 8usize, false);
@@ -138,7 +133,8 @@ mod probe {
             .env("LUEYING_CONFIG", &cfg)
             .env("LUEYING_PIPE_SUFFIX", &suffix)
             .env("LUEYING_ISOLATED_UI", "1")
-            .env("LUEYING_MODEL_DIR", models)
+            .env("LUEYING_V1_PROFILE", "disabled")
+            .env("LUEYING_V1_RELEASE", release)
             .env("LUEYING_LOG_DIR", &dir)
             .env("RUNE_GPU_LOG", "1")
             .current_dir(&dir)
@@ -153,12 +149,12 @@ mod probe {
             dir.display()
         );
         let start = Instant::now();
-        let mut pipe = loop {
-            if let Ok(f) = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(format!("{}.t{suffix}", lueying_protocol::PIPE_NAME))
-            {
+        let pipe = loop {
+            if let Ok(f) = client::open_pipe(&lueying_protocol::pipe_name_v6_for_suffix(&suffix)) {
+                let mut pid = 0;
+                unsafe { GetNamedPipeServerProcessId(HANDLE(f.as_raw_handle()), &mut pid) }
+                    .unwrap();
+                assert_eq!(pid, p.0.id(), "unexpected server on isolated pipe");
                 break f;
             }
             assert!(
@@ -167,24 +163,15 @@ mod probe {
             );
             pause(50);
         };
-        let status = send(&mut pipe, Request::Status).status.unwrap();
-        assert!(
-            status.dict_words > 100000 && status.gram && status.rerank_loaded,
-            "missing production assets"
-        );
+        let mut pipe = client::Client::hello(pipe, "memory-fixture", CapabilitySet::BASIC_INPUT)
+            .expect("v6 hello");
+        let session = pipe.ticket().unwrap().session_id;
+        // Status is management-only. Check live candidates and commits on this host ticket.
         pause(1200);
         if mode != "headless" {
             wait_visible(&p, "lueying-toolbar");
         }
         sample(&p, "toolbar");
-        let session = (u64::from(std::process::id()) << 32) | 1;
-        send(
-            &mut pipe,
-            Request::Hello {
-                session,
-                host: "memory-fixture".into(),
-            },
-        );
         send(
             &mut pipe,
             Request::SetMode {
@@ -276,8 +263,6 @@ mod probe {
             }
             cycle_commit.push(sample(&p, &format!("round-{}", round + 1)).2);
         }
-        let status = send(&mut pipe, Request::Status).status.unwrap();
-        assert!(status.rerank_latency.count > 0, "rerank did not execute");
         // Keep a real connected idle session, as when the host keeps focus between phrases.
         pause(8000);
         let (ws, _, _) = sample(&p, "idle");
@@ -333,7 +318,7 @@ mod probe {
         let (_, peak, _) = sample(&p, "resume");
         send(&mut pipe, Request::Goodbye { session });
         println!(
-            "commits={} sample_candidate_hash={hash:x} models=unified",
+            "commits={} sample_candidate_hash={hash:x} model_status=unverified",
             rounds * 3
         );
         keys_us.sort_unstable();

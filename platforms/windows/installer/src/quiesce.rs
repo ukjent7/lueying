@@ -77,7 +77,7 @@ mod windows {
     };
     use windows::core::PWSTR;
 
-    use lueying_protocol::{Request, pipe_name, pipe_name_for_suffix};
+    use lueying_protocol::{Request, client, pipe_name_v6, pipe_name_v6_for_suffix};
 
     use super::{DispositionMarks, INSTALLED_IMAGES, pipe_candidates};
 
@@ -226,12 +226,8 @@ mod windows {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(format!("定位 {}: {error}", target.display())),
         };
-        for name in pipe_candidates(&pipe_name(), &pipe_name_for_suffix("")) {
-            let mut pipe = match std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&name)
-            {
+        for name in pipe_candidates(&pipe_name_v6(), &pipe_name_v6_for_suffix("")) {
+            let pipe = match client::open_pipe(&name) {
                 Ok(pipe) => pipe,
                 Err(error) => {
                     crate::imp::trace(&format!("退服: 管道 {name} 不可用: {error}"));
@@ -274,11 +270,27 @@ mod windows {
                 ));
                 continue;
             }
-            let frame = lueying_protocol::encode(&Request::Shutdown)
-                .map_err(|error| format!("编码退服请求: {error}"))?;
-            if let Err(error) = std::io::Write::write_all(&mut pipe, &frame) {
-                crate::imp::trace(&format!("退服: 管道 {name} pid={pid} 写请求失败: {error}"));
-                continue;
+            // Even a verified server cannot authorize a helper outside its installation.
+            // Bound both blocking exchanges; enumeration below still checks the full image.
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            std::thread::Builder::new()
+                .spawn(move || {
+                    let result = client::Client::hello(
+                        pipe,
+                        "lueying-user.exe",
+                        Request::Shutdown.required_capabilities(),
+                    )
+                    .and_then(|mut c| c.dispatch(Request::Shutdown));
+                    let _ = tx.send(result);
+                })
+                .map_err(|e| e.to_string())?;
+            match rx.recv_timeout(Duration::from_millis(SHUTDOWN_WAIT_MS.into())) {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    crate::imp::trace(&format!("退服: 管道 {name} pid={pid} 未确认: {error}"));
+                    continue;
+                }
+                Err(error) => return Err(format!("退服: pid={pid} 等待回执失败: {error}")),
             }
             crate::imp::trace(&format!(
                 "退服: 已请求 {name} 退出 (pid={pid}, {})",

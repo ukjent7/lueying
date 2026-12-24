@@ -2164,6 +2164,10 @@ fn handle_legacy(
             println!("拒绝请求(会话号与连接所有权不一致):pid={pid}");
             return denied_reply(state, is_key);
         }
+        // TogglePunct persists global configuration. Preserve the v5 boundary.
+        if matches!(request, Request::TogglePunct) {
+            return unsupported_reply(state, "切换标点需要 v6");
+        }
         if let Some(reason) = legacy_channel_unsupported(
             wire.version(),
             request.required_capabilities(),
@@ -2262,11 +2266,12 @@ fn handle_v6(
                 println!("拒绝 v6 Hello({}):pid={pid}", error.as_str());
                 return (V6Reply::rejected(0, V6Status::Denied), false);
             }
-            let mut reply = server.accept(
+            let mut reply = server.accept_instance(
                 V6_PROTOCOL_VERSION,
                 session,
                 &host,
                 requested.intersection(caps),
+                record.instance,
             );
             if reply.effective_status() != V6Status::Accepted {
                 return (reply, false);

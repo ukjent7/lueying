@@ -253,6 +253,8 @@ pub struct Settings {
     pub status_loading: bool,
     /// 后台查询失败的原因，如服务无响应或正忙。
     pub status_error: Option<String>,
+    /// 模糊组查询失败时单独展示，避免误报为零组。
+    pub groups_error: Option<String>,
     /// 页脚那行提示文字。
     pub message: String,
     pub notice: Notice,
@@ -284,6 +286,7 @@ impl Default for Settings {
             groups: Vec::new(),
             status: None,
             status_loading: false,
+            groups_error: None,
             status_error: None,
             message: String::new(),
             notice: Notice::None,

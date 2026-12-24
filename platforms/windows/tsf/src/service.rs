@@ -216,6 +216,8 @@ impl Shared {
     /// 重连:连接代递增,旧连接的所有封页/回包作废。
     pub(crate) fn note_new_connection(&self) {
         self.clear_ranges();
+        self.wire_incarnation.set(0);
+        self.wire_focus_epoch.set(0);
         self.connection_epoch
             .set(self.connection_epoch.get().wrapping_add(1));
         self.seal.borrow_mut().clear();
@@ -404,7 +406,7 @@ impl Shared {
         let Some(ack) = ack else {
             return false;
         };
-        if crate::client::v6_enabled() && self.paired_keys.get() {
+        if self.paired_keys.get() {
             if self.anchor.get().is_some() && !self.receipts.borrow().iter().any(|op|matches!(op,lueying_protocol::v1::Operation::Applied{meta,..} if meta.batch_id==ack.batch_id && meta.incarnation==ack.incarnation)){
                 self.cancel_range();
             }
@@ -1126,7 +1128,7 @@ pub(crate) fn request_with(client: &SharedClient, shared: &Shared, req: Request)
     ticket.connection = shared.connection_epoch.get();
     let remaining = ticket.remaining_ms(crate::client::now_ms()).max(1);
     let deadline = Instant::now() + Duration::from_millis(remaining);
-    // 键/模式/焦点请求都在编辑锁之外;ACK 已由 R18I 后台泵独立发送。
+    // 键/模式/焦点请求都在编辑锁之外;配对写回只经 V1 Applied 确认。
     // Only a successful Hello can enable paired events. Never retry an
     // acceptance against a new Legacy connection.
     let req = match req {
@@ -1277,9 +1279,7 @@ impl TextServiceState {
             return;
         };
         let identity = object.as_interface::<IUnknown>();
-        if crate::client::v6_enabled()
-            && let Ok(cookie) = unsafe { source.AdviseSink(&ITfTextEditSink::IID, identity) }
-        {
+        if let Ok(cookie) = unsafe { source.AdviseSink(&ITfTextEditSink::IID, identity) } {
             *self.edits.borrow_mut() = Some((source.clone(), cookie));
         }
         if let Ok(cookie) = unsafe { source.AdviseSink(&ITfTextLayoutSink::IID, identity) } {

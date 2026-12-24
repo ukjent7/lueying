@@ -343,15 +343,10 @@ pub(super) fn installed_typing() -> Result<(), String> {
 
     // 冷启动要读词典和重排模型；CI 上 3 秒不够时给到 10 秒。
     let deadline = Instant::now() + Duration::from_secs(10);
-    let pipe = lueying_protocol::pipe_name();
+    let pipe = lueying_protocol::pipe_name_v6();
     loop {
         pump_for(Duration::from_millis(100));
-        if std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&pipe)
-            .is_ok()
-        {
+        if lueying_protocol::client::open_pipe(&pipe).is_ok() {
             break;
         }
         if Instant::now() >= deadline {

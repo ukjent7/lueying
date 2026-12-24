@@ -5,6 +5,8 @@ pub mod actions;
 pub mod consent;
 pub mod ext;
 pub mod model;
+#[cfg(any(windows, test))]
+mod receipts;
 pub mod schema;
 mod text;
 #[cfg_attr(not(windows), allow(dead_code))]

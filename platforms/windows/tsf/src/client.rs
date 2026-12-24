@@ -1742,8 +1742,6 @@ const CONNECT_DEADLINE: Duration = Duration::from_millis(250);
 /// 激活时预热拉起服务的独立预算;只起进程,不建连接。
 const WARM_SPAWN_BUDGET: Duration = Duration::from_millis(200);
 
-/// 一次后台 ACK 泵的总预算。只在无请求排队时运行,单次不拖住下一个键。
-const ACK_PUMP_BUDGET: Duration = Duration::from_millis(20);
 /// 工作线程空闲等待间隔;同时是 ACK/关闭信号的检查节拍。
 const WORKER_IDLE_TICK: Duration = Duration::from_millis(10);
 /// 一次重叠读的缓冲区大小。帧头声明长度,缓冲只按需增长。
@@ -1844,6 +1842,7 @@ struct Inbox {
 }
 
 struct Job {
+    session: Option<u64>,
     seq: u64,
     frame: Vec<u8>,
     cell: Arc<TicketCell>,
@@ -2129,10 +2128,6 @@ fn reclaim_loop(reclaim: Arc<Reclaimer>) {
 }
 
 /// 单连接有序异步 I/O 所有者。只被 FIFO 工作线程持有/访问。
-pub(crate) fn v6_enabled() -> bool {
-    static V6: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V6.get_or_init(|| std::env::var_os("LUEYING_V1_TSF").is_some_and(|v| v == "1"))
-}
 struct IoOwner {
     ticket: Option<lueying_protocol::V6Ticket>,
     pipe: Arc<File>,
@@ -2238,39 +2233,21 @@ impl IoOwner {
 
     /// 读一条完整应答帧。超时/半帧/解码失败都返回 None;请求已完整写出时
     /// 上层据此判 Uncertain,绝不会把错误折叠成成功或本地透传。
-    fn read_reply(&mut self, deadline: Instant) -> Option<Reply> {
+    fn read_reply(&mut self, deadline: Instant, session: u64) -> Option<Reply> {
         loop {
             match lueying_protocol::take_frame(&mut self.pending) {
                 Err(_) => {
                     self.poison();
                     return None;
                 }
-                Ok(Some(body)) if v6_enabled() => {
-                    use lueying_protocol::{V6Reply, V6Status};
-                    let r: V6Reply = lueying_protocol::decode(&body).ok()?;
-                    let next = r.ticket?;
-                    if r.effective_status() != V6Status::Accepted
-                        || r.seq != next.request_seq
-                        || self.ticket.map_or(r.seq != 0, |t| {
-                            t.connection_id != next.connection_id
-                                || t.instance_gen != next.instance_gen
-                                || t.session_id != next.session_id
-                                || t.request_seq.checked_add(1) != Some(r.seq)
-                                || t.capability_mask != next.capability_mask
-                        })
-                    {
-                        return None;
-                    }
+                Ok(Some(body)) => {
+                    let frame = lueying_protocol::decode(&body).ok()?;
+                    let (next, reply) =
+                        lueying_protocol::client::checked(frame, session, HOST_CAPS, self.ticket)
+                            .ok()?;
                     self.ticket = Some(next);
-                    return r.reply;
+                    return Some(reply);
                 }
-                Ok(Some(body)) => match lueying_protocol::decode(&body) {
-                    Ok(reply) => return Some(reply),
-                    Err(_) => {
-                        self.poison();
-                        return None;
-                    }
-                },
                 Ok(None) => {}
             }
             if Instant::now() >= deadline {
@@ -2391,11 +2368,7 @@ impl Client {
             .custom_flags(
                 SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0 | FILE_FLAG_OVERLAPPED.0,
             )
-            .open(if v6_enabled() {
-                lueying_protocol::pipe_name_v6()
-            } else {
-                lueying_protocol::pipe_name()
-            })
+            .open(lueying_protocol::pipe_name_v6())
             .ok()?;
         if Instant::now() >= deadline {
             return None;
@@ -2488,6 +2461,7 @@ impl Client {
         let frame_bytes = frame.len();
         let cell = Arc::new(TicketCell::new());
         let job = Job {
+            session: req.session_id(),
             seq,
             frame,
             cell: cell.clone(),
@@ -2644,7 +2618,7 @@ impl Client {
 
     /// 当前授权快照(只读,不碰管道)。工作线程停止后返回 revoked。
     pub(crate) fn can_probe(&self) -> bool {
-        !v6_enabled() || self.core.personal.load(Ordering::Acquire)
+        self.core.personal.load(Ordering::Acquire) && self.authorization().permits_outbound()
     }
     pub(crate) fn authorization(&self) -> transport::Authorization {
         let mut authorization = self.authorization;
@@ -2811,23 +2785,32 @@ fn run_worker(mut io: IoOwner, core: Arc<Core>) {
                 run_job(job, &mut io, &core);
                 core.in_flight.store(0, Ordering::Release);
             }
-            WorkerNext::Acks(acks) => pump_acks(&mut io, &core, acks),
+            WorkerNext::Acks(acks) => ack_not_learned(&core, acks.len()),
         }
     }
 }
 
+const HOST_CAPS: lueying_protocol::CapabilitySet = lueying_protocol::CapabilitySet::BASIC_INPUT
+    .union(lueying_protocol::CapabilitySet::PERSONAL_READ)
+    .union(lueying_protocol::CapabilitySet::PERSONAL_WRITE);
+
 fn wrap_v6(frame: &[u8], ticket: Option<lueying_protocol::V6Ticket>) -> Option<Vec<u8>> {
-    use lueying_protocol::{CapabilitySet as Caps, V6Intent, V6Request};
+    use lueying_protocol::{V6Intent, V6Request};
     let req = lueying_protocol::decode::<Request>(frame.get(4..)?).ok()?;
     let wire = match (ticket, req) {
-        (None, Request::Hello { session, host }) => V6Request::hello(
-            session,
-            host,
-            Caps::BASIC_INPUT
-                .union(Caps::PERSONAL_READ)
-                .union(Caps::PERSONAL_WRITE),
-        ),
+        (None, Request::Hello { session, host }) => V6Request::hello(session, host, HOST_CAPS),
         (Some(_), Request::CommitAck(_)) => return None,
+        (Some(t), Request::Context { ref payload, .. })
+            if !t.allows(lueying_protocol::CapabilitySet::PERSONAL_READ)
+                && (payload.left != lueying_protocol::ContextText::Unknown
+                    || payload.right != lueying_protocol::ContextText::Unknown
+                    || payload.fallback_left
+                    || payload.fallback_right
+                    || payload.selection_non_empty
+                    || payload.hwnd != 0) =>
+        {
+            return None;
+        }
         (Some(t), body) => V6Request::dispatch(
             t,
             t.request_seq.checked_add(1)?,
@@ -2859,17 +2842,15 @@ fn run_job(mut job: Job, io: &mut IoOwner, core: &Arc<Core>) {
         );
         return;
     }
-    if v6_enabled() {
-        let Some(frame) = wrap_v6(&job.frame, io.ticket) else {
-            finish_job(
-                &job,
-                JobEnd::NotSubmitted(transport::Denial::EncodeFailed),
-                0,
-            );
-            return;
-        };
-        job.frame = frame;
-    }
+    let Some(frame) = wrap_v6(&job.frame, io.ticket) else {
+        finish_job(
+            &job,
+            JobEnd::NotSubmitted(transport::Denial::EncodeFailed),
+            0,
+        );
+        return;
+    };
+    job.frame = frame;
     let progress = transport::FrameProgress::new(job.frame.len());
     match io.write_frame(
         &job.frame,
@@ -2877,7 +2858,12 @@ fn run_job(mut job: Job, io: &mut IoOwner, core: &Arc<Core>) {
         Some(&job.cell.ticket),
         Some(&progress),
     ) {
-        WriteEnd::Complete => match io.read_reply(job.deadline) {
+        WriteEnd::Complete => match io.read_reply(
+            job.deadline,
+            job.session
+                .or_else(|| io.ticket.map(|t| t.session_id))
+                .unwrap_or_default(),
+        ) {
             Some(reply) => {
                 if let Some(t) = io.ticket {
                     core.personal.store(
@@ -2943,45 +2929,8 @@ fn stop_link(io: &mut IoOwner, core: &Arc<Core>) {
     core.stopped.store(true, Ordering::Release);
 }
 
-fn pump_acks(io: &mut IoOwner, core: &Arc<Core>, acks: Vec<CommitAckBatch>) {
-    if v6_enabled() {
-        ack_not_learned(core, acks.len());
-        return;
-    }
-    if io.stopped || core.stopped.load(Ordering::Acquire) {
-        return;
-    }
-    let deadline = Instant::now() + ACK_PUMP_BUDGET;
-    let mut frames = Vec::with_capacity(acks.len());
-    for ack in &acks {
-        match lueying_protocol::encode(&Request::CommitAck(ack.clone())) {
-            Ok(frame) => frames.push(frame),
-            Err(_) => {
-                ack_not_learned(core, acks.len());
-                return;
-            }
-        }
-    }
-    for (index, frame) in frames.iter().enumerate() {
-        if !matches!(
-            io.write_frame(frame, deadline, None, None),
-            WriteEnd::Complete
-        ) {
-            ack_not_learned(core, acks.len().saturating_sub(index));
-            stop_link(io, core);
-            return;
-        }
-    }
-    // ACK 应答只由工作线程读掉;键线程永远看不到这些帧。
-    for index in 0..acks.len() {
-        if io.read_reply(deadline).is_none() {
-            ack_not_learned(core, acks.len().saturating_sub(index));
-            stop_link(io, core);
-            return;
-        }
-    }
-}
-
+// V1 owns range receipts (Operation::Applied). A legacy batch lacks the
+// issued ticket and range evidence. Never synthesize HostAck or write CommitAck.
 fn ack_not_learned(core: &Core, count: usize) {
     let mut inbox = core
         .inbox
@@ -3379,6 +3328,25 @@ mod tests {
         normalize_windows_path, same_path, sid_last_subauthority, sid_to_string, verdict,
     };
     use super::{Client, OwnedPendingOp, remaining_ms, transport};
+
+    #[test]
+    fn v6_probe_payload_requires_personal_read() {
+        use lueying_protocol::{
+            CapabilitySet as Caps, ContextPayload, ContextText, Request, V6Ticket, encode,
+        };
+        let frame = encode(&Request::Context {
+            session: 3,
+            payload: ContextPayload {
+                left: ContextText::Known("左".into()),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        let basic = V6Ticket::issue(1, 3, 4, Caps::BASIC_INPUT);
+        assert!(super::wrap_v6(&frame, Some(basic)).is_none());
+        let granted = V6Ticket::issue(1, 3, 4, Caps::BASIC_INPUT.union(Caps::PERSONAL_READ));
+        assert!(super::wrap_v6(&frame, Some(granted)).is_some());
+    }
 
     #[test]
     fn v6_worker_binds_dispatch_to_ticket_and_rejects_ordinary_ack() {
