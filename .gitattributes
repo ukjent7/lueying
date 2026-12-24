@@ -22,4 +22,4 @@ dict/v1/* text eol=lf
 *.bat text eol=crlf
 *.cmd text eol=crlf
 # Vendored license blob is CRLF in the index; keep it byte-identical.
-licenses/Rune-IBM-Plex-Mono-LICENSE.txt text eol=crlf
+licenses/Rune-IBM-Plex-Mono-LICENSE.txt -text
