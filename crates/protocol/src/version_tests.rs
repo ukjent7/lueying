@@ -176,6 +176,7 @@ fn every_defined_capability_bit_is_independent() {
         CapabilitySet::PERSONAL_READ,
         CapabilitySet::PERSONAL_WRITE,
         CapabilitySet::MANAGE,
+        CapabilitySet::CONTEXT_READ,
     ];
     for (index, left) in all.iter().enumerate() {
         for (other, right) in all.iter().enumerate() {
@@ -197,7 +198,7 @@ fn every_defined_capability_bit_is_independent() {
             .fold(CapabilitySet::NONE, CapabilitySet::union)
     );
     assert!(
-        CapabilitySet::from_bits(0b1_0000).is_none(),
+        CapabilitySet::from_bits(0b10_0000).is_none(),
         "未定义位必须拒绝"
     );
 }

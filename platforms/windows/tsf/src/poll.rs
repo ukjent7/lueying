@@ -87,7 +87,7 @@ impl Drop for PollTimer {
 unsafe extern "system" fn timer_proc(_hwnd: HWND, _msg: u32, _id: usize, _time: u32) {
     let context = ACTIVE.with(|active| active.borrow().clone());
     if let Some(context) = context {
-        let _ = catch_unwind(AssertUnwindSafe(|| poll_once(&context)));
+        let _ = catch_unwind(AssertUnwindSafe(|| poll_once(&context, None)));
     }
 }
 
@@ -119,7 +119,29 @@ fn reject_page_commits(
     }
 }
 
-fn poll_once(context: &PollContext) {
+/// 首键恰好早于 40ms 定时器时，先按原顺序处理已完成的上屏和撤销。
+/// 复用轮询的验票、延迟键和写回逻辑，不丢弃 Applied 可能带回的提交。
+pub(crate) fn flush_receipts(shared: &Rc<Shared>, client: &SharedClient, deadline: Instant) {
+    let context = PollContext {
+        shared: shared.clone(),
+        client: client.clone(),
+        client_id: shared.tid.get(),
+        session: shared.session,
+    };
+    let count = shared.receipts.borrow().len();
+    for _ in 0..count {
+        let before = shared.receipts.borrow().len();
+        if before == 0 || Instant::now() >= deadline {
+            break;
+        }
+        poll_once(&context, Some(deadline));
+        if shared.receipts.borrow().len() >= before {
+            break;
+        }
+    }
+}
+
+fn poll_once(context: &PollContext, key_deadline: Option<Instant>) {
     // 编辑会话只把结果留在内存;定时器是离开编辑锁后的固定入队点。
     // 入队是纯内存移动,不写管道、不等应答。
     crate::client::flush_commit_acks(&context.shared, &context.client);
@@ -127,13 +149,39 @@ fn poll_once(context: &PollContext) {
         context.shared.seal.borrow_mut().clear();
         return;
     }
-    // 本轮停顿是新的相关回调:建立自己的绝对截止(不复用按键的剩余预算)。
-    let ticket = context.shared.begin_callback(
-        CallbackKind::Sync,
-        crate::writeback::SYNC_CALLBACK_BUDGET_MS,
-    );
+    // 即使宿主漏发失焦事件，旧文档的 Applied 也不能越过窗口边界。
+    let epoch = context.shared.context_epoch.get();
+    let document = context.shared.last_context.borrow().clone();
+    let current = document.is_some_and(|doc| {
+        !crate::context::keyboard_disabled(&doc)
+            && context.shared.input_focus.get().is_some_and(|focus| {
+                crate::context_probe::focused(&doc, &context.shared) == Some(focus)
+            })
+    });
+    if epoch != context.shared.context_epoch.get() {
+        return;
+    }
+    if !current {
+        crate::service::invalidate_input(
+            &context.shared,
+            &context.client,
+            crate::privacy::ProbePrivacy::Unknown,
+        );
+        return;
+    }
+    let ticket = if key_deadline.is_some() {
+        context
+            .shared
+            .begin_callback(CallbackKind::Key, crate::writeback::KEY_CALLBACK_BUDGET_MS)
+    } else {
+        context.shared.begin_callback(
+            CallbackKind::Sync,
+            crate::writeback::SYNC_CALLBACK_BUDGET_MS,
+        )
+    };
     let remaining = ticket.remaining_ms(crate::client::now_ms()).max(1);
-    let deadline = Instant::now() + std::time::Duration::from_millis(remaining);
+    let deadline = key_deadline
+        .unwrap_or_else(|| Instant::now() + std::time::Duration::from_millis(remaining));
     let Ok(mut guard) = context.client.try_borrow_mut() else {
         return;
     };
@@ -175,12 +223,11 @@ fn poll_once(context: &PollContext) {
     let mut resubmit_result = Vec::new();
     for original in resubmit {
         // 补交必须复用同一张票的剩余绝对截止,不能重新开一段预算。
-        let resubmit_ms = ticket.remaining_ms(crate::client::now_ms()).max(1);
         let again = client.request_until(
             &Request::Sync {
                 session: context.session,
             },
-            Instant::now() + std::time::Duration::from_millis(resubmit_ms),
+            deadline,
         );
         resubmit_result.push((
             original,
@@ -198,15 +245,7 @@ fn poll_once(context: &PollContext) {
         }
     ) {
         context.shared.seal.borrow_mut().clear();
-        if let Some(doc) = context.shared.last_context.borrow().clone() {
-            crate::context_probe::request(
-                &doc,
-                context.client_id,
-                context.session,
-                context.shared.clone(),
-                context.client.clone(),
-            );
-        }
+        context.shared.input_active.set(false);
         return;
     }
     for (original, ok) in resubmit_result {
@@ -265,6 +304,7 @@ fn poll_once(context: &PollContext) {
         return;
     }
     if decision.applied() && verdict.commits_allowed() {
+        context.shared.input_active.set(!reply.preedit.is_empty());
         // 新页:同步候选 UI。重复页绝不重绘。
         crate::ui_element::sync(&context.shared, &context.client, &reply);
     }
@@ -291,7 +331,10 @@ fn poll_once(context: &PollContext) {
     } else {
         String::new()
     };
-    if !has_commits && preedit.is_empty() {
+    if !has_commits
+        && preedit.is_empty()
+        && !(commits.is_empty() && decision.applied() && verdict.preedit_allowed())
+    {
         return;
     }
     if let Err(error) = edit::request_update(

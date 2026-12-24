@@ -1,58 +1,81 @@
-//! v6 仅在获得个人读取授权、焦点与普通输入范围均已核实后异步读左文。
-//! V1 不消费右文。以选区起点为界，选区只报告是否非空。
-
+//! 只在按键回调中同步读。锁内只返回本次观测，锁外才发 Context 和 Snapshot。
+use std::cell::Cell;
 use std::mem::ManuallyDrop;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
-use lueying_protocol::{ContextPayload, ContextText, Request};
+use lueying_protocol::{CapabilitySet, ContextPayload, ContextText, Request, v1::Operation};
+use windows::Win32::Foundation::{E_NOTIMPL, HWND, S_OK};
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::System::Variant::VT_UNKNOWN;
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Variant::{VT_EMPTY, VT_UNKNOWN};
+use windows::Win32::UI::Controls::EM_GETPASSWORDCHAR;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::TextServices::{
-    GUID_PROP_INPUTSCOPE, IS_ALPHANUMERIC_PIN, IS_NUMERIC_PASSWORD, IS_NUMERIC_PIN, IS_PASSWORD,
-    IS_PRIVATE, ITfContext, ITfEditSession, ITfEditSession_Impl, ITfInputScope, ITfRange,
-    InputScope, TF_ANCHOR_START, TF_DEFAULT_SELECTION, TF_ES_READ, TF_SELECTION,
+    GUID_PROP_INPUTSCOPE, ITfContext, ITfEditSession, ITfEditSession_Impl, ITfInputScope, ITfRange,
+    InputScope, TF_ANCHOR_START, TF_DEFAULT_SELECTION, TF_E_NOPROVIDER, TF_ES_READ, TF_ES_SYNC,
+    TF_SELECTION,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+use windows::Win32::UI::WindowsAndMessaging::{
+    ES_PASSWORD, GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
+    GetWindowLongW, GetWindowThreadProcessId, SendMessageW,
+};
 use windows::core::{IUnknown, Interface, Result, implement};
 
 use crate::apartment::ApartmentState;
-use crate::log;
-use crate::privacy::ProbePrivacy;
+use crate::privacy::{Field, Focus, ProbeId, ProbePrivacy, Scope, left_limit, permits_proof};
 use crate::service::{Shared, SharedClient};
 
-/// 左文保留字符数;与蓝图 9.1 的 128 字窗口一致。
-const KEEP_LEFT: usize = 128;
-/// 在当前文档上排一次左邻文本读取;已有读取在途时跳过。
-pub(crate) fn request(
-    context: &ITfContext,
-    client_id: u32,
-    session: u64,
-    shared: Rc<Shared>,
-    client: SharedClient,
-) {
-    if shared.composing() || shared.probing.replace(true) {
-        return;
+/// 前台窗口本身不能证明焦点。要求同线程、TSF 顶层上下文一致、视图属于焦点窗口树。
+pub(crate) fn focused(context: &ITfContext, shared: &Shared) -> Option<Focus> {
+    let mgr = shared.thread_mgr.borrow().clone()?;
+    let top = unsafe { mgr.GetFocus().ok()?.GetTop().ok()? };
+    if top.as_raw() != context.as_raw() {
+        return None;
     }
-    let epoch = shared.context_epoch.get();
-    let sequence = shared.next_context_sequence();
-    let edit: ITfEditSession = ContextProbe {
-        state: ApartmentState::new(ContextProbeState {
-            context: context.clone(),
-            shared: shared.clone(),
-            client,
-            session,
-            epoch,
-            sequence,
-        }),
+    let view = unsafe { context.GetActiveView().ok()?.GetWnd().ok()? };
+    let hwnd = unsafe { GetFocus() };
+    if hwnd.is_invalid()
+        || view.is_invalid()
+        || unsafe {
+            GetWindowThreadProcessId(hwnd, None) != GetCurrentThreadId()
+                || GetAncestor(hwnd, GA_ROOT) != GetForegroundWindow()
+                || (view != hwnd
+                    && !windows::Win32::UI::WindowsAndMessaging::IsChild(view, hwnd).as_bool())
+        }
+    {
+        return None;
     }
-    .into();
-    let requested =
-        unsafe { context.RequestEditSession(client_id, &edit, TF_ES_READ) }.and_then(|hr| hr.ok());
-    if requested.is_err() {
-        shared.probing.set(false);
-    }
+    Some(Focus {
+        context: context.as_raw() as usize,
+        hwnd: hwnd.0 as usize,
+    })
+}
+
+fn identity(context: &ITfContext, shared: &Shared) -> Option<ProbeId> {
+    Some(ProbeId {
+        focus: focused(context, shared)?,
+        epoch: shared.context_epoch.get(),
+        connection: shared.connection_epoch.get(),
+        revision: shared.revision.get(),
+    })
+}
+
+fn caps(client: &SharedClient) -> CapabilitySet {
+    client
+        .try_borrow()
+        .ok()
+        .and_then(|c| c.as_ref().map(|c| c.capabilities()))
+        .unwrap_or_default()
+}
+
+#[derive(Default)]
+struct Sample {
+    privacy: ProbePrivacy,
+    left: Option<String>,
+    position: Option<u32>,
+    selection_non_empty: bool,
 }
 
 #[implement(ITfEditSession, Agile = false)]
@@ -64,115 +87,21 @@ struct ContextProbeState {
     context: ITfContext,
     shared: Rc<Shared>,
     client: SharedClient,
-    session: u64,
-    epoch: u64,
-    sequence: u64,
+    id: ProbeId,
+    prefix: bool,
+    open: Rc<Cell<bool>>,
+    sample: Rc<Cell<Option<Sample>>>,
 }
 
 impl ITfEditSession_Impl for ContextProbe_Impl {
     fn DoEditSession(&self, ec: u32) -> Result<()> {
         self.state.call(|state| {
-            state.shared.probing.set(false);
-            if state.shared.context_epoch.get() != state.epoch {
-                return Ok(());
-            }
-            // v6 授权与本地焦点隐私必须在读正文之前核实:未授权的连接、
-            // 已切换的焦点/文档一律按 Unknown 只发状态,绝不读左右文。
-            let authorized = match state.client.try_borrow() {
-                Ok(guard) => guard.as_ref().is_some_and(|client| client.can_probe()),
-                Err(_) => false,
-            };
-            // 焦点代已在上面的 epoch 检查里;这里只要求当前上下文仍有
-            // 活的焦点窗口(活跃视图/线程焦点/前台窗口三者之一)。
-            let focus_alive = state.focus_target().is_some();
-            // 探测失败、返回异常或 panic 一律按 Unknown(fail-closed):
-            // 不读宿主正文,也不把它当成普通范围放行。
-            let privacy = if authorized && focus_alive {
-                match catch_unwind(AssertUnwindSafe(|| state.privacy(ec))) {
-                    Ok(privacy) => privacy,
-                    Err(_) => {
-                        log("输入范围读取 panic(已兜住)");
-                        ProbePrivacy::Unknown
-                    }
-                }
-            } else {
-                ProbePrivacy::Unknown
-            };
-            state.shared.privacy.set(privacy);
-            // 私密/未知范围不读两侧正文,也不让它们进入重排上下文。
-            let reads_host = authorized && focus_alive && privacy.reads_host();
-            let left = if reads_host {
-                catch_unwind(AssertUnwindSafe(|| state.read_left(ec))).unwrap_or_default()
-            } else {
-                None
-            };
-            let fallback_left = reads_host && left.is_none();
-            // 选区是否非空:只回答一个布尔位,不读选区正文。私密/未知范围、
-            // 拿不到选区或 `IsEmpty` 失败一律按「没有选区」处理(fail-closed)。
-            let selection_non_empty = reads_host
-                && match catch_unwind(AssertUnwindSafe(|| state.selection_non_empty(ec))) {
-                    Ok(non_empty) => non_empty,
-                    Err(_) => {
-                        log("选区探测 panic(已兜住)");
-                        false
-                    }
-                };
-            let hwnd = if fallback_left { state.focus_hwnd() } else { 0 };
-            if reads_host
-                && (!state.shared.receipts.borrow().is_empty()
-                    || (state.shared.anchor.get().is_some() && state.shared.composing()))
-            {
-                return Ok(());
-            }
-            let anchor = if reads_host
-                && state.shared.paired_keys.get()
-                && !state.shared.composing()
-            {
-                crate::edit::caret_acp(&state.context, ec).map(|position| crate::ranges::Anchor {
-                    context: state.context.as_raw() as usize,
-                    document: state.epoch.wrapping_add(1),
-                    revision: state.shared.revision.get(),
-                    anchor: state.sequence,
-                    position,
-                })
-            } else {
-                None
-            };
-            state.shared.clear_ranges();
-            let mut guard = state.client.borrow_mut();
-            if let Some(client) = guard.as_mut() {
-                let context_reply = client.round_trip(&Request::Context {
-                    session: state.session,
-                    payload: ContextPayload {
-                        left: ContextText::from_known(left),
-                        right: ContextText::Unknown,
-                        // 隐私三态原样上报;Unknown 不再被伪装成普通范围。
-                        privacy: privacy.wire(),
-                        hwnd,
-                        epoch: state.epoch,
-                        sequence: state.sequence,
-                        anchor_revision: state.sequence,
-                        fallback_left,
-                        fallback_right: false,
-                        selection_non_empty,
-                    },
-                });
-                if context_reply.is_some_and(|r| r.preedit.is_empty())
-                    && let Some(a) = anchor
-                    && client
-                        .round_trip(&Request::V1 {
-                            session: state.session,
-                            op: lueying_protocol::v1::Operation::Snapshot {
-                                document: a.document,
-                                revision: a.revision,
-                                anchor: a.anchor,
-                                position: a.position,
-                            },
-                        })
-                        .is_some()
-                {
-                    state.shared.anchor.set(Some(a));
-                }
+            if state.open.replace(false) {
+                state.sample.set(
+                    catch_unwind(AssertUnwindSafe(|| state.observe(ec)))
+                        .ok()
+                        .flatten(),
+                );
             }
             Ok(())
         })
@@ -180,98 +109,291 @@ impl ITfEditSession_Impl for ContextProbe_Impl {
 }
 
 impl ContextProbeState {
-    /// 当前选区/组句所在的 range;输入范围属性挂在这段文本上。
-    fn range(&self, ec: u32) -> Option<ITfRange> {
-        match self.shared.composition.borrow().clone() {
-            Some(composition) => unsafe { composition.GetRange().ok() },
-            None => self.selection_range(ec),
-        }
-    }
-
-    /// 宿主当前选区本身(不看组句)。没有选区或读取失败时返回 `None`。
-    fn selection_range(&self, ec: u32) -> Option<ITfRange> {
-        let mut selection = [TF_SELECTION::default()];
-        let mut fetched = 0u32;
-        unsafe {
-            self.context
-                .GetSelection(ec, TF_DEFAULT_SELECTION, &mut selection, &mut fetched)
-                .ok()?;
-        }
-        if fetched == 0 {
+    fn observe(&self, ec: u32) -> Option<Sample> {
+        let context = &self.context;
+        if identity(context, &self.shared)? != self.id || crate::context::keyboard_disabled(context)
+        {
             return None;
         }
-        // `TF_SELECTION::range` 是 `ManuallyDrop<Option<ITfRange>>`;拿走之后
-        // 由调用方释放。
-        let range = unsafe { ManuallyDrop::take(&mut selection[0].range) }?;
-        Some(range)
-    }
-
-    /// 当前宿主选区是否非空。
-    ///
-    /// 只回答一个布尔位,**绝不**读选区正文:被替换的选区文本在上屏后不再
-    /// 存在,不能当成仍然存在的右文。组句自己的范围不算宿主选区(组句期间
-    /// 直接报 `false`),拿不到选区或 `IsEmpty` 失败也一律按「空」处理
-    /// (fail-closed)。
-    fn selection_non_empty(&self, ec: u32) -> bool {
-        // 本 IME 的组句占着选区:那不是用户选的待替换正文。
-        if self.shared.composition.borrow().is_some() {
-            return false;
-        }
-        let Some(range) = self.selection_range(ec) else {
-            return false;
+        let range = selection(context, ec)?;
+        let privacy = field_privacy(context, ec, &range);
+        let mut sample = Sample {
+            privacy,
+            ..Default::default()
         };
-        unsafe { range.IsEmpty(ec) }
-            .map(|is_empty| !is_empty.as_bool())
-            .unwrap_or(false)
-    }
-
-    fn privacy(&self, ec: u32) -> ProbePrivacy {
-        let Some(range) = self.range(ec) else {
-            // 拿不到输入范围就无从证明是普通范围。
-            return ProbePrivacy::Unknown;
-        };
-        ProbePrivacy::from_scope(input_scope_private(&self.context, ec, &range))
-    }
-
-    fn read_left(&self, ec: u32) -> Option<String> {
-        let range = unsafe { self.range(ec)?.Clone().ok()? };
-        let keep = KEEP_LEFT;
-        let mut shifted = 0i32;
-        unsafe {
-            range.Collapse(ec, TF_ANCHOR_START).ok()?;
-            range
-                .ShiftStart(ec, -(keep as i32), &mut shifted, std::ptr::null())
-                .ok()?;
+        if !self.prefix {
+            return Some(sample);
         }
-        let mut buf = vec![0u16; keep.saturating_mul(2)];
-        let mut count = 0u32;
-        unsafe { range.GetText(ec, 0, &mut buf, &mut count).ok()? };
-        let count = (count as usize).min(buf.len());
-        Some(normalize_left(&buf[..count], keep))
-    }
-
-    /// 焦点窗口句柄。活跃视图拿不到时退回线程焦点,再退回前台窗口;
-    /// Server 端还会按会话进程号与焦点代次过滤,避免读到别的应用。
-    fn focus_target(&self) -> Option<u64> {
-        let hwnd = unsafe { self.context.GetActiveView() }
-            .and_then(|view| unsafe { view.GetWnd() })
-            .ok()
-            .filter(|hwnd| !hwnd.is_invalid())
-            .or_else(|| {
-                let focus = unsafe { GetFocus() };
-                if focus.is_invalid() {
-                    let foreground = unsafe { GetForegroundWindow() };
-                    (!foreground.is_invalid()).then_some(foreground)
-                } else {
-                    Some(focus)
+        let grant = caps(&self.client);
+        if let Some(limit) = left_limit(privacy, grant) {
+            let left = unsafe { range.Clone().ok()? };
+            let mut shifted = 0;
+            unsafe {
+                left.Collapse(ec, TF_ANCHOR_START).ok()?;
+                left.ShiftStart(ec, -(limit as i32), &mut shifted, std::ptr::null())
+                    .ok()?;
+            }
+            // COM 可重入。扩展范围后再次核验，禁止旧文档/连接读取 GetText。
+            if crate::context::keyboard_disabled(context)
+                || field_privacy(context, ec, &left) != privacy
+                || identity(context, &self.shared)? != self.id
+                || caps(&self.client) != grant
+            {
+                return None;
+            }
+            let mut buf = [0u16; 128];
+            let mut n = 0;
+            if unsafe { left.GetText(ec, 0, &mut buf[..limit], &mut n) }.is_ok()
+                && n as usize <= limit
+            {
+                sample.left = Some(normalize_left(&buf[..n as usize], limit));
+                if privacy == ProbePrivacy::Normal {
+                    sample.selection_non_empty =
+                        unsafe { range.IsEmpty(ec) }.is_ok_and(|v| !v.as_bool());
+                    if permits_proof(privacy, grant)
+                        && self.shared.paired_keys.get()
+                        && let Some((start, 0)) = crate::ranges::extent(&range)
+                    {
+                        sample.position = Some(start);
+                    }
                 }
-            })?;
-        Some(hwnd.0 as usize as u64)
+            }
+        }
+        Some(sample)
     }
+}
 
-    fn focus_hwnd(&self) -> u64 {
-        self.focus_target().unwrap_or(0)
+fn sample_sync(
+    context: &ITfContext,
+    shared: &Rc<Shared>,
+    client: &SharedClient,
+    id: ProbeId,
+    prefix: bool,
+) -> Option<Sample> {
+    let open = Rc::new(Cell::new(true));
+    let sample = Rc::new(Cell::new(None));
+    let edit: ITfEditSession = ContextProbe {
+        state: ApartmentState::new(ContextProbeState {
+            context: context.clone(),
+            shared: shared.clone(),
+            client: client.clone(),
+            id,
+            prefix,
+            open: open.clone(),
+            sample: sample.clone(),
+        }),
     }
+    .into();
+    let success =
+        unsafe { context.RequestEditSession(shared.tid.get(), &edit, TF_ES_SYNC | TF_ES_READ) }
+            .is_ok_and(|hr| hr == S_OK);
+    open.set(false);
+    id.finish(identity(context, shared), success, sample.take())
+}
+
+/// 失败时没有异步补读，也不会复用上一个光标的左文。
+pub(crate) fn before_key(
+    context: &ITfContext,
+    shared: &Rc<Shared>,
+    client: &SharedClient,
+) -> std::result::Result<(), ProbePrivacy> {
+    let denied = ProbePrivacy::Unknown;
+    let id = identity(context, shared).ok_or(denied)?;
+    let grant = caps(client);
+    if !grant.contains(CapabilitySet::BASIC_INPUT) {
+        return Err(denied);
+    }
+    let ticket = shared.begin_callback(
+        crate::writeback::CallbackKind::Key,
+        crate::writeback::KEY_CALLBACK_BUDGET_MS,
+    );
+    let deadline =
+        Instant::now() + Duration::from_millis(ticket.remaining_ms(crate::client::now_ms()));
+    if !shared.receipts.borrow().is_empty() {
+        // 证明属于上一批。先核实仍是原焦点的普通范围，严禁借新窗口确认。
+        let privacy = sample_sync(context, shared, client, id, false)
+            .ok_or(denied)?
+            .privacy;
+        if privacy != ProbePrivacy::Normal || shared.input_focus.get() != Some(id.focus) {
+            return Err(if privacy == ProbePrivacy::Private {
+                privacy
+            } else {
+                denied
+            });
+        }
+        crate::poll::flush_receipts(shared, client, deadline);
+        if !shared.receipts.borrow().is_empty()
+            || identity(context, shared) != Some(id)
+            || caps(client) != grant
+            || Instant::now() >= deadline
+        {
+            return Err(denied);
+        }
+    }
+    let continuing = shared.input_in_progress();
+    let observed = sample_sync(context, shared, client, id, !continuing).ok_or(denied)?;
+    if observed.privacy.left_limit().is_none() {
+        return Err(observed.privacy);
+    }
+    if caps(client) != grant
+        || continuing != shared.input_in_progress()
+        || Instant::now() >= deadline
+    {
+        return Err(denied);
+    }
+    if continuing {
+        // 连击只核验范围，不能覆盖未完成的上屏证明或改变正在求解的前缀。
+        return (shared.input_focus.get() == Some(id.focus)
+            && shared.privacy.get() == observed.privacy)
+            .then_some(())
+            .ok_or(denied);
+    }
+    let sequence = shared.next_context_sequence();
+    let session = shared.session;
+    shared.clear_ranges();
+    let mut guard = client.borrow_mut();
+    let connection = guard.as_mut().ok_or(denied)?;
+    let privacy = if observed.privacy == ProbePrivacy::ContextOnly && observed.left.is_none() {
+        ProbePrivacy::Unknown
+    } else {
+        observed.privacy
+    };
+    let request = Request::Context {
+        session,
+        payload: ContextPayload {
+            left: ContextText::from_known(observed.left),
+            privacy,
+            epoch: id.epoch,
+            sequence,
+            anchor_revision: sequence,
+            selection_non_empty: observed.selection_non_empty,
+            ..Default::default()
+        },
+    };
+    // 从提交 Context 开始，后续任一失败都必须通知服务端清除本次观测。
+    shared.input_focus.set(Some(id.focus));
+    let reply = connection
+        .request_until(&request, deadline)
+        .reply()
+        .ok_or(denied)?;
+    if !reply.preedit.is_empty() || Instant::now() >= deadline {
+        return Err(denied);
+    }
+    if let Some(position) = observed.position
+        && reply.chinese
+    {
+        let document = id.epoch.wrapping_add(1);
+        connection
+            .request_until(
+                &Request::V1 {
+                    session,
+                    op: Operation::Snapshot {
+                        document,
+                        revision: id.revision,
+                        anchor: sequence,
+                        position,
+                    },
+                },
+                deadline,
+            )
+            .reply()
+            .ok_or(denied)?;
+        shared.anchor.set(Some(crate::ranges::Anchor {
+            context: id.focus.context,
+            document,
+            revision: id.revision,
+            anchor: sequence,
+            position,
+        }));
+    }
+    shared.privacy.set(observed.privacy);
+    Ok(())
+}
+
+fn selection(context: &ITfContext, ec: u32) -> Option<ITfRange> {
+    let mut selected = [TF_SELECTION::default()];
+    let mut fetched = 0;
+    unsafe {
+        context
+            .GetSelection(ec, TF_DEFAULT_SELECTION, &mut selected, &mut fetched)
+            .ok()?
+    };
+    let range = unsafe { ManuallyDrop::take(&mut selected[0].range) }?;
+    (fetched == 1).then_some(range)
+}
+
+pub(crate) fn current_privacy(context: &ITfContext, ec: u32) -> ProbePrivacy {
+    if crate::context::keyboard_disabled(context) {
+        return ProbePrivacy::Private;
+    }
+    selection(context, ec).map_or(ProbePrivacy::Unknown, |range| {
+        field_privacy(context, ec, &range)
+    })
+}
+
+fn field_privacy(context: &ITfContext, ec: u32, range: &ITfRange) -> ProbePrivacy {
+    let scope = input_scope(context, ec, range).unwrap_or(Scope::Invalid);
+    let hwnd = unsafe { GetFocus() };
+    let Some(view) = (unsafe { context.GetActiveView().and_then(|view| view.GetWnd()) }).ok()
+    else {
+        return ProbePrivacy::Unknown;
+    };
+    scope.privacy(native_field(hwnd, view))
+}
+
+fn native_field(hwnd: HWND, view: HWND) -> Field {
+    let mut name = [0; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut name) };
+    if len <= 0 {
+        return Field::Password;
+    }
+    let class = String::from_utf16_lossy(&name[..len as usize]);
+    let edit = class.eq_ignore_ascii_case("Edit");
+    if !edit && !class.to_ascii_lowercase().starts_with("richedit") {
+        return Field::Other;
+    }
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) };
+    if style == 0
+        || style & ES_PASSWORD != 0
+        || unsafe { SendMessageW(hwnd, EM_GETPASSWORDCHAR, None, None) }.0 != 0
+    {
+        return Field::Password;
+    }
+    // 只为精确匹配焦点的标准 Edit 补证，不能以父窗口、进程名或自绘控件推断。
+    if edit && hwnd == view {
+        Field::PlainEdit
+    } else {
+        Field::Other
+    }
+}
+
+fn input_scope(context: &ITfContext, ec: u32, range: &ITfRange) -> Option<Scope> {
+    let value = match unsafe { context.GetAppProperty(&GUID_PROP_INPUTSCOPE) }
+        .and_then(|property| unsafe { property.GetValue(ec, range) })
+    {
+        Ok(value) => value,
+        Err(e) if matches!(e.code(), E_NOTIMPL | TF_E_NOPROVIDER) => return Some(Scope::Missing),
+        Err(_) => return None,
+    };
+    match value.vt() {
+        VT_EMPTY => return Some(Scope::Missing),
+        VT_UNKNOWN => {}
+        _ => return None,
+    }
+    let scope: ITfInputScope = IUnknown::try_from(&value).ok()?.cast().ok()?;
+    let mut scopes: *mut InputScope = std::ptr::null_mut();
+    let mut count = 0;
+    unsafe { scope.GetInputScopes(&mut scopes, &mut count) }.ok()?;
+    let result = if count == 0 {
+        Scope::Missing
+    } else if scopes.is_null() || count > 256 {
+        Scope::Invalid
+    } else {
+        let list = unsafe { std::slice::from_raw_parts(scopes, count as usize) };
+        Scope::classify(list.iter().map(|scope| scope.0))
+    };
+    unsafe { CoTaskMemFree(Some(scopes.cast())) };
+    Some(result)
 }
 
 /// 控制字符归一化为空格;换行、制表、中文/英文标点与合法 Unicode 保留。
@@ -328,36 +450,28 @@ fn decode_utf16_clean(units: &[u16]) -> String {
     out
 }
 
-/// `GUID_PROP_INPUTSCOPE` 是否包含 `IS_PRIVATE`。
-/// 读取失败或返回类型异常时返回 `None`,由调用方按 `Unknown` fail-closed。
-fn input_scope_private(context: &ITfContext, ec: u32, range: &ITfRange) -> Option<bool> {
-    const SECRET_SCOPES: [InputScope; 5] = [
-        IS_PASSWORD,
-        IS_PRIVATE,
-        IS_NUMERIC_PASSWORD,
-        IS_NUMERIC_PIN,
-        IS_ALPHANUMERIC_PIN,
-    ];
-    // 输入范围是应用设置的属性;Chromium 用 IS_PRIVATE 标记密码框与无痕窗口。
-    let property = unsafe { context.GetAppProperty(&GUID_PROP_INPUTSCOPE) }.ok()?;
-    let value = unsafe { property.GetValue(ec, range) }.ok()?;
-    if value.vt() != VT_UNKNOWN {
-        // 属性存在但类型异常:不能据此证明是普通范围。
-        return None;
+pub(crate) fn can_read(shared: &Shared, client: &SharedClient) -> bool {
+    left_limit(shared.privacy.get(), caps(client)).is_some()
+}
+
+pub(crate) fn write_allowed(
+    context: &ITfContext,
+    shared: &Shared,
+    client: &SharedClient,
+    ec: u32,
+    epoch: u64,
+) -> bool {
+    let privacy = shared.privacy.get();
+    if epoch != shared.context_epoch.get()
+        || !matches!(privacy, ProbePrivacy::Normal | ProbePrivacy::ContextOnly)
+    {
+        return false;
     }
-    let scope: ITfInputScope = IUnknown::try_from(&value).ok()?.cast().ok()?;
-    let mut scopes: *mut InputScope = std::ptr::null_mut();
-    let mut count = 0u32;
-    unsafe { scope.GetInputScopes(&mut scopes, &mut count) }.ok()?;
-    // 拿不到任何 scope 标签时无法证明是普通范围,按 Unknown 处理。
-    let private = if scopes.is_null() || count == 0 {
-        None
-    } else {
-        let list = unsafe { std::slice::from_raw_parts(scopes, count as usize) };
-        Some(list.iter().any(|scope| SECRET_SCOPES.contains(scope)))
+    let Some(focus) = shared.input_focus.get() else {
+        return false;
     };
-    if !scopes.is_null() {
-        unsafe { CoTaskMemFree(Some(scopes as *const core::ffi::c_void)) };
-    }
-    private
+    focused(context, shared) == Some(focus)
+        && current_privacy(context, ec) == privacy
+        && epoch == shared.context_epoch.get()
+        && caps(client).contains(CapabilitySet::BASIC_INPUT)
 }

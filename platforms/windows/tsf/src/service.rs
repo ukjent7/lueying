@@ -50,8 +50,10 @@ pub(crate) struct Shared {
     pub last_context: RefCell<Option<ITfContext>>,
     /// 按键/焦点/组句变化计数;轮询结果必须带着发出时的计数才能落地。
     pub revision: Cell<u64>,
-    /// 左邻文本读取正在进行;避免组合建立前每个键都排一次读。
-    pub probing: Cell<bool>,
+    /// Server 已接受输入，异步写回可能尚未建立 ITfComposition。
+    pub input_active: Cell<bool>,
+    pub pending_writes: Cell<usize>,
+    pub input_focus: Cell<Option<crate::privacy::Focus>>,
     /// 焦点代次;异步读到的旧窗口文本不能覆盖新窗口的上下文。
     pub context_epoch: Cell<u64>,
     /// 同一焦点代次内的采集序号;晚到的旧查询据此丢弃。
@@ -120,7 +122,7 @@ pub(crate) struct Shared {
     pub last_ticket: RefCell<Option<(CallbackTicket, u64)>>,
     /// 已核实过的最大请求序号;迟到的旧序号一律拒绝。
     pub last_seq: Cell<u64>,
-    /// 当前输入范围的隐私三态;未知一律不读正文、不写文档。
+    /// 当前范围的隐私策略，焦点或连接变化后必须重新核验。
     pub privacy: Cell<ProbePrivacy>,
     /// Uncertain 待核本:按原 seq 查回执,无证据计失败。
     pub uncertain: RefCell<UncertainBook>,
@@ -149,6 +151,13 @@ impl Shared {
         self.composition.borrow().is_some()
     }
 
+    pub(crate) fn input_in_progress(&self) -> bool {
+        self.input_active.get()
+            || self.composing()
+            || self.pending_writes.get() > 0
+            || !self.receipts.borrow().is_empty()
+    }
+
     pub(crate) fn touch(&self) {
         self.revision.set(self.revision.get().wrapping_add(1));
     }
@@ -175,7 +184,13 @@ impl Shared {
         self.caret_anchor.borrow_mut().reset();
         self.caret_delivered.set(None);
         self.context_transitory.set(false);
-        self.probing.set(false);
+        self.input_active.set(false);
+        self.pending_writes.set(0);
+        self.input_focus.set(None);
+        self.privacy.set(ProbePrivacy::Unknown);
+        self.wire_focus_epoch.set(0);
+        self.seal.borrow_mut().clear();
+        self.last_ticket.borrow_mut().take();
     }
 
     /// 记下应答里的会话实例代/焦点代,返回当前实例代。
@@ -215,14 +230,13 @@ impl Shared {
 
     /// 重连:连接代递增,旧连接的所有封页/回包作废。
     pub(crate) fn note_new_connection(&self) {
-        self.clear_ranges();
+        self.bump_context_epoch();
+        self.last_context.borrow_mut().take();
+        edit::clear_composition(self);
         self.wire_incarnation.set(0);
-        self.wire_focus_epoch.set(0);
         self.connection_epoch
             .set(self.connection_epoch.get().wrapping_add(1));
-        self.seal.borrow_mut().clear();
         self.last_seq.set(0);
-        self.last_ticket.borrow_mut().take();
     }
 
     /// 当前连接是否已通过 v6/对端身份授权。
@@ -253,7 +267,7 @@ impl Shared {
             document,
             document_alive: document.is_some(),
             authorized,
-            privacy: self.privacy.get().wire(),
+            privacy: self.privacy.get(),
         }
     }
 
@@ -700,7 +714,9 @@ impl TextServiceState {
                 preedit: RefCell::new(String::new()),
                 last_context: RefCell::new(None),
                 revision: Cell::new(0),
-                probing: Cell::new(false),
+                input_active: Cell::new(false),
+                pending_writes: Cell::new(0),
+                input_focus: Cell::new(None),
                 context_epoch: Cell::new(0),
                 context_sequence: Cell::new(0),
                 session,
@@ -882,6 +898,7 @@ impl TextServiceState {
             self.adopt_mode(reply);
         }
         if decision.applied() && verdict.commits_allowed() {
+            self.shared.input_active.set(!reply.preedit.is_empty());
             crate::ui_element::sync(&self.shared, &self.client, reply);
         } else {
             // 首个键回包也可能落后于已封页;候选不落地,提交另由账本裁定。
@@ -925,7 +942,11 @@ impl TextServiceState {
         } else {
             String::new()
         };
-        if !write_commit && preedit.is_empty() {
+        // Esc 或退格清空拼音时也要结束旧组句，否则下一键会继续沿用旧左文。
+        if !write_commit
+            && preedit.is_empty()
+            && !(commit.is_empty() && decision.applied() && verdict.preedit_allowed())
+        {
             return;
         }
         if let Err(error) = edit::request_update(
@@ -1003,29 +1024,40 @@ impl TextServiceState {
         }
     }
 
-    /// 聚焦时先读一次左邻文本:首键就是标点(如数字后的 `.`)或需要重排时,
-    /// 上下文不能等到按键处理完才到。
-    fn probe_focus(&self) {
-        if self.client_id.get() == 0 {
-            return;
-        }
-        let Some(thread_mgr) = self.thread_mgr.borrow().clone() else {
-            return;
-        };
-        let Ok(doc) = (unsafe { thread_mgr.GetFocus() }) else {
-            return;
-        };
-        let Ok(context) = (unsafe { doc.GetTop() }) else {
-            return;
-        };
-        crate::context_probe::request(
-            &context,
-            self.client_id.get(),
-            self.shared.session,
-            self.shared.clone(),
-            self.client.clone(),
-        );
+    /// 禁读、同步失败或文档切换时，只送失效状态，不送该键或任何窗口信息。
+    fn discard_input(&self, privacy: ProbePrivacy) {
+        self.pending.borrow_mut().take();
+        invalidate_input(&self.shared, &self.client, privacy);
     }
+}
+
+pub(crate) fn invalidate_input(shared: &Rc<Shared>, client: &SharedClient, privacy: ProbePrivacy) {
+    let notify = shared.input_focus.get().is_some() || shared.privacy.get() != privacy;
+    shared.bump_context_epoch();
+    shared.touch();
+    shared.last_context.borrow_mut().take();
+    edit::clear_composition(shared);
+    shared.privacy.set(privacy);
+    if notify {
+        let mut guard = client.borrow_mut();
+        if let Some(connection) = guard.as_mut()
+            && connection
+                .round_trip(&Request::Context {
+                    session: shared.session,
+                    payload: lueying_protocol::ContextPayload {
+                        privacy,
+                        epoch: shared.context_epoch.get(),
+                        sequence: shared.next_context_sequence(),
+                        ..Default::default()
+                    },
+                })
+                .is_none()
+        {
+            // 失效消息未被确认，旧连接不能再处理输入。
+            *guard = None;
+        }
+    }
+    crate::ui_element::end(shared, client);
 }
 
 impl Drop for TextServiceState {
@@ -1069,30 +1101,18 @@ fn callback_budget(req: &Request) -> (CallbackKind, u64) {
     }
 }
 
-/// 懒连接 + Hello;语言栏按钮也走这条路,连接状态与会话号只有一份。
-///
-/// 首个相关回调先建立绝对截止,本次请求与同一输入意图内的失焦落定共用它;
-/// 回包带出站票(连接/实例/序号),应用阶段必须先过统一验票再改 `Shared`。
-pub(crate) fn request_with(client: &SharedClient, shared: &Shared, req: Request) -> Option<Reply> {
-    // 每次请求前清掉上一次的「已消费待核实」标记;只有本次失败才重新置位。
-    shared.consumed_unverified.set(false);
-    // 只有真正由本键触发的请求才需要「已消费待核实」保护。
-    let carries_key = matches!(
-        &req,
-        Request::V1 { .. }
-            | Request::Key { .. }
-            | Request::ToggleFullwidth { .. }
-            | Request::ToggleMode { .. }
-            | Request::SetMode { .. }
-            | Request::SetFullwidth { .. }
-    );
-    let (kind, budget) = callback_budget(&req);
-    let ticket = shared.begin_callback(kind, budget);
+fn ensure_connected(client: &SharedClient, shared: &Shared) {
     // Hello 的应答带全局中/英状态;先放开连接锁再写 compartment,
     // 因为 SetValue 可能同步回调 OnChange,回调里还要借同一个客户端。
     let hello_chinese =
         {
             let mut guard = client.borrow_mut();
+            if guard
+                .as_ref()
+                .is_some_and(|c| !c.authorization().permits_outbound())
+            {
+                *guard = None;
+            }
             if guard.is_none() {
                 // 管道打开很快;连不上就直通这一键。拉起进程的节流在 client 内部,
                 // 不能因为“刚试过”就让用户在接下来两秒里一直打不出中文。
@@ -1123,6 +1143,37 @@ pub(crate) fn request_with(client: &SharedClient, shared: &Shared, req: Request)
         shared.set_chinese(chinese);
         shared.set_fullwidth(fullwidth);
     }
+}
+
+/// 懒连接 + Hello;语言栏按钮也走这条路,连接状态与会话号只有一份。
+///
+/// 首个相关回调先建立绝对截止,本次请求与同一输入意图内的失焦落定共用它;
+/// 回包带出站票(连接/实例/序号),应用阶段必须先过统一验票再改 `Shared`。
+pub(crate) fn request_with(client: &SharedClient, shared: &Shared, req: Request) -> Option<Reply> {
+    // 每次请求前清掉上一次的「已消费待核实」标记;只有本次失败才重新置位。
+    shared.consumed_unverified.set(false);
+    // 只有真正由本键触发的请求才需要「已消费待核实」保护。
+    let carries_key = matches!(
+        &req,
+        Request::V1 { .. }
+            | Request::Key { .. }
+            | Request::ToggleFullwidth { .. }
+            | Request::ToggleMode { .. }
+            | Request::SetMode { .. }
+            | Request::SetFullwidth { .. }
+    );
+    let (kind, budget) = callback_budget(&req);
+    // 按键只能沿用本次范围核验的连接，重连留给下一次预演。
+    if !matches!(
+        req,
+        Request::V1 {
+            op: lueying_protocol::v1::Operation::Key { .. },
+            ..
+        }
+    ) {
+        ensure_connected(client, shared);
+    }
+    let ticket = shared.begin_callback(kind, budget);
     let mut guard = client.borrow_mut();
     let connection = guard.as_mut()?;
     // 首次连接/重连可能发生在本次请求内:票据必须带新的连接代。
@@ -1210,6 +1261,7 @@ pub(crate) fn apply_reply(shared: &Rc<Shared>, client: &SharedClient, reply: &Re
         shared.set_fullwidth(reply.fullwidth);
     }
     if decision.applied() && verdict.commits_allowed() {
+        shared.input_active.set(!reply.preedit.is_empty());
         crate::ui_element::sync(shared, client, reply);
     }
     let commit = reply.commits.concat();
@@ -1235,7 +1287,10 @@ pub(crate) fn apply_reply(shared: &Rc<Shared>, client: &SharedClient, reply: &Re
     } else {
         String::new()
     };
-    if !write_commit && preedit.is_empty() {
+    if !write_commit
+        && preedit.is_empty()
+        && !(commit.is_empty() && decision.applied() && verdict.preedit_allowed())
+    {
         return;
     }
     if let Err(error) = edit::request_update(
@@ -1311,18 +1366,16 @@ impl TextServiceState {
         }
         // 焦点变化前先发完上一批写回证明;旧批次会随 Focus 请求一起失效。
         crate::client::flush_commit_acks(&self.shared, &self.client);
+        crate::ui_element::end(&self.shared, &self.client);
         if focused {
             self.advise_layout(object);
         } else {
             self.unadvise_layout();
-            crate::ui_element::end(&self.shared, &self.client);
         }
         self.shared.touch();
         self.shared.bump_context_epoch();
         // 焦点切换:旧文档的未决请求一律计入失败分母,封页与隐私重新开始。
         self.shared.abandon_uncertain();
-        self.shared.seal.borrow_mut().clear();
-        self.shared.privacy.set(ProbePrivacy::Unknown);
         self.pending.borrow_mut().take();
         // Caps Lock 可能在别的窗口打开/关闭;拿到焦点时让语言栏重新取图标。
         self.shared.refresh_langbar();
@@ -1354,9 +1407,8 @@ impl TextServiceState {
                 self.shared.set_fullwidth(reply.fullwidth);
             }
         }
-        if focused {
-            self.probe_focus();
-        }
+        self.shared.last_context.borrow_mut().take();
+        edit::clear_composition(&self.shared);
     }
 
     fn activate(&self, object: &TextService_Impl, ptim: Ref<ITfThreadMgr>, tid: u32) -> Result<()> {
@@ -1449,9 +1501,13 @@ impl TextServiceState {
     fn key_up(&self, pic: Ref<ITfContext>, vk: u32) -> Result<BOOL> {
         match catch_unwind(AssertUnwindSafe(|| {
             // 宿主可能只预演而没有下发 KeyDown;抬键后这份预演不再有效。
-            self.pending
+            let abandoned = self
+                .pending
                 .borrow_mut()
                 .take_if(|p| p.vk == vk && p.paired.is_some());
+            if abandoned.is_some() && !self.shared.input_in_progress() {
+                self.discard_input(ProbePrivacy::Unknown);
+            }
             // 安全桌面里不响应 Shift/Caps 模式切换。
             if self.secure.get() {
                 return Ok(FALSE);
@@ -1550,8 +1606,9 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
             state.shared.langbar_sink.borrow_mut().take();
             // 停用可能发生在切换输入法/关闭应用时;先把敲了一半的拼音落定。
             state.pending.borrow_mut().take();
+            let last = state.shared.last_context.borrow().clone();
             if !secure
-                && let Some(context) = state.shared.last_context.borrow().clone()
+                && let Some(context) = last
                 && let Some(reply) = state.request(Request::Focus {
                     session: state.shared.session,
                     focused: false,
@@ -1559,6 +1616,8 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
             {
                 state.apply(&context, &reply, None);
             }
+            state.shared.last_context.borrow_mut().take();
+            edit::clear_composition(&state.shared);
             if let Some(key) = state.preserved.take()
                 && let Some(thread_mgr) = state.thread_mgr.borrow().clone()
                 && let Ok(keystroke) = thread_mgr.cast::<ITfKeystrokeMgr>()
@@ -1631,11 +1690,22 @@ impl ITfTextEditSink_Impl for TextService_Impl {
     ) -> Result<()> {
         self.state.call(|s| {
             let shared = &s.shared;
+            // 范围属性可在同一文档内改变。通知自带只读 cookie，不能在这里再申请同步锁。
+            if let Ok(ctx) = pic.ok()
+                && let Some(a) = shared.anchor.get()
+                && a.context == ctx.as_raw() as usize
+                && crate::context_probe::current_privacy(ctx, ec) != ProbePrivacy::Normal
+                && shared.anchor.get() == Some(a)
+            {
+                shared.privacy.set(ProbePrivacy::Unknown);
+                shared.cancel_range();
+                return Ok(());
+            }
             let tracked = shared.tracked.borrow_mut().take();
             if let Ok(ctx) = pic.ok()
                 && let Some(a) = shared.anchor.get()
                 && a.context == ctx.as_raw() as usize
-                && shared.privacy.get().reads_host()
+                && shared.privacy.get() == ProbePrivacy::Normal
                 && !shared.composing()
                 && let Some((range, p, total)) = tracked
             {

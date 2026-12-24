@@ -38,6 +38,7 @@ fn nihao_applied_and_delete() {
                     epoch,
                     sequence: 1,
                     privacy: WirePrivacyState::Normal,
+                    left: lueying_protocol::ContextText::Known(String::new()),
                     anchor_revision: 1,
                     ..Default::default()
                 },

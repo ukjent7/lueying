@@ -1497,7 +1497,8 @@ pub(crate) fn verify_reply(
         return ReplyVerdict::Reject(RejectScope::all("原文档已失效"));
     }
     match local.privacy {
-        lueying_protocol::WirePrivacyState::Normal => {}
+        lueying_protocol::WirePrivacyState::Normal
+        | lueying_protocol::WirePrivacyState::ContextOnly => {}
         lueying_protocol::WirePrivacyState::Private => {
             return ReplyVerdict::Reject(RejectScope::all("私密范围"));
         }

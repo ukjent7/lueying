@@ -94,6 +94,17 @@ struct UpdateSessionState {
     anchor: Option<crate::ranges::Anchor>,
 }
 
+// 异步写回尚未建立组句或送出 Applied 时，新探测不能替换它的锚点。
+impl Drop for UpdateSessionState {
+    fn drop(&mut self) {
+        if self.capture.context_epoch == self.shared.context_epoch.get() {
+            self.shared
+                .pending_writes
+                .set(self.shared.pending_writes.get() - 1);
+        }
+    }
+}
+
 impl ITfEditSession_Impl for UpdateSession_Impl {
     fn DoEditSession(&self, ec: u32) -> Result<()> {
         self.state.call(|state| {
@@ -102,7 +113,34 @@ impl ITfEditSession_Impl for UpdateSession_Impl {
             let execution = Cell::new(None::<WriteExecution>);
             // 编辑发起时捕获的文档/组句/修订/片段顺序先重验:锚点、范围、
             // 完整拼接与顺序任何一项对不上都不写。只有确定零写才允许同批重试。
-            let live = live_edit_facts(&state.shared, &state.context, ec, &state.capture);
+            // 在任何组句正文重验之前挡住跨焦点和已变私密的异步写回。
+            if state.capture.context_epoch != state.shared.context_epoch.get() {
+                if let Some(token) = state.write.token {
+                    state
+                        .shared
+                        .ledger
+                        .borrow_mut()
+                        .reject(token, WriteExecution::Stale);
+                }
+                return Ok(());
+            }
+            if !crate::context_probe::write_allowed(
+                &state.context,
+                &state.shared,
+                &state.client,
+                ec,
+                state.capture.context_epoch,
+            ) {
+                settle_ack(&state.shared, &state.write, Some(WriteExecution::Stale));
+                return Ok(());
+            }
+            let live = live_edit_facts(
+                &state.shared,
+                &state.context,
+                ec,
+                &state.capture,
+                crate::context_probe::can_read(&state.shared, &state.client),
+            );
             let verdict = verify_edit(
                 &state.capture,
                 &live,
@@ -130,7 +168,7 @@ impl ITfEditSession_Impl for UpdateSession_Impl {
             } else {
                 String::new()
             };
-            if state.write.commit.is_none() && preedit_text.is_empty() {
+            if state.write.commit.is_none() && !verdict.write_preedit {
                 // 只落在内联文本,但重验判定不应再写:确定零写,直接收尾。
                 settle_ack(&state.shared, &state.write, Some(WriteExecution::Stale));
                 return Ok(());
@@ -246,7 +284,7 @@ impl ITfEditSession_Impl for UpdateSession_Impl {
                         };
                         if a.context != state.context.as_raw() as usize
                             || start != Some(a.position)
-                            || !state.shared.privacy.get().reads_host()
+                            || state.shared.privacy.get() != crate::privacy::ProbePrivacy::Normal
                         {
                             state.shared.cancel_range();
                             execution.set(Some(WriteExecution::Stale));
@@ -347,7 +385,14 @@ impl ITfEditSession_Impl for UpdateSession_Impl {
                     if done.is_err()
                         || !matches!(execution.get(), Some(WriteExecution::Complete))
                         || state.write.token.is_none()
-                        || !state.shared.privacy.get().reads_host()
+                        || state.shared.privacy.get() != crate::privacy::ProbePrivacy::Normal
+                        || !crate::context_probe::write_allowed(
+                            &state.context,
+                            &state.shared,
+                            &state.client,
+                            ec,
+                            state.capture.context_epoch,
+                        )
                         || !is_write_context(&state.shared, &state.context)
                     {
                         return None;
@@ -488,6 +533,7 @@ fn live_edit_facts(
     context: &ITfContext,
     ec: u32,
     capture: &EditCapture,
+    read_composition: bool,
 ) -> EditLive {
     let composition = shared
         .composition
@@ -499,11 +545,12 @@ fn live_edit_facts(
         .borrow()
         .as_ref()
         .map(|context| context.as_raw() as usize);
-    let composition_text_ok = if capture.composition.is_some() && composition.is_some() {
-        composition_text_matches(shared, ec, &capture.preedit)
-    } else {
-        None
-    };
+    let composition_text_ok =
+        if read_composition && capture.composition.is_some() && composition.is_some() {
+            composition_text_matches(shared, ec, &capture.preedit)
+        } else {
+            None
+        };
     let selection_empty = if capture.composition.is_none() {
         selection_empty(context, ec)
     } else {
@@ -626,6 +673,7 @@ pub(crate) fn request_update(
     let failure_settled = write.ack_settled;
     // 发起时捕获:目标文档、组句身份/内联文本、本地修订、片段顺序。
     let capture = capture_write(&shared, &write, context);
+    shared.pending_writes.set(shared.pending_writes.get() + 1);
     let edit: ITfEditSession = UpdateSession {
         state: ApartmentState::new(UpdateSessionState {
             context: context.clone(),
@@ -791,7 +839,7 @@ fn live_composition(shared: &Shared, context: &ITfContext) -> Option<ITfComposit
     None
 }
 
-fn clear_composition(shared: &Shared) {
+pub(crate) fn clear_composition(shared: &Shared) {
     shared.composition.borrow_mut().take();
     shared.composition_context.borrow_mut().take();
     shared.preedit.borrow_mut().clear();
@@ -1259,6 +1307,7 @@ impl ITfCompositionSink_Impl for CompositionSink_Impl {
             }
             log("组句被应用终止,清状态");
             state.shared.clear_ranges();
+            state.shared.input_active.set(false);
             clear_composition(&state.shared);
             state.shared.touch();
             let mut guard = state.client.borrow_mut();

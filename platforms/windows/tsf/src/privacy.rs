@@ -1,41 +1,83 @@
-//! 输入范围隐私探测结果的三态映射。
-//!
-//! Win32 探测细节在 `context_probe`;这里只保留平台无关的判定与 v5 三态
-//! 线路映射,让 Linux 上也能直接单测 fail-closed 行为。
+//! 范围判定独立于 Win32 回调。缺少属性、属性损坏和明确私密是不同的证据。
+use lueying_protocol::CapabilitySet as Caps;
+pub(crate) use lueying_protocol::WirePrivacyState as ProbePrivacy;
 
-/// `ITfInputScope` 探测结果。读取失败、异常或 panic 都归入 `Unknown`。
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum ProbePrivacy {
-    /// 探测不可信:不读取宿主正文、不采集,线上按受限状态发送。
-    #[default]
-    Unknown,
-    /// 普通输入范围。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Scope {
+    Missing,
+    Invalid,
     Normal,
-    /// 密码/无痕/显式私密范围。
     Private,
 }
 
-impl ProbePrivacy {
-    /// `None` 表示读取失败或结果异常,必须按 `Unknown` 处理。
-    pub(crate) fn from_scope(result: Option<bool>) -> Self {
-        match result {
-            Some(false) => Self::Normal,
-            Some(true) => Self::Private,
-            None => Self::Unknown,
+impl Scope {
+    // Windows InputScope 数值。只接受已定义的普通标签，私密标签优先于其它所有值。
+    pub fn classify(tags: impl IntoIterator<Item = i32>) -> Self {
+        let mut scope = Self::Missing;
+        for tag in tags {
+            match tag {
+                // IS_PASSWORD、IS_PRIVATE、数字密码和全部 PIN（含 PIN_SET）。
+                31 | 61 | 63..=66 => return Self::Private,
+                0..=68 if scope == Self::Missing => scope = Self::Normal,
+                0..=68 => {}
+                _ => scope = Self::Invalid,
+            }
+        }
+        scope
+    }
+
+    pub fn privacy(self, field: Field) -> ProbePrivacy {
+        match (self, field) {
+            (Self::Private, _) | (_, Field::Password) => ProbePrivacy::Private,
+            (Self::Normal, _) => ProbePrivacy::Normal,
+            (Self::Missing, Field::PlainEdit) => ProbePrivacy::ContextOnly,
+            _ => ProbePrivacy::Unknown,
         }
     }
+}
 
-    /// 是否允许读取并上报宿主正文。只有确认普通范围才允许。
-    pub(crate) fn reads_host(self) -> bool {
-        matches!(self, Self::Normal)
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Field {
+    Other,
+    PlainEdit,
+    Password,
+}
+
+pub(crate) fn left_limit(privacy: ProbePrivacy, caps: Caps) -> Option<usize> {
+    if !caps.contains(Caps::BASIC_INPUT.union(Caps::CONTEXT_READ)) {
+        return None;
     }
+    privacy.left_limit()
+}
 
-    /// 映射为 v5 三态线路值;`Unknown` 原样发送,不伪装成普通范围。
-    pub(crate) fn wire(self) -> lueying_protocol::WirePrivacyState {
-        match self {
-            Self::Unknown => lueying_protocol::WirePrivacyState::Unknown,
-            Self::Normal => lueying_protocol::WirePrivacyState::Normal,
-            Self::Private => lueying_protocol::WirePrivacyState::Private,
+/// 只有允许个人读写时才请求可供学习的范围证明。Server 还要复验配置和应用策略。
+pub(crate) fn permits_proof(privacy: ProbePrivacy, caps: Caps) -> bool {
+    privacy == ProbePrivacy::Normal
+        && left_limit(privacy, caps).is_some()
+        && caps.contains(Caps::PERSONAL_READ.union(Caps::PERSONAL_WRITE))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Focus {
+    pub context: usize,
+    pub hwnd: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ProbeId {
+    pub focus: Focus,
+    pub epoch: u64,
+    pub connection: u64,
+    pub revision: u64,
+}
+
+impl ProbeId {
+    /// 外层 HRESULT、会话 HRESULT、同步回调结果和回调后的身份必须同时成立。
+    pub fn finish<T>(self, current: Option<Self>, success: bool, result: Option<T>) -> Option<T> {
+        if success && current == Some(self) {
+            result
+        } else {
+            None
         }
     }
 }
@@ -45,41 +87,91 @@ mod tests {
     use super::*;
 
     #[test]
-    fn failed_or_untrusted_probe_is_unknown_and_never_reads_host() {
-        assert_eq!(ProbePrivacy::from_scope(None), ProbePrivacy::Unknown);
-        assert_eq!(ProbePrivacy::default(), ProbePrivacy::Unknown);
-        assert!(!ProbePrivacy::Unknown.reads_host());
-    }
-
-    #[test]
-    fn only_confirmed_normal_scope_reads_host() {
-        assert_eq!(ProbePrivacy::from_scope(Some(false)), ProbePrivacy::Normal);
-        assert!(ProbePrivacy::Normal.reads_host());
+    fn explicit_secret_dominates_normal_unknown_and_native_evidence() {
+        for tag in [31, 61, 63, 64, 65, 66] {
+            let privacy = Scope::classify([0, 999, tag, 57]).privacy(Field::PlainEdit);
+            assert_eq!(privacy, ProbePrivacy::Private);
+            assert_eq!(left_limit(privacy, Caps::SERVER_INTERNAL), None);
+            assert!(!permits_proof(privacy, Caps::SERVER_INTERNAL));
+        }
         assert_eq!(
-            ProbePrivacy::Normal.wire(),
-            lueying_protocol::WirePrivacyState::Normal
-        );
-
-        assert_eq!(ProbePrivacy::from_scope(Some(true)), ProbePrivacy::Private);
-        assert!(!ProbePrivacy::Private.reads_host());
-        assert_eq!(
-            ProbePrivacy::Private.wire(),
-            lueying_protocol::WirePrivacyState::Private
+            Scope::Normal.privacy(Field::Password),
+            ProbePrivacy::Private
         );
     }
 
     #[test]
-    fn v5_wire_keeps_unknown_unknown_and_never_reads_host() {
-        assert_eq!(
-            ProbePrivacy::Unknown.wire(),
-            lueying_protocol::WirePrivacyState::Unknown
-        );
-        assert_eq!(
-            ProbePrivacy::Private.wire(),
-            lueying_protocol::WirePrivacyState::Private
-        );
-        for privacy in [ProbePrivacy::Unknown, ProbePrivacy::Private] {
-            assert!(!privacy.reads_host(), "{privacy:?} 不得读取宿主正文");
+    fn only_independently_verified_missing_scope_gets_a_short_prefix() {
+        let missing = Scope::classify([]);
+        assert_eq!(missing, Scope::Missing);
+        assert_eq!(missing.privacy(Field::Other), ProbePrivacy::Unknown);
+        let readonly = missing.privacy(Field::PlainEdit);
+        assert_eq!(readonly, ProbePrivacy::ContextOnly);
+        assert_eq!(left_limit(readonly, Caps::SERVER_INTERNAL), Some(16));
+        assert!(!permits_proof(readonly, Caps::SERVER_INTERNAL));
+        for invalid in [
+            Scope::Invalid,
+            Scope::classify([0, 69]),
+            Scope::classify([-1, 57]),
+        ] {
+            let privacy = invalid.privacy(Field::PlainEdit);
+            assert_eq!(privacy, ProbePrivacy::Unknown);
+            assert_eq!(left_limit(privacy, Caps::SERVER_INTERNAL), None);
+            assert!(!permits_proof(privacy, Caps::SERVER_INTERNAL));
+        }
+    }
+
+    #[test]
+    fn session_read_and_personal_proof_are_separate() {
+        let normal = Scope::classify([0, 57]).privacy(Field::Other);
+        let basic = Caps::BASIC_INPUT;
+        for denied in [Caps::NONE, basic, basic.union(Caps::PERSONAL_READ)] {
+            assert_eq!(left_limit(normal, denied), None);
+            assert_eq!(left_limit(ProbePrivacy::ContextOnly, denied), None);
+        }
+        let read = basic.union(Caps::CONTEXT_READ);
+        assert_eq!(left_limit(normal, read), Some(128));
+        assert!(!permits_proof(normal, read));
+        assert!(!permits_proof(normal, read.union(Caps::PERSONAL_READ)));
+        assert!(permits_proof(normal, Caps::SERVER_INTERNAL));
+    }
+
+    #[test]
+    fn failed_sync_missing_callback_and_reentrant_changes_discard_results() {
+        let focus = Focus {
+            context: 1,
+            hwnd: 2,
+        };
+        let id = ProbeId {
+            focus,
+            epoch: 3,
+            connection: 4,
+            revision: 5,
+        };
+        assert_eq!(id.finish(Some(id), true, Some("left")), Some("left"));
+        assert_eq!(id.finish(Some(id), false, Some("left")), None);
+        assert_eq!(id.finish::<&str>(Some(id), true, None), None);
+        for current in [
+            None,
+            Some(ProbeId { epoch: 6, ..id }),
+            Some(ProbeId {
+                connection: 6,
+                ..id
+            }),
+            Some(ProbeId { revision: 6, ..id }),
+            Some(ProbeId {
+                focus: Focus { hwnd: 6, ..focus },
+                ..id
+            }),
+            Some(ProbeId {
+                focus: Focus {
+                    context: 6,
+                    ..focus
+                },
+                ..id
+            }),
+        ] {
+            assert_eq!(id.finish(current, true, Some("left")), None);
         }
     }
 }
