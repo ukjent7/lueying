@@ -604,6 +604,19 @@ pub fn clipboard_history_path() -> Option<PathBuf> {
 /// 读配置。文件缺失用默认值;TOML/值域错误收集进 `config_issues`,不阻断
 /// 其余键。自定义标点从 `punct.txt` 并入,按应用层从 `apps.toml` 并入。
 pub fn load(path: &Path) -> AppConfig {
+    load_inner(path, false)
+}
+
+/// 显式重载必须能确认主文件确实读到，不能把缺失或解析失败当作默认配置成功应用。
+pub fn load_for_reload(path: &Path) -> Result<AppConfig, String> {
+    let cfg = load_inner(path, true);
+    if let Some(issue) = cfg.config_issues.first() {
+        return Err(format!("重载失败（{}）：{}", issue.layer, issue.message));
+    }
+    Ok(cfg)
+}
+
+fn load_inner(path: &Path, require_main: bool) -> AppConfig {
     let mut cfg = AppConfig::default();
     let mut issues = Vec::new();
     match std::fs::read_to_string(path) {
@@ -614,14 +627,14 @@ pub fn load(path: &Path) -> AppConfig {
                 format!("TOML 解析失败: {error}"),
             )),
         },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if !require_main && error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => issues.push(ConfigIssue::new(
             "config.toml",
             format!("读取失败: {error}"),
         )),
     }
     cfg.apps = load_apps(&mut issues);
-    cfg.punct = load_punct(punct_path().as_deref());
+    cfg.punct = read_punct(punct_path().as_deref(), &mut issues);
     for issue in &issues {
         eprintln!("配置问题({}): {}", issue.layer, issue.message);
     }
@@ -634,7 +647,7 @@ fn load_apps(issues: &mut Vec<ConfigIssue>) -> BTreeMap<String, AppOverride> {
     let Some(path) = apps_path() else {
         return BTreeMap::new();
     };
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Some(text) = read_optional(&path, "apps.toml", issues) else {
         return BTreeMap::new();
     };
     match crate::config_file::apps_from_toml(&text) {
@@ -662,11 +675,26 @@ pub const PUNCT_TEMPLATE: &str = "\
 
 /// 读自定义标点;坏行与缺文件的键都跳过,映射值超过 16 个字符的行跳过。
 pub fn load_punct(path: Option<&Path>) -> BTreeMap<char, String> {
+    read_punct(path, &mut Vec::new())
+}
+
+fn read_optional(path: &Path, name: &'static str, issues: &mut Vec<ConfigIssue>) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            issues.push(ConfigIssue::new(name, format!("读取失败: {e}")));
+            None
+        }
+    }
+}
+
+fn read_punct(path: Option<&Path>, issues: &mut Vec<ConfigIssue>) -> BTreeMap<char, String> {
     let mut map = BTreeMap::new();
     let Some(path) = path else {
         return map;
     };
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Some(text) = read_optional(path, "punct.txt", issues) else {
         return map;
     };
     for line in text.lines() {

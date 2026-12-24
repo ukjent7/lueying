@@ -120,6 +120,26 @@ fn is_engine_line(cols: &[&str]) -> bool {
     }
 }
 
+/// 只接受完整的原生记录，不让宽松的导入解析器静默跳过损坏行。
+#[cfg(any(windows, test))]
+pub(crate) fn valid_export(text: &str) -> bool {
+    !text.trim().is_empty()
+        && !text.contains('\0')
+        && text.lines().all(|line| {
+            let cols: Vec<_> = line.split('\t').collect();
+            if !is_engine_line(&cols) || cols[1..3].iter().any(|field| field.trim().is_empty()) {
+                return false;
+            }
+            let numbers = match cols[0] {
+                "g" => &cols[2..4],
+                "f" => &cols[3..5],
+                "r" => &cols[3..6],
+                _ => &cols[3..],
+            };
+            numbers.iter().all(|n| n.parse::<u64>().is_ok())
+        })
+}
+
 /// 标准词表的一行:词 / 拼音 / 权重。读音读不出来,或词与音节数对不上,就没有词条。
 fn standard_entry(cols: &[&str]) -> Option<(String, String, u32)> {
     if cols.len() < 2 || cols[0].trim().is_empty() {

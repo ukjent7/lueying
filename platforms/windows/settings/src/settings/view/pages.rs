@@ -166,6 +166,17 @@ impl Settings {
                         },
                         control: Control::None,
                     },
+                    Row {
+                        label: "模糊组统计".into(),
+                        detail: self.groups_error.clone().unwrap_or_else(|| {
+                            if self.status_loading {
+                                "正在读取…".into()
+                            } else {
+                                format!("{} 组", self.groups.len())
+                            }
+                        }),
+                        control: Control::None,
+                    },
                     self.setting_row(
                         schema::find(ids::CHANNEL).expect("更新渠道在 schema 里"),
                         colors,

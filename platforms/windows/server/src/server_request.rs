@@ -123,6 +123,11 @@ pub(crate) fn dispatch_hello_verified(
     incarnation: u64,
     owner: Option<crate::pipe::policy::OwnerRecord>,
 ) -> Result<Reply, crate::pipe::policy::OwnerError> {
+    // 设置窗的短连接不能抢走正在打字的宿主会话。只看内核取得的映像名。
+    let settings = app_host
+        .as_deref()
+        .is_some_and(|name| name.eq_ignore_ascii_case("lueying-settings.exe"))
+        && session_grant.can_manage();
     let policy_host = app_host
         .or_else(|| crate::pipe::policy::host_policy_name(&host))
         .unwrap_or_default();
@@ -157,7 +162,7 @@ pub(crate) fn dispatch_hello_verified(
         host_draws: false,
 
         private: true,
-        focused: true,
+        focused: !settings,
         context_epoch: 0,
     };
     let handle = SessionHandle::new(session_state);
@@ -165,8 +170,10 @@ pub(crate) fn dispatch_hello_verified(
     if let Some(previous) = previous {
         previous.lock().fence_v1();
     }
-    state.activate(session);
-    touch_view(state);
+    if !settings {
+        state.activate(session);
+        touch_view(state);
+    }
     Ok(neutral(state))
 }
 
@@ -254,12 +261,16 @@ fn dispatch_inner(
             }
         }
         Request::ReloadConfig => {
-            if let Some(path) = &state.config_path {
-                let cfg = config::load(path);
-
-                apply_config(state, cfg);
+            let result = state
+                .config_path
+                .as_deref()
+                .ok_or_else(|| "重载失败：没有配置路径".to_owned())
+                .and_then(config::load_for_reload)
+                .map(|cfg| apply_config(state, cfg));
+            Reply {
+                ext: Some(lueying_protocol::ExtReply::reload(result)),
+                ..neutral(state)
             }
-            Reply::default()
         }
         Request::TogglePunct => {
             let before = state
@@ -561,4 +572,31 @@ fn dispatch_v1(
         r
     })
     .unwrap_or_else(|| denied_request_reply(state, req))
+}
+
+#[cfg(all(test, debug_assertions))]
+mod settings_tests {
+    use super::*;
+
+    #[test]
+    fn management_replies_identify_status_retirement_and_missing_config() {
+        let state = crate::imp::visual_state();
+        let status = dispatch(&state, Request::Status).status.unwrap();
+        assert!(!status.server_version.is_empty());
+        assert_eq!(status.dict_source, "v1");
+        let reload = dispatch(&state, Request::ReloadConfig).ext.unwrap();
+        assert!(!reload.ok && !reload.error.is_empty());
+        for request in [
+            Request::ExportUser,
+            Request::ImportUser {
+                text: "test".into(),
+            },
+            Request::FuzzyStats,
+        ] {
+            let reply = dispatch(&state, request);
+            assert!(reply.user.is_empty());
+            let ext = reply.ext.unwrap();
+            assert!(!ext.ok && ext.error.contains("V1 不支持"));
+        }
+    }
 }

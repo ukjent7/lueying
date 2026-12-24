@@ -2593,6 +2593,46 @@ pub struct ExtReply {
     pub error: String,
 }
 
+impl ExtReply {
+    /// 只在服务实际应用配置后确认。沿用已有 JSON 字段，不改变帧布局。
+    pub fn reload(result: Result<(), String>) -> Self {
+        match result {
+            Ok(()) => Self {
+                ok: true,
+                value: serde_json::json!({"reloaded":true}),
+                error: String::new(),
+            },
+            Err(error) => Self {
+                ok: false,
+                value: serde_json::json!({"reloaded":false}),
+                error,
+            },
+        }
+    }
+
+    pub fn confirms_reload(&self) -> bool {
+        self.ok && self.error.is_empty() && self.value["reloaded"] == true
+    }
+}
+
+#[test]
+fn reload_receipt_survives_postcard_and_rejects_empty_success() {
+    for result in [Ok(()), Err("读取配置失败".to_string())] {
+        let success = result.is_ok();
+        let frame = encode(&ExtReply::reload(result)).unwrap();
+        let reply: ExtReply = decode(&frame[4..]).unwrap();
+        assert_eq!(reply.confirms_reload(), success);
+        assert_eq!(reply.error.is_empty(), success);
+    }
+    assert!(
+        !ExtReply {
+            ok: true,
+            ..Default::default()
+        }
+        .confirms_reload()
+    );
+}
+
 /// 单阶段重排延迟分布;百分位按固定桶上界给出,count 为 0 时全为 0。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RerankLatency {

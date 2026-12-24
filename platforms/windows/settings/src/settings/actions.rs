@@ -19,16 +19,15 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
-    OPENFILENAMEW,
+    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOTESTFILECREATE,
+    OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
-/// 一次导入的分块大小(字节);管道单帧上限 1 MiB,留一半给协议开销。
-const IMPORT_CHUNK: usize = 512 * 1024;
+use super::receipts;
 
 mod backup;
 mod pipe;
@@ -418,8 +417,7 @@ pub fn refresh_ext_metrics(settings: &mut Settings) {
 
 /// 导出用户词库到文件。
 pub fn export_user(path: &std::path::Path) -> Result<String, String> {
-    let reply = call(&Request::ExportUser).map_err(|error| error.to_string())?;
-    std::fs::write(path, reply.user).map_err(|error| format!("导出失败：{error}"))?;
+    pipe::export(path).map_err(|error| format!("导出失败：{error}"))?;
     Ok(format!("已导出到 {}", path.display()))
 }
 
@@ -433,41 +431,29 @@ pub fn import_user(path: &std::path::Path) -> Result<(Option<Reply>, Notice, Str
         .then(dict_import::open_main_dict)
         .flatten();
     report.resolve(dict.as_ref());
-    let (reply, failure) = import_user_chunks(&report.text);
-    let mut text = format!("已导入 {} 词", report.imported);
+    let receipts::Import {
+        last: reply,
+        count,
+        failure,
+    } = pipe::import(&report.text);
+    if let Some(error) = failure {
+        if reply.is_none() {
+            return Err(format!("未确认导入结果。{error}"));
+        }
+        return Ok((
+            reply,
+            Notice::Error,
+            format!("仅确认导入 {count} 条。{error}"),
+        ));
+    }
+    let mut text = format!("已导入 {count} 条");
     if report.no_pinyin > 0 {
         text.push_str(&format!("，{} 行查不到读音", report.no_pinyin));
     }
     if report.skipped > report.no_pinyin {
         text.push_str(&format!("，跳过 {} 行", report.skipped - report.no_pinyin));
     }
-    if let Some(error) = failure {
-        let message = if reply.is_some() {
-            format!("已确认部分词条导入，剩余结果未确认。{error}")
-        } else {
-            format!("未确认导入结果。{error}")
-        };
-        return Ok((reply, Notice::Error, message));
-    }
-    if let Some(reply) = &reply
-        && reply.user_entries != report.imported
-    {
-        text.push_str(&format!("，词库现有 {} 条", reply.user_entries));
-    }
     Ok((reply, Notice::Success, text))
-}
-
-fn import_user_chunks(text: &str) -> (Option<Reply>, Option<std::io::Error>) {
-    let mut last = None;
-    for chunk in dict_import::split(text, IMPORT_CHUNK) {
-        match call(&Request::ImportUser {
-            text: chunk.to_string(),
-        }) {
-            Ok(reply) => last = Some(reply),
-            Err(error) => return (last, Some(error)),
-        }
-    }
-    (last, None)
 }
 
 /// 导出诊断报告:版本、配置、模糊组统计与服务日志末尾。
@@ -476,6 +462,7 @@ pub fn export_diagnostics(
     current: &str,
     cfg: &AppConfig,
     groups: &[(String, u32)],
+    groups_error: Option<&str>,
 ) -> Result<String, String> {
     let log = config::log_path().and_then(|path| std::fs::read(path).ok());
     let (note, tail) = match &log {
@@ -487,14 +474,8 @@ pub fn export_diagnostics(
         .filter(|(_, count)| *count > 0)
         .map(|(name, count)| format!("{name} {count}"))
         .collect::<Vec<_>>();
-    let status = call(&Request::Status);
-    let (status, detail) = match status {
-        Ok(reply) => {
-            let detail = status_detail(&reply.status);
-            (reply.status, detail)
-        }
-        Err(error) => (None, error.to_string()),
-    };
+    let status = call(&Request::Status).map_err(|e| e.to_string())?.status;
+    let detail = status_detail(&status);
     let server_version = status
         .as_ref()
         .map_or("未知", |s| s.server_version.as_str());
@@ -512,13 +493,16 @@ pub fn export_diagnostics(
         local_stamp(),
         std::env::consts::OS,
         std::env::consts::ARCH,
-        if groups.is_empty() {
+        if let Some(reason) = groups_error {
+            format!("不可用：{reason}")
+        } else if groups.is_empty() {
             "(无)".to_string()
         } else {
             groups.join(", ")
         },
     );
-    std::fs::write(path, report).map_err(|error| format!("导出失败：{error}"))?;
+    receipts::atomic_write(path, report.as_bytes())
+        .map_err(|error| format!("导出失败：{error}"))?;
     Ok(format!("已导出到 {}", path.display()))
 }
 
@@ -601,7 +585,7 @@ fn choose_file(
         lpstrTitle: PCWSTR(title.as_ptr()),
         Flags: OFN_PATHMUSTEXIST
             | if save {
-                OFN_OVERWRITEPROMPT
+                OFN_OVERWRITEPROMPT | OFN_NOTESTFILECREATE
             } else {
                 OFN_FILEMUSTEXIST
             },
@@ -619,7 +603,8 @@ fn choose_file(
         return None;
     }
     let len = buf.iter().position(|&ch| ch == 0).unwrap_or(buf.len());
-    Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+    use std::os::windows::ffi::OsStringExt;
+    Some(PathBuf::from(std::ffi::OsString::from_wide(&buf[..len])))
 }
 
 /// 诊断报告抬头的本地时间。
