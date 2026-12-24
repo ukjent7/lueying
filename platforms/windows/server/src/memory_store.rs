@@ -1223,7 +1223,7 @@ mod dpapi {
         if increment == 0 {
             return min == max && wanted == min;
         }
-        (wanted - min) % increment == 0
+        (wanted - min).is_multiple_of(increment)
     }
 
     /// `PCWSTR` 常量转成 BCrypt 需要的「UTF-16 + 结尾 NUL」字节串。
