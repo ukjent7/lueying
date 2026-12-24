@@ -32,6 +32,8 @@ mod langbar;
 mod logfmt;
 #[cfg(windows)]
 mod mode;
+#[cfg(any(windows, test))]
+mod paired;
 #[cfg(windows)]
 mod poll;
 #[cfg(any(windows, test))]

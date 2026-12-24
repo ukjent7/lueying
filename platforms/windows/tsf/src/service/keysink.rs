@@ -45,18 +45,9 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                 if let Some(eaten) = crate::keyfeed::replay(vk, lparam.0) {
                     return Ok(eaten.into());
                 }
-                // 字符键按物理扫描码 + 当前布局翻译。
-                let scan = ((lparam.0 >> 16) & 0xff) as u32;
+                // 新预演即使是同一个 VK 也取代旧预演,直通时不能留下旧键。
+                state.pending.borrow_mut().take();
                 state.tap.note_down(vk);
-                // 上一个键没被消费时留下的应答不能落到这个键头上(例如语言栏切换后按 Ctrl+C)。
-                let stale = state
-                    .pending
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|pending| pending.vk != vk);
-                if stale {
-                    state.pending.borrow_mut().take();
-                }
                 if keys::is_shift(vk) || keys::is_caps(vk) {
                     // 单击判定与模式同步都在 keyup。
                     return Ok(FALSE);
@@ -91,7 +82,8 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                     }
                     return Ok(true.into());
                 }
-                let Some(key) = state.mapped_key(vk, scan) else {
+                let scan = crate::paired::scan(lparam.0);
+                let Some((key, modifiers)) = state.mapped_key(vk, u32::from(scan)) else {
                     return Ok(FALSE);
                 };
                 let Ok(context) = pic.ok() else {
@@ -124,13 +116,12 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                 }
                 let sequence = state.shared.key_sequence.get().checked_add(1).unwrap();
                 state.shared.key_sequence.set(sequence);
-                let mut op = lueying_protocol::v1::Operation::Key {
+                let op = lueying_protocol::v1::Operation::Key {
                     test: true,
                     sequence,
                     vk: vk as u16,
-                    scan: scan as u16,
-                    modifiers: u16::from(keys::shift_down())
-                        | (u16::from(keys::command_mods()) << 1),
+                    scan,
+                    modifiers,
                     repeat: lparam.0 as u16,
                     key,
                 };
@@ -170,9 +161,6 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                     return Ok(FALSE);
                 }
                 if state.shared.paired_keys.get() {
-                    if let lueying_protocol::v1::Operation::Key { test, .. } = &mut op {
-                        *test = false;
-                    }
                     if let Some(pending) = state.pending.borrow_mut().as_mut() {
                         pending.paired = Some((state.shared.connection_epoch.get(), op));
                     }
@@ -217,55 +205,32 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                     state.pending.borrow_mut().take();
                     return Ok(FALSE);
                 }
-                let pending = {
-                    let mut slot = state.pending.borrow_mut();
-                    if slot.as_ref().is_some_and(|pending| pending.vk == vk) {
-                        slot.take()
-                    } else {
-                        None
-                    }
-                };
+                let pending = state.pending.borrow_mut().take().filter(|p| p.vk == vk);
                 if let Some(pending) = pending {
                     // 切全角只消费 Shift+Space,不改文档;组句中的内联文本保持原样。
                     if pending.consume_only {
                         return Ok(true.into());
                     }
                     if let Some((connection, op)) = pending.paired {
-                        let lueying_protocol::v1::Operation::Key {
-                            scan,
-                            repeat,
-                            modifiers,
-                            ..
-                        } = &op
-                        else {
-                            return Ok(FALSE);
-                        };
-                        let cur_mods =
-                            u16::from(keys::shift_down()) | (u16::from(keys::command_mods()) << 1);
-                        let cur_scan = ((lparam.0 >> 16) & 255) as u16;
-                        let cur_repeat = lparam.0 as u16;
-                        let mismatch = if !pic
+                        let paired = if !pic
                             .ok()
                             .is_ok_and(|c| c.as_raw() == pending.context.as_raw())
                         {
-                            Some("ctx")
+                            Err("ctx")
                         } else if connection != state.shared.connection_epoch.get() {
-                            Some("conn")
+                            Err("conn")
                         } else if state.client.borrow().is_none() {
-                            Some("client")
-                        } else if *scan != cur_scan {
-                            Some("scan")
-                        } else if *repeat != cur_repeat {
-                            Some("repeat")
-                        } else if *modifiers != cur_mods {
-                            Some("mod")
+                            Err("client")
                         } else {
-                            None
+                            crate::paired::into_apply(op, state.shared.key_sequence.get(), lparam.0)
                         };
-                        if let Some(reason) = mismatch {
-                            log(&format!("应用(配对) vk={vk} 拒配 reason={reason}"));
-                            return Ok(FALSE);
-                        }
+                        let op = match paired {
+                            Ok(op) => op,
+                            Err(reason) => {
+                                log(&format!("应用(配对) vk={vk} 拒配 reason={reason}"));
+                                return Ok(FALSE);
+                            }
+                        };
                         if let Some(reply) = state.request(Request::V1 {
                             session: state.shared.session,
                             op,

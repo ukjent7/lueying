@@ -372,7 +372,7 @@ fn ocr_inner() -> Result<(Verdict, String), String> {
 fn write_sample_bitmap() -> Result<PathBuf, String> {
     const WIDTH: i32 = 800;
     const HEIGHT: i32 = 200;
-    const STRIDE: usize = (WIDTH as usize * 3 + 3) / 4 * 4;
+    const STRIDE: usize = (WIDTH as usize * 3).div_ceil(4) * 4;
 
     let pixels = unsafe {
         let hdc = GetDC(None);
@@ -424,10 +424,12 @@ fn write_sample_bitmap() -> Result<PathBuf, String> {
         pixels
     };
 
-    let mut file_header = BITMAPFILEHEADER::default();
-    file_header.bfType = 0x4d42;
-    file_header.bfSize = (54 + pixels.len()) as u32;
-    file_header.bfOffBits = 54;
+    let file_header = BITMAPFILEHEADER {
+        bfType: 0x4d42,
+        bfSize: (54 + pixels.len()) as u32,
+        bfOffBits: 54,
+        ..Default::default()
+    };
     let header_bytes = unsafe {
         std::slice::from_raw_parts(
             (&file_header as *const BITMAPFILEHEADER) as *const u8,

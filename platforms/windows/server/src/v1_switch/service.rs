@@ -531,20 +531,25 @@ impl Service {
                     return self.view();
                 }
                 let same_epoch = p.epoch == self.context.0;
+                let first_key = s.raw.is_empty() && self.draft.is_some();
+                // The first asynchronous probe can establish the epoch after
+                // TestKeyDown. Keep the context-free draft under its original
+                // grant; once an epoch is known, a change always fences it.
+                let initial_probe = first_key
+                    && self.context == (0, 0)
+                    && !s.grant.context
+                    && p.privacy == WirePrivacyState::Normal;
                 self.context = self.context.max(seq);
-                // A late non-sensitive probe cannot replace a draft already owned
-                // by this composition. Never widen its original grant.
                 if !revoked
-                    && same_epoch
-                    && (!s.raw.is_empty() || self.draft.is_some())
+                    && (same_epoch || initial_probe)
+                    && (!s.raw.is_empty() || first_key)
                     && self.pending.is_none()
                     && p.privacy != WirePrivacyState::Private
                     && self.c.privacy != PrivacyState::Private
                     && (!s.grant.context
                         || (p.privacy == WirePrivacyState::Normal
                             && access.context
-                            && (s.anchor.0 == p.anchor_revision
-                                || (s.raw.is_empty() && self.draft.is_some()))))
+                            && (s.anchor.0 == p.anchor_revision || first_key)))
                 {
                     return self.view();
                 }
@@ -891,6 +896,9 @@ impl Service {
         self.view()
     }
 }
+
+#[cfg(test)]
+mod paired_tests;
 
 #[cfg(all(test, debug_assertions))]
 mod tests {
@@ -1474,26 +1482,6 @@ mod tests {
         for _ in 0..2 {
             assert!(h.handle(&test(true), access).preedit.is_empty())
         }
-        // A late non-sensitive Context probe (new anchor) or host Snapshot
-        // arriving between TestKeyDown and OnKeyDown must not wipe the draft.
-        let late_context = Request::Context {
-            session: 1,
-            payload: ContextPayload {
-                privacy: WirePrivacyState::Normal,
-                sequence: 2,
-                epoch: 1,
-                anchor_revision: 10,
-                ..Default::default()
-            },
-        };
-        assert!(h.handle(&late_context, access).preedit.is_empty());
-        let late_snapshot = op(Op::Snapshot {
-            document: 8,
-            revision: 21,
-            anchor: 9,
-            position: 11,
-        });
-        assert!(h.handle(&late_snapshot, access).preedit.is_empty());
         assert_eq!(h.handle(&test(false), access).preedit, "n");
         assert_eq!(h.handle(&test(false), access).preedit, "n");
         let page = input(&mut h, "ihaoma");

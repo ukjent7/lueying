@@ -758,7 +758,7 @@ impl TextServiceState {
         service
     }
 
-    fn mapped_key(&self, vk: u32, scan: u32) -> Option<lueying_protocol::KeyMsg> {
+    fn mapped_key(&self, vk: u32, scan: u32) -> Option<(lueying_protocol::KeyMsg, u16)> {
         // 安全桌面里全部直通:密码/凭据不能进入组句、学习或候选窗。
         // Alt 组合一律归应用;Ctrl 只放行按音节编辑的四个键,其余快捷键
         // (Ctrl+C/V/A/Z 等)不经过输入法。
@@ -769,7 +769,9 @@ impl TextServiceState {
         if ctrl && !keys::is_segment_key(vk) {
             return None;
         }
-        keys::vk_to_key(vk, scan, keys::shift_down(), ctrl)
+        let shift = keys::shift_down();
+        let key = keys::vk_to_key(vk, scan, shift, ctrl)?;
+        Some((key, u16::from(shift) | (u16::from(ctrl) << 1)))
     }
 
     /// 发请求(懒连接 + 退避);连上时先 Hello。
@@ -1446,6 +1448,10 @@ impl TextServiceState {
     /// 两个阶段都接上,状态判定本身幂等,重复到达不会二次切换。
     fn key_up(&self, pic: Ref<ITfContext>, vk: u32) -> Result<BOOL> {
         match catch_unwind(AssertUnwindSafe(|| {
+            // 宿主可能只预演而没有下发 KeyDown;抬键后这份预演不再有效。
+            self.pending
+                .borrow_mut()
+                .take_if(|p| p.vk == vk && p.paired.is_some());
             // 安全桌面里不响应 Shift/Caps 模式切换。
             if self.secure.get() {
                 return Ok(FALSE);

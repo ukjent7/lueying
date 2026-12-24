@@ -170,8 +170,10 @@ pub(crate) fn peak_working_set(pid: u32) -> Result<u64, String> {
 
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
         .map_err(|e| format!("OpenProcess({pid}): {e}"))?;
-    let mut counters = PROCESS_MEMORY_COUNTERS::default();
-    counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
     let result = unsafe { GetProcessMemoryInfo(process, &mut counters, counters.cb) }
         .map(|_| counters.PeakWorkingSetSize as u64)
         .map_err(|e| format!("GetProcessMemoryInfo({pid}): {e}"));
@@ -192,8 +194,10 @@ pub(crate) fn server_memory(server_pid: u32) -> Result<String, String> {
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
             .map_err(|e| format!("CreateToolhelp32Snapshot: {e}"))?;
         let target: Vec<u16> = format!("{name}\0").encode_utf16().collect();
-        let mut entry = PROCESSENTRY32W::default();
-        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
         let mut found = 0u32;
         let mut walking = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
         while walking {

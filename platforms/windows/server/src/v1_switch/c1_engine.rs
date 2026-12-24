@@ -3,6 +3,14 @@ mod cases;
 use super::{Grant, Releases, Service};
 use lueying_protocol::{KeyMsg, Request};
 
+impl Releases {
+    pub(in crate::v1_switch) fn synthetic(root: &std::path::Path) -> std::sync::Arc<Self> {
+        let (_, fixture) = cases::profiles().next().unwrap();
+        let key = cases::write(root, 7, fixture);
+        Self::open_root_for_test(root, key, false).unwrap().1
+    }
+}
+
 #[test]
 fn signed_engines_serve_the_synthetic_reading() {
     for (model, f) in cases::profiles() {
