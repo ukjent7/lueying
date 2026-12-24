@@ -5,7 +5,7 @@
 //! - 安全描述符必须显式构造成功;失败直接拒绝建管道,绝不回退默认 DACL。
 //! - 身份查询任何一步失败都按未验证处理,`Read` / `Manage` 一律拒绝。
 //! - 能力位分三条独立授权线:基础输入、个人读写/学习、管理。受限宿主、
-//!   低完整性、AppContainer、旧协议(v3/v4)只拿到基础输入位,**不能**
+//!   低完整性、AppContainer、v5(未迁 v6)只拿到基础输入位,**不能**
 //!   借「打字流不设限」的 Host 例外读个人证据、学习或管理。
 //! - `Read` / `Manage` 与个人读写都必须满足同用户、同登录会话、完整性
 //!   >= Medium、非 AppContainer/受限令牌、规范映像路径位于可信安装目录,
@@ -50,8 +50,8 @@ use windows::Win32::System::Threading::{
 use windows::core::{HRESULT, HSTRING, PWSTR};
 
 use lueying_protocol::{
-    LEGACY_PROTOCOL_VERSION, MANAGE_CLIENTS, PIPE_NAME_V6, PROTOCOL_VERSION, Privilege, Reply,
-    Request, V4_PROTOCOL_VERSION, V6_PROTOCOL_VERSION, V6Reply, V6Request, V6Server, V6Status,
+    MANAGE_CLIENTS, PIPE_NAME_V6, PROTOCOL_VERSION, Privilege, Reply, Request, V6_PROTOCOL_VERSION,
+    V6Reply, V6Request, V6Server, V6Status,
 };
 
 use crate::imp::State;
@@ -600,7 +600,7 @@ pub(crate) mod policy {
     /// * 已识别受限宿主:只有基础输入。
     /// * 已验证身份:v6 才有个人读写上限;管理位不由版本上限直接下发,
     ///   必须工具名、可信目录与最终进程身份三项全部核验通过才追加。
-    /// v3/v4/v5 的上限由显式白名单固定为基础输入。
+    /// v5 的上限由显式白名单固定为基础输入。
     pub(crate) fn admission_capabilities(
         peer: Option<&PeerFacts>,
         connection: u64,
@@ -641,7 +641,7 @@ pub(crate) mod policy {
             .unwrap_or(CapabilitySet::NONE)
     }
 
-    /// 旧协议(v3–v5)上个人/管理通道未迁移:明确报不支持。
+    /// v5(未迁 v6)上个人/管理通道未迁移:明确报不支持。
     pub(crate) fn legacy_channel_unsupported(
         wire_version: u32,
         required: CapabilitySet,
@@ -1381,14 +1381,11 @@ const SLOW_REQUEST_MS: u128 = 100;
 /// 连接号只增不减;用于区分同一会话的重连与旧连接断开。
 static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
 
-/// 线上版本。v6 是独立监听器;v5 正常服务;v4/v3 兼容监听器只在升级
-/// 过渡期存在,三者都只拿基础输入。
+/// 线上版本。v6 是独立监听器;v5 是现行默认通道,只拿基础输入。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Wire {
     V6,
     V5,
-    V4,
-    V3,
 }
 
 impl Wire {
@@ -1397,8 +1394,6 @@ impl Wire {
         match self {
             Self::V6 => V6_PROTOCOL_VERSION,
             Self::V5 => PROTOCOL_VERSION,
-            Self::V4 => V4_PROTOCOL_VERSION,
-            Self::V3 => LEGACY_PROTOCOL_VERSION,
         }
     }
 
@@ -1406,8 +1401,6 @@ impl Wire {
         match self {
             Self::V6 => PIPE_NAME_V6,
             Self::V5 => lueying_protocol::PIPE_NAME,
-            Self::V4 => lueying_protocol::PIPE_NAME_V4,
-            Self::V3 => lueying_protocol::PIPE_NAME_V3,
         }
     }
 
@@ -1433,18 +1426,6 @@ pub(super) fn listen_v6(name: &str, state: Arc<State>) -> ! {
 /// 阻塞主线程:循环建 v5 管道实例并等待连接。永不返回。
 pub(super) fn listen(name: &str, state: Arc<State>) -> ! {
     listen_wire(name, state, Wire::V5, true)
-}
-
-/// 过渡期 v4 兼容监听器。旧 DLL 按 v4 结构编解码,内部统一转成 v5 请求。
-pub(super) fn listen_v4(name: &str, state: Arc<State>) -> ! {
-    // 兼容监听器抢不到名字(旧 Server 仍在跑)不能拖垮 v5 主服务。
-    listen_wire(name, state, Wire::V4, false)
-}
-
-/// 过渡期 v3 兼容监听器。旧 DLL 按 v3 结构编解码,内部统一转成 v5 请求。
-pub(super) fn listen_v3(name: &str, state: Arc<State>) -> ! {
-    // 兼容监听器抢不到名字(旧 Server 仍在跑)不能拖垮 v5 主服务。
-    listen_wire(name, state, Wire::V3, false)
 }
 
 fn listen_wire(name: &str, state: Arc<State>, wire: Wire, fatal_first: bool) -> ! {
@@ -2034,14 +2015,6 @@ fn serve(file: File, state: Arc<State>, wire: Wire) {
         let request = match wire {
             Wire::V6 => unreachable!("v6 分支已在上方处理"),
             Wire::V5 => lueying_protocol::decode::<Request>(&body).ok(),
-            // v4 体先按冻结结构解码,再转换;新 DLL 不会把 v5 报文写进这条连接。
-            Wire::V4 => lueying_protocol::decode::<lueying_protocol::v4::V4Request>(&body)
-                .ok()
-                .map(Request::from),
-            // v3 体先按旧结构解码,再转换;新 DLL 不会把 v5 报文写进这条连接。
-            Wire::V3 => lueying_protocol::decode::<lueying_protocol::v3::V3Request>(&body)
-                .ok()
-                .map(lueying_protocol::v3::V3Request::into_current),
         };
         let Some(request) = request else {
             break;
@@ -2064,7 +2037,6 @@ fn serve(file: File, state: Arc<State>, wire: Wire) {
             // 只留变体名,别把整条按键灌进日志。
             println!("慢请求 {kind} 用了 {elapsed} ms");
         }
-        // v3/v4 连接只写旧结构,不能把 v5 新增字段塞给旧客户端。
         let sent = match wire {
             Wire::V6 => unreachable!("v6 分支已在上方处理"),
             Wire::V5 => {
@@ -2072,8 +2044,6 @@ fn serve(file: File, state: Arc<State>, wire: Wire) {
                 reply.align_commit_parts();
                 lueying_protocol::encode(&reply)
             }
-            Wire::V4 => lueying_protocol::encode(&lueying_protocol::v4::V4Reply::from(reply)),
-            Wire::V3 => lueying_protocol::encode(&lueying_protocol::v3::V3Reply::from(reply)),
         }
         .is_ok_and(|frame| writer.write_all(&frame).is_ok() && writer.flush().is_ok());
         // Shutdown 的收尾已经完成:应答写出(或对端已断开写不出去)后立即
@@ -2107,7 +2077,7 @@ fn cleanup_session(
     println!("会话 {} {why},清理", owner.session);
 }
 
-/// 旧协议(v3–v5)请求处理。个人/管理通道未迁移时明确报不支持;
+/// v5 请求处理。个人/管理通道未迁移时明确报不支持;
 /// 其余请求按连接能力位与会话所有权转发,不再二次按裸会话号找新会话。
 #[allow(clippy::too_many_arguments)]
 fn handle_legacy(
@@ -2855,7 +2825,7 @@ mod tests {
     /// 受限宿主/未验证对端可以安全打字,但不能借 Host 例外拿到个人或管理能力。
     #[test]
     fn capability_gate_never_widens_basic_input_into_personal_or_manage_100x() {
-        use lueying_protocol::{PROTOCOL_VERSION, V4_PROTOCOL_VERSION, V6_PROTOCOL_VERSION};
+        use lueying_protocol::{PROTOCOL_VERSION, V6_PROTOCOL_VERSION};
 
         let mut metrics = Metrics::default();
         let basic = CapabilitySet::BASIC_INPUT;
@@ -3001,19 +2971,15 @@ mod tests {
         assert!(normal_caps.contains(personal_write));
         assert!(!normal_caps.contains(manage));
 
-        // 旧协议即使身份完整也只拿基础输入:不给学习与管理权限。
-        for wire_version in [
-            lueying_protocol::LEGACY_PROTOCOL_VERSION,
-            V4_PROTOCOL_VERSION,
-            PROTOCOL_VERSION,
-        ] {
+        // v5 即使身份完整也只拿基础输入:不给学习与管理权限。
+        for wire_version in [PROTOCOL_VERSION] {
             check_caps(
                 &mut metrics,
                 AccessTier::Host,
                 basic,
                 Some(&good),
                 false,
-                "旧协议/基础输入",
+                "v5/基础输入",
                 wire_version,
             );
             check_caps(
@@ -3022,7 +2988,7 @@ mod tests {
                 personal_read,
                 Some(&good),
                 true,
-                "旧协议/个人读",
+                "v5/个人读",
                 wire_version,
             );
             check_caps(
@@ -3031,7 +2997,7 @@ mod tests {
                 personal_write,
                 Some(&good),
                 true,
-                "旧协议/个人写",
+                "v5/个人写",
                 wire_version,
             );
             check_caps(
@@ -3040,7 +3006,7 @@ mod tests {
                 manage,
                 Some(&good),
                 true,
-                "旧协议/管理",
+                "v5/管理",
                 wire_version,
             );
         }
@@ -3057,8 +3023,6 @@ mod tests {
         assert!(verified_caps.contains(personal_read));
         assert!(verified_caps.contains(personal_write));
         assert!(verified_caps.contains(manage));
-        let legacy_caps = granted_capabilities(Some(&good), 7, V4_PROTOCOL_VERSION, MANAGE);
-        assert_eq!(legacy_caps, CapabilitySet::BASIC_INPUT);
         let v5_caps = granted_capabilities(Some(&good), 7, PROTOCOL_VERSION, MANAGE);
         assert_eq!(v5_caps, CapabilitySet::BASIC_INPUT, "v5 只保留基础输入");
         let unverified_caps = granted_capabilities(None, 7, PROTOCOL_VERSION, MANAGE);

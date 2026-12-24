@@ -11,8 +11,6 @@ use serde_json::Value;
 mod spawn;
 #[cfg(windows)]
 pub use spawn::{spawn_detached, spawn_detached_args};
-pub mod v3;
-pub mod v4;
 pub mod version;
 
 /// 当前协议版本。管道名与上下文元信息都带版本号。
@@ -22,16 +20,8 @@ pub mod version;
 pub const PROTOCOL_VERSION: u32 = 5;
 /// 独立 v6 线协议版本号。只有显式使用 v6 入口的调用方才会看到它。
 pub const V6_PROTOCOL_VERSION: u32 = 6;
-/// 过渡期兼容的 v4 协议版本。
-pub const V4_PROTOCOL_VERSION: u32 = 4;
-/// 过渡期兼容的 v3 协议版本。
-pub const LEGACY_PROTOCOL_VERSION: u32 = 3;
 /// v5 管道名(版本号入名,协议不兼容时换版本号)。
 pub const PIPE_NAME: &str = r"\\.\pipe\lueying-v5";
-/// v4 兼容监听器使用的旧管道名。新 DLL 只连 v5,不会把 v5 数据写进这里。
-pub const PIPE_NAME_V4: &str = r"\\.\pipe\lueying-v4";
-/// v3 兼容监听器使用的旧管道名。新 DLL 只连 v5,不会把 v5 数据写进这里。
-pub const PIPE_NAME_V3: &str = r"\\.\pipe\lueying-v3";
 /// 独立 v6 管道名。v5 与 v6 的帧结构完全不同,不共享监听器。
 pub const PIPE_NAME_V6: &str = r"\\.\pipe\lueying-v6";
 
@@ -44,16 +34,6 @@ pub const PIPE_NAME_V6: &str = r"\\.\pipe\lueying-v6";
 /// `LUEYING_PIPE_SUFFIX` 只给自动化测试隔离用,避免连到本机已安装的服务。
 pub fn pipe_name() -> String {
     pipe_name_with(PIPE_NAME)
-}
-
-/// v4 兼容监听器的管道名。后缀规则与 v5 完全一致。
-pub fn pipe_name_v4() -> String {
-    pipe_name_with(PIPE_NAME_V4)
-}
-
-/// 过渡期 v3 兼容监听器的管道名。后缀规则与 v5 完全一致。
-pub fn pipe_name_v3() -> String {
-    pipe_name_with(PIPE_NAME_V3)
 }
 
 fn pipe_name_with(base: &str) -> String {
@@ -78,16 +58,6 @@ pub fn pipe_name_for_suffix(suffix: &str) -> String {
 /// v6 独立监听器的管道名。后缀规则与 v5 完全一致。
 pub fn pipe_name_v6() -> String {
     pipe_name_with(PIPE_NAME_V6)
-}
-
-/// 显式给出测试后缀的 v4 管道名。
-pub fn pipe_name_v4_for_suffix(suffix: &str) -> String {
-    pipe_name_for(base_with_suffix(PIPE_NAME_V4, suffix))
-}
-
-/// 显式给出测试后缀的 v3 管道名。
-pub fn pipe_name_v3_for_suffix(suffix: &str) -> String {
-    pipe_name_for(base_with_suffix(PIPE_NAME_V3, suffix))
 }
 
 /// 显式给出测试后缀的 v6 管道名。
@@ -293,8 +263,7 @@ impl ContextText {
 
 /// v5 的三态隐私状态。
 ///
-/// v3/v4 只有布尔 `private`;转换时 `true → Private`、`false → Normal`,
-/// 不会凭空产生 `Unknown`。`Unknown` 是本端确实无法判断,按禁采处理。
+/// Unknown 是本端确实无法判断,按禁采处理;它不会被当成 Normal。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum WirePrivacyState {
     /// 当前输入范围无法判断是否私密。
@@ -307,8 +276,8 @@ pub enum WirePrivacyState {
 }
 
 impl WirePrivacyState {
-    /// 线上用与布尔位不重叠的标签:v4 的 `false/true`(0/1)在 v5 解码器里
-    /// 直接报错,v5 标签在 v4 布尔解码器里也越界。版本隔离不靠调用方自觉。
+    /// 线上用与布尔位不重叠的标签:未知标签直接报错。
+    /// 版本隔离不靠调用方自觉。
     const WIRE_UNKNOWN: u8 = 0xA1;
     const WIRE_NORMAL: u8 = 0xA2;
     const WIRE_PRIVATE: u8 = 0xA3;
@@ -357,23 +326,12 @@ impl<'de> Deserialize<'de> for WirePrivacyState {
 }
 
 impl WirePrivacyState {
-    /// v3/v4 布尔位到 v5 三态的映射:旧协议没有 `Unknown`。
-    pub const fn from_legacy_private(private: bool) -> Self {
-        if private { Self::Private } else { Self::Normal }
-    }
-
     pub const fn is_private(self) -> bool {
         matches!(self, Self::Private)
     }
 
     pub const fn is_unknown(self) -> bool {
         matches!(self, Self::Unknown)
-    }
-}
-
-impl From<bool> for WirePrivacyState {
-    fn from(private: bool) -> Self {
-        Self::from_legacy_private(private)
     }
 }
 
@@ -405,8 +363,8 @@ pub struct ContextPayload {
     /// 只传一个布尔位,**绝不传**被选中的正文:被替换的选区文本在上屏后不再
     /// 存在,不能当作仍然存在的右文。`false` 也是「未探测/读取失败」的保守值。
     ///
-    /// `#[serde(default)]` 让缺少该字段的旧版 v3/v4/v5 报文负载无损解码
-    /// (旧v3/v4 转换路径与自描述 fixture 都按 `false` 处理)。
+    /// #[serde(default)] 让缺少该字段的旧版 v5 报文负载无损解码
+    /// (旧负载按 false 处理)。
     #[serde(default)]
     pub selection_non_empty: bool,
 }
@@ -509,8 +467,8 @@ impl CapabilitySet {
 /// 因此不存在客户端自签、升级能力位的入口。所有字段都是单调代次或当前
 /// 请求/页面身份:旧代、旧连接、旧隐私代次与旧动作版本不能借票据复活。
 ///
-/// 旧协议版本(v3/v4)协商时 [`ConnectionTicket::issued_for_wire`] 会把
-/// 能力位压到 [`CapabilitySet::BASIC_INPUT`],不授予学习与管理权限。
+/// 低于当前版本的旧协议协商时 ConnectionTicket::issued_for_wire 会把
+/// 能力位压到 CapabilitySet::BASIC_INPUT,不授予学习与管理权限。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct ConnectionTicket {
     /// 会话号。
@@ -1183,7 +1141,7 @@ pub struct V6HostAckBatch {
 /// v6 解码器也只认这个魔数,因此 v5 帧与 v6 帧不会互相误吃。
 pub const V6_WIRE_MAGIC: u32 = 0x8000_0006;
 
-/// v6 请求外壳。旧 v3/v4/v5 的 [`Request`] 只作为 `Dispatch.body` 的原请求,
+/// v6 请求外壳。v5 的 Request 只作为 Dispatch.body 的原请求,
 /// 不修改它的字节布局。序列化时额外带 [`V6_WIRE_MAGIC`],与旧帧显式隔离。
 #[derive(Debug)]
 pub enum V6Request {
@@ -2242,7 +2200,6 @@ pub enum Request {
     /// 停顿轮询:只读当前内联文本,供 TSF 定时器把异步重排后的首选写回文档。
     Sync { session: u64 },
     /// v5 双侧上下文:左右正文分别携带,附锚点、序号与三态隐私状态。
-    /// 旧 v3/v4 客户端由独立兼容监听器解码后转换成这条请求。
     Context {
         session: u64,
         payload: ContextPayload,
@@ -2528,8 +2485,8 @@ impl Request {
 pub struct Reply {
     /// 要写进文档的上屏文本(按序)。
     pub commits: Vec<String>,
-    /// 与 `commits` 逐项对齐的片段身份/边界;旧路径暂时是未分配身份。
-    /// v3/v4 应答不写这个字段,只有 v5 连接看得到。
+    /// 与 commits 逐项对齐的片段身份/边界;旧路径暂时是未分配身份。
+    /// 只有 v5 连接看得到这个字段。
     #[serde(default)]
     pub commit_parts: Vec<CommitPart>,
     /// 组合内联文本(空 = 无组合)。

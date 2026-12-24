@@ -132,7 +132,7 @@ fn prerelease_ordering_still_holds_with_build_metadata() {
 fn legacy_wire_versions_negotiate_basic_input_only() {
     use crate::CapabilitySet;
 
-    for version in [0, 1, 2, 3, 4] {
+    for version in [0, 1, 2] {
         let caps = negotiated_capabilities(version);
         assert!(
             caps.contains(CapabilitySet::BASIC_INPUT),
@@ -208,21 +208,20 @@ fn v6_wire_whitelist_is_explicit_and_unknown_versions_are_rejected() {
 
     assert_eq!(
         WIRE_VERSION_WHITELIST,
-        [3, 4, 5, V6_PROTOCOL_VERSION],
-        "白名单只承认 v3/v4/v5/v6"
+        [5, V6_PROTOCOL_VERSION],
+        "白名单只承认 v5/v6;旧兼容版本已退役"
     );
-    for version in [3, 4, 5] {
-        assert!(is_known_wire_version(version));
-        assert!(!is_v6_wire_version(version));
-        assert!(!can_claim_personal_channels(version));
-        assert!(!can_claim_management(version));
-        assert_eq!(negotiate_v6(version), Ok(CapabilitySet::BASIC_INPUT));
-        assert_eq!(
-            v6_capability_ceiling(version),
-            Ok(CapabilitySet::BASIC_INPUT)
-        );
-    }
-    for version in [0, 1, 2, 7, 8, u32::MAX] {
+    let version = 5;
+    assert!(is_known_wire_version(version));
+    assert!(!is_v6_wire_version(version));
+    assert!(!can_claim_personal_channels(version));
+    assert!(!can_claim_management(version));
+    assert_eq!(negotiate_v6(version), Ok(CapabilitySet::BASIC_INPUT));
+    assert_eq!(
+        v6_capability_ceiling(version),
+        Ok(CapabilitySet::BASIC_INPUT)
+    );
+    for version in [0, 1, 2, 3, 4, 7, 8, u32::MAX] {
         assert!(
             !is_known_wire_version(version),
             "v{version} 不在显式白名单里"
@@ -267,4 +266,6 @@ fn v6_negotiation_and_production_ticket_entry_agree() {
     // 未知版本连服务端票都不签发。
     assert!(V6Ticket::issued_for_wire(7, 9, 10, 11, all).is_none());
     assert!(V6Ticket::issued_for_wire(0, 9, 10, 11, all).is_none());
+    assert!(V6Ticket::issued_for_wire(3, 9, 10, 11, all).is_none());
+    assert!(V6Ticket::issued_for_wire(4, 9, 10, 11, all).is_none());
 }

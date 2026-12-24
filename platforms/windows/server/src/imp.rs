@@ -109,7 +109,7 @@ impl SessionGrant {
     /// 服务进程内部(候选窗、单测)的完全信任快照。
     ///
     /// 进程内不是旧线协议连接:版本标记用 v6,才能保住内部 UI 的
-    /// 个人/管理位;管道 v3–v5 仍由 `basic_only` 与显式白名单限制。
+    /// 个人/管理位;管道 v5 仍由 basic_only 与显式白名单限制。
     pub(super) const fn in_process() -> Self {
         Self::new(
             0,
@@ -126,7 +126,7 @@ impl SessionGrant {
     /// 线上版本上限与连接实授能力位求交后的有效能力。
     ///
     /// 上限必须走 R15P 的显式白名单:只有 v6 有个人与管理上限,
-    /// v3/v4/v5 即使被错误构造了个人位,也不能在会话里重新长出学习/管理。
+    /// v5 即使被错误构造了个人位,也不能在会话里重新长出学习/管理。
     pub(super) const fn effective_capabilities(self) -> CapabilitySet {
         match lueying_protocol::version::negotiate_v6(self.wire_version) {
             Ok(ceiling) => self.capabilities.intersection(ceiling),
@@ -837,8 +837,8 @@ pub(super) fn real_main() {
     }
     crate::uia::spawn(uia_rx);
     crate::uia::spawn_anchor(anchor_rx);
-    // R15S:独立 v6 监听。管道名与版本显式匹配;v5/v4/v3 旧监听器只拿
-    // 基础输入,个人与管理通道在旧协议上明确报不支持。
+    // R15S:独立 v6 监听。管道名与版本显式匹配;v5 监听器只拿
+    // 基础输入,个人与管理通道在 v5 上明确报不支持。
     let v6_pipe = lueying_protocol::pipe_name_v6();
     println!("lueying-server v6 监听 {v6_pipe}");
     {
@@ -852,22 +852,6 @@ pub(super) fn real_main() {
         // 与宿主选择面板全在这一个事件循环里)。
         let state = Arc::clone(&state);
         std::thread::spawn(move || crate::pipe::listen(&pipe, state));
-    }
-    // 过渡期 v4 兼容监听器:旧 DLL 按 v4 编解码,Server 边界转换成 v5 请求,
-    // 回复再按 v4 结构写回。连接之间不共享未隔离的版本状态。
-    let v4_pipe = lueying_protocol::pipe_name_v4();
-    println!("lueying-server v4 兼容监听 {v4_pipe}");
-    {
-        let state = Arc::clone(&state);
-        std::thread::spawn(move || crate::pipe::listen_v4(&v4_pipe, state));
-    }
-    // 过渡期 v3 兼容监听器:旧 DLL 按 v3 编解码,Server 边界转换成 v5 请求,
-    // 回复再按 v3 结构写回。两个连接不共享未隔离的版本状态。
-    let legacy_pipe = lueying_protocol::pipe_name_v3();
-    println!("lueying-server 兼容监听 {legacy_pipe}");
-    {
-        let state = Arc::clone(&state);
-        std::thread::spawn(move || crate::pipe::listen_v3(&legacy_pipe, state));
     }
     // 配置文件热重载:设置窗的保存走请求路径,手改 config.toml 也要
     // 生效(临时调参键靠它)。mtime 轮询足够:保存是低频事件。
