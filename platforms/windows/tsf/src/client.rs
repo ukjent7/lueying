@@ -23,7 +23,7 @@ use std::fs::File;
 use std::mem::size_of;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1174,7 +1174,10 @@ mod transport {
                     right: ContextText::Unknown,
                     fallback_left: false,
                     fallback_right: false,
-                    ..payload.clone()
+                    privacy: payload.privacy,
+                    epoch: payload.epoch,
+                    sequence: payload.sequence,
+                    ..Default::default()
                 },
             }),
             _ => None,
@@ -1806,7 +1809,7 @@ impl PendingReport {
 }
 
 struct Core {
-    personal: AtomicBool,
+    capabilities: AtomicU32,
     inbox: Mutex<Inbox>,
     wake: Condvar,
     revoked: AtomicBool,
@@ -1819,7 +1822,7 @@ struct Core {
 impl Core {
     fn new() -> Self {
         Self {
-            personal: AtomicBool::new(false),
+            capabilities: AtomicU32::new(0),
             inbox: Mutex::new(Inbox {
                 jobs: VecDeque::new(),
                 acks: transport::AckPump::new(transport::ACK_TRANSPORT_CAPACITY),
@@ -2617,8 +2620,12 @@ impl Client {
     }
 
     /// 当前授权快照(只读,不碰管道)。工作线程停止后返回 revoked。
-    pub(crate) fn can_probe(&self) -> bool {
-        self.core.personal.load(Ordering::Acquire) && self.authorization().permits_outbound()
+    pub(crate) fn capabilities(&self) -> lueying_protocol::CapabilitySet {
+        if !self.authorization().permits_outbound() {
+            return lueying_protocol::CapabilitySet::NONE;
+        }
+        lueying_protocol::CapabilitySet::from_bits(self.core.capabilities.load(Ordering::Acquire))
+            .unwrap_or_default()
     }
     pub(crate) fn authorization(&self) -> transport::Authorization {
         let mut authorization = self.authorization;
@@ -2791,6 +2798,7 @@ fn run_worker(mut io: IoOwner, core: Arc<Core>) {
 }
 
 const HOST_CAPS: lueying_protocol::CapabilitySet = lueying_protocol::CapabilitySet::BASIC_INPUT
+    .union(lueying_protocol::CapabilitySet::CONTEXT_READ)
     .union(lueying_protocol::CapabilitySet::PERSONAL_READ)
     .union(lueying_protocol::CapabilitySet::PERSONAL_WRITE);
 
@@ -2800,14 +2808,9 @@ fn wrap_v6(frame: &[u8], ticket: Option<lueying_protocol::V6Ticket>) -> Option<V
     let wire = match (ticket, req) {
         (None, Request::Hello { session, host }) => V6Request::hello(session, host, HOST_CAPS),
         (Some(_), Request::CommitAck(_)) => return None,
-        (Some(t), Request::Context { ref payload, .. })
-            if !t.allows(lueying_protocol::CapabilitySet::PERSONAL_READ)
-                && (payload.left != lueying_protocol::ContextText::Unknown
-                    || payload.right != lueying_protocol::ContextText::Unknown
-                    || payload.fallback_left
-                    || payload.fallback_right
-                    || payload.selection_non_empty
-                    || payload.hwnd != 0) =>
+        (Some(t), body) if !t.allows(body.required_capabilities()) => return None,
+        (Some(_), Request::Context { ref payload, .. })
+            if payload.carries_host_data() && payload.privacy.left_limit().is_none() =>
         {
             return None;
         }
@@ -2866,11 +2869,8 @@ fn run_job(mut job: Job, io: &mut IoOwner, core: &Arc<Core>) {
         ) {
             Some(reply) => {
                 if let Some(t) = io.ticket {
-                    core.personal.store(
-                        t.capability_mask
-                            .contains(lueying_protocol::CapabilitySet::PERSONAL_READ),
-                        Ordering::Release,
-                    );
+                    core.capabilities
+                        .store(t.capability_mask.bits(), Ordering::Release);
                 }
                 finish_job(&job, JobEnd::Reply(reply), progress.written())
             }
@@ -3330,7 +3330,7 @@ mod tests {
     use super::{Client, OwnedPendingOp, remaining_ms, transport};
 
     #[test]
-    fn v6_probe_payload_requires_personal_read() {
+    fn v6_probe_payload_requires_context_read() {
         use lueying_protocol::{
             CapabilitySet as Caps, ContextPayload, ContextText, Request, V6Ticket, encode,
         };
@@ -3338,13 +3338,14 @@ mod tests {
             session: 3,
             payload: ContextPayload {
                 left: ContextText::Known("左".into()),
+                privacy: lueying_protocol::WirePrivacyState::Normal,
                 ..Default::default()
             },
         })
         .unwrap();
         let basic = V6Ticket::issue(1, 3, 4, Caps::BASIC_INPUT);
         assert!(super::wrap_v6(&frame, Some(basic)).is_none());
-        let granted = V6Ticket::issue(1, 3, 4, Caps::BASIC_INPUT.union(Caps::PERSONAL_READ));
+        let granted = V6Ticket::issue(1, 3, 4, Caps::BASIC_INPUT.union(Caps::CONTEXT_READ));
         assert!(super::wrap_v6(&frame, Some(granted)).is_some());
     }
 

@@ -1409,3 +1409,99 @@ fn v6_session_binding_and_control_requests_need_no_page() {
     );
     assert_eq!(ok.status, V6Status::Accepted);
 }
+
+#[test]
+fn v6_context_data_requires_an_independent_ticket_and_preserves_read_only_scope() {
+    let basic = CapabilitySet::BASIC_INPUT;
+    let read = basic.union(CapabilitySet::CONTEXT_READ);
+    let context = |payload| Request::Context {
+        session: 7,
+        payload,
+    };
+    assert_eq!(
+        context(ContextPayload::default()).required_capabilities(),
+        basic
+    );
+    for payload in [
+        ContextPayload {
+            left: ContextText::Known(String::new()),
+            ..Default::default()
+        },
+        ContextPayload {
+            right: ContextText::Known("右".into()),
+            ..Default::default()
+        },
+        ContextPayload {
+            hwnd: 1,
+            ..Default::default()
+        },
+        ContextPayload {
+            selection_non_empty: true,
+            ..Default::default()
+        },
+        ContextPayload {
+            fallback_left: true,
+            ..Default::default()
+        },
+        ContextPayload {
+            fallback_right: true,
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(context(payload).required_capabilities(), read);
+    }
+    let req = context(ContextPayload {
+        privacy: WirePrivacyState::ContextOnly,
+        left: ContextText::Known("前文".into()),
+        ..Default::default()
+    });
+    let decoded: Request = decode(&body(&req)).unwrap();
+    assert_eq!(body(&decoded), body(&req));
+    for (mask, accepted) in [
+        (basic, false),
+        (basic.union(CapabilitySet::PERSONAL_READ), false),
+        (read, true),
+    ] {
+        let mut server = V6Server::default();
+        let t = server
+            .accept(V6_PROTOCOL_VERSION, 7, "host", mask)
+            .ticket
+            .unwrap();
+        let reply = server.dispatch(&t, 1, V6Intent::Context, &decoded, Reply::default());
+        assert_eq!(reply.effective_status() == V6Status::Accepted, accepted);
+        assert!(!t.allows(CapabilitySet::PERSONAL_WRITE));
+    }
+    assert!(!ConnectionTicket::issued_for_wire(5, 7, 1, read).allows(CapabilitySet::CONTEXT_READ));
+    assert!(ConnectionTicket::issued_for_wire(6, 7, 1, read).allows(CapabilitySet::CONTEXT_READ));
+}
+
+#[test]
+fn unknown_composes_with_only_basic_input_and_no_host_data() {
+    use WirePrivacyState::*;
+    for privacy in [Unknown, Private] {
+        assert_eq!(privacy.allows_composition(), privacy == Unknown);
+        assert_eq!(privacy.left_limit(), None);
+        let payload = ContextPayload {
+            privacy,
+            epoch: 2,
+            sequence: 1,
+            ..Default::default()
+        };
+        assert!(!payload.carries_host_data());
+        let req = Request::Context {
+            session: 7,
+            payload,
+        };
+        let mut server = V6Server::default();
+        let ticket = server
+            .accept(V6_PROTOCOL_VERSION, 7, "host", CapabilitySet::BASIC_INPUT)
+            .ticket
+            .unwrap();
+        assert_eq!(
+            server
+                .dispatch(&ticket, 1, V6Intent::Context, &req, Reply::default())
+                .effective_status(),
+            V6Status::Accepted
+        );
+    }
+}

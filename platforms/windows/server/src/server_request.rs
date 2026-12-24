@@ -394,7 +394,7 @@ fn dispatch_v1(
     req: &Request,
 ) -> Reply {
     use lueying_core::v1::Grant;
-    use lueying_protocol::{WirePrivacyState, v1::Operation};
+    use lueying_protocol::v1::Operation;
     if let Request::V1 {
         op: op @ (Operation::DeleteAuto | Operation::ProfileStatus),
         ..
@@ -478,12 +478,7 @@ fn dispatch_v1(
                 s.private = true;
                 s.ui_reply = None;
             }
-            Request::Context { payload, .. } => {
-                s.private =
-                    payload.privacy != WirePrivacyState::Normal || !s.grant.can_read_personal();
-                s.ui_reply = None;
-            }
-            Request::CompositionTerminated { .. } => s.ui_reply = None,
+            Request::Context { .. } | Request::CompositionTerminated { .. } => s.ui_reply = None,
             Request::Caret {
                 left,
                 top,
@@ -516,7 +511,11 @@ fn dispatch_v1(
             // 英文+全角空闲时可打印键要上屏全角字符,不能在 Service 门口直通;
             // 英文+半角与失焦仍直通,私密场景由 Service 的 Privacy 门继续拦截。
             select: s.focused && (s.view.chinese || s.view.fullwidth),
-            context: s.grant.can_read_personal() && s.focused,
+            context: s
+                .grant
+                .effective_capabilities()
+                .contains(CapabilitySet::CONTEXT_READ)
+                && s.focused,
             personal,
             learn: personal,
             ..Default::default()
@@ -526,7 +525,8 @@ fn dispatch_v1(
         service.output_mode(s.view.fullwidth, punct, s.view.chinese, &s.view.host);
         service.scheme(scheme);
         let mut r = service.handle(req, access);
-        s.private = service.private();
+        // 临时左文不解锁扩展或原回包缓存。
+        s.private = service.private() || !s.grant.can_read_personal();
         if matches!(
             req,
             Request::Context { .. }

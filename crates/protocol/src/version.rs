@@ -96,7 +96,10 @@ pub const fn v6_capability_ceiling(wire_version: u32) -> Result<CapabilitySet, U
 /// 当前版本给基础输入、个人读写与管理位;旧协议只给基础输入。管理位即使
 /// 出现在上限里,也必须由身份与工具映像校验另行授予,版本协商本身不授权。
 pub const fn capability_ceiling(wire_version: u32) -> CapabilitySet {
-    let caps = negotiated_capabilities(wire_version);
+    let mut caps = negotiated_capabilities(wire_version);
+    if is_v6_wire_version(wire_version) {
+        caps = caps.union(CapabilitySet::CONTEXT_READ);
+    }
     if supports_management(wire_version) {
         caps.union(CapabilitySet::MANAGE)
     } else {

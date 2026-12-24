@@ -46,7 +46,12 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                     return Ok(eaten.into());
                 }
                 // 新预演即使是同一个 VK 也取代旧预演,直通时不能留下旧键。
-                state.pending.borrow_mut().take();
+                let abandoned = state.pending.borrow_mut().take();
+                if abandoned.is_some_and(|p| p.paired.is_some())
+                    && !state.shared.input_in_progress()
+                {
+                    state.discard_input(ProbePrivacy::Unknown);
+                }
                 state.tap.note_down(vk);
                 if keys::is_shift(vk) || keys::is_caps(vk) {
                     // 单击判定与模式同步都在 keyup。
@@ -58,7 +63,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                     let Ok(context) = pic.ok() else {
                         return Ok(FALSE);
                     };
-                    if crate::context::keyboard_disabled(context) {
+                    if !state.shortcut_allowed(context, false) {
                         return Ok(FALSE);
                     }
                     let Some(reply) = state.request(Request::ToggleFullwidth {
@@ -89,9 +94,15 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                 let Ok(context) = pic.ok() else {
                     return Ok(FALSE);
                 };
-                // 密码框/空上下文:键全部放行,不组句。
                 if crate::context::keyboard_disabled(context) {
+                    state.discard_input(ProbePrivacy::Private);
                     return Ok(FALSE);
+                }
+                // 即使宿主漏发换框通知，也不能让新文档沿用旧组句。
+                if let Some(previous) = state.shared.input_focus.get()
+                    && crate::context_probe::focused(context, &state.shared) != Some(previous)
+                {
+                    state.focus_changed(self, true);
                 }
                 // 激活时可能还没有焦点;第一个按键到达时补挂当前输入框的布局监听。
                 let stale = state
@@ -103,16 +114,16 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                     state.unadvise_layout();
                     state.advise_layout_context(self, context);
                 }
-                // 首键前先排一次只读采集:能同步读到就用当前结果,读不到
-                // 也不阻塞按键线程,仍以异步结果补齐。
-                if !state.shared.composing() {
-                    crate::context_probe::request(
-                        context,
-                        state.client_id.get(),
-                        state.shared.session,
-                        state.shared.clone(),
-                        state.client.clone(),
-                    );
+                // 先完成 Hello，再同步核验范围。Context 和 Snapshot 均已应答才能送首键。
+                ensure_connected(&state.client, &state.shared);
+                let epoch = state.shared.context_epoch.get();
+                if let Err(privacy) =
+                    crate::context_probe::before_key(context, &state.shared, &state.client)
+                {
+                    if state.shared.context_epoch.get() == epoch {
+                        state.discard_input(privacy);
+                    }
+                    return Ok(FALSE);
                 }
                 let sequence = state.shared.key_sequence.get().checked_add(1).unwrap();
                 state.shared.key_sequence.set(sequence);
@@ -169,13 +180,6 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                 if let Some(pending) = state.pending.borrow().as_ref() {
                     state.adopt_mode(&pending.reply);
                 }
-                crate::context_probe::request(
-                    context,
-                    state.client_id.get(),
-                    state.shared.session,
-                    state.shared.clone(),
-                    state.client.clone(),
-                );
                 Ok(true.into())
             })) {
                 Ok(result) => result,
@@ -202,7 +206,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                 if let Ok(context) = pic.ok()
                     && crate::context::keyboard_disabled(context)
                 {
-                    state.pending.borrow_mut().take();
+                    state.discard_input(ProbePrivacy::Private);
                     return Ok(FALSE);
                 }
                 let pending = state.pending.borrow_mut().take().filter(|p| p.vk == vk);
@@ -211,13 +215,17 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                     if pending.consume_only {
                         return Ok(true.into());
                     }
+                    if !pic.ok().is_ok_and(|ctx| {
+                        ctx.as_raw() == pending.context.as_raw()
+                            && state.shared.input_focus.get().is_some_and(|focus| {
+                                crate::context_probe::focused(ctx, &state.shared) == Some(focus)
+                            })
+                    }) {
+                        state.discard_input(ProbePrivacy::Unknown);
+                        return Ok(FALSE);
+                    }
                     if let Some((connection, op)) = pending.paired {
-                        let paired = if !pic
-                            .ok()
-                            .is_ok_and(|c| c.as_raw() == pending.context.as_raw())
-                        {
-                            Err("ctx")
-                        } else if connection != state.shared.connection_epoch.get() {
+                        let paired = if connection != state.shared.connection_epoch.get() {
                             Err("conn")
                         } else if state.client.borrow().is_none() {
                             Err("client")
@@ -295,12 +303,15 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         })
     }
 
-    fn OnPreservedKey(&self, _pic: Ref<ITfContext>, rguid: *const GUID) -> Result<BOOL> {
+    fn OnPreservedKey(&self, pic: Ref<ITfContext>, rguid: *const GUID) -> Result<BOOL> {
         self.state.call(|state| {
             if rguid.is_null() || unsafe { *rguid } != GUID_PRESERVED_PUNCT {
                 return Ok(FALSE);
             }
             let handled = catch_unwind(AssertUnwindSafe(|| {
+                if !pic.ok().is_ok_and(|ctx| state.shortcut_allowed(ctx, true)) {
+                    return false;
+                }
                 // 开关写回配置并让 Server 立即生效;组件组合不受影响。
                 log("保留键 Ctrl+.");
                 state.request(Request::TogglePunct).is_some()

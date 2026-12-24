@@ -20,6 +20,7 @@ fn probe(epoch: u64, sequence: u64, privacy: WirePrivacyState) -> Request {
             sequence,
             anchor_revision: sequence,
             privacy,
+            left: lueying_protocol::ContextText::Known(String::new()),
             ..Default::default()
         },
     }
@@ -371,4 +372,191 @@ fn chinese_fullwidth_idle_digit_and_space_flush_but_letters_compose() {
     assert_raw(&h, "a", 1);
     press(&mut h, &mut sequence, K::Esc);
     assert_raw(&h, "", 0);
+}
+
+fn prefix(epoch: u64, sequence: u64, privacy: WirePrivacyState, text: Option<&str>) -> Request {
+    let mut req = probe(epoch, sequence, privacy);
+    let Request::Context { payload, .. } = &mut req else {
+        unreachable!()
+    };
+    payload.left = lueying_protocol::ContextText::from_known(text);
+    req
+}
+
+#[test]
+fn session_only_prefix_reaches_first_and_following_keys_without_profile_or_learning() {
+    let root = tempfile::tempdir().unwrap();
+    let g = Releases::synthetic(root.path());
+    let session_only = Grant {
+        personal: false,
+        learn: false,
+        ..access()
+    };
+    for (privacy, grant) in [(Normal, session_only), (ContextOnly, access())] {
+        let mut h = Service::new(&g, 1, 2, 3);
+        h.handle(&prefix(1, 1, privacy, Some("今天")), grant);
+        h.handle(&snapshot(1), grant);
+        for (i, letter) in ['a', 'a'].into_iter().enumerate() {
+            for test in [true, false] {
+                h.handle(&key_at(i as u64 + 1, test, K::Letter(letter)), grant);
+                assert_eq!(h.left, "今天");
+                let s = h.stamp();
+                assert_eq!(s.context, sha("今天".as_bytes()));
+                assert!(s.grant.context && !s.grant.personal && !s.grant.learn);
+            }
+        }
+        assert_raw(&h, "aa", 2);
+        if privacy == ContextOnly {
+            assert!(h.private() && !h.ranges);
+            let mut n = 2;
+            // The synthetic dictionary contains a → 啊.
+            press(&mut h, &mut n, K::Backspace);
+            let reply = press(&mut h, &mut n, K::Digit(1));
+            assert_eq!(reply.commits, ["啊"]);
+            assert!(h.pending.is_none());
+            assert!(h.bridge.export_backup().auto_facts.is_empty());
+        }
+    }
+}
+
+#[test]
+fn unreadable_context_revokes_previous_grants_but_known_empty_is_authorized() {
+    let root = tempfile::tempdir().unwrap();
+    let g = Releases::synthetic(root.path());
+    for (privacy, text, grant) in [
+        (Normal, None, access()),
+        (Private, Some("禁止"), access()),
+        (Unknown, Some("未知"), access()),
+        (
+            Normal,
+            Some("无权"),
+            Grant {
+                context: false,
+                ..access()
+            },
+        ),
+        (
+            Normal,
+            Some("失焦"),
+            Grant {
+                select: false,
+                ..access()
+            },
+        ),
+    ] {
+        let mut h = Service::new(&g, 1, 2, 3);
+        h.handle(&prefix(1, 1, Normal, Some("")), access());
+        assert!(h.stamp().grant.context);
+        h.handle(&prefix(1, 2, Normal, Some("旧")), access());
+        h.handle(&snapshot(2), access());
+        assert!(h.stamp().grant.learn);
+        h.handle(&prefix(1, 3, privacy, text), grant);
+        h.handle(&snapshot(3), access());
+        assert!(h.left.is_empty() && h.private() && !h.ranges);
+        let s = h.stamp();
+        assert_eq!(s.context, [0; 32]);
+        assert!(!s.grant.context && !s.grant.learn && !s.grant.personal);
+        if privacy == Private {
+            assert!(h.handle(&key(true), access()).passthrough);
+        }
+    }
+}
+
+#[test]
+fn focus_boundary_rejects_late_same_document_prefix_even_at_a_higher_sequence() {
+    let root = tempfile::tempdir().unwrap();
+    let g = Releases::synthetic(root.path());
+    let mut h = Service::new(&g, 1, 2, 3);
+    h.handle(&prefix(1, 1, Normal, Some("旧窗口")), access());
+    h.handle(&snapshot(1), access());
+    h.handle(&key(true), access());
+    for focused in [false, true] {
+        h.handle(
+            &Request::Focus {
+                session: 1,
+                focused,
+            },
+            access(),
+        );
+    }
+    h.handle(&prefix(1, 50, Normal, Some("迟到")), access());
+    h.handle(&snapshot(50), access());
+    assert!(h.left.is_empty() && h.draft.is_none() && !h.ranges);
+    assert!(!h.stamp().grant.context && !h.stamp().grant.learn);
+    h.handle(&prefix(3, 1, Normal, Some("新窗口")), access());
+    assert_eq!(h.left, "新窗口");
+}
+
+#[test]
+fn read_only_prefix_is_bounded_and_a_disabled_writer_does_not_disable_normal_context() {
+    let root = tempfile::tempdir().unwrap();
+    let g = Releases::synthetic(root.path());
+    let mut h = Service::new(&g, 1, 2, 3);
+    let left = "旧文0123456789abcdef";
+    h.handle(&prefix(1, 1, ContextOnly, Some(left)), access());
+    assert_eq!(h.left, "0123456789abcdef");
+    h.handle(
+        &prefix(1, 2, ContextOnly, Some("旧😀123456789012345")),
+        access(),
+    );
+    assert_eq!(h.left, "123456789012345");
+    assert!(h.private());
+    let no_learning = Grant {
+        learn: false,
+        ..access()
+    };
+    h.handle(&prefix(1, 3, Normal, Some(left)), no_learning);
+    h.handle(&snapshot(3), no_learning);
+    assert_eq!(h.left, left);
+    assert!(h.stamp().grant.context && !h.stamp().grant.learn);
+    h.handle(&key(true), no_learning);
+    h.handle(&prefix(1, 4, Normal, None), no_learning);
+    assert!(h.draft.is_none() && h.left.is_empty() && !h.stamp().grant.context);
+}
+
+#[test]
+fn unknown_fences_old_observations_and_commits_chinese_without_privileges() {
+    let root = tempfile::tempdir().unwrap();
+    let g = Releases::synthetic(root.path());
+    let mut h = Service::new(&g, 1, 2, 3);
+    let full = Grant {
+        extensions: true,
+        ..access()
+    };
+    h.handle(&prefix(1, 1, Normal, Some("旧窗口")), full);
+    h.handle(&snapshot(1), full);
+    h.handle(&key(true), full);
+    assert!(h.draft.is_some() && h.stamp().grant.learn && h.ranges);
+    h.handle(&prefix(2, 1, Unknown, None), full);
+    assert!(h.draft.is_none() && h.pending.is_none() && h.last.is_none());
+    assert!(h.deferred.is_empty());
+    h.handle(&prefix(1, 99, Normal, Some("迟到")), full);
+    h.handle(&snapshot(1), full);
+
+    let isolated = |h: &Service| {
+        let s = h.stamp();
+        assert!(h.private() && h.left.is_empty() && !h.ranges);
+        assert_eq!(s.context, [0; 32]);
+        assert_eq!((s.document.0, s.anchor.0, s.revision.0), (0, 0, 0));
+        let g = s.grant;
+        assert!(g.select && !g.context && !g.personal && !g.learn && !g.extensions);
+    };
+    isolated(&h);
+    let mut n = 1;
+    let page = press(&mut h, &mut n, K::Letter('a'));
+    assert!(!page.passthrough && !page.candidates.is_empty());
+    assert_raw(&h, "a", 1);
+    isolated(&h);
+    let reply = press(&mut h, &mut n, K::Digit(1));
+    assert_eq!(reply.commits, ["啊"]);
+    isolated(&h);
+    assert!(h.pending.is_none() && h.bridge.export_backup().auto_facts.is_empty());
+
+    h.handle(&prefix(3, 1, Private, None), full);
+    for test in [true, false] {
+        let reply = h.handle(&key_at(4, test, K::Letter('a')), full);
+        assert!(reply.passthrough && reply.commits.is_empty() && reply.preedit.is_empty());
+        assert!(h.draft.is_none() && h.pending.is_none());
+        isolated(&h);
+    }
 }

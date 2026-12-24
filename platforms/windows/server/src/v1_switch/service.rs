@@ -241,6 +241,10 @@ impl Service {
         s.cursor = 0;
         s.goal = Goal::Compose;
         s.context = [0; 32];
+        s.anchor = AnchorId(0);
+        s.document = DocumentId(0);
+        s.revision = Revision(0);
+        s.utf16_pos = 0;
         if self.stamp().grant.personal
             && self.releases.profile_status().0 != profile::ProfileStateKind::Volatile
         {
@@ -528,6 +532,10 @@ impl Service {
         match req {
             Request::Focus { focused, .. } => {
                 self.quotes = (false, false);
+                // Reject even higher sequence numbers from the previous document.
+                if self.context != (0, 0) {
+                    self.context.1 = u64::MAX;
+                }
                 self.fence();
                 if *focused {
                     let mut s = self.stamp();
@@ -542,7 +550,12 @@ impl Service {
             }
             Request::Context { payload: p, .. } => {
                 let seq = (p.epoch, p.sequence);
-                if seq <= self.context && p.privacy == WirePrivacyState::Normal {
+                let prefix = p
+                    .privacy
+                    .left_limit()
+                    .zip(p.left.text())
+                    .filter(|_| !p.fallback_left);
+                if seq <= self.context && prefix.is_some() {
                     if revoked {
                         self.fence();
                     }
@@ -562,12 +575,11 @@ impl Service {
                     && (same_epoch || initial_probe)
                     && (!s.raw.is_empty() || first_key)
                     && self.pending.is_none()
-                    && p.privacy != WirePrivacyState::Private
+                    && prefix.is_some()
+                    && p.privacy == WirePrivacyState::Normal
                     && self.c.privacy != PrivacyState::Private
                     && (!s.grant.context
-                        || (p.privacy == WirePrivacyState::Normal
-                            && access.context
-                            && (s.anchor.0 == p.anchor_revision || first_key)))
+                        || (access.context && (s.anchor.0 == p.anchor_revision || first_key)))
                 {
                     return self.view();
                 }
@@ -577,21 +589,28 @@ impl Service {
                 self.fence();
                 self.c.privacy = match p.privacy {
                     WirePrivacyState::Private => PrivacyState::Private,
-                    WirePrivacyState::Unknown => PrivacyState::Unknown,
+                    WirePrivacyState::Unknown | WirePrivacyState::ContextOnly => {
+                        PrivacyState::Unknown
+                    }
                     WirePrivacyState::Normal => PrivacyState::Normal,
                 };
-                if !self.c.privacy.is_restricted() && access.select && access.context {
-                    self.left = p
-                        .left
-                        .text()
-                        .unwrap_or("")
-                        .chars()
-                        .rev()
-                        .take(128)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                        .collect();
+                // Only an observed prefix (including a confirmed empty one) can
+                // seed the solver. ContextOnly keeps the profile gate closed.
+                if access.select
+                    && access.context
+                    && let Some((limit, left)) = prefix
+                {
+                    // TSF bounds by UTF-16 units. Never split a surrogate pair.
+                    let mut remaining = limit;
+                    let mut start = left.len();
+                    for (index, ch) in left.char_indices().rev() {
+                        let Some(rest) = remaining.checked_sub(ch.len_utf16()) else {
+                            break;
+                        };
+                        remaining = rest;
+                        start = index;
+                    }
+                    self.left.push_str(&left[start..]);
                     let mut st = self.stamp();
                     st.grant.context = true;
                     st.context = sha(self.left.as_bytes());
@@ -639,6 +658,7 @@ impl Service {
                 anchor,
                 position,
             }) if access.context
+                && !self.c.privacy.is_restricted()
                 && s.grant.context
                 && *anchor == s.anchor.0
                 && s.raw.is_empty()
@@ -1331,6 +1351,7 @@ mod tests {
             session: 1,
             payload: ContextPayload {
                 privacy,
+                left: lueying_protocol::ContextText::Known(String::new()),
                 sequence,
                 epoch: 1,
                 anchor_revision: 9,
@@ -1474,6 +1495,7 @@ mod tests {
             session: 1,
             payload: ContextPayload {
                 privacy,
+                left: lueying_protocol::ContextText::Known(String::new()),
                 sequence,
                 epoch: 1,
                 anchor_revision: 9,
@@ -1670,6 +1692,7 @@ mod tests {
                     epoch: 1,
                     sequence: 1,
                     privacy: WirePrivacyState::Normal,
+                    left: lueying_protocol::ContextText::Known(String::new()),
                     anchor_revision: 1,
                     ..Default::default()
                 },

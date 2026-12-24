@@ -112,6 +112,7 @@ struct Queue {
     ctrl: VecDeque<ToHost>,
     config: Option<(u64, ToHost)>,
     config_gen: u64,
+    restricted: bool,
     context: Option<ToHost>,
     candidates: Option<ToHost>,
     scene: Option<ToHost>,
@@ -135,7 +136,7 @@ impl ExtLink {
 
     /// 调试快照专用的空连接:不拉起宿主、不起线程,只保留与 [`ExtLink::spawn`]
     /// 同形的共享槽和唤醒端。
-    #[cfg(debug_assertions)]
+    #[cfg(any(test, debug_assertions))]
     pub fn disconnected() -> Self {
         let shared = Arc::new(Shared::new(Arc::new(|_, _, _| {})));
         let (wake, _) = mpsc::sync_channel(1);
@@ -187,21 +188,33 @@ impl ExtLink {
 
     /// 输入上下文变了:只保留最新一份。
     pub fn set_context(&self, context: Context) {
-        self.shared
-            .queue
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .context = Some(ToHost::Context(context));
+        let mut queue = self.shared.queue.lock().unwrap_or_else(|p| p.into_inner());
+        queue.restricted = context.private;
+        // 只通知宿主关闭服务和热键，不派发组句事件或遗留的候选、外观与命令。
+        let context = if context.private {
+            queue.candidates = None;
+            queue.scene = None;
+            queue.ctrl.retain(|m| !matches!(m, ToHost::Invoke { .. }));
+            Context {
+                private: true,
+                ..Default::default()
+            }
+        } else {
+            context
+        };
+        queue.context = Some(ToHost::Context(context));
+        drop(queue);
         self.kick();
     }
 
     /// 候选窗快照:只保留最新一份,转给订阅了候选窗事件的扩展。
     pub fn publish_candidates(&self, state: CandidateState) {
-        self.shared
-            .queue
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .candidates = Some(ToHost::Candidates { state });
+        let mut queue = self.shared.queue.lock().unwrap_or_else(|p| p.into_inner());
+        if queue.restricted || state.private {
+            return;
+        }
+        queue.candidates = Some(ToHost::Candidates { state });
+        drop(queue);
         self.kick();
     }
 
@@ -215,6 +228,10 @@ impl ExtLink {
                 .unwrap_or_else(|p| p.into_inner())
                 .clone()
         });
+        let mut queue = self.shared.queue.lock().unwrap_or_else(|p| p.into_inner());
+        if queue.restricted {
+            return self.scene_seq();
+        }
         let seq = {
             let mut submitted = self
                 .shared
@@ -225,11 +242,8 @@ impl ExtLink {
             submitted.1 = Instant::now();
             submitted.0
         };
-        self.shared
-            .queue
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .scene = Some(ToHost::Scene { seq, scene, to });
+        queue.scene = Some(ToHost::Scene { seq, scene, to });
+        drop(queue);
         self.kick();
         seq
     }
@@ -263,10 +277,15 @@ impl ExtLink {
 
     /// 投递一条外部触发的命令;宿主不在线时消息留在队列里。
     pub fn invoke(&self, command: &str, source: &str) {
-        self.shared.push_ctrl(ToHost::Invoke {
+        let mut queue = self.shared.queue.lock().unwrap_or_else(|p| p.into_inner());
+        if queue.restricted {
+            return;
+        }
+        queue.ctrl.push_back(ToHost::Invoke {
             command: command.to_string(),
             source: source.to_string(),
         });
+        drop(queue);
         self.kick();
     }
 
@@ -807,5 +826,38 @@ mod host {
             stdout,
             wait: Wait { child },
         })
+    }
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::*;
+
+    #[test]
+    fn restricted_input_clears_queued_events_and_blocks_new_dispatch() {
+        let link = ExtLink::disconnected();
+        let publish = || {
+            link.publish_candidates(CandidateState::default());
+            link.submit_scene(SceneIn::default());
+            link.invoke("test", "test");
+        };
+        publish();
+        assert_eq!(link.scene_seq(), 1);
+        link.set_context(Context {
+            private: true,
+            composing: true,
+            editable: true,
+        });
+        publish();
+        assert_eq!(link.scene_seq(), 1);
+        let q = link.shared.queue.lock().unwrap();
+        assert!(q.scene.is_none() && q.candidates.is_none() && q.ctrl.is_empty());
+        assert_eq!(
+            q.context,
+            Some(ToHost::Context(Context {
+                private: true,
+                ..Default::default()
+            }))
+        );
     }
 }

@@ -84,7 +84,7 @@ pub(super) struct Session {
 ///
 /// 它由 `pipe` 在对端身份采集完成后构造,并随 `Hello` 固定在会话上;
 /// 之后同一连接上的每个请求都按这份快照复验。基础输入与个人读写/学习
-/// 在这里分开:低完整性、AppContainer、旧协议连接只有基础输入位。
+/// 在这里分开。低完整性、AppContainer 可申请临时左文，旧协议只有基础输入。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct SessionGrant {
     /// 连接号;0 表示服务进程内部调用(UI/单测),不来自管道对端。

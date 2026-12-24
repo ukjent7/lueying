@@ -24,7 +24,7 @@ impl Host {
                 SchemeId::Ziranma,
             ][i.scheme as usize],
         );
-        service.output_mode(false, true, "process_replay");
+        service.output_mode(false, true, true, "process_replay");
         let mut h = Self {
             service,
             id,

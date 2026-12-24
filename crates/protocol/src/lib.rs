@@ -255,9 +255,9 @@ impl ContextText {
     }
 }
 
-/// v5 的三态隐私状态。
+/// 输入范围隐私。v6 的只读状态只能在协商 CONTEXT_READ 后使用。
 ///
-/// Unknown 是本端确实无法判断,按禁采处理;它不会被当成 Normal。
+/// Unknown 只允许无上文的基础输入，禁止采集、个人投影、学习、扩展和回包缓存。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum WirePrivacyState {
     /// 当前输入范围无法判断是否私密。
@@ -265,6 +265,8 @@ pub enum WirePrivacyState {
     Unknown,
     /// 已确认是普通输入范围。
     Normal,
+    /// 已独立核实的非密码编辑框，仅供当前组句，不开放个人数据与学习。
+    ContextOnly,
     /// 已确认是密码/隐私字段。
     Private,
 }
@@ -275,11 +277,13 @@ impl WirePrivacyState {
     const WIRE_UNKNOWN: u8 = 0xA1;
     const WIRE_NORMAL: u8 = 0xA2;
     const WIRE_PRIVATE: u8 = 0xA3;
+    const WIRE_CONTEXT_ONLY: u8 = 0xA4;
 
     const fn wire_tag(self) -> u8 {
         match self {
             Self::Unknown => Self::WIRE_UNKNOWN,
             Self::Normal => Self::WIRE_NORMAL,
+            Self::ContextOnly => Self::WIRE_CONTEXT_ONLY,
             Self::Private => Self::WIRE_PRIVATE,
         }
     }
@@ -288,6 +292,7 @@ impl WirePrivacyState {
         match tag {
             Self::WIRE_UNKNOWN => Some(Self::Unknown),
             Self::WIRE_NORMAL => Some(Self::Normal),
+            Self::WIRE_CONTEXT_ONLY => Some(Self::ContextOnly),
             Self::WIRE_PRIVATE => Some(Self::Private),
             _ => None,
         }
@@ -320,6 +325,20 @@ impl<'de> Deserialize<'de> for WirePrivacyState {
 }
 
 impl WirePrivacyState {
+    /// 范围判定独立于 BASIC_INPUT、焦点与编辑会话校验。
+    pub const fn allows_composition(self) -> bool {
+        !self.is_private()
+    }
+
+    /// 单次左文上限（UTF-16 单元）。TSF 在读取前和 Server 在接收时分别执行。
+    pub const fn left_limit(self) -> Option<usize> {
+        match self {
+            Self::Normal => Some(128),
+            Self::ContextOnly => Some(16),
+            Self::Private | Self::Unknown => None,
+        }
+    }
+
     pub const fn is_private(self) -> bool {
         matches!(self, Self::Private)
     }
@@ -364,6 +383,15 @@ pub struct ContextPayload {
 }
 
 impl ContextPayload {
+    pub fn carries_host_data(&self) -> bool {
+        self.left.is_known()
+            || self.right.is_known()
+            || self.fallback_left
+            || self.fallback_right
+            || self.selection_non_empty
+            || self.hwnd != 0
+    }
+
     /// 兼容旧调用点的布尔判断;`Unknown` 与 `Private` 都按受限处理。
     pub const fn is_private(&self) -> bool {
         !matches!(self.privacy, WirePrivacyState::Normal)
@@ -381,7 +409,7 @@ impl ContextPayload {
 /// 一条连接/会话被服务端授予的能力位。
 ///
 /// 基础输入与个人读写、管理是**彼此独立**的授权:低完整性宿主、
-/// AppContainer 与旧协议客户端只能拿到 [`Self::BASIC_INPUT`],不能借
+/// AppContainer 可单独申请会话左文，旧协议仅基础输入。不能借
 /// 「能打字」推出「能读写个人证据」或「能管理」。[`Self::MANAGE`] 只在
 /// 连接身份、映像名与安装目录都通过校验后由服务端单独加上,不由版本协商
 /// 自动授予。
@@ -395,17 +423,20 @@ impl CapabilitySet {
     pub const NONE: Self = Self { bits: 0 };
     /// 安全基础打字:按键、组合、光标与中性应答。
     pub const BASIC_INPUT: Self = Self { bits: 1 << 0 };
-    /// 读取个人证据:宿主正文、个人词库与长期记忆快照。
+    /// 读取个人证据:个人词库与长期记忆快照。
     pub const PERSONAL_READ: Self = Self { bits: 1 << 1 };
     /// 写入个人证据:学习、候选确认与长期记忆入队。
     pub const PERSONAL_WRITE: Self = Self { bits: 1 << 2 };
     /// 改配置、词库与服务生命周期。
     pub const MANAGE: Self = Self { bits: 1 << 3 };
+    /// v6 当前焦点的临时左文，独立于个人读写和管理。
+    pub const CONTEXT_READ: Self = Self { bits: 1 << 4 };
     /// 服务进程内部(UI 线程、单测)的完全信任位。**不发给管道对端**。
     pub const SERVER_INTERNAL: Self = Self {
         bits: Self::BASIC_INPUT.bits
             | Self::PERSONAL_READ.bits
             | Self::PERSONAL_WRITE.bits
+            | Self::CONTEXT_READ.bits
             | Self::MANAGE.bits,
     };
 
@@ -2412,6 +2443,16 @@ impl Request {
     /// 只拿到基础输入时它们只完成安全打字,不会因此被整条拒绝。
     pub fn required_capabilities(&self) -> CapabilitySet {
         match self {
+            Self::Context { payload, .. }
+                if payload.carries_host_data()
+                    || payload.privacy == WirePrivacyState::ContextOnly =>
+            {
+                CapabilitySet::BASIC_INPUT.union(CapabilitySet::CONTEXT_READ)
+            }
+            Self::V1 {
+                op: v1::Operation::Snapshot { .. },
+                ..
+            } => CapabilitySet::BASIC_INPUT.union(CapabilitySet::CONTEXT_READ),
             Self::V1 {
                 op: v1::Operation::DeleteAuto,
                 ..

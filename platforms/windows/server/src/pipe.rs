@@ -4,11 +4,10 @@
 //! 特权请求的授权边界在本文件:
 //! - 安全描述符必须显式构造成功;失败直接拒绝建管道,绝不回退默认 DACL。
 //! - 身份查询任何一步失败都按未验证处理,`Read` / `Manage` 一律拒绝。
-//! - 能力位分三条独立授权线:基础输入、个人读写/学习、管理。受限宿主、
-//!   低完整性、AppContainer、v5(未迁 v6)只拿到基础输入位,**不能**
-//!   借「打字流不设限」的 Host 例外读个人证据、学习或管理。
+//! - 基础输入、临时左文、个人读写和管理独立授权。身份完整的受限宿主在 v6
+//!   可单独申请临时左文，不能读个人证据、学习或管理。v5 仅基础输入。
 //! - `Read` / `Manage` 与个人读写都必须满足同用户、同登录会话、完整性
-//!   >= Medium、非 AppContainer/受限令牌、规范映像路径位于可信安装目录,
+//!   至少为 Medium、非 AppContainer/受限令牌、规范映像路径位于可信安装目录,
 //!   且绑定到已采集身份的这一条连接;`Manage` 另要求映像名在工具白名单中。
 //! - 先完成对端身份与能力位验证,再更新连接表/会话表;未验证连接不能替换
 //!   已有会话。
@@ -597,26 +596,25 @@ pub(crate) mod policy {
     /// 这条连接实际获得的能力位。
     ///
     /// * 完全未知:不入表,返回 `None`。
-    /// * 已识别受限宿主:只有基础输入。
+    /// * 已识别受限宿主可在 v6 申请临时左文，不能读写个人证据。
     /// * 已验证身份:v6 才有个人读写上限;管理位不由版本上限直接下发,
     ///   必须工具名、可信目录与最终进程身份三项全部核验通过才追加。
-    /// v5 的上限由显式白名单固定为基础输入。
+    /// * v5 的上限由显式白名单固定为基础输入。
     pub(crate) fn admission_capabilities(
         peer: Option<&PeerFacts>,
         connection: u64,
         wire_version: u32,
         manage_names: &[&str],
     ) -> Option<CapabilitySet> {
+        let ceiling = lueying_protocol::version::negotiate_v6(wire_version).ok()?;
+        let input = CapabilitySet::BASIC_INPUT
+            .union(CapabilitySet::CONTEXT_READ)
+            .intersection(ceiling);
         match peer_class(peer, connection) {
             PeerClass::Unknown => None,
-            PeerClass::Restricted => Some(CapabilitySet::BASIC_INPUT),
+            PeerClass::Restricted => Some(input),
             PeerClass::Verified => {
-                let ceiling = lueying_protocol::version::negotiate_v6(wire_version).ok()?;
-                // 从基础输入正向加权:版本协商只决定「这套报文开通了哪些
-                // 通道」,其 v6 上限是服务进程内部的 SERVER_INTERNAL,其中
-                // 管理位不能原样发给管道对端。这里先只追加个人读写,管理位
-                // 留给下面三项校验通过后单独签发,普通宿主拿不到。
-                let mut caps = CapabilitySet::BASIC_INPUT.union(ceiling.intersection(
+                let mut caps = input.union(ceiling.intersection(
                     CapabilitySet::PERSONAL_READ.union(CapabilitySet::PERSONAL_WRITE),
                 ));
                 if lueying_protocol::version::can_claim_management(wire_version)
@@ -1037,12 +1035,20 @@ pub(crate) mod policy {
         }
 
         #[test]
-        fn restricted_host_gets_only_basic_input_even_on_v6() {
+        fn restricted_host_can_request_session_context_only_on_v6() {
             let mut facts = peer();
             facts.restricted = Some(true);
             facts.integrity_rid = Some(0x1000);
             let caps = admission_capabilities(Some(&facts), 7, V6, MANAGE).unwrap();
-            assert_eq!(caps, CapabilitySet::BASIC_INPUT);
+            assert_eq!(
+                caps,
+                CapabilitySet::BASIC_INPUT.union(CapabilitySet::CONTEXT_READ)
+            );
+            assert_eq!(
+                admission_capabilities(Some(&facts), 7, 5, MANAGE),
+                Some(CapabilitySet::BASIC_INPUT)
+            );
+            assert!(admission_capabilities(None, 7, V6, MANAGE).is_none());
             assert!(
                 deny_reason(
                     Some(&facts),
@@ -3221,6 +3227,7 @@ mod wire_tests {
             session,
             payload: lueying_protocol::ContextPayload {
                 privacy: lueying_protocol::WirePrivacyState::Normal,
+                left: lueying_protocol::ContextText::Known(String::new()),
                 epoch,
                 sequence: epoch,
                 anchor_revision: epoch,

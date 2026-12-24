@@ -18,7 +18,6 @@ mod client;
 mod context;
 #[cfg(windows)]
 mod context_probe;
-// 隐私探测的三态映射只依赖标准库,Linux 上也能单测 fail-closed。
 #[cfg(windows)]
 mod edit;
 #[cfg(windows)]
