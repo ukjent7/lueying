@@ -41,6 +41,7 @@ pub struct Service {
     nonce: u64,
     full: bool,
     chinese_punct: bool,
+    chinese: bool,
     quotes: (bool, bool),
     domain: Scope,
     releases: std::sync::Arc<Releases>,
@@ -74,6 +75,7 @@ impl Service {
             nonce,
             full: false,
             chinese_punct: true,
+            chinese: true,
             quotes: (false, false),
             domain: Scope(0),
             id,
@@ -97,9 +99,10 @@ impl Service {
     fn stamp(&self) -> InputStamp {
         self.session().stamp().clone()
     }
-    pub fn output_mode(&mut self, full: bool, chinese: bool, host: &str) {
+    pub fn output_mode(&mut self, full: bool, chinese_punct: bool, chinese: bool, host: &str) {
         self.full = full;
-        self.chinese_punct = chinese;
+        self.chinese_punct = chinese_punct;
+        self.chinese = chinese;
         let domain = Scope(
             u64::from_le_bytes(
                 sha(&[self.releases.personal.salt.as_slice(), host.as_bytes()].concat())[..8]
@@ -313,6 +316,8 @@ impl Service {
                 K::Space => Some(' '),
                 K::Digit(d) => char::from_digit(d as u32, 10),
                 K::Punct(c) => Some(c),
+                // 英文模式下字母直接输出,全角时转全角;中文模式字母仍组拼音。
+                K::Letter(c) if !self.chinese => Some(c),
                 _ => None,
             };
             if let Some(w) = c.and_then(lueying_core::v1::punct::fullwidth) {
@@ -1334,7 +1339,7 @@ mod tests {
             "personal", "stale", "unknown", "private", "reprobe", "domain",
         ] {
             let mut h = Service::new(&g, 1, 2, 3);
-            h.output_mode(false, true, "one");
+            h.output_mode(false, true, true, "one");
             h.handle(&context(WirePrivacyState::Normal, 1), access);
             h.handle(&snapshot, access);
             let (raw, text, reading) = if case == "phrase" {
@@ -1415,7 +1420,7 @@ mod tests {
                 "reprobe" => {
                     h.handle(&snapshot, access);
                 }
-                "domain" => h.output_mode(false, true, "two"),
+                "domain" => h.output_mode(false, true, true, "two"),
                 _ => {}
             }
             h.handle(&ack, live);
@@ -1643,7 +1648,12 @@ mod tests {
         };
         let key = |key| Request::Key { session: 1, key };
         let op = |op| Request::V1 { session: 1, op };
-        h.output_mode(false, true, if phase == "undo" { "other" } else { "app" });
+        h.output_mode(
+            false,
+            true,
+            true,
+            if phase == "undo" { "other" } else { "app" },
+        );
         h.handle(
             &Request::Context {
                 session: 1,
@@ -1747,10 +1757,10 @@ mod tests {
         for (c, out) in [(',', "，"), ('"', "“"), ('"', "”")] {
             assert_eq!(press(&mut h, K::Punct(c)).commits, [out]);
         }
-        h.output_mode(true, true, "app");
+        h.output_mode(true, true, true, "app");
         assert_eq!(press(&mut h, K::Digit(3)).commits, ["３"]);
         assert_eq!(press(&mut h, K::Space).commits, ["　"]);
-        h.output_mode(false, true, "app");
+        h.output_mode(false, true, true, "app");
         let mut st = h.stamp();
         st.raw = "x".repeat(79).into();
         st.cursor = 79;

@@ -18,7 +18,7 @@ fn nihao_applied_and_delete() {
     std::sync::Arc::get_mut(&mut releases).unwrap().personal =
         personal::Personal::open(store).unwrap();
     let mut h = Service::new(&releases, 1, 2, 3);
-    h.output_mode(false, true, "c3");
+    h.output_mode(false, true, true, "c3");
     let access = Grant {
         select: true,
         context: true,

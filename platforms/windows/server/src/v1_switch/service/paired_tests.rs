@@ -287,3 +287,88 @@ fn segment_keys_stop_at_the_ends_and_respect_explicit_separators() {
     assert_eq!(previous_segment_boundary("好", 1), 0);
     assert_eq!(next_segment_boundary("好", 1), 3);
 }
+
+/// One physical keypress through test/accept with an explicit adapter grant,
+/// returning both replies so preview-stage passthrough is asserted too.
+fn press_with(h: &mut Service, sequence: &mut u64, key: K, grant: Grant) -> (Reply, Reply) {
+    *sequence += 1;
+    let preview = h.handle(&key_at(*sequence, true, key), grant);
+    let reply = h.handle(&key_at(*sequence, false, key), grant);
+    (preview, reply)
+}
+
+#[test]
+fn english_fullwidth_idle_printables_flush_fullwidth() {
+    // win-e2e check_fullwidth: 英文+全角时 'a' 必须上屏 ａ,不能直通半角 a。
+    // server_request 对聚焦的英文+全角会话算出 select=true(fullwidth 放行)。
+    let root = tempfile::tempdir().unwrap();
+    let g = Releases::synthetic(root.path());
+    let mut h = Service::new(&g, 1, 2, 3);
+    h.output_mode(true, true, false, "app");
+    let mut sequence = 0;
+    for (key, expected) in [
+        (K::Letter('a'), "ａ"),
+        (K::Letter('A'), "Ａ"),
+        (K::Digit(1), "１"),
+        (K::Space, "　"),
+        (K::Punct('.'), "．"),
+        (K::Punct(','), "，"),
+    ] {
+        let (preview, reply) = press_with(&mut h, &mut sequence, key, access());
+        assert!(!preview.passthrough, "{key:?}");
+        assert!(!reply.passthrough, "{key:?}");
+        assert_eq!(reply.commits, [expected], "{key:?}");
+        assert!(reply.preedit.is_empty(), "{key:?}");
+        assert_raw(&h, "", 0);
+    }
+}
+
+#[test]
+fn english_halfwidth_idle_printables_passthrough() {
+    // 英文+半角:聚焦会话的 select=false,全部可打印键直通宿主。
+    let root = tempfile::tempdir().unwrap();
+    let g = Releases::synthetic(root.path());
+    let mut h = Service::new(&g, 1, 2, 3);
+    h.output_mode(false, true, false, "app");
+    let no_select = Grant {
+        select: false,
+        ..access()
+    };
+    let mut sequence = 0;
+    for key in [
+        K::Letter('a'),
+        K::Letter('A'),
+        K::Digit(1),
+        K::Space,
+        K::Punct('.'),
+    ] {
+        let (preview, reply) = press_with(&mut h, &mut sequence, key, no_select);
+        assert!(preview.passthrough, "{key:?}");
+        assert!(reply.passthrough, "{key:?}");
+        assert!(reply.commits.is_empty(), "{key:?}");
+        assert_raw(&h, "", 0);
+    }
+}
+
+#[test]
+fn chinese_fullwidth_idle_digit_and_space_flush_but_letters_compose() {
+    let root = tempfile::tempdir().unwrap();
+    let g = Releases::synthetic(root.path());
+    let mut h = Service::new(&g, 1, 2, 3);
+    h.output_mode(true, true, true, "app");
+    let mut sequence = 0;
+    for (key, expected) in [(K::Digit(1), "１"), (K::Space, "　")] {
+        let (preview, reply) = press_with(&mut h, &mut sequence, key, access());
+        assert!(!preview.passthrough, "{key:?}");
+        assert!(!reply.passthrough, "{key:?}");
+        assert_eq!(reply.commits, [expected], "{key:?}");
+        assert_raw(&h, "", 0);
+    }
+    // 中文全角下字母仍是拼音组句入口,不能被全角化。
+    let reply = press(&mut h, &mut sequence, K::Letter('a'));
+    assert!(reply.commits.is_empty());
+    assert_eq!(reply.preedit, "a");
+    assert_raw(&h, "a", 1);
+    press(&mut h, &mut sequence, K::Esc);
+    assert_raw(&h, "", 0);
+}
