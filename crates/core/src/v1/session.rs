@@ -132,8 +132,11 @@ impl Session {
         }
         self.chain.context(snapshot)
     }
+    /// Absolute selected index. Paging moves only the window, so the
+    /// highlight may sit outside it until the user returns or navigates.
     pub fn highlight(&self) -> Option<usize> {
-        self.ticket(self.highlight).map(|t| t.index)
+        self.page.as_ref()?.items.get(self.highlight)?;
+        Some(self.highlight)
     }
     pub fn install(&mut self, page: FrozenPage) -> Result<()> {
         if self.pending.is_some()
@@ -381,8 +384,14 @@ pub fn reduce(s: &Session, event: Event, grant: Grant) -> Result<Plan> {
             };
             Effects::Edit
         }
-        Intent::Backspace if next.cursor == 0 => Effects::Passthrough,
-        Intent::SegmentBackspace if next.cursor == 0 => Effects::Passthrough,
+        Intent::Backspace | Intent::SegmentBackspace if next.cursor == 0 => Effects::Passthrough,
+        Intent::Delete | Intent::SegmentDelete if next.cursor == next.raw.len() => {
+            Effects::Passthrough
+        }
+        Intent::SegmentLeft if next.cursor == 0 => Effects::Passthrough,
+        Intent::SegmentRight if next.cursor == next.raw.len() => Effects::Passthrough,
+        Intent::Move(i) if i == next.cursor => Effects::Passthrough,
+        Intent::Cancel if next.raw.is_empty() => Effects::Passthrough,
         _ => {
             let mut raw = next.raw.to_string();
             match event.intent {
@@ -539,12 +548,17 @@ impl Dispatcher {
             } else {
                 start..page.items.len().min(start.saturating_add(5))
             };
-            s.highlight = start;
+            // Paging is view-only: keep the absolute highlight unless it
+            // no longer names an item on this page.
+            if page.items.get(s.highlight).is_none() {
+                s.highlight = start;
+            }
             s.viewport = ViewportGen(s.generation);
         } else if let Intent::View(t) = event.intent {
             s.highlight = t.index;
             s.viewport = ViewportGen(s.generation)
-        } else {
+        } else if p.effects != Effects::Passthrough {
+            // A passthrough key changed nothing: keep stamp, page and view.
             s.page = None;
             s.previous.clear();
             s.land_at_end = false;

@@ -286,9 +286,11 @@ impl Service {
             })
             .collect();
         r.page_size = r.candidates.len().max(1);
+        let window = session.window();
         r.highlight = session
             .highlight()
-            .map_or(0, |h| h - session.window().start);
+            .filter(|h| window.contains(h))
+            .map_or(0, |h| h - window.start);
         r
     }
     pub fn reading_navigation(&self) -> Option<ReadingNavigation> {
@@ -303,7 +305,14 @@ impl Service {
     }
     fn key(&self, k: K) -> Option<Intent> {
         let s = self.session().stamp();
-        let h = self.session().highlight();
+        // While paging away, the absolute highlight is off-window; the
+        // visible selection (Reply local 0) anchors Space/Up/Down instead.
+        let window = self.session().window();
+        let h = self
+            .session()
+            .highlight()
+            .filter(|h| window.contains(h))
+            .unwrap_or(window.start);
         let flush = |suffix: String| Intent::Flush {
             suffix,
             restart: None,
@@ -353,7 +362,7 @@ impl Service {
                 self.c
                     .ticket(self.session().window().start + n as usize - 1)?,
             ),
-            K::Space => Intent::Select(self.c.ticket(h?)?),
+            K::Space => Intent::Select(self.c.ticket(h)?),
             K::Enter if !s.raw.is_empty() => Intent::Literal,
             K::Esc if !s.raw.is_empty() => Intent::Cancel,
             K::Backspace if !s.raw.is_empty() => Intent::Backspace,
@@ -366,8 +375,8 @@ impl Service {
             K::SegmentRight if !s.raw.is_empty() => Intent::SegmentRight,
             K::Home if !s.raw.is_empty() => Intent::Move(0),
             K::End if !s.raw.is_empty() => Intent::Move(s.raw.len()),
-            K::Down => Intent::View(self.c.ticket(h? + 1)?),
-            K::Up => Intent::View(self.c.ticket(h?.checked_sub(1)?)?),
+            K::Down => Intent::View(self.c.ticket(h + 1)?),
+            K::Up => Intent::View(self.c.ticket(h.checked_sub(1)?)?),
             // TSF sends bare Tab through the paired Key test/accept path.
             K::Tab if !s.raw.is_empty() && s.goal == Goal::Compose => Intent::Readings,
             K::PageDown | K::Tab => self.scroll(1)?,

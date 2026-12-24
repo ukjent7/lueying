@@ -13,6 +13,12 @@ fn intent(s: &Session, key: K) -> Option<Intent> {
     let st = s.stamp();
     let cursor = st.cursor;
     let len = st.raw.len();
+    // Mirror the service visible anchor while paging away from the highlight.
+    let window = s.window();
+    let visible = s
+        .highlight()
+        .filter(|h| window.contains(h))
+        .unwrap_or(window.start);
     Some(match key {
         K::Letter(c) | K::Punct(c) => Intent::Type(c),
         K::SegmentBackspace => Intent::SegmentBackspace,
@@ -30,9 +36,9 @@ fn intent(s: &Session, key: K) -> Option<Intent> {
         K::Tab if len > 0 && st.goal == Goal::Compose => Intent::Readings,
         K::PageDown | K::Tab => s.scroll(true)?,
         K::PageUp => s.scroll(false)?,
-        K::Down => Intent::View(s.ticket(s.highlight()? + 1)?),
-        K::Up => Intent::View(s.ticket(s.highlight()?.checked_sub(1)?)?),
-        K::Space => Intent::Select(s.ticket(s.highlight()?)?),
+        K::Down => Intent::View(s.ticket(visible + 1)?),
+        K::Up => Intent::View(s.ticket(visible.checked_sub(1)?)?),
+        K::Space => Intent::Select(s.ticket(visible)?),
         K::Digit(n @ 1..=9) => Intent::Select(s.ticket(s.window().start + n as usize - 1)?),
         _ => return None,
     })
