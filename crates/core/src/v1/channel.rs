@@ -178,7 +178,7 @@ pub struct Lexicon<'a> {
     pub(crate) spell: HashMap<String, Vec<Sound>>,
     // Indexed by the installed syllable ID; alternate spellings never overwrite it.
     pub(super) canonical: Vec<TextId>,
-    pairs: HashMap<(u8, String), Vec<u16>>,
+    pairs: [HashMap<String, Vec<Sound>>; 4],
     pub(crate) words: Vec<Word>,
     // Permutation of regular whole readings, grouped by first-letter sequence.
     initials: Vec<u32>,
@@ -192,7 +192,7 @@ impl<'a> Lexicon<'a> {
             chars: HashMap::new(),
             spell: HashMap::new(),
             canonical: vec!["".into()],
-            pairs: HashMap::new(),
+            pairs: Default::default(),
             words: vec![],
             initials: vec![],
             letters: vec![],
@@ -214,9 +214,21 @@ impl<'a> Lexicon<'a> {
         );
         let s = std::str::from_utf8(&pair).unwrap();
         for key in [s, &s[..1]] {
-            let row = self.pairs.entry((layout, key.into())).or_default();
-            if !row.contains(&syl) {
-                row.push(syl)
+            let row = self.pairs[layout as usize].entry(key.into()).or_default();
+            if !row.iter().any(|a| a.syl == syl) {
+                row.push(if key.len() == 2 {
+                    Sound {
+                        syl,
+                        cost: 0,
+                        kind: ChannelKind::Exact,
+                    }
+                } else {
+                    Sound {
+                        syl,
+                        cost: V1Policy::ABBREVIATION_COST,
+                        kind: ChannelKind::Abbreviation,
+                    }
+                });
             }
         }
     }
@@ -341,51 +353,30 @@ impl<'a> Lexicon<'a> {
     pub(crate) fn surface(&self, id: u32) -> &'a str {
         self.base.as_ref().unwrap().word(id as usize).unwrap()
     }
+    /// The regular word channel excludes completion, fuzzy and edit arcs.
+    pub(super) fn spellings(&self, s: &str, layout: u64) -> &[Sound] {
+        let row = match layout {
+            0 => self.spell.get(s),
+            1..=4 => self.pairs[layout as usize - 1].get(s),
+            _ => None,
+        };
+        row.map_or(&[], Vec::as_slice)
+    }
+
     pub(crate) fn sounds(&self, s: &str, layout: u64, tail: bool, opt: &Settings) -> Vec<Sound> {
-        let mut v = vec![];
+        let mut v = self.spellings(s, layout).to_vec();
         if layout != 0 {
-            if layout > 4 {
-                return v;
-            }
-            if s.len() == 2 || tail && s.len() == 1 {
-                for &syl in self
-                    .pairs
-                    .get(&((layout - 1) as u8, s.into()))
-                    .into_iter()
-                    .flatten()
-                {
-                    v.push(if s.len() == 2 {
-                        Sound {
-                            syl,
-                            cost: 0,
-                            kind: ChannelKind::Exact,
-                        }
-                    } else {
-                        Sound {
-                            syl,
-                            cost: V1Policy::ABBREVIATION_COST,
-                            kind: ChannelKind::Completion,
-                        }
-                    })
-                }
-            }
             if opt.resync && s.len() == 3 {
-                for &syl in self
-                    .pairs
-                    .get(&((layout - 1) as u8, s[1..].into()))
-                    .into_iter()
-                    .flatten()
-                {
+                for sound in self.spellings(&s[1..], layout) {
                     v.push(Sound {
-                        syl,
+                        syl: sound.syl,
                         cost: 2600,
                         kind: ChannelKind::Correction,
-                    })
+                    });
                 }
             }
             return v;
         }
-        v.extend(self.spell.get(s).into_iter().flatten().copied());
         if opt.edits || opt.fuzzy.contains(&true) || tail && s.len() > 1 {
             for (name, row) in &self.spell {
                 let change = if opt.fuzzy.contains(&true) && fuzzy(s, name, opt.fuzzy) {

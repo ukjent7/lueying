@@ -1,4 +1,4 @@
-//! Direct dictionary actions for one key per syllable. Select the graph's
+//! Direct dictionary actions with abbreviated syllables. Select the graph's
 //! starting prior before search; admission never adjusts a path's score.
 use super::*;
 
@@ -112,77 +112,184 @@ fn lead(raw: &str, word: &Action, actions: &[Action]) -> Option<i64> {
         .map(|other| word.score.saturating_sub(other))
 }
 
+// Keep the actual edge proof through pruning. Neither a homograph, a
+// correction nor another cut of the same reading can supply this evidence.
+#[derive(Clone, Copy)]
+pub(super) struct Spelling {
+    prior: u16,
+    len: u8,
+    full: u8,
+    trailing_only: bool,
+    initials: [u8; 8],
+}
+
+impl Spelling {
+    pub(super) fn from_edge(q: &Query, lex: &Lexicon, edge: &ArcEdge) -> Option<Self> {
+        if edge.start != 0
+            || edge.kind != ChannelKind::Abbreviation
+            || edge.source != 2
+            || edge.ids.len() < 3
+        {
+            return None;
+        }
+        let mut start = 0;
+        let mut full = 0;
+        let mut last_paid = false;
+        let mut initials = [0; 8];
+        for (i, &id) in edge.ids.iter().enumerate() {
+            let end = usize::from(edge.ends[i]);
+            let keys = q.raw.get(start..end)?;
+            initials[i] = lex.canonical[usize::from(id)].as_bytes()[0];
+            // Single-key vowels and m/n can be exact, but they give no
+            // extra discrimination over the corresponding initial key.
+            last_paid = !lex
+                .spellings(keys, q.scheme.0)
+                .iter()
+                .any(|s| s.syl == id && s.cost == 0);
+            full += u8::from(keys.len() > 1 && !last_paid);
+            start = q.raw.len() - q.raw[end..].trim_start_matches('\'').len();
+        }
+        Some(Self {
+            prior: edge.prior?,
+            len: edge.ids.len() as u8,
+            full,
+            trailing_only: last_paid && edge.cost == V1Policy::ABBREVIATION_COST,
+            initials,
+        })
+    }
+
+    fn mixed(self, full_spelling: bool, margin: Option<i64>) -> Reason {
+        let decisive = margin.is_some_and(|m| m >= V1Policy::INITIAL_FIRST_MARGIN);
+        let minimum = if self.full >= 2 && (!self.trailing_only || decisive) {
+            V1Policy::INITIAL_PRIOR_FIVE_PLUS
+        } else {
+            V1Policy::INITIAL_PRIOR
+        };
+        if self.prior < minimum
+            || margin.is_some_and(|m| m < -V1Policy::INITIAL_FOUR_DEFICIT)
+            || full_spelling && !decisive
+        {
+            return Reason::OutOfDomain;
+        }
+        // One trailing initial can just be the next syllable in progress.
+        if !full_spelling
+            && !self.trailing_only
+            && self.prior >= V1Policy::INITIAL_PRIOR
+            && decisive
+        {
+            Reason::Dictionary
+        } else {
+            Reason::DictionaryLater
+        }
+    }
+}
+
 pub(super) fn restrict(
     q: &Query,
-    raw: &str,
     lex: &Lexicon<'_>,
     stat: &brain_stat::StatBrain<'_>,
+    proofs: &[(usize, Spelling)],
+    full_spelling: bool,
     actions: &mut [Action],
 ) {
-    if !(3..=MAX_KEYS).contains(&raw.len()) || raw.contains('\'') {
-        return;
-    }
-    let words: Vec<_> = actions
+    let raw = q.raw;
+    let complete = |a: &Action| a.rest(raw) == Some("") && a.trusted_lexical_long();
+    let exact = actions
         .iter()
         .enumerate()
-        .filter(|(_, a)| a.rest(raw) == Some("") && a.trusted_lexical_long())
-        .collect();
-    if words.is_empty() {
+        .filter(|(_, a)| complete(a) && a.flags.exact)
+        .max_by_key(|(_, a)| a.score)
+        .map(|(i, _)| i);
+    // Keep the historical one-word cap for short exact inputs.
+    if exact.is_some() && raw.len() <= 5 && !raw.contains('\'') {
+        for (i, a) in actions.iter_mut().enumerate() {
+            if Some(i) != exact && complete(a) {
+                a.quality.reason = Reason::OutOfDomain;
+            }
+        }
         return;
     }
-    // A possible full spelling of the keys says nothing about the reading
-    // that produced a particular word. Only exact paths keep exact trust.
-    let pinyin = q.scheme.0 == 0 && q.goal == Goal::Compose && q.raw == raw;
-    let exact = words
-        .iter()
-        .copied()
-        .filter(|(_, a)| !pinyin || a.flags.exact)
-        .max_by_key(|(_, a)| a.score);
-    let winner = if raw.len() <= 5 && exact.is_some() {
-        // Preserve the single-word cap on short inputs, preferring exact.
-        exact.map(|(i, _)| (i, Reason::Missing))
-    } else if pinyin && words.iter().any(|(_, a)| !a.flags.exact) {
-        // Count the entire key but mirror graph enumeration for the budget:
-        // zero-cost readings do not consume abbreviation slots.
-        let count = lex.initial_readings(raw.as_bytes()).len();
-        let floor = prior_floor(raw.len(), count);
-        let minimum = prior_floor(raw.len(), 1);
-        lex.abbreviated(raw.as_bytes())
-            .take(V1Policy::INITIAL_READINGS)
-            .map(|(row, _)| row)
-            .take_while(|row| word_prior(row) >= minimum)
-            .filter_map(|row| {
-                let text = lex.surface(word_id(row));
-                let id = reading_id(&row.0[..raw.len()]);
-                let (i, a) = words
-                    .iter()
-                    .copied()
-                    .filter(|(_, a)| {
-                        !a.flags.exact
-                            && a.display.as_ref() == text
-                            && a.evidence[0].reading.as_ref().is_some_and(|r| r.id == id)
-                    })
-                    .min_by_key(|(_, a)| Reverse(a.score))?;
-                Some((i, a, word_prior(row)))
-            })
-            .min_by_key(|(_, a, _)| Reverse(a.score))
-            .map(|(i, a, prior)| {
-                let mut reason = placement(raw.len(), lead(raw, a, actions));
-                if reason != Reason::OutOfDomain
-                    && prior < floor
-                    && !contextual(q, stat, &a.display)
-                {
-                    reason = Reason::OutOfDomain;
-                }
-                (i, reason)
-            })
-    } else {
+    if q.goal != Goal::Compose || !actions.iter().any(|a| complete(a) && !a.flags.exact) {
         return;
-    };
+    }
+
+    let mut candidates = Vec::new();
+    let mut crowd = None;
+    for (i, spelling) in proofs {
+        let i = *i;
+        let a = &actions[i];
+        if !complete(a) || a.flags.exact || a.quality.reason.rejected() || exact.is_some() {
+            continue;
+        }
+        let prior = spelling.prior;
+        let len = usize::from(spelling.len);
+        let margin = lead(raw, a, actions);
+        let reason = if spelling.full == 0 {
+            // Include the tail even for separated initials and layouts. A
+            // canonical initial may cover more syllables than a typed digraph.
+            let key = &spelling.initials[..len];
+            let count = match crowd {
+                Some((previous, count)) if previous == key => count,
+                _ => {
+                    let count = lex.initial_readings(key).len();
+                    crowd = Some((key, count));
+                    count
+                }
+            };
+            let floor = prior_floor(len, count);
+            let minimum = prior_floor(len, 1);
+            if prior < minimum {
+                continue;
+            }
+            // The full tail remains a veto on space. For a secondary slot,
+            // cap the collision tax at three frequency doublings and require
+            // a close race against *all* complete writes, including phrases.
+            let strong = prior >= floor || contextual(q, stat, &a.display);
+            let placement = placement(len, margin);
+            if strong && placement != Reason::OutOfDomain {
+                placement
+            } else if !full_spelling
+                && prior >= floor.min(V1Policy::INITIAL_FAMILIAR)
+                && margin.is_some_and(|m| m >= -V1Policy::INITIAL_THREE_LEAD)
+            {
+                Reason::DictionaryReserve
+            } else {
+                continue;
+            }
+        } else {
+            spelling.mixed(full_spelling, margin)
+        };
+        if !reason.rejected() {
+            candidates.push((i, reason, prior));
+        }
+    }
+    candidates.sort_by_key(|&(i, _, prior)| (Reverse(actions[i].score), Reverse(prior), i));
+    let winner = candidates.first().copied();
+    // Two very familiar, nearly tied writes can share secondary slots. Never
+    // relax the first-position test or spend a slot on a duplicate reading.
+    let pair = winner.and_then(|(i, reason, prior)| {
+        if reason == Reason::Dictionary || prior < V1Policy::INITIAL_FAMILIAR || full_spelling {
+            return None;
+        }
+        candidates
+            .iter()
+            .find(|&&(j, r, p)| {
+                r == Reason::DictionaryReserve
+                    && p >= V1Policy::INITIAL_FAMILIAR
+                    && actions[j].effect != actions[i].effect
+                    && actions[i].score.saturating_sub(actions[j].score)
+                        <= V1Policy::INITIAL_THREE_LEAD
+            })
+            .map(|&(j, _, _)| j)
+    });
     for (i, a) in actions.iter_mut().enumerate() {
-        if a.trusted_lexical_long() && (raw.len() <= 5 || !a.flags.exact) {
+        if complete(a) && !a.flags.exact {
             a.quality.reason = match winner {
-                Some((j, reason)) if i == j => reason,
+                Some((j, _, _)) if pair.is_some() && (i == j || Some(i) == pair) => {
+                    Reason::DictionaryReserve
+                }
+                Some((j, reason, _)) if i == j => reason,
+                _ if a.quality.reason.rejected() => a.quality.reason,
                 _ => Reason::OutOfDomain,
             };
         }
@@ -386,7 +493,21 @@ mod tests {
                     .find(|a| a.trusted_lexical_long())
                     .unwrap()
                     .score = winning;
-                restrict(&q, raw, &e.lex, &e.brain, &mut actions);
+                let graph = e.graph(&q, &p, raw, false, 0);
+                for a in &mut actions {
+                    a.quality.reason = Reason::Missing;
+                }
+                let proofs: Vec<_> = actions
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, a)| {
+                        let edge = graph[raw.len()].iter().find(|e| {
+                            e.text.as_str() == a.display.as_ref() && e.source == 2 && e.start == 0
+                        })?;
+                        Some((i, Spelling::from_edge(&q, &e.lex, edge)?))
+                    })
+                    .collect();
+                restrict(&q, &e.lex, &e.brain, &proofs, true, &mut actions);
                 let admitted = actions
                     .iter()
                     .filter(|a| a.trusted_lexical_long() && a.quality.reason != Reason::OutOfDomain)
@@ -405,6 +526,54 @@ mod tests {
                     .iter()
                     .any(|a| a.flags.exact && &*a.display == "好啊好啊")
             );
+        }
+    }
+
+    #[test]
+    fn close_familiar_initials_share_only_secondary_slots() {
+        let assets = stage3::assets();
+        let (base, lm) = stage3::tiny_assets(150);
+        let e = CandidateEngine::new(
+            Lexicon::load(&base).unwrap(),
+            brain_stat::StatBrain::load(&lm).unwrap(),
+            Default::default(),
+        );
+        let q = stage3::query("hhh", &assets);
+        let mut actions = e.search(&q, q.raw, "", false, false, Ends::All);
+        let mut proofs = vec![];
+        for (i, a) in actions.iter_mut().enumerate() {
+            a.score = if a.trusted_lexical_long() {
+                a.quality.reason = Reason::Missing;
+                let prior = if proofs.is_empty() { 150 } else { 135 };
+                proofs.push((
+                    i,
+                    Spelling {
+                        prior,
+                        len: 3,
+                        full: 0,
+                        trailing_only: false,
+                        initials: *b"hhh\0\0\0\0\0",
+                    },
+                ));
+                1000 - proofs.len() as i64 * 200
+            } else {
+                0
+            };
+        }
+        assert_eq!(proofs.len(), 2);
+        for prior in [99, 135] {
+            proofs[1].1.prior = prior;
+            let mut pool = actions.clone();
+            restrict(&q, &e.lex, &e.brain, &proofs, false, &mut pool);
+            let page = project(q.stamp.clone(), pool, &[]);
+            assert_eq!(page.items()[0].quality.route, Route::Short);
+            let long: Vec<_> = page
+                .first_window()
+                .iter()
+                .filter(|a| a.trusted_lexical_long())
+                .collect();
+            assert_eq!(long.len(), if prior == 99 { 1 } else { 2 });
+            assert!(long.iter().all(|a| a.quality.route == Route::PassLater));
         }
     }
 

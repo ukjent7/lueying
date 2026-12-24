@@ -1,6 +1,7 @@
 mod initials;
 #[path = "policy.rs"]
 pub(crate) mod policy;
+mod spelling;
 mod surface;
 use self::policy::V1Policy;
 use super::{
@@ -76,6 +77,7 @@ struct Path {
     alias: bool,
     edited: bool,
     approx: bool,
+    spelling: Option<initials::Spelling>,
     aux: usize,
     source: u64,
     pin: Option<u32>,
@@ -165,7 +167,7 @@ struct ArcEdge {
     source: u64,
     pin: Option<u32>,
     /// Absolute raw end of every character's own reading, when the channel
-    /// knows it (exact syllable walks and one-letter abbreviations).  Zero
+    /// knows it (exact and abbreviated syllable walks). Zero
     /// means unknown: that character is attributed to the whole edge end.
     /// Learned per-character scores are conditioned on this position, which
     /// is the position the GPU exporter trains each character at.
@@ -417,14 +419,18 @@ fn profile_delta(scale: &ScoreScale, score: f64) -> i64 {
 }
 
 struct PersonalHit {
-    // Installed exact syllables with their own raw ends (before separators).
+    // Installed syllables with their own raw ends (before separators).
     reading: Vec<(u16, usize)>,
+    abbreviated: bool,
     delta: i64,
 }
 
 impl PersonalHit {
     fn matches(&self, path: &Path) -> bool {
-        if path.alias || path.approx {
+        if path.alias
+            || path.approx != self.abbreviated
+            || self.abbreviated && (path.ev.len() != 1 || path.source != 2 || path.edited)
+        {
             return false;
         }
         if self.reading.is_empty() {
@@ -923,6 +929,11 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                         continue;
                     }
                 }
+                // An explicit layout cut cannot split a pair on the
+                // full-input walk, even when the next key could start a pair.
+                if q.scheme.0 != 0 && matches!(q.goal, Goal::ToCut(_)) && s.len() == 1 && j < n {
+                    continue;
+                }
                 let row = self.lex.sounds(s, q.scheme.0, j == n, &options);
                 let mut groups: HashMap<i32, Vec<_>> = HashMap::new();
                 for a in row {
@@ -1233,6 +1244,9 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 }
             }
         }
+        // Only a complete dictionary action can use an abbreviated long
+        // reading. Keep this intersection out of reusable prefix columns.
+        spelling::propose(&self.lex, raw, q.scheme.0, exhaustive, &mut g[n]);
         // Swap the two keys straddling a syllable boundary in one indivisible edge.
         if options.edits
             && q.scheme.0 == 0
@@ -1318,6 +1332,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         }
         path.edited |= edit;
         path.approx |= e.cost > 0;
+        path.spelling = initials::Spelling::from_edge(q, &self.lex, e);
         let mut ev = e.evidence(q, &self.lex)?;
         let span = ev.raw;
         path.alias |= e.source == 5;
@@ -1446,6 +1461,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             prev.raw = RawRange::new(q.raw, prev.raw.start().byte(), e.start)?;
         }
         path.approx |= e.cost > 0;
+        path.spelling = initials::Spelling::from_edge(q, &self.lex, e);
         let mut ev = e.evidence(q, &self.lex)?;
         path.alias |= e.source == 5;
         let mut h = path.h.0;
@@ -2300,16 +2316,37 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         const SUFFIX_SKIP: i64 = V1Policy::SUFFIX_SKIP;
         let mut suffix = vec![i64::MAX; n + 1];
         suffix[n] = 0;
+        // Channel-only distance, independent of LM rank and beam survival.
+        // An implicit Chinese cut must lie on a least-loss spelling. Explicit
+        // ToCut, manual bindings and literal/English paths remain independent.
+        // Retain the union of cuts on equally cheap parses. A one-letter
+        // syllable such as m and an abbreviation of men license the same
+        // boundary even though their reading costs in the LM graph differ.
+        let mut cuts = [0u128; 81];
+        let mut loss = [i32::MAX; 81];
+        loss[n] = 0;
         for j in (1..=n).rev() {
             if raw.as_bytes()[j - 1] == b'\'' {
+                loss[j - 1] = loss[j];
+                cuts[j - 1] = cuts[j] | (1 << j);
                 suffix[j - 1] = suffix[j];
                 continuation[j - 1] = continuation[j];
             } else {
                 suffix[j - 1] = suffix[j - 1].min(suffix[j].saturating_add(SUFFIX_SKIP));
             }
             for e in &g[j] {
-                // An abbreviation word represents the same sequence of
-                // one-key arcs. Those are available even on sealed columns.
+                if e.source == 1 && matches!(e.kind, ChannelKind::Exact | ChannelKind::Abbreviation)
+                {
+                    let cost = loss[j].saturating_add(e.cost);
+                    if cost < loss[e.start] {
+                        loss[e.start] = cost;
+                        cuts[e.start] = cuts[j] | (1 << j);
+                    } else if cost == loss[e.start] {
+                        cuts[e.start] |= cuts[j] | (1 << j);
+                    }
+                }
+                // Count the underlying character arcs once. They are
+                // available even on sealed columns.
                 if e.source == 2 && e.kind == ChannelKind::Abbreviation {
                     continue;
                 }
@@ -2350,7 +2387,16 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 // A miss must retain the original fast queue and its tie order.
                 let full_row = || {
                     if raw.as_bytes()[j - 1] == b'\'' {
-                        if j == 1 { vec![] } else { cols[j - 1].clone() }
+                        let mut row = if j == 1 { vec![] } else { cols[j - 1].clone() };
+                        // Terminal whole-word proposals can span a final separator.
+                        if j == n {
+                            row.extend(
+                                g[j].iter()
+                                    .filter(|e| e.kind == ChannelKind::Abbreviation)
+                                    .filter_map(|e| self.extend(q, &p, &cols[0][0], e, aux)),
+                            );
+                        }
+                        row
                     } else {
                         self.column(
                             q,
@@ -2366,7 +2412,10 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 if j == n
                     && let Some((snap, now)) = snapshot
                 {
-                    let hits = self.personal(q, &p, &cols[0][0], raw, snap, now);
+                    let mut hits = self.personal(q, &p, &cols[0][0], raw, snap, now);
+                    if aux.is_empty() {
+                        self.abbreviated_hits(snap, now, &g[n], &mut hits);
+                    }
                     if !hits.is_empty() {
                         let mut row = full_row();
                         if apply_personal(hits, &mut row, &mut actions) {
@@ -2396,6 +2445,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 cols.push(if j == n { row } else { self.prune(row) })
             }
         }
+        let mut proofs = Vec::new();
         // Exact dictionary prefixes do not need a calibration bucket.
         // Approximate dictionary words must consume the whole input.
         let short_prefix = mode.protects_short()
@@ -2414,6 +2464,16 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                     && path.han_len.is_some_and(|v| v > 2)
                     && !lexical)
                     || path.aux != aux.len()
+                {
+                    continue;
+                }
+                if j < n
+                    && q.goal == Goal::Compose
+                    && loss[0] != i32::MAX
+                    && !path.english
+                    && !path.alias
+                    && path.ev.iter().all(|e| matches!(e.source, SourceId(1 | 2)))
+                    && cuts[0] & (1 << j) == 0
                 {
                     continue;
                 }
@@ -2444,6 +2504,11 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 if q.goal == Goal::Compose {
                     a.score -= suffix[j];
                 }
+                if j == n
+                    && let Some(proof) = path.spelling
+                {
+                    proofs.push((actions.len(), proof));
+                }
                 actions.push(a)
             }
         }
@@ -2465,6 +2530,14 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             }
             support_prefixes(q, &mut actions, guidance.as_ref().and_then(|g| g.prefix));
         }
+        initials::restrict(
+            q,
+            &self.lex,
+            self.brain.stat(),
+            &proofs,
+            loss[0] == 0,
+            &mut actions,
+        );
         if reuse {
             cols.pop();
             self.cache.replace(Some(Cached {
@@ -2587,6 +2660,52 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 .all(|(ch, id)| self.lex.chars.get(id).is_some_and(|cs| cs.contains(&ch)))
     }
 
+    // Only the installed reading can retrieve a canonical adjustment. Never
+    // transfer a literal binding/pin or promote a paid path to exact learning.
+    fn abbreviated_hits(
+        &self,
+        snap: &profile::ProfileSnapshot,
+        now: u64,
+        edges: &[ArcEdge],
+        hits: &mut Personal,
+    ) {
+        let scale = self.brain.contract().scale;
+        for edge in edges
+            .iter()
+            .filter(|e| e.start == 0 && e.source == 2 && e.kind == ChannelKind::Abbreviation)
+        {
+            let key = edge
+                .ids
+                .iter()
+                .map(|&id| self.lex.canonical[id as usize].as_ref())
+                .collect::<Vec<_>>()
+                .join("'");
+            let Some(score) = snap
+                .ordinary_scores(&key, now)
+                .get(edge.text.as_str())
+                .copied()
+            else {
+                continue;
+            };
+            let delta = profile_delta(&scale, score.net_score);
+            if delta != 0 && score.pin_order.is_none() && !score.manual_binding {
+                hits.entry(edge.text.as_str().into())
+                    .or_default()
+                    .variants
+                    .push(PersonalHit {
+                        reading: edge
+                            .ids
+                            .iter()
+                            .zip(edge.ends)
+                            .map(|(&id, end)| (id, end as usize))
+                            .collect(),
+                        abbreviated: true,
+                        delta,
+                    });
+            }
+        }
+    }
+
     /// Only verified adjustments or admissible new edges can change the
     /// terminal pool. Prepare once, using the independent ToCut input too.
     fn personal(
@@ -2636,6 +2755,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 let target = hits.entry(text.into()).or_default();
                 if !explicit {
                     target.variants.push(PersonalHit {
+                        abbreviated: false,
                         reading: if english { vec![] } else { reading.clone() },
                         delta,
                     });
@@ -2866,7 +2986,6 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             surface_lead = guidance.map_or(0, |g| g.lead);
             actions
         };
-        initials::restrict(q, raw, &self.lex, self.brain.stat(), &mut actions);
         if self.brain.stat().calibration.margin() {
             brain_stat::restrict_margin(q, &mut actions, &self.brain.stat().calibration);
         }
@@ -3224,6 +3343,45 @@ mod personal_tests {
             },
             Default::default(),
         )
+    }
+
+    #[test]
+    fn mixed_word_uses_only_authorized_canonical_adjustments() {
+        let (base, lm) = tiny_assets(160);
+        let e = CandidateEngine::new(
+            Lexicon::load(&base).unwrap(),
+            StatBrain::load(&lm).unwrap(),
+            Default::default(),
+        );
+        let assets = assets();
+        let mut q = request("ha'h'ge", &assets, 0);
+        let mut writer = ProfileWriter::new(&q.stamp);
+        let initial = score(&e.offline(&q, false, true), "哈哈蛤");
+        writer
+            .upsert_manual(manual(
+                "ha'ha'ha",
+                "哈哈蛤",
+                ManualKind::Demote { strength: 1 },
+            ))
+            .unwrap();
+        let snap = snapshot(&mut q, &writer);
+        assert_eq!(
+            score(&e.solve_snapshot(q.clone(), &snap, 100), "哈哈蛤"),
+            initial
+        );
+        writer
+            .upsert_manual(manual(
+                "ha'ha'ge",
+                "哈哈蛤",
+                ManualKind::Demote { strength: 1 },
+            ))
+            .unwrap();
+        let snap = snapshot(&mut q, &writer);
+        let page = e.solve_snapshot(q.clone(), &snap, 100);
+        assert!(score(&page, "哈哈蛤") < initial);
+        q.grant.personal = false;
+        q.stamp.grant = q.grant;
+        assert_eq!(score(&e.solve_snapshot(q, &snap, 100), "哈哈蛤"), initial);
     }
 
     #[test]
