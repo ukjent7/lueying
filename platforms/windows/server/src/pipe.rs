@@ -193,9 +193,7 @@ pub(crate) mod policy {
                 continue;
             }
             if part == ".." {
-                if parts.pop().is_none() {
-                    return None;
-                }
+                parts.pop()?;
                 continue;
             }
             if part
@@ -1530,7 +1528,7 @@ fn security_attributes() -> io::Result<(SECURITY_ATTRIBUTES, PSECURITY_DESCRIPTO
         )
     };
     if let Err(error) = converted {
-        if !descriptor.is_invalid() && descriptor.0 != std::ptr::null_mut() {
+        if !descriptor.is_invalid() && !descriptor.0.is_null() {
             unsafe {
                 let _ = LocalFree(Some(HLOCAL(descriptor.0)));
             }
@@ -1541,7 +1539,7 @@ fn security_attributes() -> io::Result<(SECURITY_ATTRIBUTES, PSECURITY_DESCRIPTO
             "构造管道安全描述符失败,拒绝创建管道: {error}"
         )));
     }
-    if descriptor.is_invalid() || descriptor.0 == std::ptr::null_mut() {
+    if descriptor.is_invalid() || descriptor.0.is_null() {
         return Err(io::Error::other(
             "构造管道安全描述符失败: 返回空描述符,拒绝创建管道",
         ));
@@ -1769,16 +1767,16 @@ fn client_identity(file: &File, conn: u64) -> Option<PeerFacts> {
         facts.image_path = Some(String::from_utf16_lossy(&buf[..len as usize]));
     }
     let mut token = HANDLE::default();
-    if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) }.is_ok() {
-        if let Some(token) = OwnedHandle::new(token) {
-            facts.token_opened = true;
-            facts.user_sid = token_user_sid(token.0);
-            facts.logon_session = token_logon_session(token.0);
-            facts.logon_sid = token_logon_sid(token.0);
-            facts.integrity_rid = token_integrity(token.0);
-            facts.app_container = token_bool(token.0, TokenIsAppContainer);
-            facts.restricted = token_bool(token.0, TokenIsRestricted);
-        }
+    if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) }.is_ok()
+        && let Some(token) = OwnedHandle::new(token)
+    {
+        facts.token_opened = true;
+        facts.user_sid = token_user_sid(token.0);
+        facts.logon_session = token_logon_session(token.0);
+        facts.logon_sid = token_logon_sid(token.0);
+        facts.integrity_rid = token_integrity(token.0);
+        facts.app_container = token_bool(token.0, TokenIsAppContainer);
+        facts.restricted = token_bool(token.0, TokenIsRestricted);
     }
     // 最终身份复核:同一管道连接仍指向同一 PID,进程创建时间与映像路径
     // 都已由内核核到。管理请求稍后还要另过工具名与可信目录。
@@ -2743,7 +2741,8 @@ mod tests {
             "Manage/身份缺失",
         );
 
-        let mut cases: Vec<(&str, Box<dyn Fn(&mut PeerFacts)>)> = vec![
+        type CapCase<'a> = (&'a str, Box<dyn Fn(&mut PeerFacts)>);
+        let mut cases: Vec<CapCase<'_>> = vec![
             ("描述符异常", Box::new(|p| p.security_descriptor_ok = false)),
             ("连接绑定错误", Box::new(|p| p.bound_conn = Some(8))),
             ("连接绑定缺失", Box::new(|p| p.bound_conn = None)),
@@ -2983,44 +2982,43 @@ mod tests {
         assert!(!normal_caps.contains(manage));
 
         // v5 即使身份完整也只拿基础输入:不给学习与管理权限。
-        for wire_version in [PROTOCOL_VERSION] {
-            check_caps(
-                &mut metrics,
-                AccessTier::Host,
-                basic,
-                Some(&good),
-                false,
-                "v5/基础输入",
-                wire_version,
-            );
-            check_caps(
-                &mut metrics,
-                AccessTier::Host,
-                personal_read,
-                Some(&good),
-                true,
-                "v5/个人读",
-                wire_version,
-            );
-            check_caps(
-                &mut metrics,
-                AccessTier::Host,
-                personal_write,
-                Some(&good),
-                true,
-                "v5/个人写",
-                wire_version,
-            );
-            check_caps(
-                &mut metrics,
-                AccessTier::Host,
-                manage,
-                Some(&good),
-                true,
-                "v5/管理",
-                wire_version,
-            );
-        }
+        let wire_version = PROTOCOL_VERSION;
+        check_caps(
+            &mut metrics,
+            AccessTier::Host,
+            basic,
+            Some(&good),
+            false,
+            "v5/基础输入",
+            wire_version,
+        );
+        check_caps(
+            &mut metrics,
+            AccessTier::Host,
+            personal_read,
+            Some(&good),
+            true,
+            "v5/个人读",
+            wire_version,
+        );
+        check_caps(
+            &mut metrics,
+            AccessTier::Host,
+            personal_write,
+            Some(&good),
+            true,
+            "v5/个人写",
+            wire_version,
+        );
+        check_caps(
+            &mut metrics,
+            AccessTier::Host,
+            manage,
+            Some(&good),
+            true,
+            "v5/管理",
+            wire_version,
+        );
 
         assert!(peer_verified(Some(&good), 7, MANAGE));
         assert!(!peer_verified(None, 7, MANAGE));
@@ -3458,9 +3456,11 @@ mod wire_e2e_tests {
         assert_eq!(replayed.seq, key_seq);
 
         // 隐私切换:缓存立刻清空,同一序号再也核实不了。
-        let mut payload = lueying_protocol::ContextPayload::default();
-        payload.privacy = lueying_protocol::WirePrivacyState::Private;
-        payload.epoch = 2;
+        let payload = lueying_protocol::ContextPayload {
+            privacy: lueying_protocol::WirePrivacyState::Private,
+            epoch: 2,
+            ..Default::default()
+        };
         let private = harness.dispatch(Request::Context {
             session: SESSION,
             payload,

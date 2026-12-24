@@ -42,12 +42,14 @@ pub(super) enum Work {
 
 /// 回落宿主的光标查询:工作项很小,走独立线程,不排在 Chrome 的
 /// UIA 上下文读取后面。
+pub(super) type AnchorReply = Box<dyn FnOnce(Option<(i32, i32, i32, i32)>) + Send>;
+
 pub(super) struct AnchorJob {
     pub(super) pid: u32,
     pub(super) hwnd: u64,
     pub(super) delay_ms: u64,
     pub(super) insertion_only: bool,
-    pub(super) reply: Box<dyn FnOnce(Option<(i32, i32, i32, i32)>) + Send>,
+    pub(super) reply: AnchorReply,
 }
 
 /// 最多等一次已预热的跨进程插入点查询。
@@ -199,7 +201,7 @@ fn insertion_source(
         window_rect.right,
         window_rect.bottom,
     );
-    if let Some(focused) = unsafe { automation.GetFocusedElement() }.ok() {
+    if let Ok(focused) = unsafe { automation.GetFocusedElement() } {
         if password(&focused) {
             return None;
         }

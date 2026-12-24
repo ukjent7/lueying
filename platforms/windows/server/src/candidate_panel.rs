@@ -247,7 +247,7 @@ pub fn shell(
     match (material, glass) {
         (UiMaterial::Glass, true) => {}
         (UiMaterial::Ceramic, _) if !look.high_contrast => {
-            body = ceramic_fill(body, &look.palette, scale, look.panel_size);
+            body = ceramic_fill(body, look.palette, scale, look.panel_size);
         }
         _ => {
             body = body
@@ -282,19 +282,32 @@ pub fn word_swap() -> Transition {
 
 /// 一条带序号的候选行文字。调用方拥有外壳 key、事件与命中;这里只放
 /// 共享的序号、正文与 hint 墨迹,不复制另一套排版规则。
-pub fn indexed_cell(
-    frame: El,
-    metrics: &Metrics,
-    look: &Look,
-    item: &Item,
-    rect: Rect,
-    index: usize,
-    word_key: String,
-    shown: String,
-    shown_width: f32,
-    strip: bool,
-    hide_selected_index: bool,
-) -> El {
+pub struct IndexedCell<'a, 'l> {
+    pub metrics: &'a Metrics,
+    pub look: &'a Look<'l>,
+    pub item: &'a Item,
+    pub rect: Rect,
+    pub index: usize,
+    pub word_key: String,
+    pub shown: String,
+    pub shown_width: f32,
+    pub strip: bool,
+    pub hide_selected_index: bool,
+}
+
+pub fn indexed_cell(frame: El, cell: IndexedCell<'_, '_>) -> El {
+    let IndexedCell {
+        metrics,
+        look,
+        item,
+        rect,
+        index,
+        word_key,
+        shown,
+        shown_width,
+        strip,
+        hide_selected_index,
+    } = cell;
     let scale = metrics.scale();
     let index_ink = look.word_ink(item.selected, true);
     let mut cell = frame
@@ -427,16 +440,18 @@ pub fn item_rows(
         };
         flow = flow.child(indexed_cell(
             frame,
-            metrics,
-            look,
-            item,
-            rect,
-            index,
-            word_key,
-            shown,
-            shown_width,
-            spec.is_strip(),
-            hide_selected_index,
+            IndexedCell {
+                metrics,
+                look,
+                item,
+                rect,
+                index,
+                word_key,
+                shown,
+                shown_width,
+                strip: spec.is_strip(),
+                hide_selected_index,
+            },
         ));
     }
     flow

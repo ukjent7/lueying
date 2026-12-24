@@ -176,7 +176,7 @@ mod tests {
         let mut raw = vec![0u8; (w * h * 4) as usize];
         for y in 0..h as usize {
             for x in 0..w as usize {
-                if y < 2 || y >= 6 || x < 2 || x >= 6 {
+                if !(2..6).contains(&y) || !(2..6).contains(&x) {
                     let i = (y * w as usize + x) * 4;
                     raw[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
                 }
@@ -185,7 +185,7 @@ mod tests {
         let luma = ring_luma(&raw, w, h, pad);
         assert!(luma > 0.9, "outer ring is white: {luma}");
         // 反相:外环黑、面板白。
-        for px in raw.chunks_exact_mut(4) {
+        for px in raw.as_chunks_mut::<4>().0 {
             px[0] = 255 - px[0];
             px[1] = 255 - px[1];
             px[2] = 255 - px[2];

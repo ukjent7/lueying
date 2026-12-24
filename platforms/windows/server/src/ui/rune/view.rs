@@ -146,16 +146,16 @@ fn content(s: &Candidate, geom: &Geom, look: &Look) -> El {
             .zip(&geom.grid_cells)
             .zip(&geom.grid_labels)
         {
-            let cell = cell_el(
+            let cell = cell_el(CellEl {
                 s,
                 geom,
                 look,
-                &candidate.text,
-                *rect,
-                candidate.selected,
-                candidate.index,
+                candidate: &candidate.text,
+                rect: *rect,
+                selected: candidate.selected,
+                index: candidate.index,
                 label,
-            )
+            })
             .paint_order(i16::from(candidate.selected));
             let held = slot_above_capsule(s, candidate.index);
             let cell = if candidate.selected || held {

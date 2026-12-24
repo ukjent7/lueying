@@ -76,6 +76,12 @@ pub struct LensFx {
     fx: Option<FxCache>,
 }
 
+impl Default for LensFx {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl LensFx {
     pub fn new() -> Self {
         Self { fx: None }

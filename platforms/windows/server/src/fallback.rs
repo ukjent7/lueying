@@ -50,7 +50,7 @@ static STATE: OnceLock<Arc<State>> = OnceLock::new();
 
 thread_local! {
     /// Shift 单击判定与「这个键被吞了、抬起也要吞」的记录。
-    static TAP: KeyTap = KeyTap::new();
+    static TAP: KeyTap = const { KeyTap::new() };
     static EATEN: std::cell::RefCell<std::collections::HashSet<u32>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
     /// 上一次看到的前台窗口,用来判断「换窗口了」。

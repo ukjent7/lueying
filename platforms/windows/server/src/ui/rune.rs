@@ -806,16 +806,28 @@ impl Candidate {
 }
 
 /// 棋盘的一格:选中时垫同款实心主题色胶囊,文字在格内居中。
-fn cell_el(
-    s: &Candidate,
-    geom: &Geom,
-    look: &Look,
-    candidate: &str,
+struct CellEl<'a, 'l> {
+    s: &'a Candidate,
+    geom: &'a Geom,
+    look: &'a Look<'l>,
+    candidate: &'a str,
     rect: Rect,
     selected: bool,
     index: usize,
-    label: &sentence_diff::GridLabel,
-) -> El {
+    label: &'a sentence_diff::GridLabel,
+}
+
+fn cell_el(cell: CellEl<'_, '_>) -> El {
+    let CellEl {
+        s,
+        geom,
+        look,
+        candidate,
+        rect,
+        selected,
+        index,
+        label,
+    } = cell;
     let cell = col()
         .absolute(rect.left, rect.top)
         .w(rect.width())
