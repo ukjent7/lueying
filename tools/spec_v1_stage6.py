@@ -893,6 +893,13 @@ def run_rollback_drill(argv, root: Path = ROOT) -> int:
     required_asset_files = [assets_dir / "base.lyb", assets_dir / "language.lym", assets_dir / "ids.json"]
     have_assets = all(p.is_file() for p in required_asset_files)
 
+    generation_checks = [
+        "gen_n_loaded",
+        "corrupt_n_plus_1_rejected",
+        "staged_update_on_restart",
+        "restart_rollback_n1_to_n",
+        "restart_recovers_latest_trusted_gen",
+    ]
     expected_assertions = [
         "py_gen_n_verified",
         "py_corrupt_n_plus_1_rejected",
@@ -900,11 +907,7 @@ def run_rollback_drill(argv, root: Path = ROOT) -> int:
     ]
     if not args.skip_rust:
         expected_assertions.extend([
-            "linux.gen_n_loaded",
-            "linux.corrupt_n_plus_1_rejected",
-            "linux.active_composition_kept_n_on_switchover",
-            "linux.online_rollback_n1_to_n",
-            "linux.restart_recovers_latest_trusted_gen",
+            *(f"linux.{name}" for name in generation_checks),
             "linux.profile_watermark_advanced",
             "linux.profile_reopen_preserves_watermark",
             "linux.legacy_dir_isolated_zero_crosswrite",
@@ -912,11 +915,7 @@ def run_rollback_drill(argv, root: Path = ROOT) -> int:
         ])
         if args.windows_pe:
             expected_assertions.extend([
-                "windows_pe.gen_n_loaded",
-                "windows_pe.corrupt_n_plus_1_rejected",
-                "windows_pe.active_composition_kept_n_on_switchover",
-                "windows_pe.online_rollback_n1_to_n",
-                "windows_pe.restart_recovers_latest_trusted_gen",
+                *(f"windows_pe.{name}" for name in generation_checks),
                 "windows_pe.profile_watermark_advanced",
                 "windows_pe.profile_reopen_preserves_watermark",
                 "windows_pe.legacy_dir_isolated_zero_crosswrite",
@@ -974,13 +973,7 @@ def run_rollback_drill(argv, root: Path = ROOT) -> int:
             ],
             linux_env,
             "linux-generations.log",
-            [
-                "gen_n_loaded",
-                "corrupt_n_plus_1_rejected",
-                "active_composition_kept_n_on_switchover",
-                "online_rollback_n1_to_n",
-                "restart_recovers_latest_trusted_gen",
-            ],
+            generation_checks,
         )
         run_rust_drill(
             "linux",
@@ -1027,13 +1020,7 @@ def run_rollback_drill(argv, root: Path = ROOT) -> int:
                             ],
                             pe_env,
                             "windows-pe-generations.log",
-                            [
-                                "gen_n_loaded",
-                                "corrupt_n_plus_1_rejected",
-                                "active_composition_kept_n_on_switchover",
-                                "online_rollback_n1_to_n",
-                                "restart_recovers_latest_trusted_gen",
-                            ],
+                            generation_checks,
                         )
                         run_rust_drill(
                             "windows_pe",

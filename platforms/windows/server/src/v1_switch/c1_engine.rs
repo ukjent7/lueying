@@ -111,12 +111,65 @@ fn signed_candidate_cannot_replace_a_live_release() {
     candidate.manifest["experimental"] = true.into();
     candidate.manifest["release_allowed"] = false.into();
     let key = cases::write(root.path(), 8, candidate);
+    assert_eq!(releases.model(), "StatBrain");
+    drop(releases);
     let mut rejection = None;
-    releases.scan_with_diagnostics(
-        root.path(),
-        super::Mode::Deployment(Admission::Release(key)),
-        &mut rejection,
-    );
+    let (id, _) = Releases::initial(root.path(), Admission::Release(key), &mut rejection).unwrap();
     assert!(rejection.unwrap().contains("experimental=false"));
-    assert_eq!(releases.retiring.lock().unwrap().0, 7);
+    assert_eq!(id, 7);
+}
+
+#[test]
+fn update_waits_for_restart_and_corruption_rolls_back() {
+    let root = tempfile::tempdir().unwrap();
+    let mut profiles = cases::profiles();
+    let (first, old) = profiles.next().unwrap();
+    let (second, update) = profiles.next().unwrap();
+    let key = cases::write(root.path(), 7, old);
+    let start = |rejection: &mut Option<String>| {
+        Releases::initial(root.path(), Admission::Release(key), rejection).unwrap()
+    };
+    let (id, generation) = start(&mut None);
+    assert_eq!(id, 7);
+    let live = std::sync::Arc::new(Releases::new(generation));
+    let lease = std::sync::Arc::downgrade(live.current());
+    let press = |s: &mut Service| {
+        let reply = s.handle(
+            &Request::Key {
+                session: 1,
+                key: KeyMsg::Letter('a'),
+            },
+            Grant {
+                select: true,
+                ..Default::default()
+            },
+        );
+        assert!(reply.candidates.iter().any(|s| s == "啊"));
+    };
+    let mut active = Service::new(&live, 1, 2, 3);
+    press(&mut active);
+    cases::write(root.path(), 8, update);
+    press(&mut Service::new(&live, 1, 4, 5));
+    assert_eq!(live.model(), first);
+    drop((active, live));
+    assert!(lease.upgrade().is_none());
+
+    std::fs::create_dir(root.path().join("9")).unwrap();
+    let mut rejection = None;
+    let (id, updated) = start(&mut rejection);
+    assert!(rejection.unwrap().contains("generation 9"));
+    assert_eq!((id, updated.model()), (8, second));
+    drop(updated);
+
+    std::fs::remove_dir(root.path().join("9")).unwrap();
+    let language = root.path().join("8/language.lym");
+    let mut bytes = std::fs::read(&language).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(language, bytes).unwrap();
+    for _ in 0..2 {
+        let mut rejection = None;
+        let (id, recovered) = start(&mut rejection);
+        assert!(rejection.unwrap().contains("generation 8"));
+        assert_eq!((id, recovered.model()), (7, first));
+    }
 }
