@@ -740,11 +740,10 @@ mod tests {
                     if let Some(old_head) = stale_heads.last().cloned() {
                         drop(disk);
                         std::fs::write(db_path.join(HEAD), &old_head).unwrap();
-                        if let Some((old_slot, old_bytes)) = stale_slots.last() {
-                            if *old_slot != last_good_slot {
-                                let _ =
-                                    std::fs::write(db_path.join(old_slot.file_name()), old_bytes);
-                            }
+                        if let Some((old_slot, old_bytes)) = stale_slots.last()
+                            && *old_slot != last_good_slot
+                        {
+                            let _ = std::fs::write(db_path.join(old_slot.file_name()), old_bytes);
                         }
                         if Disk::open(make_store()).is_ok() {
                             resurrections += 1;

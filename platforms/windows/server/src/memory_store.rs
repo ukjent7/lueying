@@ -2717,7 +2717,7 @@ mod sys {
             {
                 let mut file = File::open("/dev/urandom").map_err(|_| StoreError::Protection)?;
                 file.read_exact(dst).map_err(|_| StoreError::Protection)?;
-                return Ok(());
+                Ok(())
             }
             #[cfg(not(unix))]
             {
