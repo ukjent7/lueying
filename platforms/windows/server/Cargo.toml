@@ -29,7 +29,7 @@ memmap2 = "0.9.12"
 
 [dev-dependencies]
 ed25519-dalek = "3.0.0"
-sha2 = "0.10.9"
+sha2 = "0.11.3"
 
 [build-dependencies]
 # 嵌 uiAccess 清单:MSVC 走 rc.exe,GNU 交叉走 windres,CI 与本地两边都能用。
