@@ -3095,7 +3095,8 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         let before = trace
             .as_ref()
             .map(|_| actions.iter().map(|a| a.quality.reason).collect::<Vec<_>>());
-        brain_stat::admit_compositions(q, &mut actions, phrase_stat, surface_lead);
+        let plain = snapshot.is_none() && !self.opt.edits && !self.opt.fuzzy.contains(&true);
+        brain_stat::admit_compositions(q, &mut actions, phrase_stat, surface_lead, plain);
         #[cfg(feature = "e1-export")]
         if let Some((trace, before)) = trace.zip(before) {
             trace.capture(&stamp, &self.limits, &actions, before, surface_lead);

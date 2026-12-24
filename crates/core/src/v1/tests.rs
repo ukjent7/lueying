@@ -662,7 +662,7 @@ fn admission_missing_margin_is_independent_of_explicit_rejection() {
         actions[0].quality.reason = reason;
         actions[0].quality.estimate = estimate;
         brain_stat::restrict_margin(&q, &mut actions, &calibration);
-        brain_stat::admit_compositions(&q, &mut actions, None, 0);
+        brain_stat::admit_compositions(&q, &mut actions, None, 0, true);
         let page = project(q.stamp.clone(), actions, &LIMITS);
         assert_eq!(
             page.first_window()[0].quality.reason,
@@ -753,7 +753,7 @@ fn admission_close_statistical_races_require_independent_support_for_later_slots
             action(raw, 6, "蛤", -lead),
             action(raw, 6, third, -lead - 1),
         ];
-        brain_stat::admit_compositions(&q, &mut actions, Some((&lm, &empty)), 0);
+        brain_stat::admit_compositions(&q, &mut actions, Some((&lm, &empty)), 0, true);
         let page = project(stamp(raw), actions, &[]);
         let alt = page.items().iter().find(|a| &*a.display == "哈哈哈");
         assert_eq!(
@@ -773,7 +773,7 @@ fn admission_close_statistical_races_require_independent_support_for_later_slots
             runner.clone(),
             action(raw, 6, "蛤", -lead),
         ];
-        brain_stat::admit_compositions(&q, &mut actions, Some((&lm, index)), i64::MAX);
+        brain_stat::admit_compositions(&q, &mut actions, Some((&lm, index)), i64::MAX, true);
         let page = project(stamp(raw), actions, &[]);
         assert_eq!(page.first_window()[0].quality.reason, Reason::Dictionary);
         let alt = page.items().iter().find(|a| &*a.display == "哈哈哈");
@@ -795,14 +795,14 @@ fn admission_runner_needs_its_own_distinct_rival_and_is_later_only() {
     let mut tied = winner.clone();
     tied.score = runner.score;
     let mut actions = [tied, runner.clone(), action(raw, 3, "甲", 0)];
-    brain_stat::admit_compositions(&q, &mut actions, None, 0);
+    brain_stat::admit_compositions(&q, &mut actions, None, 0, true);
     assert_eq!(actions[1].quality.reason, Reason::Missing);
     for (score, pass) in [(None, false), (Some(905), false), (Some(904), true)] {
         let mut actions = vec![winner.clone(), runner.clone(), duplicate.clone()];
         if let Some(score) = score {
             actions.push(action(raw, 3, "甲", score));
         }
-        brain_stat::admit_compositions(&q, &mut actions, None, 0);
+        brain_stat::admit_compositions(&q, &mut actions, None, 0, true);
         let page = project(stamp(raw), actions, &[]);
         assert_eq!(&*page.first_window()[0].display, "甲乙丁");
         let found = page.items().iter().find(|a| &*a.display == "甲乙丙");
@@ -834,7 +834,7 @@ fn composed_phrase_is_rejected_without_a_clear_lead() {
     let q = stage3::query("abc", &assets);
     let mut phrase = composed_action("abc", 1200);
     let short = action("abc", 3, "甲", 0);
-    brain_stat::admit_compositions(&q, std::slice::from_mut(&mut phrase), None, 0);
+    brain_stat::admit_compositions(&q, std::slice::from_mut(&mut phrase), None, 0, true);
     let page = action::project(q.stamp, [phrase, short], &[]);
     assert_eq!(page.first_window()[0].display.as_ref(), "甲");
     assert!(!page.items().iter().any(|a| a.display.as_ref() == "甲乙丙"));
@@ -847,7 +847,7 @@ fn legacy_dictionary_only_phrase_can_lead_with_a_large_margin() {
     let phrase = composed_action("abc", 5000);
     let short = action("abc", 3, "甲", 0);
     let mut actions = [phrase, short];
-    brain_stat::admit_compositions(&q, &mut actions, None, 0);
+    brain_stat::admit_compositions(&q, &mut actions, None, 0, true);
     let page = action::project(q.stamp, actions, &[]);
     assert_eq!(page.first_window()[0].display.as_ref(), "甲乙丙");
     assert_eq!(page.first_window()[0].quality.route, Route::Pass);
