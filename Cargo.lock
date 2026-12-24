@@ -2219,9 +2219,12 @@ dependencies = [
  "lueying-core",
  "lueying-ext",
  "lueying-ext-host",
+ "lueying-protocol",
  "lueying-render",
  "lueying-server",
  "lueying-settings",
+ "lueying-win-keys",
+ "serde",
  "serde_json",
 ]
 
