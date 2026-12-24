@@ -49,6 +49,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+        with:
+          tools: build-wasm cargo-artifact
       - uses: ./.github/actions/setup-cargo
       - name: Install pinned Rust toolchain and targets
         run: |
@@ -77,7 +80,7 @@ jobs:
       - name: Build Rust component test fixtures
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          python tools/build_wasm.py fixture-a fixture-b
+          & target/blood-tools/build-wasm.exe fixture-a fixture-b
           "LUEYING_FIXTURE_WASM=$PWD/target/fixture-a.wasm" >> $env:GITHUB_ENV
           "LUEYING_FIXTURE_B_WASM=$PWD/target/fixture-b.wasm" >> $env:GITHUB_ENV
       - name: Test native workspace without interactive desktop
@@ -93,5 +96,5 @@ jobs:
           RUSTFLAGS: -C target-feature=+crt-static
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          python tools/cargo_artifact.py lueying_tsf.dll -- -p lueying-tsf --target x86_64-pc-windows-msvc --locked
+          & target/blood-tools/cargo-artifact.exe lueying_tsf.dll -- -p lueying-tsf --target x86_64-pc-windows-msvc --locked
           cargo test -p lueying-tsf --target x86_64-pc-windows-msvc --locked

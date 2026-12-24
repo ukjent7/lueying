@@ -202,7 +202,7 @@ pub fn build(cargo_args: Vec<str>) -> BuildResult needs { std.sys.Stdio, std.sys
 }
 
 priv fn base_name(path: str) -> str {
-    let parts: Vec<str> = path.split("/")
+    let parts: Vec<str> = path.replace("\\", "/").split("/")
     if parts.len() == 0u64 {
         return ""
     }
@@ -493,6 +493,13 @@ test "find artifact and cargo line parse" {
         .Ignored => (),
         _ => assert false,
     }
+}
+
+test "base name handles windows and mixed separators" {
+    assert base_name("C:\\ws\\target\\release\\lueying_tsf.dll") == "lueying_tsf.dll"
+    assert base_name("C:\\ws/target\\release\\shot_ocr.wasm") == "shot_ocr.wasm"
+    assert base_name("target/release/lueying_tsf.dll") == "lueying_tsf.dll"
+    assert base_name("lueying_tsf.dll") == "lueying_tsf.dll"
 }
 
 test "help lists components" {

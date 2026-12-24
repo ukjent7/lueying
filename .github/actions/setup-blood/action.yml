@@ -6,11 +6,20 @@ inputs:
     description: Space-separated blood-tools package directory names to build
     required: false
     default: ""
+  blood-version:
+    description: Exact Blood release version to install (without the leading v); pinned so Linux/macOS and Windows runners use the same release
+    required: false
+    default: "0.0.22"
+  blood-windows-sha256:
+    description: SHA-256 of blood-<blood-version>-windows-x86_64.zip from the official SHA256SUMS.txt for that tag; must be updated together with blood-version (fail-closed)
+    required: false
+    default: "52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff"
 
 runs:
   using: composite
   steps:
     - name: Install Clang
+      if: runner.os == 'Linux'
       shell: bash
       run: |
         set -euo pipefail
@@ -18,17 +27,44 @@ runs:
         sudo apt-get install -y clang lld
 
     - name: Install Blood
+      if: runner.os != 'Windows'
       shell: bash
+      env:
+        BLOOD_VERSION_INPUT: ${{ inputs.blood-version }}
       run: |
         set -euo pipefail
-        curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-        sh install.sh
+        curl -fsSLO "https://github.com/anomalyco/blood/raw/v${BLOOD_VERSION_INPUT}/tools/install/install.sh"
+        sh install.sh --version "${BLOOD_VERSION_INPUT}"
         echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
         export PATH="$HOME/.blood/bin:$PATH"
         blood --version
 
+    - name: Install Blood (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        BLOOD_VERSION_INPUT: ${{ inputs.blood-version }}
+        BLOOD_WINDOWS_SHA256_INPUT: ${{ inputs.blood-windows-sha256 }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $PSNativeCommandUseErrorActionPreference = $true
+        $ver = $env:BLOOD_VERSION_INPUT
+        $expectedSha = $env:BLOOD_WINDOWS_SHA256_INPUT
+        if (-not $ver) { throw "blood-version input must not be empty" }
+        if ($expectedSha -notmatch '^[0-9a-f]{64}$') { throw "blood-windows-sha256 must be a 64-char hex SHA-256 (update it together with blood-version)" }
+        $installer = Join-Path $env:RUNNER_TEMP "blood-install.ps1"
+        Invoke-WebRequest -Uri "https://raw.githubusercontent.com/anomalyco/blood/v$ver/tools/install/install.ps1" -OutFile $installer
+        & $installer -Version $ver -ExpectedSha256 $expectedSha -InstallRoot "$env:RUNNER_TEMP\blood" -NoPathUpdate
+        "$env:RUNNER_TEMP\blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+        $llvmBin = "C:\Program Files\LLVM\bin"
+        if (Test-Path $llvmBin) {
+          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          $env:PATH = "$llvmBin;$env:PATH"
+        }
+        & "$env:RUNNER_TEMP\blood\bin\blood.exe" --version
+
     - name: Build Blood tools
-      if: inputs.tools != ''
+      if: inputs.tools != '' && runner.os != 'Windows'
       shell: bash
       env:
         BLOOD_TOOLS: ${{ inputs.tools }}
@@ -40,3 +76,25 @@ runs:
           echo "== blood-tools/$tool"
           (cd "$GITHUB_WORKSPACE/blood-tools/$tool" && blood build -o "$GITHUB_WORKSPACE/target/blood-tools/$tool")
         done
+
+    - name: Build Blood tools (Windows)
+      if: inputs.tools != '' && runner.os == 'Windows'
+      shell: pwsh
+      env:
+        BLOOD_TOOLS: ${{ inputs.tools }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $PSNativeCommandUseErrorActionPreference = $true
+        $env:PATH = "$env:RUNNER_TEMP\blood\bin;$env:PATH"
+        $llvmBin = "C:\Program Files\LLVM\bin"
+        if (Test-Path $llvmBin) { $env:PATH = "$llvmBin;$env:PATH" }
+        New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\target\blood-tools" | Out-Null
+        foreach ($tool in ($env:BLOOD_TOOLS -split '\s+' | Where-Object { $_ })) {
+          Write-Host "== blood-tools/$tool"
+          Push-Location "$env:GITHUB_WORKSPACE\blood-tools\$tool"
+          try {
+            blood build -o "$env:GITHUB_WORKSPACE\target\blood-tools\$tool.exe"
+          } finally {
+            Pop-Location
+          }
+        }

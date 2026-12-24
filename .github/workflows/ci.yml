@@ -215,6 +215,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-cargo
+      - uses: ./.github/actions/setup-blood
+        if: github.event_name != 'pull_request'
+        with:
+          tools: ci-windows-bundle
       # PR/tag 只恢复不保存,避免 PR 作用域另存一份 1.5GB,挤爆 10GB 免费配额。
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -327,13 +331,13 @@ jobs:
         continue-on-error: true
         shell: bash
         run: |
-          python tools/ci_windows_bundle.py verify \
+          target/blood-tools/ci-windows-bundle.exe verify \
             --root . --staging target/windows-release-inputs-main --sha "$GITHUB_SHA"
       - name: 恢复同一提交的 main 构建产物
         if: steps.verify.outcome == 'success'
         shell: bash
         run: |
-          python tools/ci_windows_bundle.py restore \
+          target/blood-tools/ci-windows-bundle.exe restore \
             --root . --staging target/windows-release-inputs-main --sha "$GITHUB_SHA"
       - name: 记录产物来源
         if: always() && startsWith(github.ref, 'refs/tags/')
@@ -505,7 +509,7 @@ jobs:
         if: github.event_name != 'pull_request'
         shell: bash
         run: |
-          python tools/ci_windows_bundle.py create \
+          target/blood-tools/ci-windows-bundle.exe create \
             --root . --staging target/windows-release-inputs --sha "$GITHUB_SHA"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name != 'pull_request'
@@ -530,6 +534,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+        with:
+          tools: ci-windows-bundle
       - name: 下载 Windows 发版输入
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -539,7 +546,7 @@ jobs:
       - name: 校验并恢复 Windows 发版输入
         shell: bash
         run: |
-          python tools/ci_windows_bundle.py restore \
+          target/blood-tools/ci-windows-bundle.exe restore \
             --root . --staging target/windows-release-inputs --sha "$GITHUB_SHA"
       - name: 进程导入表断言(打包前)
         shell: pwsh

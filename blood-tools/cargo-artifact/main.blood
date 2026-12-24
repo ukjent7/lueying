@@ -67,7 +67,7 @@ priv fn find_byte(s: str, needle: u8) -> Option<u64> {
 }
 
 priv fn base_name(path: str) -> str {
-    let parts: Vec<str> = path.split("/")
+    let parts: Vec<str> = path.replace("\\", "/").split("/")
     if parts.len() == 0u64 {
         return ""
     }
@@ -603,6 +603,13 @@ test "missing artifact rejected" {
             .Err(m) => assert m.contains("found none"),
         }
     }
+}
+
+test "base name handles windows and mixed separators" {
+    assert base_name("C:\\ws\\target\\release\\lueying_tsf.dll") == "lueying_tsf.dll"
+    assert base_name("C:\\ws/target\\release\\lueying_tsf.dll") == "lueying_tsf.dll"
+    assert base_name("target/release/lueying_tsf.dll") == "lueying_tsf.dll"
+    assert base_name("lueying_tsf.dll") == "lueying_tsf.dll"
 }
 
 test "collect copies each artifact and creates parents" {

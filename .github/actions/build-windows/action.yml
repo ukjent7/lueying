@@ -10,6 +10,10 @@ inputs:
 runs:
   using: composite
   steps:
+    - uses: ./.github/actions/setup-blood
+      with:
+        tools: build-wasm cargo-artifact
+
     # 20261207 的 windows-2025-vs2026 镜像随 Git 2.56.1.windows.2 掉了 unzip,
     # wasm-tools 的 Windows 发布包是 zip(actions/runner-images#15504)。
     - name: Ensure unzip is available
@@ -28,13 +32,13 @@ runs:
       shell: pwsh
       run: |
         $PSNativeCommandUseErrorActionPreference = $true
-        python tools/build_wasm.py official
+        & target/blood-tools/build-wasm.exe official
 
     - name: Build fixture-a component
       shell: pwsh
       run: |
         $PSNativeCommandUseErrorActionPreference = $true
-        python tools/build_wasm.py fixture-a
+        & target/blood-tools/build-wasm.exe fixture-a
         "LUEYING_SELFTEST_WASM=$PWD/target/fixture-a.wasm" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
     # ARM64 安装被 lueying.iss 明确拒绝:ARM64 与 x64 共用同一份 64 位注册表
@@ -53,7 +57,7 @@ runs:
     - name: Build release products
       shell: bash
       run: |
-        python tools/cargo_artifact.py \
+        target/blood-tools/cargo-artifact.exe \
           --artifact lueying-server.exe=target/release/lueying-server.exe \
           --artifact lueying-settings.exe=target/release/lueying-settings.exe \
           --artifact lueying-ext-host.exe=target/release/lueying-ext-host.exe \
@@ -67,19 +71,19 @@ runs:
       env:
         RUSTFLAGS: -C target-feature=+crt-static
       run: |
-        python tools/cargo_artifact.py --output target/release/lueying_tsf.dll lueying_tsf.dll -- \
+        target/blood-tools/cargo-artifact.exe --output target/release/lueying_tsf.dll lueying_tsf.dll -- \
           --release --locked -p lueying-tsf --target x86_64-pc-windows-msvc
 
     - name: Build Windows E2E harness
       shell: bash
       run: |
-        python tools/cargo_artifact.py --output target/release/lueying-win-e2e.exe lueying-win-e2e.exe -- \
+        target/blood-tools/cargo-artifact.exe --output target/release/lueying-win-e2e.exe lueying-win-e2e.exe -- \
           --release --locked -p lueying-win-e2e
 
     - name: Build xtask
       shell: bash
       run: |
-        python tools/cargo_artifact.py --output target/release/xtask.exe xtask.exe -- \
+        target/blood-tools/cargo-artifact.exe --output target/release/xtask.exe xtask.exe -- \
           --release --locked -p xtask
 
     # 常驻进程不联网的可证明约束:按键、词库与候选窗都在 lueying-server 手里,它的
