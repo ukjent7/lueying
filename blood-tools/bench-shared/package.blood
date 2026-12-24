@@ -1,5 +1,0 @@
-Package {
-    name: "bench_shared"
-    version: "0.1.0"
-    entry: "bench_shared.main"
-}

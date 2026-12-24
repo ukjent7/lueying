@@ -99,11 +99,8 @@ priv fn is_global(path: str) -> bool {
 priv fn core_tools() -> Vec<str> {
     [
         "tools/bench_data_manifest.json",
-        "tools/bench_shard.sh",
         "tools/evalset_v2.py",
-        "tools/fetch_dict.sh",
         "tools/fetch_ppocr.sh",
-        "tools/fetch_rerank.sh",
         "tools/property-gate.tsv",
         "tools/ranking/train_phrase_brain.py",
         "tools/spec_v1.py",
@@ -120,8 +117,8 @@ priv fn core_tools() -> Vec<str> {
         "tools/test_spec_v1_clean.py",
         "tools/test_spec_v1_stage6.py",
         "tools/test_train_phrase_brain.py",
-        "tools/accuracy-base-nightly.json.gz",
-        "tools/accuracy-base-release.json.gz",
+        "tools/accuracy-v1-base-nightly.json.gz",
+        "tools/accuracy-v1-base-release.json.gz",
     ]
 }
 
@@ -132,8 +129,6 @@ priv fn v1_known_prefixes() -> Vec<str> {
 priv fn ui_files() -> Vec<str> {
     [
         "dicts/eval-shared-v1.tsv",
-        "tools/bench_ui_baseline.json",
-        "tools/fetch_dict.sh",
     ]
 }
 
@@ -153,9 +148,7 @@ priv fn windows_tools() -> Vec<str> {
 priv fn blood_core_prefixes() -> Vec<str> {
     [
         "blood-tools/bench-accuracy/",
-        "blood-tools/bench-shared/",
         "blood-tools/check-bench-data/",
-        "blood-tools/freeze-accuracy-base/",
         "blood-tools/make-dev-v4/",
         "blood-tools/make-eval-v3/",
         "blood-tools/memory-retention/",
@@ -164,7 +157,7 @@ priv fn blood_core_prefixes() -> Vec<str> {
 }
 
 priv fn blood_ui_prefixes() -> Vec<str> {
-    ["blood-tools/bench-ui-cost/"]
+    []
 }
 
 priv fn blood_windows_prefixes() -> Vec<str> {
@@ -605,9 +598,7 @@ test "windows products and extensions" {
 test "blood tools categories" {
     for path in [
         "blood-tools/bench-accuracy/main.blood",
-        "blood-tools/bench-shared/main.blood",
         "blood-tools/check-bench-data/main.blood",
-        "blood-tools/freeze-accuracy-base/main.blood",
         "blood-tools/make-dev-v4/main.blood",
         "blood-tools/make-eval-v3/main.blood",
         "blood-tools/memory-retention/main.blood",
@@ -617,9 +608,15 @@ test "blood tools categories" {
         assert flags.core
         assert !flags.full
     }
-    let ui: Flags = classify(["blood-tools/bench-ui-cost/main.blood"], false, "")
-    assert ui.ui_cost
-    assert !ui.full
+    for path in ["blood-tools/bench-ui-cost/main.blood", "blood-tools/bench-shared/main.blood", "blood-tools/freeze-accuracy-base/main.blood", "tools/fetch_dict.sh", "tools/fetch_rerank.sh", "tools/bench_shard.sh", "tools/bench_ui_baseline.json", "tools/accuracy-base-nightly.json.gz", "tools/accuracy-base-release.json.gz"] {
+        let gone: Flags = classify([path.clone()], false, "")
+        assert gone.full
+    }
+    for path in ["tools/accuracy-v1-base-nightly.json.gz", "tools/accuracy-v1-base-release.json.gz"] {
+        let base: Flags = classify([path.clone()], false, "")
+        assert base.core
+        assert !base.full
+    }
     let unknown: Flags = classify(["blood-tools/ci-scope/main.blood"], false, "")
     assert unknown.full
     let workspace: Flags = classify(["blood-tools/workspace.blood"], false, "")

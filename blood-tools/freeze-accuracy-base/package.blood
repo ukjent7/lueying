@@ -1,8 +1,0 @@
-Package {
-    name: "freeze_accuracy_base",
-    version: "0.1.0",
-    entry: "freeze_accuracy_base.main",
-    deps: [
-        Dep { name: "bench_accuracy" }
-    ]
-}

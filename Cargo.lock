@@ -2216,6 +2216,7 @@ name = "lueying-bench"
 version = "0.1.0"
 dependencies = [
  "lueying-cli",
+ "lueying-core",
  "lueying-ext",
  "lueying-ext-host",
  "lueying-render",
