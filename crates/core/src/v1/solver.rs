@@ -258,6 +258,16 @@ impl ArcEdge {
             .map_or(0, |q| (Self::log_prior(q) - local).max(0) / 2)
     }
 
+    const CHARACTER_HEAD: usize = 16;
+
+    fn unconditional_chars(&self, initial: usize) -> usize {
+        if self.start == 0 && self.kind == ChannelKind::Abbreviation {
+            initial
+        } else {
+            Self::CHARACTER_HEAD
+        }
+    }
+
     // Bound phrase proposals separately from character successors.
     fn parent_limit(&self) -> usize {
         if self.source == 2 && self.kind == ChannelKind::Abbreviation {
@@ -272,6 +282,14 @@ impl ArcEdge {
 }
 
 type Column = Vec<Path>;
+
+// One extra batch of *already scored* rows may replace dominated walks.
+// Never expand extra edges or grow the state budget to fill duplicate slots.
+// Both traversals still protect the first member of every class past this cut.
+fn scan_limit(beam: usize, merge: bool) -> usize {
+    if merge { 2 * beam } else { beam }
+}
+
 struct Cached {
     key: Snapshot,
     raw: String,
@@ -1447,6 +1465,50 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         }
         a
     }
+    // The conditional tail needs an observed successor. At a neutral
+    // statistical root there is no history to look up: every abbreviation
+    // after the unconditional head would be unreachable. These rows are
+    // already in unigram order, so one column's worth is sufficient.
+    fn initial_chars(&self, q: &Query, cols: &[Column]) -> usize {
+        if q.scheme.0 == 0
+            && q.goal == Goal::Compose
+            && self.brain.statistical_only()
+            && self.brain.stat().lm.is_some()
+            && cols[0][0].h.0 == brain_stat::NEUTRAL_HISTORY
+        {
+            self.brain.contract().limits.states as usize
+        } else {
+            ArcEdge::CHARACTER_HEAD
+        }
+    }
+
+    // Only approximate multi-edge Han continuations are interchangeable.
+    // They cannot be learned or supply a lexical or exact composition proof.
+    // Equal text alone is insufficient: the last reading affects future
+    // conflicts. Never merge terminal explanations, shorts, or exact paths.
+    fn merge_continuations(&self, q: &Query) -> bool {
+        self.surface_index(q).is_some()
+            && self.opt.codes.is_empty()
+            && !self.opt.edits
+            && !self.opt.fuzzy.contains(&true)
+    }
+
+    fn dominated(kept: &[Path], path: &Path) -> bool {
+        path.approx
+            && path.source == 0
+            && path.han_len.is_some_and(|n| n > 2)
+            && !path.english
+            && kept.iter().any(|p| {
+                p.h == path.h
+                    && p.alias == path.alias
+                    && p.approx
+                    && p.source == 0
+                    && !p.english
+                    && p.conflict == path.conflict
+                    && p.text == path.text
+            })
+    }
+
     /// Materialize a surviving Han edge whose score and hint are already computed.
     fn fast_extend(
         &self,
@@ -1574,6 +1636,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         // Count source==1 edges per (start, cost) in a tiny stack array (zero HashMap!).
         let mut s1_counts: [(usize, i32, u16); 32] = [(0, 0, 0); 32];
         let mut s1_len = 0usize;
+        let initial = self.initial_chars(q, cols);
         for (i, e) in edges.iter().enumerate() {
             let conditional = if e.source == 1 {
                 let mut found = None;
@@ -1591,9 +1654,10 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                     s1_len += 1;
                     1
                 } else {
-                    17
+                    // Untracked groups use the same edge order as the scalar path.
+                    return None;
                 };
-                cnt > 16
+                usize::from(cnt) > e.unconditional_chars(initial)
             } else {
                 false
             };
@@ -1845,8 +1909,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                             approx,
                             i,
                             j,
-                            source,
-                            width.min(3),
+                            (source as u8) * 4 + width.min(3) as u8,
                         ));
                     }};
                 }
@@ -2054,25 +2117,27 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         // Protection is independent of the ordinary beam. Partition regular and
         // alias queues so both use O(N) select_nth instead of sorting 30k+ rows.
         let beam = limits.states as usize;
-        type RankRow = (bool, Reverse<i64>, bool, usize, usize, u64, usize);
+        let merge = self.merge_continuations(q);
+        let scan = scan_limit(beam, merge);
+        type RankRow = (bool, Reverse<i64>, bool, usize, usize, u8);
         let shrink = |slice: &mut [RankRow], out: &mut Vec<RankRow>| {
-            if slice.len() > beam {
-                slice.select_nth_unstable(beam);
+            if slice.len() > scan {
+                slice.select_nth_unstable(scan);
                 let mut protected = [None; 48];
-                for &rank in &slice[beam..] {
-                    let key = (rank.2 as usize * 6 + rank.5 as usize) * 4 + rank.6;
+                for &rank in &slice[scan..] {
+                    let key = rank.2 as usize * 24 + usize::from(rank.5);
                     let best = &mut protected[key];
                     if best.is_none_or(|old| rank < old) {
                         *best = Some(rank);
                     }
                 }
-                out.extend_from_slice(&slice[..beam]);
+                out.extend_from_slice(&slice[..scan]);
                 out.extend(protected.into_iter().flatten());
             } else {
                 out.extend_from_slice(slice);
             }
         };
-        if ranks.len() > beam {
+        if ranks.len() > scan {
             let mut mid = 0;
             for idx in 0..ranks.len() {
                 if !ranks[idx].0 {
@@ -2081,7 +2146,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 }
             }
             let (reg, ali) = ranks.split_at_mut(mid);
-            let mut compact = Vec::with_capacity(2 * (beam + 48));
+            let mut compact = Vec::with_capacity(2 * (scan + 48));
             shrink(reg, &mut compact);
             shrink(ali, &mut compact);
             ranks = compact;
@@ -2089,23 +2154,23 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         ranks.sort_unstable();
         let mut seen = [false; 96];
         let mut counts = [0; 2];
-        let mut kept = vec![];
-        for (alias, Reverse(rank_score), approx, i, j, source, width) in ranks {
+        let mut scanned = [0; 2];
+        let mut kept = Vec::with_capacity(beam.min(ranks.len()));
+        for (alias, Reverse(rank_score), approx, i, j, class) in ranks {
             let n = &mut counts[alias as usize];
-            let key = ((alias as usize * 2 + approx as usize) * 6 + source as usize) * 4 + width;
+            let key = (alias as usize * 2 + approx as usize) * 24 + usize::from(class);
             let first = !seen[key];
             seen[key] = true;
-            if first || *n < limits.states {
-                *n += 1;
+            scanned[alias as usize] += 1;
+            if first || (*n < limits.states && scanned[alias as usize] <= scan) {
                 let e = &edges[i];
                 let hint = if neural_fast { edge_bonus[i].1 } else { 0 };
-                kept.push(self.fast_extend(
-                    q,
-                    &cols[e.start][j],
-                    e,
-                    rank_score - i64::from(hint),
-                    hint,
-                )?);
+                let path =
+                    self.fast_extend(q, &cols[e.start][j], e, rank_score - i64::from(hint), hint)?;
+                if !merge || !Self::dominated(&kept, &path) {
+                    *n += 1;
+                    kept.push(path);
+                }
             }
         }
         Some(kept)
@@ -2127,6 +2192,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         let short_end = short_end
             && edges.iter().map(|e| cols[e.start].len()).sum::<usize>()
                 <= self.brain.contract().limits.edges as usize;
+        let initial = self.initial_chars(q, cols);
         for e in edges {
             let count = counts.entry((e.start, e.cost, e.source)).or_insert(0);
             *count += 1;
@@ -2137,6 +2203,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             }
             let han = e.text.chars().all(plain_han);
             let width = e.text.chars().count();
+            let conditional = e.source == 1 && *count > e.unconditional_chars(initial);
             for (parent, mask) in parents.iter().take(e.parent_limit()).zip(masks) {
                 if short_end
                     && han
@@ -2145,7 +2212,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 {
                     continue;
                 }
-                if e.source == 1 && *count > 16 {
+                if conditional {
                     let t = token(e.text.chars().next().unwrap());
                     let Some(lm) = &self.brain.stat().lm else {
                         continue;
@@ -2171,10 +2238,14 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         }
         row
     }
-    fn prune(&self, mut row: Column) -> Column {
+    fn prune(&self, q: &Query, mut row: Column) -> Column {
+        let merge = self.merge_continuations(q);
+        let beam = self.brain.contract().limits.states;
+        let scan = scan_limit(beam as usize, merge);
         row.sort_by_key(|a| (a.alias, Reverse(a.g + a.hint as i64), a.approx));
         let mut kept = vec![];
         let mut count = [0, 0];
+        let mut scanned = [0, 0];
         let mut protected = std::collections::HashSet::new();
         for path in row {
             let n = &mut count[path.alias as usize];
@@ -2185,10 +2256,14 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 path.source,
                 path.han_len.unwrap_or_else(|| visible(&path.text)).min(3),
             );
+            scanned[path.alias as usize] += 1;
             if protected.insert(class)
                 || path.pin.is_some()
-                || *n < self.brain.contract().limits.states
+                || (*n < beam && scanned[path.alias as usize] <= scan)
             {
+                if merge && Self::dominated(&kept, &path) {
+                    continue;
+                }
                 *n += 1;
                 kept.push(path)
             }
@@ -2442,7 +2517,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                     continue;
                 }
                 let row = open.unwrap_or_else(full_row);
-                cols.push(if j == n { row } else { self.prune(row) })
+                cols.push(if j == n { row } else { self.prune(q, row) })
             }
         }
         let mut proofs = Vec::new();
@@ -3650,5 +3725,109 @@ mod personal_tests {
         );
         let page = e.solve_snapshot(q, &snap, 100);
         assert!(page.items().iter().all(|a| visible(&a.display) <= 2));
+    }
+}
+
+#[cfg(test)]
+mod recall_tests {
+    use super::*;
+    use brain_stat::StatBrain;
+
+    #[test]
+    fn a_neutral_initial_can_fill_the_column_without_conditional_hits() {
+        let (_, lm) = stage3::tiny_assets(160);
+        // Every unigram is tied; this history has no LM successors.
+        let chars: String = (0x4e00..0x4e50).filter_map(char::from_u32).collect();
+        let e = CandidateEngine::new(
+            Lexicon::small(&[("ha", &chars), ("ge", "个")]),
+            StatBrain::load(&lm).unwrap(),
+            Default::default(),
+        );
+        let assets = stage3::assets();
+        let beam = e.contract().limits.states as usize;
+        let last = chars.chars().nth(beam - 1).unwrap();
+        let mut with_history = stage3::query("h", &assets);
+        with_history.context.left = "笑";
+        assert_eq!(
+            e.offline(&with_history, false, true).items().len(),
+            ArcEdge::CHARACTER_HEAD
+        );
+        for raw in ["h", "hg", "hge", "hg", "h", "hg"] {
+            let q = stage3::query(raw, &assets);
+            let page = e.offline(&q, true, true);
+            assert_eq!(page, e.cold_check(&q), "{raw}");
+            let expected = if raw.len() == 1 {
+                last.to_string()
+            } else {
+                format!("{last}个")
+            };
+            let a = page
+                .items()
+                .iter()
+                .find(|a| *a.display == expected && a.rest(raw) == Some(""))
+                .unwrap();
+            assert!(!a.flags.automatic && !a.flags.exact);
+            assert!(a.learn.iter().all(|l| *l == LearnPolicy::None));
+        }
+    }
+
+    #[test]
+    fn repeated_mixed_walks_leave_room_for_the_next_distinct_continuation() {
+        let (base, lm) = stage3::tiny_assets(160);
+        let e = CandidateEngine::new(
+            Lexicon::load(&base).unwrap(),
+            StatBrain::load(&lm).unwrap(),
+            Default::default(),
+        );
+        let assets = stage3::assets();
+        let q = stage3::query("hhha", &assets);
+        let p = e.brain.prepare(&q, &mut EncodeCache(vec![]));
+        let g = e.graph(&q, &p, q.raw, false, 0);
+        let root = Path {
+            han_len: Some(0),
+            ..Default::default()
+        };
+        let extend = |parent: &Path, pos: usize, c: char| {
+            let edge = g[pos + 1]
+                .iter()
+                .find(|a| a.start == pos && a.source == 1 && a.text.starts_with(c))
+                .unwrap();
+            e.extend(&q, &p, parent, edge, "").unwrap()
+        };
+        let first = extend(&root, 0, '哈');
+        let parent = extend(&first, 1, '哈');
+        let beam = e.contract().limits.states as usize;
+        let mut parents = vec![parent; beam - 1];
+        parents.push(extend(&first, 1, '蛤'));
+        let cols = vec![vec![root], vec![first], parents];
+        let edges: Vec<_> = g[3]
+            .iter()
+            .filter(|a| a.start == 2 && a.source == 1)
+            .cloned()
+            .collect();
+        let fast = e
+            .statistical_column(&q, &p, &cols, &edges, Ends::All, &mut None)
+            .unwrap();
+        let slow = e.prune(&q, e.column(&q, &p, &cols, &edges, "", false));
+        for row in [&fast, &slow] {
+            assert_eq!(
+                row.iter()
+                    .map(|path| path.text.as_str())
+                    .collect::<Vec<_>>(),
+                ["哈哈哈", "哈蛤哈", "哈哈蛤", "哈蛤蛤"]
+            );
+        }
+        // Same text, different final reading: the conflict automaton can
+        // distinguish them on the next key. Keep both, plus exact evidence.
+        let path = fast.last().unwrap();
+        let mut other = path.clone();
+        e.lex
+            .base
+            .as_ref()
+            .unwrap()
+            .advance(&mut other.conflict, '蛤', 2);
+        let mut exact = path.clone();
+        exact.approx = false;
+        assert_eq!(e.prune(&q, vec![path.clone(), other, exact]).len(), 3);
     }
 }

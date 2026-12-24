@@ -103,7 +103,7 @@ pub struct Page<'a> {
     /// Only `None` means exhausted. A scan can yield zero items.
     pub next: Option<Cursor>,
 }
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ConflictState {
     previous: Option<(char, u16)>,
 }

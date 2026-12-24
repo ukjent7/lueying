@@ -65,7 +65,7 @@ fn losses() {
             let row = if j == raw.len() {
                 row
             } else {
-                engine.prune(row)
+                engine.prune(&q, row)
             };
             kept = kept.max(depth(&row));
             cols.push(row);
