@@ -185,6 +185,9 @@ class ReleaseInventoryTests(unittest.TestCase):
         self.assertEqual(audit_rep["summary"]["r1_r13_unretired"], 1)
         self.assertEqual(sorted(audit_rep["summary"]["detached_tier_a"]), [])
         self.assertEqual(audit_rep["summary"]["active_production_tier_b_to_d"], ["R13"])
+        r13 = next(r for r in audit_rep["retirement_inventory"] if r["id"] == "R13")
+        self.assertEqual(r13["v5_client_signals"], [])
+        self.assertTrue(any("pipe::listen" in hit for hit in r13["v5_server_signals"]))
         self.assertTrue(audit_rep["asset_catalog"]["ok"])
         self.assertTrue(audit_rep["xtask_pack"]["ok"])
         self.assertTrue(audit_rep["installer_iss"]["ok"])
@@ -197,6 +200,17 @@ class ReleaseInventoryTests(unittest.TestCase):
         self.assertTrue(any(f.startswith("unretired.R13.") for f in gate_rep["failed_ids"]))
         self.assertFalse(any(f.startswith("unretired.R2.") for f in gate_rep["failed_ids"]))
         self.assertIn("release_dir", gate_rep["unavailable_ids"])
+
+    def test_r13_detects_client_regression_without_listener(self):
+        path = self.tmp / "platforms/windows/tsf/src/client.rs"
+        path.parent.mkdir(parents=True)
+        for expr in ("pipe_name()", "pipe_name_for_suffix(s)", "protocol::PIPE_NAME"):
+            path.write_text(expr, encoding="utf-8")
+            item = s6.audit_r1_to_r13(self.tmp)[-1]
+            self.assertTrue(item["v5_client_signals"])
+            self.assertFalse(item["v5_server_signals"])
+        path.write_text("pipe_name_v6()", encoding="utf-8")
+        self.assertEqual(s6.audit_r1_to_r13(self.tmp)[-1]["status"], "retired")
 
     def test_release_dir_rejects_signed_header_only_files(self):
         path = self.tmp / "placeholder"

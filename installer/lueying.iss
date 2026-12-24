@@ -129,7 +129,7 @@ var
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Target: String;
+  Target, Helper: String;
   ResultCode: Integer;
 begin
   Result := '';
@@ -138,10 +138,18 @@ begin
   Target := ExpandConstant('{app}\lueying-server.exe');
   if not FileExists(Target) then
     exit;
-  ExtractTemporaryFile('lueying-user.exe');
+  { Only an installed helper can obtain a v6 management ticket. Never run a
+    helper from a user-selected directory as part of this elevated setup. }
+  Helper := ExpandConstant('{autopf}\lueying\lueying-user.exe');
+  if not (Updating and (CompareText(ExpandConstant('{app}'),
+      ExpandConstant('{autopf}\lueying')) = 0) and FileExists(Helper)) then
+  begin
+    ExtractTemporaryFile('lueying-user.exe');
+    Helper := ExpandConstant('{tmp}\lueying-user.exe');
+  end;
   { 请求该安装目录的服务退出并保存学习记录。仍占用文件时交给 Restart Manager。 }
   try
-    if not ExecAsOriginalUser(ExpandConstant('{tmp}\lueying-user.exe'),
+    if not ExecAsOriginalUser(Helper,
         '--prepare-update ' + AddQuotes(Target), '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
       Log('Could not start the update helper: ' + SysErrorMessage(ResultCode))
     else if ResultCode <> 0 then

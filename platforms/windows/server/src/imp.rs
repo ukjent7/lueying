@@ -43,7 +43,7 @@ use windows::core::HSTRING;
 
 /// 当前会话的单实例锁;返回的句柄要活到进程结束。
 pub(super) fn single_instance() -> Option<HANDLE> {
-    let pipe = pipe_name();
+    let pipe = lueying_protocol::pipe_name_v6();
     let short = pipe.trim_start_matches(r"\\.\pipe\");
     let name = HSTRING::from(format!("Local\\{short}"));
     let handle = unsafe { CreateMutexW(None, true, &name) }.ok()?;

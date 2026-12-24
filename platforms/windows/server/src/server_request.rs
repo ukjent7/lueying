@@ -123,11 +123,14 @@ pub(crate) fn dispatch_hello_verified(
     incarnation: u64,
     owner: Option<crate::pipe::policy::OwnerRecord>,
 ) -> Result<Reply, crate::pipe::policy::OwnerError> {
-    // 设置窗的短连接不能抢走正在打字的宿主会话。只看内核取得的映像名。
-    let settings = app_host
-        .as_deref()
-        .is_some_and(|name| name.eq_ignore_ascii_case("lueying-settings.exe"))
-        && session_grant.can_manage();
+    // Tool connections must not take focus from a typing session. Use only
+    // the kernel-reported executable name. A TSF host does not request MANAGE.
+    let management = app_host.as_deref().is_some_and(|name| {
+        name.eq_ignore_ascii_case("lueying-settings.exe")
+            || ((name.eq_ignore_ascii_case("lueying.exe")
+                || name.eq_ignore_ascii_case("lueying-user.exe"))
+                && !session_grant.personal_scope_authorized())
+    }) && session_grant.can_manage();
     let policy_host = app_host
         .or_else(|| crate::pipe::policy::host_policy_name(&host))
         .unwrap_or_default();
@@ -162,7 +165,7 @@ pub(crate) fn dispatch_hello_verified(
         host_draws: false,
 
         private: true,
-        focused: !settings,
+        focused: !management,
         context_epoch: 0,
     };
     let handle = SessionHandle::new(session_state);
@@ -170,7 +173,7 @@ pub(crate) fn dispatch_hello_verified(
     if let Some(previous) = previous {
         previous.lock().fence_v1();
     }
-    if !settings {
+    if !management {
         state.activate(session);
         touch_view(state);
     }

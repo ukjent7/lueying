@@ -11,6 +11,7 @@ use serde_json::Value;
 mod spawn;
 #[cfg(windows)]
 pub use spawn::{spawn_detached, spawn_detached_args};
+pub mod client;
 pub mod version;
 
 /// 当前协议版本。管道名与上下文元信息都带版本号。
@@ -52,7 +53,7 @@ fn pipe_name_with(base: &str) -> String {
 /// 环境变量;父进程要等同一根管道,不能自己再算一遍默认名。清洗规则与
 /// [`pipe_name`] 保持一致。
 pub fn pipe_name_for_suffix(suffix: &str) -> String {
-    pipe_name_for(base_with_suffix(PIPE_NAME, suffix))
+    base_with_suffix(PIPE_NAME, suffix)
 }
 
 /// v6 独立监听器的管道名。后缀规则与 v5 完全一致。
@@ -62,23 +63,16 @@ pub fn pipe_name_v6() -> String {
 
 /// 显式给出测试后缀的 v6 管道名。
 pub fn pipe_name_v6_for_suffix(suffix: &str) -> String {
-    pipe_name_for(base_with_suffix(PIPE_NAME_V6, suffix))
+    base_with_suffix(PIPE_NAME_V6, suffix)
 }
 
 fn base_with_suffix(base: &str, suffix: &str) -> String {
     let cleaned = clean_suffix(suffix);
     if cleaned.is_empty() {
-        base.to_string()
+        default_pipe_name(base)
     } else {
         format!("{base}.t{cleaned}")
     }
-}
-
-fn pipe_name_for(base: String) -> String {
-    if base.ends_with(|c: char| c.is_ascii_alphanumeric()) {
-        return base;
-    }
-    default_pipe_name(PIPE_NAME)
 }
 
 /// 测试后缀只留 ASCII 字母数字,最多 16 个字符。
@@ -1086,14 +1080,14 @@ impl V6Intent {
             Request::Page { .. } | Request::ScrollTo { .. } => Ok(Self::Page),
             Request::CommitAck(_) => Ok(Self::Commit),
             Request::ReloadConfig
-            | Request::TogglePunct
             | Request::ExportUser
             | Request::ImportUser { .. }
             | Request::FuzzyStats
             | Request::Status
             | Request::Shutdown
             | Request::Ext { .. } => Ok(Self::Manage),
-            Request::SetMode { .. }
+            Request::TogglePunct
+            | Request::SetMode { .. }
             | Request::ToggleMode { .. }
             | Request::ToggleFullwidth { .. }
             | Request::SetFullwidth { .. }
@@ -1603,6 +1597,20 @@ impl V6Server {
         host: &str,
         requested: CapabilitySet,
     ) -> V6Reply {
+        let instance = self.instance_gen.saturating_add(1);
+        self.accept_instance(wire_version, session, host, requested, instance)
+    }
+
+    /// A per-pipe state machine must use the same server-issued incarnation
+    /// as the V1 session that will produce commit batches.
+    pub fn accept_instance(
+        &mut self,
+        wire_version: u32,
+        session: u64,
+        host: &str,
+        requested: CapabilitySet,
+        next_instance: u64,
+    ) -> V6Reply {
         let Ok(ceiling) = version::negotiate_v6(wire_version) else {
             self.reset_after_failed_hello(wire_version);
             return V6Reply::rejected(0, V6Status::Denied);
@@ -1615,7 +1623,7 @@ impl V6Server {
             self.reset_after_failed_hello(wire_version);
             return V6Reply::rejected(0, V6Status::Denied);
         };
-        let Some(next_instance) = self.instance_gen.checked_add(1) else {
+        if next_instance <= self.instance_gen {
             self.reset_after_failed_hello(wire_version);
             return V6Reply::rejected(0, V6Status::Denied);
         };
@@ -2425,7 +2433,7 @@ impl Request {
                 .union(CapabilitySet::MANAGE),
             // 写回证明是学习生效的唯一入口:必须先有个人写入能力。
             Self::CommitAck(_) => CapabilitySet::BASIC_INPUT.union(CapabilitySet::PERSONAL_WRITE),
-            Self::ReloadConfig | Self::TogglePunct | Self::Shutdown | Self::Ext { .. } => {
+            Self::ReloadConfig | Self::Shutdown | Self::Ext { .. } => {
                 CapabilitySet::BASIC_INPUT.union(CapabilitySet::MANAGE)
             }
             _ => CapabilitySet::BASIC_INPUT,
@@ -2838,7 +2846,11 @@ mod pipe_tests {
     #[test]
     fn empty_suffix_falls_back_to_default_name() {
         let fallback = pipe_name_for_suffix("---");
-        assert!(fallback.starts_with(PIPE_NAME));
+        assert_eq!(fallback, super::default_pipe_name(PIPE_NAME));
+        assert_eq!(
+            super::pipe_name_v6_for_suffix(""),
+            super::default_pipe_name(super::PIPE_NAME_V6)
+        );
         assert!(!fallback.contains(".t"));
     }
 }

@@ -1,44 +1,46 @@
-//! 管道授权门的 E2E 断言:E2E 进程不是本产品工具,Manage 请求必须被拒,
-//! 只读请求与打字流照常放行。对端是真实常驻服务,授权链路全真。
+//! Check server-side denials on an authenticated non-tool connection.
+use lueying_protocol::{
+    CapabilitySet, Request, V6Intent, V6Reply, V6Request, V6Status, client, decode, encode,
+    pipe_name_v6, read_frame,
+};
+use std::io::Write;
 
-use std::io::{BufReader, Write};
-use std::os::windows::fs::OpenOptionsExt;
-
-use lueying_protocol::{Reply, Request};
-use windows::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
-
-/// 以本进程身份发一次请求-应答。与 TSF 同款 SQOS:禁止对端模拟自己。
-fn round_trip(request: &Request) -> Result<Reply, String> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .share_mode(0)
-        .custom_flags(SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0)
-        .open(lueying_protocol::pipe_name())
-        .map_err(|_| "常驻服务管道连不上".to_string())?;
-    let mut writer = file;
-    let mut reader = BufReader::new(writer.try_clone().map_err(|e| e.to_string())?);
-    let frame = lueying_protocol::encode(request).map_err(|e| e.to_string())?;
-    writer
-        .write_all(&frame)
-        .and_then(|()| writer.flush())
-        .map_err(|e| format!("写管道: {e}"))?;
-    let body = lueying_protocol::read_frame(&mut reader).map_err(|e| e.to_string())?;
-    lueying_protocol::decode::<Reply>(&body).map_err(|e| format!("应答不是合法 Reply: {e}"))
+fn probe(body: Request) -> Result<(), String> {
+    let mut pipe = client::open_pipe(&pipe_name_v6()).map_err(|e| e.to_string())?;
+    let requested = body.required_capabilities().union(CapabilitySet::MANAGE);
+    let mut c = client::Client::hello(&mut pipe, "lueying-win-e2e.exe", requested)
+        .map_err(|e| e.to_string())?;
+    let ticket = c.ticket().map_err(|e| e.to_string())?;
+    if ticket.allows(CapabilitySet::MANAGE) {
+        return Err("非工具进程获得了管理权限".into());
+    }
+    c.dispatch(Request::Sync {
+        session: ticket.session_id,
+    })
+    .map_err(|e| format!("基础输入失败: {e}"))?;
+    let previous = c.ticket().map_err(|e| e.to_string())?;
+    // Deliberately bypass the client's local permission check for this negative test.
+    let seq = previous.request_seq + 1;
+    let name = body.kind();
+    let req = V6Request::dispatch(previous, seq, V6Intent::Manage, body);
+    pipe.write_all(&encode(&req).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let frame: V6Reply =
+        decode(&read_frame(&mut pipe).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    if frame.seq != seq
+        || frame.status != V6Status::Denied
+        || frame.ticket.is_some()
+        || frame.reply.is_some()
+        || !frame.actions.is_empty()
+        || frame.deletion.is_some()
+    {
+        return Err(format!("非工具请求 {name} 未得到明确的 v6 拒绝"));
+    }
+    Ok(())
 }
 
-/// 非工具进程的特权请求要被拒成中性应答,同用户的只读请求要放行。
 pub(super) fn check() -> Result<String, String> {
-    let denied = round_trip(&Request::ExportUser)?;
-    if !denied.user.is_empty() {
-        return Err("非工具进程拿到了用户词库导出,授权门失效".into());
-    }
-    let status = round_trip(&Request::Status)?;
-    if status.status.is_none() {
-        return Err("同用户只读请求被错误拒绝,应答没有资源状态".into());
-    }
-    Ok(
-        "## 管道授权门\n\n非工具进程的用户词库导出被拒;同用户只读请求放行,打字流不受影响(本文件其余断言即证据)。"
-            .into(),
-    )
+    probe(Request::ExportUser)?;
+    probe(Request::Status)?;
+    Ok("## 管道授权门\n\n非工具进程可同步输入状态，ExportUser 与 Status 均被 v6 拒绝。".into())
 }
