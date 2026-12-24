@@ -303,6 +303,8 @@ enum Resume {
     Personal(usize),
     Installed(Option<dict::Cursor>),
 }
+const TICKETS_MAX_ENTRIES: usize = 8192;
+const TICKETS_SHRINK_THRESHOLD: usize = 1024;
 #[derive(Default)]
 struct Tickets {
     key: Option<(InputStamp, Epoch, Option<ProfileId>)>,
@@ -311,12 +313,42 @@ struct Tickets {
     // Replaying a slice (PageUp) returns the same successor without a
     // linear search through every earlier dictionary position.
     steps: HashMap<(Option<Cursor>, u32), Cursor>,
+    // Insertion order of map keys, for bounded FIFO eviction.
+    order: std::collections::VecDeque<Cursor>,
 }
 impl Tickets {
     fn clear(&mut self) {
         self.key = None;
         self.map.clear();
         self.steps.clear();
+        self.order.clear();
+        if self.map.capacity() > TICKETS_SHRINK_THRESHOLD {
+            self.map = HashMap::new();
+        }
+        if self.steps.capacity() > TICKETS_SHRINK_THRESHOLD {
+            self.steps = HashMap::new();
+        }
+        if self.order.capacity() > TICKETS_SHRINK_THRESHOLD {
+            self.order = std::collections::VecDeque::new();
+        }
+    }
+    fn insert(&mut self, step: (Option<Cursor>, u32), resume: Resume) -> Cursor {
+        if let Some(&k) = self.steps.get(&step) {
+            return k;
+        }
+        self.seq = self.seq.checked_add(1).unwrap();
+        let k = Cursor(self.seq);
+        self.steps.insert(step, k);
+        self.map.insert(k, resume);
+        self.order.push_back(k);
+        while self.map.len() > TICKETS_MAX_ENTRIES {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&old);
+            self.steps.retain(|_, v| *v != old);
+        }
+        k
     }
 }
 #[derive(Default)]
@@ -338,6 +370,62 @@ fn tok_slot(t: u16) -> usize {
     } else {
         0
     }
+}
+#[derive(Clone, Copy)]
+struct FastEdge {
+    idx: usize,
+    one_char: bool,
+    first_tok: u16,
+    first_char: char,
+    first_syl: u16,
+    unigram: i32,
+    delta: i64,
+    hint: i32,
+    parent_limit: usize,
+    len: usize,
+    cost_pos: bool,
+    has_prior: bool,
+    is_alias_src: bool,
+    source: u64,
+}
+#[derive(Default)]
+struct StartGroup {
+    uncond: Vec<FastEdge>,
+    cond_toks: Vec<u16>,
+    cond_edges: Vec<FastEdge>,
+    max_limit: usize,
+}
+type RankRow = (bool, Reverse<i64>, bool, usize, usize, u8);
+type WalkStack = std::collections::BinaryHeap<Reverse<(usize, Vec<u16>, Vec<u8>)>>;
+type EndRow = (
+    (bool, Reverse<i64>, bool),
+    std::ops::Range<usize>,
+    (u64, usize, usize),
+    bool,
+);
+const SUCC_WORDS: usize = 1024;
+const SUCC_POOL_MAX: usize = 256;
+#[derive(Default)]
+struct SolverScratch {
+    succ_pool: Vec<Vec<u64>>,
+    succ_slots: Vec<Vec<Option<usize>>>,
+    succ_used: usize,
+    counts: HashMap<(usize, i32, u64), usize>,
+    possible: Vec<bool>,
+    possible_touched: Vec<u16>,
+    groups: Vec<StartGroup>,
+    edge_bonus: Vec<(i64, i32)>,
+    parent_order: Vec<usize>,
+    ranks: Vec<RankRow>,
+    ranks_compact: Vec<RankRow>,
+    ends: Vec<EndRow>,
+    neural_ends: Vec<(usize, usize, i64, i32)>,
+    texts: String,
+    exact: Vec<Vec<(usize, u16)>>,
+    walk_stack: WalkStack,
+    prop_scores: Vec<i32>,
+    prop_order: Vec<usize>,
+    proposals: Vec<Edge>,
 }
 struct CachedSoundGroup {
     cost: i32,
@@ -361,6 +449,7 @@ pub struct CandidateEngine<'a, B> {
     encode_cache: RefCell<EncodeCache>,
     lm_scores: RefCell<LmStampCache>,
     tickets: RefCell<Tickets>,
+    scratch: RefCell<SolverScratch>,
     #[cfg(test)]
     pub(super) scalar_check: std::cell::Cell<bool>,
     #[cfg(test)]
@@ -623,6 +712,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             encode_cache: RefCell::new(EncodeCache(Vec::new())),
             lm_scores: Default::default(),
             tickets: Default::default(),
+            scratch: Default::default(),
             #[cfg(test)]
             scalar_check: Default::default(),
             #[cfg(test)]
@@ -644,6 +734,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             encode_cache: RefCell::new(EncodeCache(Vec::new())),
             lm_scores: Default::default(),
             tickets: Default::default(),
+            scratch: Default::default(),
             #[cfg(test)]
             scalar_check: Default::default(),
             #[cfg(test)]
@@ -654,6 +745,12 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         self.cache.replace(None);
         self.encode_cache.borrow_mut().0.clear();
         self.tickets.borrow_mut().clear();
+    }
+    fn take_scratch(&self) -> SolverScratch {
+        std::mem::take(&mut *self.scratch.borrow_mut())
+    }
+    fn put_scratch(&self, scratch: SolverScratch) {
+        *self.scratch.borrow_mut() = scratch;
     }
     pub fn literal_action(&self, q: &Query) -> Option<Action> {
         if !valid(q) || q.raw.is_empty() || q.goal != Goal::Compose {
@@ -697,11 +794,44 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         sealed: usize,
         mut abbr_cache: Option<(&mut Vec<Vec<ArcEdge>>, usize)>,
     ) -> Vec<Vec<ArcEdge>> {
+        let mut scratch = self.take_scratch();
+        let g = self.graph_inner_inner(
+            q,
+            p,
+            raw,
+            exhaustive,
+            sealed,
+            abbr_cache.as_mut().map(|(v, valid)| (&mut **v, *valid)),
+            &mut scratch,
+        );
+        self.put_scratch(scratch);
+        g
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn graph_inner_inner(
+        &self,
+        q: &Query,
+        p: &Prepared,
+        raw: &str,
+        exhaustive: bool,
+        sealed: usize,
+        mut abbr_cache: Option<(&mut Vec<Vec<ArcEdge>>, usize)>,
+        scratch: &mut SolverScratch,
+    ) -> Vec<Vec<ArcEdge>> {
         let n = raw.len();
         let mut g = vec![vec![]; n + 1];
-        let mut exact = vec![vec![]; n + 1];
-        let mut prop_scores = Vec::new();
-        let mut prop_order = Vec::new();
+        scratch.exact.truncate(n + 1);
+        for sylls in &mut scratch.exact {
+            sylls.clear();
+        }
+        scratch.exact.resize_with(n + 1, Vec::new);
+        let exact = &mut scratch.exact;
+        scratch.prop_scores.clear();
+        let prop_scores = &mut scratch.prop_scores;
+        scratch.prop_order.clear();
+        let prop_order = &mut scratch.prop_order;
+        scratch.proposals.clear();
+        let proposals = &mut scratch.proposals;
         let mut options = Settings {
             edits: self.opt.edits,
             resync: self.opt.resync,
@@ -774,7 +904,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                                     p,
                                     j,
                                     &cg.tail_tokens,
-                                    &mut prop_scores,
+                                    &mut *prop_scores,
                                 ) {
                                     prop_order.clear();
                                     prop_order.extend(0..prop_scores.len());
@@ -808,7 +938,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                                             (Reverse(prop_scores[k]), cg.tail_first_pos[k], k)
                                         });
                                     }
-                                    for &k in &prop_order {
+                                    for &k in prop_order.iter() {
                                         let (c, syl) = cg.rows[8 + k];
                                         g[j].push(ArcEdge {
                                             start: i,
@@ -992,7 +1122,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                                 row[8..].iter().map(|&(c, _)| token(c)).collect();
                             if self
                                 .brain
-                                .neural_propose_scores(p, j, &tokens, &mut prop_scores)
+                                .neural_propose_scores(p, j, &tokens, &mut *prop_scores)
                             {
                                 prop_order.clear();
                                 prop_order.extend(0..prop_scores.len());
@@ -1035,7 +1165,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                                         ends: NO_ENDS,
                                     });
                                 }
-                                for &k in &prop_order {
+                                for &k in prop_order.iter() {
                                     let (c, a) = row[8 + k];
                                     g[j].push(ArcEdge {
                                         start: i,
@@ -1117,9 +1247,9 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 {
                     continue;
                 }
-                let mut proposals = vec![];
+                proposals.clear();
                 self.brain
-                    .propose(p, RawRange::new(raw, i, j).unwrap(), &mut proposals);
+                    .propose(p, RawRange::new(raw, i, j).unwrap(), &mut *proposals);
                 let full = s.len() == name.len();
                 if full
                     && NAMES.contains(&name)
@@ -1151,8 +1281,9 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         for i in 0..n {
             // Visit earlier endpoints first so future keys cannot spend a
             // prefix's traversal allowance before it has been sealed.
-            let mut stack =
-                std::collections::BinaryHeap::from([Reverse((i, Vec::new(), Vec::<u8>::new()))]);
+            let stack = &mut scratch.walk_stack;
+            stack.clear();
+            stack.push(Reverse((i, Vec::new(), Vec::<u8>::new())));
             let mut visits = 0;
             while let Some(Reverse((at, key, cuts))) = stack.pop() {
                 visits += 1;
@@ -1555,6 +1686,22 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         mode: Ends,
         guidance: &mut Option<surface::Guidance>,
     ) -> Option<Column> {
+        let mut scratch = self.take_scratch();
+        let column = self.statistical_column_inner(q, p, cols, edges, mode, guidance, &mut scratch);
+        self.put_scratch(scratch);
+        column
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn statistical_column_inner(
+        &self,
+        q: &Query,
+        p: &Prepared,
+        cols: &[Column],
+        edges: &[ArcEdge],
+        mode: Ends,
+        guidance: &mut Option<surface::Guidance>,
+        scratch: &mut SolverScratch,
+    ) -> Option<Column> {
         let terminal = mode.emits_terminals();
         let lm = self.brain.stat().lm.as_ref()?;
         let stat_only = self.brain.statistical_only();
@@ -1580,7 +1727,8 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 return None;
             }
         }
-        let mut edge_bonus = Vec::new();
+        scratch.edge_bonus.clear();
+        let edge_bonus = &mut scratch.edge_bonus;
         if neural_fast {
             let specs: Vec<_> = edges
                 .iter()
@@ -1588,34 +1736,10 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 .collect();
             if !self
                 .brain
-                .neural_score_edges(p, edges[0].end, &specs, &mut edge_bonus)
+                .neural_score_edges(p, edges[0].end, &specs, &mut *edge_bonus)
             {
                 return None;
             }
-        }
-        #[derive(Clone, Copy)]
-        struct FastEdge {
-            idx: usize,
-            one_char: bool,
-            first_tok: u16,
-            first_char: char,
-            first_syl: u16,
-            unigram: i32,
-            delta: i64,
-            hint: i32,
-            parent_limit: usize,
-            len: usize,
-            cost_pos: bool,
-            has_prior: bool,
-            is_alias_src: bool,
-            source: u64,
-        }
-        #[derive(Default)]
-        struct StartGroup {
-            uncond: Vec<FastEdge>,
-            cond_toks: Vec<u16>,
-            cond_edges: Vec<FastEdge>,
-            max_limit: usize,
         }
         let mut min_start = usize::MAX;
         let mut max_start = 0usize;
@@ -1623,9 +1747,16 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             min_start = min_start.min(e.start);
             max_start = max_start.max(e.start);
         }
-        let mut groups: Vec<StartGroup> = (min_start..=max_start)
-            .map(|_| StartGroup::default())
-            .collect();
+        let groups = &mut scratch.groups;
+        let width = max_start - min_start + 1;
+        groups.truncate(width);
+        for group in groups.iter_mut() {
+            group.uncond.clear();
+            group.cond_toks.clear();
+            group.cond_edges.clear();
+            group.max_limit = 0;
+        }
+        groups.resize_with(width, StartGroup::default);
         // Count source==1 edges per (start, cost) in a tiny stack array (zero HashMap!).
         let mut s1_counts: [(usize, i32, u16); 32] = [(0, 0, 0); 32];
         let mut s1_len = 0usize;
@@ -1707,23 +1838,42 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 }
             }
         }
-        let mut possible = vec![false; if exact_only { 65536 } else { 0 }];
+        let possible = &mut scratch.possible;
         if exact_only {
+            if possible.len() < 65536 {
+                possible.resize(65536, false);
+            }
+            for &idx in &scratch.possible_touched {
+                possible[idx as usize] = false;
+            }
+            scratch.possible_touched.clear();
             for text in &lexical {
-                possible[fingerprint(0, text) as usize] = true;
+                let idx = fingerprint(0, text);
+                if !possible[idx as usize] {
+                    possible[idx as usize] = true;
+                    scratch.possible_touched.push(idx);
+                }
             }
             for e in edges.iter().filter(|e| e.cost <= 0) {
                 for parent in cols[e.start].iter().filter(|p| !p.approx) {
-                    possible[fingerprint(fingerprint(0, &parent.text), &e.text) as usize] = true;
+                    let idx = fingerprint(fingerprint(0, &parent.text), &e.text);
+                    if !possible[idx as usize] {
+                        possible[idx as usize] = true;
+                        scratch.possible_touched.push(idx);
+                    }
                 }
             }
         }
-        let mut ranks = vec![];
+        scratch.ranks.clear();
+        let ranks = &mut scratch.ranks;
         // One backing buffer for canonical tie breaks and exact effect
         // equality. No per-terminal string or evidence allocation.
-        let mut texts = String::new();
-        let mut ends = vec![];
-        let mut neural_ends = vec![];
+        scratch.texts.clear();
+        let texts = &mut scratch.texts;
+        scratch.ends.clear();
+        let ends = &mut scratch.ends;
+        scratch.neural_ends.clear();
+        let neural_ends = &mut scratch.neural_ends;
         let mut work = 0;
         let bounded = edges.iter().map(|e| cols[e.start].len()).sum::<usize>()
             <= self.brain.contract().limits.edges as usize;
@@ -1747,7 +1897,8 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         let limits = self.brain.contract().limits;
         let neural_needs_all_ends =
             neural_fast && terminal && !self.brain.stat().calibration.margin();
-        let mut parent_order: Vec<usize> = Vec::new();
+        scratch.parent_order.clear();
+        let parent_order = &mut scratch.parent_order;
         for (offset, group) in groups
             .iter()
             .enumerate()
@@ -1766,7 +1917,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             let mut last_bi: Option<(u16, u16, i32)> = None;
             let mut last_hi: Option<(u64, u16, i32, bool)> = None;
             let mut last_rows: Option<(u64, [(u32, i16); 4])> = None;
-            for &j in &parent_order {
+            for &j in parent_order.iter() {
                 let parent = &cols[start][j];
                 let n = parent.han_len?;
                 if bounded && short_only && n >= 2 {
@@ -2026,7 +2177,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         drop(lm_cache);
         if neural_fast && terminal && !self.brain.stat().calibration.margin() {
             let mut kept = Vec::with_capacity(neural_ends.len());
-            for (i, j, score, hint) in neural_ends {
+            for (i, j, score, hint) in neural_ends.drain(..) {
                 let e = &edges[i];
                 kept.push(self.fast_extend(q, &cols[e.start][j], e, score, hint)?);
             }
@@ -2075,7 +2226,7 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
             let mut counts = [0; 2];
             let mut selected = vec![];
             let mut competitors = 0;
-            for ((alias, Reverse(score), _), range, (_, i, j), pass) in ends {
+            for ((alias, Reverse(score), _), range, (_, i, j), pass) in ends.drain(..) {
                 // Record a losing gate decision too: a weaker explanation
                 // may not rescue this effect. Keep all duplicates of winners.
                 let text = &texts[range];
@@ -2112,7 +2263,6 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         let beam = limits.states as usize;
         let merge = self.merge_continuations(q);
         let scan = scan_limit(beam, merge);
-        type RankRow = (bool, Reverse<i64>, bool, usize, usize, u8);
         let shrink = |slice: &mut [RankRow], out: &mut Vec<RankRow>| {
             if slice.len() > scan {
                 slice.select_nth_unstable(scan);
@@ -2130,26 +2280,26 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 out.extend_from_slice(slice);
             }
         };
-        if ranks.len() > scan {
+        if scratch.ranks.len() > scan {
             let mut mid = 0;
-            for idx in 0..ranks.len() {
-                if !ranks[idx].0 {
-                    ranks.swap(mid, idx);
+            for idx in 0..scratch.ranks.len() {
+                if !scratch.ranks[idx].0 {
+                    scratch.ranks.swap(mid, idx);
                     mid += 1;
                 }
             }
-            let (reg, ali) = ranks.split_at_mut(mid);
-            let mut compact = Vec::with_capacity(2 * (scan + 48));
-            shrink(reg, &mut compact);
-            shrink(ali, &mut compact);
-            ranks = compact;
+            scratch.ranks_compact.clear();
+            let (reg, ali) = scratch.ranks.split_at_mut(mid);
+            shrink(reg, &mut scratch.ranks_compact);
+            shrink(ali, &mut scratch.ranks_compact);
+            std::mem::swap(&mut scratch.ranks, &mut scratch.ranks_compact);
         }
-        ranks.sort_unstable();
+        scratch.ranks.sort_unstable();
         let mut seen = [false; 96];
         let mut counts = [0; 2];
         let mut scanned = [0; 2];
-        let mut kept = Vec::with_capacity(beam.min(ranks.len()));
-        for (alias, Reverse(rank_score), approx, i, j, class) in ranks {
+        let mut kept = Vec::with_capacity(beam.min(scratch.ranks.len()));
+        for (alias, Reverse(rank_score), approx, i, j, class) in scratch.ranks.drain(..) {
             let n = &mut counts[alias as usize];
             let key = (alias as usize * 2 + approx as usize) * 24 + usize::from(class);
             let first = !seen[key];
@@ -2177,27 +2327,49 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
         aux: &str,
         short_end: bool,
     ) -> Column {
+        let mut scratch = self.take_scratch();
+        let row = self.column_inner(q, p, cols, edges, aux, short_end, &mut scratch);
+        self.put_scratch(scratch);
+        row
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn column_inner(
+        &self,
+        q: &Query,
+        p: &Prepared,
+        cols: &[Column],
+        edges: &[ArcEdge],
+        aux: &str,
+        short_end: bool,
+        scratch: &mut SolverScratch,
+    ) -> Column {
         let mut row = vec![];
-        let mut counts = HashMap::new();
+        scratch.counts.clear();
+        scratch.succ_used = 0;
+        scratch.succ_slots.resize_with(cols.len(), Vec::new);
+        for slots in &mut scratch.succ_slots {
+            slots.clear();
+        }
         let mut work = [0u32; 2];
-        let mut successors: Vec<Vec<Option<Vec<u64>>>> = (0..cols.len()).map(|_| vec![]).collect();
         // Skipping rejected terminals must never free edge budget for a later path.
         let short_end = short_end
             && edges.iter().map(|e| cols[e.start].len()).sum::<usize>()
                 <= self.brain.contract().limits.edges as usize;
         let initial = self.initial_chars(q, cols);
         for e in edges {
-            let count = counts.entry((e.start, e.cost, e.source)).or_insert(0);
+            let count = scratch
+                .counts
+                .entry((e.start, e.cost, e.source))
+                .or_insert(0);
             *count += 1;
             let parents = &cols[e.start];
-            let masks = &mut successors[e.start];
-            if masks.is_empty() {
-                masks.resize_with(parents.len(), || None);
+            if scratch.succ_slots[e.start].len() < parents.len() {
+                scratch.succ_slots[e.start].resize(parents.len(), None);
             }
             let han = e.text.chars().all(plain_han);
             let width = e.text.chars().count();
             let conditional = e.source == 1 && *count > e.unconditional_chars(initial);
-            for (parent, mask) in parents.iter().take(e.parent_limit()).zip(masks) {
+            for (pi, parent) in parents.iter().take(e.parent_limit()).enumerate() {
                 if short_end
                     && han
                     && !(e.start == 0 && e.source == 2)
@@ -2210,12 +2382,40 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                     let Some(lm) = &self.brain.stat().lm else {
                         continue;
                     };
-                    let bits = mask.get_or_insert_with(|| {
-                        let mut bits = vec![0u64; 1024];
-                        lm.successors(parent.h.0, |v| bits[v as usize / 64] |= 1 << (v % 64));
-                        bits
-                    });
-                    if bits[t as usize / 64] & (1 << (t % 64)) == 0 {
+                    let hit = match scratch.succ_slots[e.start][pi] {
+                        Some(idx) => {
+                            let bits = &scratch.succ_pool[idx];
+                            bits[t as usize / 64] & (1 << (t % 64)) != 0
+                        }
+                        None if scratch.succ_used < SUCC_POOL_MAX => {
+                            let idx = scratch.succ_used;
+                            scratch.succ_used += 1;
+                            if idx == scratch.succ_pool.len() {
+                                scratch.succ_pool.push(vec![0u64; SUCC_WORDS]);
+                            } else {
+                                scratch.succ_pool[idx].fill(0);
+                            }
+                            let hit = {
+                                let bits = &mut scratch.succ_pool[idx];
+                                lm.successors(parent.h.0, |v| {
+                                    bits[v as usize / 64] |= 1 << (v % 64)
+                                });
+                                bits[t as usize / 64] & (1 << (t % 64)) != 0
+                            };
+                            scratch.succ_slots[e.start][pi] = Some(idx);
+                            hit
+                        }
+                        None => {
+                            let mut found = false;
+                            lm.successors(parent.h.0, |v| {
+                                if v == t {
+                                    found = true;
+                                }
+                            });
+                            found
+                        }
+                    };
+                    if !hit {
                         continue;
                     }
                 }
@@ -3298,17 +3498,7 @@ impl<B: Proposer> ReadingIndex for CandidateEngine<'_, B> {
             }
             rendered.push(a)
         }
-        let next = pending.map(|c| {
-            let step = (after, work.0);
-            if let Some(&k) = tickets.steps.get(&step) {
-                return k;
-            }
-            tickets.seq = tickets.seq.checked_add(1).unwrap();
-            let k = Cursor(tickets.seq);
-            tickets.steps.insert(step, k);
-            tickets.map.insert(k, c);
-            k
-        });
+        let next = pending.map(|c| tickets.insert((after, work.0), c));
         let items = FrozenPage {
             stamp: q.stamp.clone(),
             next: None,
@@ -3863,5 +4053,42 @@ mod recall_tests {
         let pruned = e.prune(&q, vec![kept, pinned]);
         assert_eq!(pruned.len(), 2);
         assert!(pruned.iter().any(|p| p.pin.is_some()));
+    }
+}
+
+#[cfg(test)]
+mod tickets_tests {
+    use super::*;
+
+    #[test]
+    fn tickets_are_bounded_and_replay_same_cursor() {
+        let mut t = Tickets::default();
+        let first = t.insert((None, 128), Resume::Personal(0));
+        assert_eq!(t.insert((None, 128), Resume::Personal(99)), first);
+        assert_eq!(t.map.len(), 1);
+        let mut last = first;
+        for i in 1..=(TICKETS_MAX_ENTRIES + 16) {
+            last = t.insert((Some(Cursor(i as u64)), 128), Resume::Personal(i));
+        }
+        assert_eq!(t.map.len(), TICKETS_MAX_ENTRIES);
+        assert_eq!(t.steps.len(), TICKETS_MAX_ENTRIES);
+        assert_eq!(t.order.len(), t.map.len());
+        assert!(!t.map.contains_key(&first));
+        assert!(t.map.contains_key(&last));
+        assert!(t.steps.values().all(|k| t.map.contains_key(k)));
+    }
+
+    #[test]
+    fn tickets_clear_releases_excess_capacity() {
+        let mut t = Tickets::default();
+        for i in 0..(TICKETS_SHRINK_THRESHOLD * 4) {
+            t.insert((Some(Cursor(i as u64)), 128), Resume::Personal(i));
+        }
+        assert!(t.map.capacity() > TICKETS_SHRINK_THRESHOLD);
+        t.clear();
+        assert!(t.map.is_empty() && t.steps.is_empty() && t.order.is_empty());
+        assert!(t.map.capacity() <= TICKETS_SHRINK_THRESHOLD);
+        assert!(t.steps.capacity() <= TICKETS_SHRINK_THRESHOLD);
+        assert!(t.order.capacity() <= TICKETS_SHRINK_THRESHOLD);
     }
 }
