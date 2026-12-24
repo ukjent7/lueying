@@ -2259,11 +2259,10 @@ impl<'a, B: Proposer> CandidateEngine<'a, B> {
                 path.han_len.unwrap_or_else(|| visible(&path.text)).min(3),
             );
             scanned[path.alias as usize] += 1;
-            if protected.insert(class)
-                || path.pin.is_some()
-                || (*n < beam && scanned[path.alias as usize] <= scan)
-            {
-                if merge && Self::dominated(&kept, &path) {
+            let is_protected = protected.insert(class);
+            let is_pin = path.pin.is_some();
+            if is_protected || is_pin || (*n < beam && scanned[path.alias as usize] <= scan) {
+                if merge && !is_protected && !is_pin && Self::dominated(&kept, &path) {
                     continue;
                 }
                 *n += 1;
@@ -3857,5 +3856,30 @@ mod recall_tests {
         let mut exact = path.clone();
         exact.approx = false;
         assert_eq!(e.prune(&q, vec![path.clone(), other, exact]).len(), 3);
+    }
+
+    #[test]
+    fn prune_keeps_pin_path_dominated_by_a_kept_path() {
+        let (base, lm) = stage3::tiny_assets(160);
+        let e = CandidateEngine::new(
+            Lexicon::load(&base).unwrap(),
+            StatBrain::load(&lm).unwrap(),
+            Default::default(),
+        );
+        let assets = stage3::assets();
+        let q = stage3::query("hhha", &assets);
+        assert!(e.merge_continuations(&q));
+        let kept = Path {
+            text: "哈哈哈".to_owned(),
+            han_len: Some(3),
+            approx: true,
+            source: 0,
+            ..Default::default()
+        };
+        let mut pinned = kept.clone();
+        pinned.pin = Some(7);
+        let pruned = e.prune(&q, vec![kept, pinned]);
+        assert_eq!(pruned.len(), 2);
+        assert!(pruned.iter().any(|p| p.pin.is_some()));
     }
 }
