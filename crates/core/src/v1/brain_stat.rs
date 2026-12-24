@@ -349,6 +349,13 @@ pub(super) fn score_delta(
     delta
 }
 
+// Both minima matter only until both tests fail. A profitable but
+// depth-penalized split cannot end the scan while later cuts can veto it.
+struct Join {
+    adjusted: i32,
+    min_gain: i32,
+}
+
 /// Compare the continuous reading with restarting at every possible cut.
 /// This includes dictionary boundaries without depending on which equivalent
 /// segmentation won. A strong word on either side cancels in the difference.
@@ -356,12 +363,17 @@ fn weakest_join(
     steps: &[(u16, i32)],
     gaps: u128,
     score: &impl Fn(u64, u16) -> (i32, usize),
-) -> i32 {
+) -> Join {
     let mut weakest = i32::MAX;
+    let mut min_gain = i32::MAX;
     for cut in 1..steps.len() {
         let gain = -score_delta(NEUTRAL_HISTORY, &steps[cut..], score);
+        min_gain = min_gain.min(gain);
         if gain <= 0 {
-            return -1;
+            return Join {
+                adjusted: -1,
+                min_gain,
+            };
         }
         // Two self-contained fragments need stronger evidence than a
         // single character attached at the edge. A spanning 3–5 gram
@@ -371,11 +383,14 @@ fn weakest_join(
         let covered = gaps & (1 << (right - 1)) == 0;
         let floor = (depth - i32::from(covered)) * V1Policy::COMPOSED_JOIN_STEP;
         weakest = weakest.min(gain - floor);
-        if weakest < 0 {
+        if weakest < 0 && min_gain < V1Policy::COMPOSED_JOIN_STEP {
             break;
         }
     }
-    weakest
+    Join {
+        adjusted: weakest,
+        min_gain,
+    }
 }
 
 // Smallest raw lead at which the winner can earn display with corroboration.
@@ -386,6 +401,7 @@ fn composition_reason(
     text: &str,
     margin: i64,
     surface_lead: i64,
+    plain_winner: impl FnOnce() -> bool,
     score: impl Fn(u64, u16) -> (i32, usize),
 ) -> Reason {
     if margin < MIN_COMPOSED_LEAD
@@ -400,12 +416,14 @@ fn composition_reason(
     let mut total = 0;
     let mut gaps = 0u128;
     let mut weak = 0;
+    let mut backed_off = false;
     for t in text.chars().map(token) {
         if len == steps.len() || t == 3 {
             return Reason::OutOfDomain;
         }
         let (value, matched) = score(history, t);
         if len > 0 {
+            backed_off |= matched == 0;
             weak += u32::from(value < V1Policy::COMPOSED_MIN_TRANSITION);
             // A later 3–5 gram can still cover an earlier boundary.
             gaps = (gaps << 1) | 1;
@@ -451,9 +469,27 @@ fn composition_reason(
     };
 
     let join = weakest_join(steps, gaps, &score);
-    if join < min_join || (weak != 0 && margin < V1Policy::COMPOSED_WEAK_MARGIN - i64::from(join)) {
+    // The depth charge grows with the shorter fragment. When
+    // the raw and segmentation rankings agree, a fully covered winner
+    // may instead prove every cut directly. Keep the depth charge for
+    // space, and never combine this with a weak span or a context rescue.
+    if join.adjusted < 0
+        && margin >= V1Policy::COMPOSED_MARGIN
+        && surface_lead >= V1Policy::COMPOSED_MARGIN
+        && weak == 0
+        && !backed_off
+        && total >= floor
+        && query_history(q) == NEUTRAL_HISTORY
+        && join.min_gain >= V1Policy::COMPOSED_JOIN_STEP
+        && plain_winner()
+    {
+        return Reason::Heuristic;
+    }
+    if join.adjusted < min_join
+        || (weak != 0 && margin < V1Policy::COMPOSED_WEAK_MARGIN - i64::from(join.adjusted))
+    {
         Reason::OutOfDomain
-    } else if strong_lead && total >= floor && join >= V1Policy::COMPOSED_JOIN_STEP {
+    } else if strong_lead && total >= floor && join.adjusted >= V1Policy::COMPOSED_JOIN_STEP {
         Reason::HeuristicFirst
     } else {
         Reason::Heuristic
@@ -493,6 +529,7 @@ pub(super) fn admit_compositions(
     actions: &mut [Action],
     stat: Option<(&Language<'_>, &channel::Lexicon<'_>)>,
     surface_lead: i64,
+    plain: bool,
 ) {
     // Measure each of the first two distinct complete writes against its
     // own next rival. The runner can earn display only; it never inherits
@@ -524,10 +561,31 @@ pub(super) fn admit_compositions(
         }
         let margin = candidate.score.saturating_sub(next.score);
         let reason = if let Some((lm, _)) = stat {
+            // Check the pool only for an otherwise qualifying depth deficit.
+            // A prefix ahead of this write or an independent explanation of
+            // its effect must not lose its slot to a different attribution.
+            let plain_winner = || {
+                plain
+                    && !later
+                    && actions.iter().all(|a| {
+                        if a.effect == candidate.effect {
+                            a.composed_long()
+                                && a.quality.reason == Reason::Missing
+                                && a.quality.estimate.is_none()
+                        } else {
+                            a.alias() || a.flags.pin.is_none() && a.score < candidate.score
+                        }
+                    })
+            };
             let evaluate = |lead, surface| {
-                composition_reason(q, &candidate.display, lead, surface, |h, t| {
-                    lm.score_with_match(h, t)
-                })
+                composition_reason(
+                    q,
+                    &candidate.display,
+                    lead,
+                    surface,
+                    plain_winner,
+                    |h, t| lm.score_with_match(h, t),
+                )
             };
             let reason = evaluate(margin, if later { 0 } else { surface_lead });
             if !later
@@ -606,6 +664,10 @@ mod tests {
         }
     }
 
+    fn plain() -> bool {
+        true
+    }
+
     // The third scalar gets most of its support from the first two.
     fn coherent(h: u64, _: u16) -> (i32, usize) {
         match h {
@@ -620,7 +682,7 @@ mod tests {
         let steps = [(1, -4000), (2, -2000), (3, -1000), (4, -1000)];
         // Cut after 1: 2000 + 1000. After 2: 3000 + 1000 less one
         // join step. After 3: 3000. All subsequent scores cancel.
-        assert_eq!(weakest_join(&steps, 0, &coherent), 3000);
+        assert_eq!(weakest_join(&steps, 0, &coherent).adjusted, 3000);
         // The middle cut gains only from the *second* scalar on the
         // right. A high score for the isolated pair cancels that gain.
         let restart = |h, t| match (h, t) {
@@ -628,15 +690,85 @@ mod tests {
             (3, 4) => (-1256, 1),
             _ => coherent(h, t),
         };
-        assert_eq!(weakest_join(&steps, 0, &restart), 0);
-        assert!(weakest_join(&steps, 0b010, &restart) < 0);
-        assert_eq!(weakest_join(&steps, 0b001, &restart), 0);
-        assert!(
-            weakest_join(&steps, 0, &|h, t| match (h, t) {
-                (3, 4) => (-1255, 1),
-                _ => restart(h, t),
-            }) < 0
+        assert_eq!(weakest_join(&steps, 0, &restart).adjusted, 0);
+        assert!(weakest_join(&steps, 0b010, &restart).adjusted < 0);
+        assert_eq!(weakest_join(&steps, 0b001, &restart).adjusted, 0);
+        let weaker = weakest_join(&steps, 0, &|h, t| match (h, t) {
+            (3, 4) => (-1255, 1),
+            _ => restart(h, t),
+        });
+        assert!(weaker.adjusted < 0);
+    }
+
+    #[test]
+    fn covered_deep_split_needs_two_leads_and_a_full_step_at_every_cut() {
+        let assets = stage3::assets();
+        let mut q = stage3::query("abcdef", &assets);
+        let lead = V1Policy::COMPOSED_MARGIN;
+        let step = V1Policy::COMPOSED_JOIN_STEP;
+        // At the 3+3 cut only 丁 contributes: 戊 scores the same
+        // after restarting. The ordinary depth charge is two steps.
+        let check = |q: &Query, margin, surface, plain, gain, last, depth| {
+            composition_reason(
+                q,
+                "甲乙丙丁戊己",
+                margin,
+                surface,
+                || plain,
+                |h, t| match t {
+                    t if t == token('丁') && h == 0 => (-1000 - gain, 0),
+                    t if t == token('戊') && h != 0 => (-1000, coherent(h, t).1),
+                    t if t == token('己') && h != 0 => (last, depth),
+                    _ => coherent(h, t),
+                },
+            )
+        };
+        let first = V1Policy::COMPOSED_FIRST_MARGIN;
+        let no = Reason::OutOfDomain;
+        assert_eq!(
+            check(&q, lead, lead, true, step, -1000, 2),
+            Reason::Heuristic
         );
+        assert_eq!(
+            check(&q, first, first, true, step, -1000, 2),
+            Reason::Heuristic
+        );
+        assert_eq!(check(&q, lead - 1, lead, true, step, -1000, 2), no);
+        assert_eq!(check(&q, lead, lead - 1, true, step, -1000, 2), no);
+        assert_eq!(check(&q, first, first, false, step, -1000, 2), no);
+        assert_eq!(check(&q, first, first, true, step - 1, -1000, 2), no);
+        // Don't stop at the first depth deficit and miss a worse final cut.
+        assert_eq!(check(&q, first, first, true, step, -4001 + step, 2), no);
+        assert_eq!(check(&q, first, first, true, step, -1000, 1), no);
+        assert_eq!(
+            check(&q, first, first, true, 3 * step, -1000, 2),
+            Reason::HeuristicFirst
+        );
+        q.context.left = "左";
+        assert_eq!(check(&q, first, first, true, step, -1000, 2), no);
+    }
+
+    #[test]
+    fn deep_split_cannot_combine_exceptions() {
+        let assets = stage3::assets();
+        let q = stage3::query("abcdef", &assets);
+        let check = |second, depth, first| {
+            let score = |h, t| match t {
+                t if t == token('甲') => (first, 0),
+                t if t == token('乙') && h != 0 => (second, depth),
+                // Plenty of raw gain even when 乙 is weak. The next
+                // trigram covers both boundaries even if 乙 backed off.
+                t if t == token('乙') => (-6000, 0),
+                t if t == token('丁') && h == 0 => (-1300, 0),
+                t if t == token('戊') && h != 0 => (-1000, coherent(h, t).1),
+                _ => coherent(h, t),
+            };
+            composition_reason(&q, "甲乙丙丁戊己", 4096, 4096, plain, score)
+        };
+        assert_eq!(check(-2000, 1, -4000), Reason::Heuristic);
+        assert_eq!(check(-2000, 0, -4000), Reason::OutOfDomain);
+        assert_eq!(check(-4000, 1, -4000), Reason::OutOfDomain);
+        assert_eq!(check(-2000, 1, -10000), Reason::OutOfDomain);
     }
 
     #[test]
@@ -650,7 +782,7 @@ mod tests {
             _ => coherent(h, t),
         };
         assert_eq!(
-            composition_reason(&q, "甲乙丙丁戊己", i64::MAX, 0, split),
+            composition_reason(&q, "甲乙丙丁戊己", i64::MAX, i64::MAX, plain, split),
             Reason::OutOfDomain
         );
     }
@@ -660,7 +792,7 @@ mod tests {
         let assets = stage3::assets();
         let q = stage3::query("abcde", &assets);
         let check = |value, matched| {
-            composition_reason(&q, "甲乙丙丁戊", 4096, 0, |h, t| {
+            composition_reason(&q, "甲乙丙丁戊", 4096, 0, plain, |h, t| {
                 if t == '乙' as u16 && h != 0 {
                     (value, 1)
                 } else if t == '丙' as u16 && h > 65535 {
@@ -684,7 +816,7 @@ mod tests {
         // Only the final boundary is uncovered. Its gain of 512 leaves
         // 256 after paying for the missing higher-order hit.
         let check = |margin| {
-            composition_reason(&q, "甲乙丙丁", margin, 0, |h, t| {
+            composition_reason(&q, "甲乙丙丁", margin, 0, plain, |h, t| {
                 if t == token('丁') && h != 0 {
                     (-3488, 1)
                 } else if t == token('甲') {
@@ -706,7 +838,7 @@ mod tests {
         let q = stage3::query("abcde", &assets);
         let margin = V1Policy::COMPOSED_MARGIN / 2;
         let check = |text, raw, lead, join| {
-            composition_reason(&q, text, raw, lead, |h, t| {
+            composition_reason(&q, text, raw, lead, plain, |h, t| {
                 if t == token('戊') && h == 0 {
                     (-1000 - join, 0)
                 } else {
@@ -731,7 +863,7 @@ mod tests {
         let lead = V1Policy::COMPOSED_FIRST_MARGIN;
         let step = V1Policy::COMPOSED_JOIN_STEP;
         let check = |q: &Query, margin, deficit, gain| {
-            composition_reason(q, "甲乙丙", margin, 0, |h, t| match (h, t) {
+            composition_reason(q, "甲乙丙", margin, 0, plain, |h, t| match (h, t) {
                 (0, t) if t == token('丙') => (mean - gain, 0),
                 (0, _) => (-4000, 0),
                 (_, t) if t == token('甲') => (-4001, 1),
@@ -754,7 +886,7 @@ mod tests {
         let mut q = stage3::query("abc", &assets);
         q.context.left = "左";
         let check = |q: &Query, deficit| {
-            composition_reason(q, "甲乙丙", 4096, 0, |h, t| {
+            composition_reason(q, "甲乙丙", 4096, 0, plain, |h, t| {
                 if t == '甲' as u16 && h == 0 {
                     (3 * V1Policy::COMPOSED_MIN_MEAN + 5200 - deficit, 0)
                 } else if h != 0 && t != token('甲') {
