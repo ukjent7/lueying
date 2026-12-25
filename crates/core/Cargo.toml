@@ -7,7 +7,7 @@ description = "掠影 V1 输入内核"
 
 [dependencies]
 ed25519-dalek = "3.0.0"
-sha2 = "0.10.9"
+sha2 = "0.11.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 lueying-dict.workspace = true
