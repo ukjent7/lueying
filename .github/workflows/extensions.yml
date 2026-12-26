@@ -72,7 +72,7 @@ jobs:
       - uses: ./.github/actions/setup-blood
         with:
           tools: build-wasm
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         if: "!startsWith(github.ref_name, 'shuangpin-v')"
         with:
           tool: wasm-tools
